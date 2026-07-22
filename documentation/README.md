@@ -53,7 +53,8 @@ documentation/
 │   ├── 0018-webhooks.md       ← config-defined webhooks, async delivery, HMAC signatures
 │   ├── 0019-search.md         ← full-text search, FTS5/tsvector, BM25 ranking
 │   ├── 0020-performance-requirements.md ← response time, throughput, resource limits
-│   └── 0021-development-deployment.md ← containerised dev/prod, Taskfile, static musl builds
+│   ├── 0021-development-deployment.md ← containerised dev/prod, Taskfile, static musl builds
+│   └── 0022-richtext.md       ← Tiptap JSON format, custom blocks, media references, drag-drop
 │
 ├── research/                  ← analysis of existing systems, input to ADRs
 │   ├── drupal.md              ← entity/bundle model, per-field translation, revisions
