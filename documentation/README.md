@@ -43,7 +43,8 @@ documentation/
 │   ├── 0008-localisation.md   ← per-field translation, fallback chains
 │   ├── 0009-versioning.md     ← snapshot revisions, drafts, retention, scheduling
 │   ├── 0010-forms.md          ← code-defined forms, submissions, handlers, spam protection
-│   └── 0011-navigation.md     ← menus as records, reference links, localised labels
+│   ├── 0011-navigation.md     ← menus as records, reference links, localised labels
+│   └── 0012-media.md          ← media records, focal point, named presets, on-request derivatives
 │
 ├── research/                  ← analysis of existing systems, input to ADRs
 │   ├── drupal.md              ← entity/bundle model, per-field translation, revisions
@@ -53,6 +54,7 @@ documentation/
 │   ├── grav.md                ← blueprints, flex objects, flat-file model
 │   ├── forms.md               ← Webform, Payload form-builder, Wagtail, Statamic, Grav forms
 │   ├── navigation.md          ← Bolt menu.yaml, Drupal menu links, headless menu patterns
+│   ├── media.md               ← image styles, hotspots, renditions, presets, transforms
 │   └── synthesis.md           ← deltas against our specification, decisions to take
 │
 ├── reference/                 ← specifications consulted during daily work
