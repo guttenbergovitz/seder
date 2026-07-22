@@ -1,2 +1,7 @@
 scratchpad/
 custody/
+
+# llm
+.claude/
+.opencodeignore
+AGENTS.md
