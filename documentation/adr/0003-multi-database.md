@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-07-22
+- Amended: 2026-07-22 (removed MySQL)
 
 ## Context
 
@@ -11,26 +12,35 @@ deployment type without an abstraction would fork the persistence code.
 
 ## Decision
 
-Storage sits behind an abstraction with three engines: SQLite, PostgreSQL and
-MySQL. SQLite is the default for development and small installations.
-PostgreSQL is the recommended production engine. Content is stored as JSON
-documents with relations and taxonomies in relational tables.
+Storage sits behind an abstraction with two engines: SQLite and PostgreSQL.
+SQLite is the default for development and small installations. PostgreSQL is
+the recommended production engine. Content is stored as JSON documents with
+relations and taxonomies in relational tables.
 
 ## Rationale
 
-- AWS-friendliness requires a managed database option: RDS and Aurora cover
-  PostgreSQL and MySQL.
+- Cloud deployments need managed databases: RDS, Aurora and most PaaS
+  platforms offer PostgreSQL.
 - Content values are schema-shaped documents; JSON storage avoids per-type
   table generation and schema migrations on every content type change.
+- Two engines cover real deployment patterns (local dev, cloud production)
+  without the ongoing maintenance burden of a third dialect.
 
 ## Consequences
 
 - Engine capabilities differ and must be documented as a capability matrix in
   `architecture/03-storage.md`: JSON operators, full-text search (FTS5 vs
-  `tsvector` vs MySQL fulltext), transactional DDL.
+  `tsvector`), transactional DDL.
 - Features are limited to the common denominator unless an engine-specific
   path is explicitly justified.
 - `sqlx` with runtime queries or `sea-query` are the candidate
   implementations; compile-time checked queries are unusable under a dynamic
   schema.
-- Integration tests run against all three engines in CI.
+- Integration tests run against both engines in CI.
+
+## Amendment rationale (2026-07-22)
+
+MySQL support removed. PostgreSQL available on all major cloud platforms
+including AWS (RDS, Aurora). Third SQL dialect = ongoing burden (query builder
+edge cases, capability matrix complexity, CI coverage) for marginal gain. Two
+engines sufficient.

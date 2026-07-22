@@ -1,25 +1,44 @@
-# 5. GraphQL alongside REST
+# 5. GraphQL-only API
 
 - Status: accepted
 - Date: 2026-07-22
+- Amended: 2026-07-22 (GraphQL-only for v1)
 
 ## Context
 
 REST alone covers most consumers, but GraphQL gives frontend teams precise
 selection over nested, relational content — the exact shape produced by Block
 and Repeater fields. Payload demonstrated that both interfaces can be derived
-from one schema definition.
+from one schema definition, but this doubles the testing surface and
+implementation complexity.
 
 ## Decision
 
-REST and GraphQL are both first-class interfaces, derived from the same
-content type definitions. Naming and semantics are identical across both.
+GraphQL is the sole API interface for v1, derived from content type
+definitions. REST can be added in a later release if demand justifies the
+maintenance cost.
+
+## Rationale
+
+- GraphQL handles all REST use cases: single records (query by ID), lists
+  (with filters), mutations (create/update/delete).
+- Nested content (repeaters, blocks, references) maps naturally to GraphQL
+  selection sets.
+- One API surface = half the testing, half the edge cases, half the
+  documentation.
+- OpenAPI can be derived later if REST demand emerges.
 
 ## Consequences
 
 - The GraphQL schema is built dynamically at startup from the schema registry
   (`async-graphql` dynamic schema). No code generation step.
-- Filtering, relation depth, drafts and auth behave identically in both
-  interfaces; one implementation serves both.
-- Double the API surface to test. Accepted, mitigated by shared derivation.
+- Admin panel uses GraphQL for all data fetching.
+- Consumers unfamiliar with GraphQL face learning curve. Documentation must
+  include query examples for common patterns.
 - Subscriptions are out of scope for the initial milestones.
+
+## Amendment rationale (2026-07-22)
+
+Originally planned REST + GraphQL. Double API surface = double testing burden,
+double edge cases, double docs. GraphQL covers all REST use cases. Ship one
+well-tested interface, add REST later if users demand it. YAGNI.
