@@ -1,0 +1,6 @@
+FROM rust:latest
+
+WORKDIR /app
+
+# ponytail: skip cargo-watch (slow install), manual restart OK for Phase 0
+CMD ["cargo", "run", "--bin", "api"]

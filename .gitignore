@@ -5,3 +5,14 @@ custody/
 .claude/
 .opencodeignore
 AGENTS.md
+
+# Rust
+target/
+Cargo.lock
+*.db
+*.db-shm
+*.db-wal
+
+# Environment
+.env
+data/

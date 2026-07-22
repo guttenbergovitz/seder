@@ -1,0 +1,19 @@
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.dev
+    ports:
+      - "3000:3000"
+    volumes:
+      - ..:/app
+      - cargo-cache:/usr/local/cargo/registry
+      - target-cache:/app/target
+    environment:
+      - HOST=0.0.0.0
+      - PORT=3000
+      - DATABASE_URL=/app/data/seder.db
+
+volumes:
+  cargo-cache:
+  target-cache:
