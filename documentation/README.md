@@ -44,7 +44,11 @@ documentation/
 │   ├── 0009-versioning.md     ← snapshot revisions, drafts, retention, scheduling
 │   ├── 0010-forms.md          ← code-defined forms, submissions, handlers, spam protection
 │   ├── 0011-navigation.md     ← menus as records, reference links, localised labels
-│   └── 0012-media.md          ← media records, focal point, named presets, on-request derivatives
+│   ├── 0012-media.md          ← media records, focal point, named presets, on-request derivatives
+│   ├── 0013-localisation-storage.md ← overlay documents per locale; revisions include overlays
+│   ├── 0014-private-uploads.md ← form uploads in a private storage zone, authenticated access
+│   ├── 0015-derivative-concurrency.md ← single-flight, pool-bounded derivative generation
+│   └── 0016-schema-evolution.md ← schema hash, maintenance mode, explicit migrations
 │
 ├── research/                  ← analysis of existing systems, input to ADRs
 │   ├── drupal.md              ← entity/bundle model, per-field translation, revisions

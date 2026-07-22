@@ -246,7 +246,9 @@ locales:
 - Fields declare `localized: true`. All other values are shared across
   locales (ADR 0008).
 - The main JSON document holds the default-locale value. Translated values
-  live in a translations table keyed by `(record, locale, field path)`.
+  live in **overlay documents** — one JSON document per `(record, locale)`
+  containing only the localised fields, deep-merged onto the main document
+  at read time (ADR 0013).
 - Read resolution: requested locale → its fallback chain → default locale.
 - Editing resolution mirrors read resolution: when editing a non-default
   locale, an untranslated field presents its resolved fallback value as the

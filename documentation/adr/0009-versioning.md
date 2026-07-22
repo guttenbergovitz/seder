@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-07-22
+- Amended by: ADR 0013 (a revision snapshot includes all locale overlays)
 
 ## Context
 

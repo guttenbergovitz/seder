@@ -2,6 +2,8 @@
 
 - Status: accepted
 - Date: 2026-07-22
+- Amended by: ADR 0014 (form uploads bypass the media library), ADR 0015
+  (derivative generation is single-flight and pool-bounded)
 
 ## Context
 

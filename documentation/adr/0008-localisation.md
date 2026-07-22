@@ -2,6 +2,8 @@
 
 - Status: accepted
 - Date: 2026-07-22
+- Amended by: ADR 0013 (storage shape: overlay documents instead of
+  per-field rows)
 
 ## Context
 

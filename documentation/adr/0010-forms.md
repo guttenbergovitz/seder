@@ -2,6 +2,8 @@
 
 - Status: accepted
 - Date: 2026-07-22
+- Amended by: ADR 0014 (uploads go to private storage, not the media
+  library)
 
 ## Context
 

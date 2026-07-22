@@ -150,8 +150,10 @@ submissions:
 - Stored submissions carry: `id`, `submitted_at` (RFC 3339), `status`
   (`unread` | `read`), field values, uploader IPs are **not** stored.
 - A scheduled job deletes submissions older than `retention_days` (PII).
-- File uploads are stored via the media layer; deleting a submission
-  deletes its files.
+- File uploads are stored in a **private storage zone**, never in the
+  media library: no public URL, access only via an authenticated endpoint
+  bound to the submission (ADR 0014). Deleting a submission deletes its
+  files.
 
 ## 9. API contract
 
