@@ -42,7 +42,8 @@ documentation/
 │   ├── 0007-unified-record-engine.md ← collections / singletons / taxonomies on one engine
 │   ├── 0008-localisation.md   ← per-field translation, fallback chains
 │   ├── 0009-versioning.md     ← snapshot revisions, drafts, retention, scheduling
-│   └── 0010-forms.md          ← code-defined forms, submissions, handlers, spam protection
+│   ├── 0010-forms.md          ← code-defined forms, submissions, handlers, spam protection
+│   └── 0011-navigation.md     ← menus as records, reference links, localised labels
 │
 ├── research/                  ← analysis of existing systems, input to ADRs
 │   ├── drupal.md              ← entity/bundle model, per-field translation, revisions
@@ -51,6 +52,7 @@ documentation/
 │   ├── bolt.md                ← contenttypes.yaml grammar, fields, taxonomies, localisation
 │   ├── grav.md                ← blueprints, flex objects, flat-file model
 │   ├── forms.md               ← Webform, Payload form-builder, Wagtail, Statamic, Grav forms
+│   ├── navigation.md          ← Bolt menu.yaml, Drupal menu links, headless menu patterns
 │   └── synthesis.md           ← deltas against our specification, decisions to take
 │
 ├── reference/                 ← specifications consulted during daily work
