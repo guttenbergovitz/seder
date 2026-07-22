@@ -12,10 +12,10 @@
 
 The project follows established standards rather than inventing conventions:
 
-- **OpenAPI 3.1** — the specification is derived from content type definitions. The REST reference is generated from it, never maintained by hand.
+- **GraphQL** — the schema is derived from content type definitions. One source of truth, consistent API.
 - **HTTP semantics per RFC 9110** — correct verbs, status codes and caching (`ETag` / `If-None-Match`). Errors are returned as RFC 9457 problem details. Timestamps are RFC 3339. Pagination is cursor-based.
 - **schema.org** — content types may declare a schema.org mapping; published content is then exposed as JSON-LD where the mapping exists.
-- **GraphQL** — the schema is derived from the same content type definitions as REST, with identical naming and semantics. One source of truth, two interfaces.
+- **JWT (RFC 7519)** — stateless authentication for API consumers with HMAC-SHA256 signatures.
 
 ## Structure
 
@@ -35,9 +35,9 @@ documentation/
 ├── adr/                       ← Architecture Decision Records, numbered, never rewritten
 │   ├── 0001-rust.md           ← why Rust, despite Go being the pragmatic choice
 │   ├── 0002-headless-first.md
-│   ├── 0003-multi-database.md ← storage abstraction over SQLite, PostgreSQL and MySQL
+│   ├── 0003-multi-database.md ← storage abstraction over SQLite and PostgreSQL (MySQL removed)
 │   ├── 0004-yaml-content-types.md
-│   ├── 0005-graphql.md        ← GraphQL alongside REST from the start
+│   ├── 0005-graphql.md        ← GraphQL-only API for v1 (REST deferred)
 │   ├── 0006-api-standards.md  ← OpenAPI 3.1, RFC 9110/9457/3339, cursor pagination, schema.org
 │   ├── 0007-unified-record-engine.md ← collections / singletons / taxonomies on one engine
 │   ├── 0008-localisation.md   ← per-field translation, fallback chains
@@ -48,7 +48,12 @@ documentation/
 │   ├── 0013-localisation-storage.md ← overlay documents per locale; revisions include overlays
 │   ├── 0014-private-uploads.md ← form uploads in a private storage zone, authenticated access
 │   ├── 0015-derivative-concurrency.md ← single-flight, pool-bounded derivative generation
-│   └── 0016-schema-evolution.md ← schema hash, maintenance mode, explicit migrations
+│   ├── 0016-schema-evolution.md ← schema hash, maintenance mode, explicit migrations
+│   ├── 0017-authentication.md ← sessions, JWT, API keys, role-based permissions
+│   ├── 0018-webhooks.md       ← config-defined webhooks, async delivery, HMAC signatures
+│   ├── 0019-search.md         ← full-text search, FTS5/tsvector, BM25 ranking
+│   ├── 0020-performance-requirements.md ← response time, throughput, resource limits
+│   └── 0021-development-deployment.md ← containerised dev/prod, Taskfile, static musl builds
 │
 ├── research/                  ← analysis of existing systems, input to ADRs
 │   ├── drupal.md              ← entity/bundle model, per-field translation, revisions
@@ -64,8 +69,8 @@ documentation/
 ├── reference/                 ← specifications consulted during daily work
 │   ├── contenttypes-yaml.md   ← full grammar of the configuration file
 │   ├── forms-yaml.md          ← forms grammar, submissions, handlers, spam protection
+│   ├── api-authentication.md  ← auth mechanisms, JWT, API keys, permissions
 │   ├── field-types.md         ← catalogue of field types: validation and storage representation
-│   ├── rest-api.md            ← generated from the OpenAPI specification, do not edit by hand
 │   ├── graphql-schema.md      ← how the GraphQL schema is derived from content types
 │   └── schema-org.md          ← mapping of content types and fields to schema.org types
 │
