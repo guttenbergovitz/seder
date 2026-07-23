@@ -35,6 +35,8 @@ pub trait Repository: Send + Sync {
     async fn update(&self, id: &str, record: &UpdateRecord) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn delete(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn list(&self, record_type: &str, limit: usize, offset: usize) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
+    async fn get_metadata(&self, key: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>>;
+    async fn set_metadata(&self, key: &str, value: &str) -> Result<(), Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(database_url: &str) -> Result<Box<dyn Repository>, Box<dyn Error + Send + Sync>> {

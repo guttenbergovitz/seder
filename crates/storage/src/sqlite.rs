@@ -31,6 +31,16 @@ impl SqliteRepository {
                 [],
             )?;
 
+            conn.execute(
+                r#"
+                CREATE TABLE IF NOT EXISTS schema_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                "#,
+                [],
+            )?;
+
             Ok::<_, Box<dyn Error + Send + Sync>>(Self {
                 conn: Arc::new(Mutex::new(conn)),
             })
@@ -200,6 +210,42 @@ impl Repository for SqliteRepository {
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
+
+    async fn get_metadata(&self, key: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let key = key.to_string();
+        let conn = self.conn.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT value FROM schema_metadata WHERE key = ?1")?;
+            let mut rows = stmt.query(params![&key])?;
+
+            if let Some(row) = rows.next()? {
+                Ok(Some(row.get(0)?))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn set_metadata(&self, key: &str, value: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let key = key.to_string();
+        let value = value.to_string();
+        let conn = self.conn.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_metadata (key, value) VALUES (?1, ?2)",
+                params![&key, &value],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
 }
 
 #[cfg(test)]
@@ -280,5 +326,35 @@ mod tests {
 
         let page2 = repo.list("articles", 2, 2).await.unwrap();
         assert_eq!(page2.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_schema_metadata() {
+        let repo = test_repo().await;
+
+        // No metadata initially
+        let result = repo.get_metadata("schema_hash").await.unwrap();
+        assert!(result.is_none());
+
+        // Set metadata
+        repo.set_metadata("schema_hash", "abc123").await.unwrap();
+
+        // Get metadata
+        let result = repo.get_metadata("schema_hash").await.unwrap();
+        assert_eq!(result, Some("abc123".to_string()));
+
+        // Update metadata
+        repo.set_metadata("schema_hash", "def456").await.unwrap();
+        let result = repo.get_metadata("schema_hash").await.unwrap();
+        assert_eq!(result, Some("def456".to_string()));
+
+        // Different key
+        repo.set_metadata("other_key", "value").await.unwrap();
+        let result = repo.get_metadata("other_key").await.unwrap();
+        assert_eq!(result, Some("value".to_string()));
+
+        // Original key unchanged
+        let result = repo.get_metadata("schema_hash").await.unwrap();
+        assert_eq!(result, Some("def456".to_string()));
     }
 }

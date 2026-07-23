@@ -9,7 +9,7 @@ control. The same definitions drive storage, validation, a GraphQL API, and an
 admin panel. No database migrations for content model changes, no UI-driven
 schema editing.
 
-**Current status:** Phase 0 and Phase 1 complete. Schema validation via GraphQL working. Storage layer in progress.
+**Current status:** Phases 0-4 complete. Schema validation, CRUD operations, dual database support (SQLite/PostgreSQL), and schema drift detection working.
 
 ## Key characteristics
 
@@ -70,10 +70,23 @@ open http://localhost:3000/graphql
 - Field-level error reporting
 - Integration tests (14 tests passing)
 
-**Phase 2 (Storage) - In Progress**
+**Phase 2 (Storage) - Complete** ✓
 - Storage abstraction layer
 - SQLite CRUD operations
 - GraphQL mutations (create, update, delete)
+
+**Phase 3 (PostgreSQL) - Complete** ✓
+- PostgreSQL repository implementation
+- Async repository pattern
+- Multi-database support (SQLite/PostgreSQL)
+- Connection string routing
+
+**Phase 4 (Schema Drift Detection) - Complete** ✓
+- SHA256 hash of contenttypes.yaml
+- Schema metadata storage
+- Startup hash verification
+- Maintenance mode on mismatch
+- ACCEPT_SCHEMA_CHANGE override
 
 See `documentation/ROADMAP.md` for full implementation plan.
 

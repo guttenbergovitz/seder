@@ -1,5 +1,6 @@
 use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
+use sha2::{Sha256, Digest};
 use std::{env, sync::Arc};
 use async_graphql::{EmptySubscription, Schema};
 use schema::Registry;
@@ -38,6 +39,46 @@ async fn main() {
         .unwrap_or_else(|e| panic!("Failed to parse schema: {}", e));
     let registry = Arc::new(registry);
     println!("Schema loaded");
+
+    // Check schema hash
+    let mut hasher = Sha256::new();
+    hasher.update(schema_yaml.as_bytes());
+    let schema_hash = format!("{:x}", hasher.finalize());
+
+    match repo.get_metadata("schema_hash").await {
+        Ok(Some(stored_hash)) if stored_hash != schema_hash => {
+            eprintln!("\nERROR: Schema drift detected!");
+            eprintln!("  Stored hash: {}", stored_hash);
+            eprintln!("  Current hash: {}", schema_hash);
+            eprintln!("\nThe contenttypes.yaml file has been modified since the last database initialization.");
+            eprintln!("This may indicate a schema change that requires migration.");
+            eprintln!("\nTo acknowledge this change and proceed:");
+            eprintln!("  Set environment variable: ACCEPT_SCHEMA_CHANGE=1");
+            eprintln!("\nWARNING: Proceeding may cause validation errors or data inconsistencies.");
+
+            if env::var("ACCEPT_SCHEMA_CHANGE").is_ok() {
+                println!("\nACCEPT_SCHEMA_CHANGE detected. Updating schema hash...");
+                repo.set_metadata("schema_hash", &schema_hash).await
+                    .expect("Failed to update schema hash");
+                println!("Schema hash updated. Server continuing...");
+            } else {
+                eprintln!("\nServer startup aborted.");
+                std::process::exit(1);
+            }
+        }
+        Ok(Some(_)) => {
+            println!("Schema hash verified");
+        }
+        Ok(None) => {
+            println!("No schema hash found. Storing initial hash...");
+            repo.set_metadata("schema_hash", &schema_hash).await
+                .expect("Failed to store schema hash");
+            println!("Schema hash stored: {}", schema_hash);
+        }
+        Err(e) => {
+            eprintln!("Warning: Failed to check schema hash: {}", e);
+        }
+    }
 
     // Build GraphQL schema
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)

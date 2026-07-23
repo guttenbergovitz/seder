@@ -39,6 +39,16 @@ impl PostgresRepository {
             &[],
         ).await?;
 
+        client.execute(
+            r#"
+            CREATE TABLE IF NOT EXISTS schema_metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            "#,
+            &[],
+        ).await?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(client)),
         })
@@ -153,6 +163,29 @@ impl Repository for PostgresRepository {
 
         Ok(records)
     }
+
+    async fn get_metadata(&self, key: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn.query(
+            "SELECT value FROM schema_metadata WHERE key = $1",
+            &[&key],
+        ).await?;
+
+        if let Some(row) = rows.get(0) {
+            Ok(Some(row.get(0)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn set_metadata(&self, key: &str, value: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO schema_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2",
+            &[&key, &value],
+        ).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -240,5 +273,20 @@ mod tests {
 
         let records = repo.list("test_articles", 10, 0).await.unwrap();
         assert!(records.len() >= 3);
+    }
+
+    #[tokio::test]
+    async fn test_schema_metadata() {
+        let Some(repo) = test_repo().await else { return };
+
+        // Set and get metadata
+        repo.set_metadata("schema_hash", "abc123").await.unwrap();
+        let result = repo.get_metadata("schema_hash").await.unwrap();
+        assert_eq!(result, Some("abc123".to_string()));
+
+        // Update metadata
+        repo.set_metadata("schema_hash", "def456").await.unwrap();
+        let result = repo.get_metadata("schema_hash").await.unwrap();
+        assert_eq!(result, Some("def456".to_string()));
     }
 }
