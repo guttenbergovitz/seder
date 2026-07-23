@@ -140,6 +140,34 @@ fn validate_field(
                     });
                 }
             }
+            Field::Relation { multiple, .. } => {
+                if *multiple {
+                    // Array of reference IDs
+                    if let Some(arr) = val.as_array() {
+                        for (i, item) in arr.iter().enumerate() {
+                            if !item.is_string() {
+                                errors.push(FieldError {
+                                    path: format!("{}[{}]", path, i),
+                                    message: "expected string (reference ID)".to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        errors.push(FieldError {
+                            path: path.to_string(),
+                            message: "expected array of references".to_string(),
+                        });
+                    }
+                } else {
+                    // Single reference ID
+                    if !val.is_string() {
+                        errors.push(FieldError {
+                            path: path.to_string(),
+                            message: "expected string (reference ID)".to_string(),
+                        });
+                    }
+                }
+            }
         },
     }
 }

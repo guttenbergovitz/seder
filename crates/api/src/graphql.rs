@@ -1,8 +1,59 @@
 use async_graphql::{Context, InputObject, Object, Result, SimpleObject};
-use schema::{validate::validate, Registry};
+use schema::{validate::validate, Field, Registry};
 use serde_json::Value;
 use std::sync::Arc;
 use storage::{CreateRecord, Repository, UpdateRecord};
+
+async fn validate_references(
+    type_key: &str,
+    data: &Value,
+    registry: &Registry,
+    repo: &Arc<dyn Repository>,
+) -> Result<()> {
+    let record_type = registry.get_type(type_key).ok_or("Unknown type")?;
+    let obj = data.as_object().ok_or("Expected object")?;
+
+    for (field_name, field_def) in &record_type.fields {
+        if let Field::Relation { to, multiple, .. } = field_def {
+            if let Some(value) = obj.get(field_name) {
+                let ids: Vec<&str> = if *multiple {
+                    value.as_array()
+                        .ok_or("Expected array for multiple relation")?
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect()
+                } else {
+                    vec![value.as_str().ok_or("Expected string for relation")?]
+                };
+
+                for id in ids {
+                    match repo.read(id).await {
+                        Ok(Some(record)) if &record.record_type == to => {
+                            // Reference valid
+                        }
+                        Ok(Some(record)) => {
+                            return Err(format!(
+                                "Reference {} points to type '{}', expected '{}'",
+                                id, record.record_type, to
+                            ).into());
+                        }
+                        Ok(None) => {
+                            return Err(format!(
+                                "Referenced document '{}' not found",
+                                id
+                            ).into());
+                        }
+                        Err(e) => {
+                            return Err(format!("Error checking reference: {}", e).into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
 
 pub struct QueryRoot;
 
@@ -89,6 +140,9 @@ impl MutationRoot {
         validate(&record_type, &data, registry)
             .map_err(|errors| format!("Validation failed: {} errors", errors.len()))?;
 
+        // Validate references
+        validate_references(&record_type, &data, registry, repo).await?;
+
         // Create
         let create = CreateRecord {
             record_type,
@@ -121,6 +175,9 @@ impl MutationRoot {
         // Validate
         validate(&existing.record_type, &data, registry)
             .map_err(|errors| format!("Validation failed: {} errors", errors.len()))?;
+
+        // Validate references
+        validate_references(&existing.record_type, &data, registry, repo).await?;
 
         // Update
         let update = UpdateRecord { data };

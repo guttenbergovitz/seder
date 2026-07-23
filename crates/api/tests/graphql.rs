@@ -218,3 +218,115 @@ async fn test_graphql_list_documents() {
     let docs = data["listDocuments"].as_array().unwrap();
     assert_eq!(docs.len(), 3);
 }
+
+#[tokio::test]
+async fn test_graphql_relations() {
+    // Create schema with authors and articles with relation
+    let yaml = r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name:
+        type: text
+        required: true
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+      author:
+        type: relation
+        to: authors
+        required: true
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo = SqliteRepository::connect(":memory:").await.unwrap();
+    let repo: Arc<dyn Repository> = Arc::new(repo);
+
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(repo)
+        .finish();
+
+    // Create author
+    let create_author = r#"mutation { createDocument(type: "authors", data: {name: "John Doe"}) { id } }"#;
+    let response = schema.execute(Request::new(create_author)).await;
+    let data = response.data.into_json().unwrap();
+    let author_id = data["createDocument"]["id"].as_str().unwrap();
+
+    // Create article with valid reference
+    let create_article = format!(
+        r#"mutation {{ createDocument(type: "articles", data: {{title: "Test", author: "{}"}}) {{ id data }} }}"#,
+        author_id
+    );
+    let response = schema.execute(Request::new(create_article)).await;
+    assert!(response.errors.is_empty());
+
+    // Try to create article with invalid reference
+    let create_invalid = r#"mutation { createDocument(type: "articles", data: {title: "Test", author: "999"}) { id } }"#;
+    let response = schema.execute(Request::new(create_invalid)).await;
+    assert!(!response.errors.is_empty());
+    let error_msg = response.errors[0].message.to_lowercase();
+    assert!(error_msg.contains("not found") || error_msg.contains("reference"));
+}
+
+#[tokio::test]
+async fn test_graphql_multiple_relations() {
+    // Schema with tags (multiple relation)
+    let yaml = r#"
+collections:
+  tags:
+    name: Tags
+    singular_name: Tag
+    fields:
+      name:
+        type: text
+        required: true
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+      tags:
+        type: relation
+        to: tags
+        multiple: true
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo = SqliteRepository::connect(":memory:").await.unwrap();
+    let repo: Arc<dyn Repository> = Arc::new(repo);
+
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(repo)
+        .finish();
+
+    // Create tags
+    let tag1 = schema.execute(Request::new(r#"mutation { createDocument(type: "tags", data: {name: "Rust"}) { id } }"#)).await;
+    let tag1_id = tag1.data.into_json().unwrap()["createDocument"]["id"].as_str().unwrap().to_string();
+
+    let tag2 = schema.execute(Request::new(r#"mutation { createDocument(type: "tags", data: {name: "GraphQL"}) { id } }"#)).await;
+    let tag2_id = tag2.data.into_json().unwrap()["createDocument"]["id"].as_str().unwrap().to_string();
+
+    // Create article with multiple tags
+    let create_article = format!(
+        r#"mutation {{ createDocument(type: "articles", data: {{title: "Test", tags: ["{}", "{}"]}}) {{ id }} }}"#,
+        tag1_id, tag2_id
+    );
+    let response = schema.execute(Request::new(create_article)).await;
+    assert!(response.errors.is_empty());
+
+    // Try with one invalid tag
+    let create_invalid = format!(
+        r#"mutation {{ createDocument(type: "articles", data: {{title: "Test", tags: ["{}", "999"]}}) {{ id }} }}"#,
+        tag1_id
+    );
+    let response = schema.execute(Request::new(create_invalid)).await;
+    assert!(!response.errors.is_empty());
+}

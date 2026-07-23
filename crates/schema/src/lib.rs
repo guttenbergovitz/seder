@@ -72,6 +72,13 @@ pub enum Field {
         required: bool,
         fields: IndexMap<String, Field>,
     },
+    Relation {
+        #[serde(default)]
+        required: bool,
+        to: String,
+        #[serde(default)]
+        multiple: bool,
+    },
 }
 
 impl Field {
@@ -81,6 +88,7 @@ impl Field {
             Field::Integer { required, .. } => *required,
             Field::Boolean { required, .. } => *required,
             Field::Set { required, .. } => *required,
+            Field::Relation { required, .. } => *required,
         }
     }
 }
