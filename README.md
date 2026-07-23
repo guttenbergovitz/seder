@@ -9,7 +9,7 @@ control. The same definitions drive storage, validation, a GraphQL API, and an
 admin panel. No database migrations for content model changes, no UI-driven
 schema editing.
 
-**Current status:** Phases 0-4 complete. Schema validation, CRUD operations, dual database support (SQLite/PostgreSQL), and schema drift detection working.
+**Current status:** Phases 0-5 complete. Schema validation, CRUD operations, dual database support, schema drift detection, and relations/references working.
 
 ## Key characteristics
 
@@ -87,6 +87,13 @@ open http://localhost:3000/graphql
 - Startup hash verification
 - Maintenance mode on mismatch
 - ACCEPT_SCHEMA_CHANGE override
+
+**Phase 5 (Relations and References) - Complete** ✓
+- Relation field type (single and multiple)
+- Reference ID validation against target collection
+- Type checking for referenced documents
+- GraphQL mutation validation
+- Tests for valid and invalid references
 
 See `documentation/ROADMAP.md` for full implementation plan.
 
