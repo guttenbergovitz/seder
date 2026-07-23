@@ -105,11 +105,32 @@ impl QueryRoot {
         &self,
         ctx: &Context<'_>,
         #[graphql(name = "type")] record_type: String,
+        filter: Option<String>,
+        sort_by: Option<String>,
+        #[graphql(default = "asc")] sort_order: String,
         #[graphql(default = 10)] limit: i32,
         #[graphql(default = 0)] offset: i32,
     ) -> Result<Vec<Document>> {
         let repo = ctx.data::<Arc<dyn Repository>>()?;
-        let records = repo.list(&record_type, limit as usize, offset as usize).await.map_err(|e| e.to_string())?;
+
+        let filter_value = filter
+            .map(|f| serde_json::from_str::<Value>(&f))
+            .transpose()
+            .map_err(|e| format!("Invalid filter JSON: {}", e))?;
+
+        let sort = sort_by.map(|field| storage::SortOptions {
+            field,
+            ascending: sort_order.to_lowercase() == "asc",
+        });
+
+        let records = repo.list_filtered(
+            &record_type,
+            filter_value.as_ref(),
+            sort.as_ref(),
+            limit as usize,
+            offset as usize
+        ).await.map_err(|e| e.to_string())?;
+
         Ok(records
             .into_iter()
             .map(|r| Document {

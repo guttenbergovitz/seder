@@ -1,4 +1,4 @@
-use async_graphql::{EmptySubscription, Request, Schema};
+use async_graphql::{EmptySubscription, Request, Schema, Variables};
 use schema::Registry;
 use std::sync::Arc;
 use storage::{Repository, sqlite::SqliteRepository};
@@ -329,4 +329,90 @@ collections:
     );
     let response = schema.execute(Request::new(create_invalid)).await;
     assert!(!response.errors.is_empty());
+}
+
+#[tokio::test]
+async fn test_graphql_filter() {
+    let schema = create_test_schema().await;
+
+    // Create test documents
+    for i in 1..=5 {
+        let query = format!(
+            r#"mutation {{ createDocument(type: "articles", data: {{title: "Article {}", published: {}, views: {}}}) {{ id }} }}"#,
+            i, i % 2 == 0, i * 10
+        );
+        schema.execute(Request::new(query)).await;
+    }
+
+    // Filter by published=true
+    let filter_query_with_vars = r#"query($filter: String) { listDocuments(type: "articles", filter: $filter) { data } }"#;
+    let mut request = Request::new(filter_query_with_vars);
+    request = request.variables(Variables::from_json(serde_json::json!({
+        "filter": r#"{"published":true}"#
+    })));
+    let response = schema.execute(request).await;
+    if !response.errors.is_empty() {
+        panic!("GraphQL errors: {:?}", response.errors);
+    }
+    let data = response.data.into_json().unwrap();
+    let docs = data["listDocuments"].as_array().unwrap();
+
+    // Should have 2 docs (articles 2 and 4)
+    assert_eq!(docs.len(), 2);
+    for doc in docs {
+        assert_eq!(doc["data"]["published"], true);
+    }
+}
+
+#[tokio::test]
+async fn test_graphql_sort() {
+    let schema = create_test_schema().await;
+
+    // Create test documents with different views
+    for i in [30, 10, 20].iter() {
+        let query = format!(
+            r#"mutation {{ createDocument(type: "articles", data: {{title: "Article", published: false, views: {}}}) {{ id }} }}"#,
+            i
+        );
+        schema.execute(Request::new(query)).await;
+    }
+
+    // Sort by views ascending
+    let sort_query = r#"query { listDocuments(type: "articles", sortBy: "views", sortOrder: "asc") { data } }"#;
+    let response = schema.execute(Request::new(sort_query)).await;
+    let data = response.data.into_json().unwrap();
+    let docs = data["listDocuments"].as_array().unwrap();
+
+    assert_eq!(docs.len(), 3);
+    assert_eq!(docs[0]["data"]["views"], 10);
+    assert_eq!(docs[1]["data"]["views"], 20);
+    assert_eq!(docs[2]["data"]["views"], 30);
+}
+
+#[tokio::test]
+async fn test_graphql_filter_and_sort() {
+    let schema = create_test_schema().await;
+
+    // Create mixed documents
+    for (title, published, views) in [("A", true, 30), ("B", false, 20), ("C", true, 10), ("D", false, 40)] {
+        let query = format!(
+            r#"mutation {{ createDocument(type: "articles", data: {{title: "{}", published: {}, views: {}}}) {{ id }} }}"#,
+            title, published, views
+        );
+        schema.execute(Request::new(query)).await;
+    }
+
+    // Filter published=true AND sort by views desc
+    let query = r#"query { listDocuments(type: "articles", filter: "{\"published\":true}", sortBy: "views", sortOrder: "desc") { data } }"#;
+    let response = schema.execute(Request::new(query)).await;
+    if !response.errors.is_empty() {
+        panic!("GraphQL errors: {:?}", response.errors);
+    }
+    let data = response.data.into_json().unwrap();
+    let docs = data["listDocuments"].as_array().unwrap();
+
+    // Should have 2 published docs, sorted by views descending
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[0]["data"]["views"], 30); // A
+    assert_eq!(docs[1]["data"]["views"], 10); // C
 }

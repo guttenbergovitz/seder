@@ -1,6 +1,7 @@
-use crate::{CreateRecord, Record, Repository, UpdateRecord};
+use crate::{CreateRecord, Record, Repository, SortOptions, UpdateRecord};
 use async_trait::async_trait;
 use rusqlite::{Connection, params};
+use serde_json::Value;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
@@ -242,6 +243,93 @@ impl Repository for SqliteRepository {
                 params![&key, &value],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_filtered(
+        &self,
+        record_type: &str,
+        filter: Option<&Value>,
+        sort: Option<&SortOptions>,
+        limit: usize,
+        offset: usize
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+        let record_type = record_type.to_string();
+        let conn = self.conn.clone();
+
+        // Build WHERE clause from filter
+        let (where_clause, filter_json) = if let Some(f) = filter {
+            let obj = f.as_object().ok_or("Filter must be JSON object")?;
+            let conditions: Vec<String> = obj.keys()
+                .map(|k| format!("json_extract(data, '$.{}') = json_extract(?1, '$.{}')", k, k))
+                .collect();
+            if conditions.is_empty() {
+                (String::new(), None)
+            } else {
+                (format!(" AND {}", conditions.join(" AND ")), Some(serde_json::to_string(f)?))
+            }
+        } else {
+            (String::new(), None)
+        };
+
+        // Build ORDER BY clause
+        let order_clause = if let Some(s) = sort {
+            format!(" ORDER BY json_extract(data, '$.{}') {}",
+                    s.field,
+                    if s.ascending { "ASC" } else { "DESC" })
+        } else {
+            String::new()
+        };
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+
+            let mut records = Vec::new();
+
+            if let Some(fj) = filter_json {
+                let sql = format!(
+                    "SELECT id, type, data, created_at, updated_at FROM records WHERE type = ?1{}{} LIMIT ?3 OFFSET ?4",
+                    where_clause,
+                    order_clause
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![&record_type, &fj, limit, offset], |row| {
+                    let data_json: String = row.get(2)?;
+                    Ok(Record {
+                        id: row.get(0)?,
+                        record_type: row.get(1)?,
+                        data: serde_json::from_str(&data_json).unwrap(),
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                })?;
+                for record in rows {
+                    records.push(record?);
+                }
+            } else {
+                let sql = format!(
+                    "SELECT id, type, data, created_at, updated_at FROM records WHERE type = ?1{} LIMIT ?2 OFFSET ?3",
+                    order_clause
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![&record_type, limit, offset], |row| {
+                    let data_json: String = row.get(2)?;
+                    Ok(Record {
+                        id: row.get(0)?,
+                        record_type: row.get(1)?,
+                        data: serde_json::from_str(&data_json).unwrap(),
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                })?;
+                for record in rows {
+                    records.push(record?);
+                }
+            }
+
+            Ok::<_, Box<dyn Error + Send + Sync>>(records)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
