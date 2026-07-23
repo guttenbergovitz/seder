@@ -2,6 +2,7 @@ use async_graphql::{Context, InputObject, Object, Result, SimpleObject};
 use schema::{validate::validate, Registry};
 use serde_json::Value;
 use std::sync::Arc;
+use storage::{CreateRecord, Repository, UpdateRecord};
 
 pub struct QueryRoot;
 
@@ -32,6 +33,126 @@ impl QueryRoot {
             }),
         }
     }
+
+    async fn get_document(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+    ) -> Result<Option<Document>> {
+        let repo = ctx.data::<Arc<dyn Repository>>()?;
+        let record = repo.read(&id).map_err(|e| e.to_string())?;
+        Ok(record.map(|r| Document {
+            id: r.id,
+            record_type: r.record_type,
+            data: r.data,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }))
+    }
+
+    async fn list_documents(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "type")] record_type: String,
+        #[graphql(default = 10)] limit: i32,
+        #[graphql(default = 0)] offset: i32,
+    ) -> Result<Vec<Document>> {
+        let repo = ctx.data::<Arc<dyn Repository>>()?;
+        let records = repo.list(&record_type, limit as usize, offset as usize).map_err(|e| e.to_string())?;
+        Ok(records
+            .into_iter()
+            .map(|r| Document {
+                id: r.id,
+                record_type: r.record_type,
+                data: r.data,
+                created_at: r.created_at,
+                updated_at: r.updated_at,
+            })
+            .collect())
+    }
+}
+
+pub struct MutationRoot;
+
+#[Object]
+impl MutationRoot {
+    async fn create_document(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "type")] record_type: String,
+        data: Value,
+    ) -> Result<Document> {
+        let registry = ctx.data::<Arc<Registry>>()?;
+        let repo = ctx.data::<Arc<dyn Repository>>()?;
+
+        // Validate first
+        validate(&record_type, &data, registry)
+            .map_err(|errors| format!("Validation failed: {} errors", errors.len()))?;
+
+        // Create
+        let create = CreateRecord {
+            record_type,
+            data,
+        };
+        let record = repo.create(&create).map_err(|e| e.to_string())?;
+
+        Ok(Document {
+            id: record.id,
+            record_type: record.record_type,
+            data: record.data,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        })
+    }
+
+    async fn update_document(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        data: Value,
+    ) -> Result<Document> {
+        let registry = ctx.data::<Arc<Registry>>()?;
+        let repo = ctx.data::<Arc<dyn Repository>>()?;
+
+        // Get existing to validate type
+        let existing = repo.read(&id).map_err(|e| e.to_string())?
+            .ok_or("Document not found")?;
+
+        // Validate
+        validate(&existing.record_type, &data, registry)
+            .map_err(|errors| format!("Validation failed: {} errors", errors.len()))?;
+
+        // Update
+        let update = UpdateRecord { data };
+        let record = repo.update(&id, &update).map_err(|e| e.to_string())?;
+
+        Ok(Document {
+            id: record.id,
+            record_type: record.record_type,
+            data: record.data,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+        })
+    }
+
+    async fn delete_document(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+    ) -> Result<bool> {
+        let repo = ctx.data::<Arc<dyn Repository>>()?;
+        Ok(repo.delete(&id).map_err(|e| e.to_string())?)
+    }
+}
+
+#[derive(SimpleObject)]
+pub struct Document {
+    pub id: String,
+    #[graphql(name = "type")]
+    pub record_type: String,
+    pub data: Value,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(SimpleObject)]

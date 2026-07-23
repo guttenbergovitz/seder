@@ -1,11 +1,12 @@
 use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
 use std::{env, sync::Arc};
-use async_graphql::{EmptyMutation, EmptySubscription, Schema};
+use async_graphql::{EmptySubscription, Schema};
 use schema::Registry;
+use storage::{Repository, sqlite::SqliteRepository};
 
 mod graphql;
-use graphql::QueryRoot;
+use graphql::{MutationRoot, QueryRoot};
 
 #[tokio::main]
 async fn main() {
@@ -24,6 +25,12 @@ async fn main() {
     let _: i32 = conn.query_row("SELECT 1", [], |row| row.get(0)).expect("Database connection test failed");
     println!("Database connected");
 
+    // Initialize storage
+    let storage_conn = rusqlite::Connection::open(&db_path).expect("Failed to open storage database");
+    let repo = SqliteRepository::new(storage_conn).expect("Failed to initialize storage");
+    let repo: Arc<dyn Repository> = Arc::new(repo);
+    println!("Storage initialized");
+
     // Load schema
     let schema_path = env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
     let schema_yaml = std::fs::read_to_string(&schema_path)
@@ -34,8 +41,9 @@ async fn main() {
     println!("Schema loaded");
 
     // Build GraphQL schema
-    let graphql_schema = Schema::build(QueryRoot, EmptyMutation, EmptySubscription)
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry.clone())
+        .data(repo.clone())
         .finish();
 
     // Build router
@@ -62,7 +70,7 @@ async fn health() -> Json<Value> {
 }
 
 async fn graphql_handler(
-    schema: axum::extract::State<Schema<QueryRoot, EmptyMutation, EmptySubscription>>,
+    schema: axum::extract::State<Schema<QueryRoot, MutationRoot, EmptySubscription>>,
     req: async_graphql_axum::GraphQLRequest,
 ) -> async_graphql_axum::GraphQLResponse {
     schema.execute(req.into_inner()).await.into()
