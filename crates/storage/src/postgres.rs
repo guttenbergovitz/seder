@@ -1,0 +1,244 @@
+use crate::{CreateRecord, Record, Repository, UpdateRecord};
+use async_trait::async_trait;
+use std::error::Error;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tokio_postgres::{Client, NoTls};
+
+pub struct PostgresRepository {
+    conn: Arc<Mutex<Client>>,
+}
+
+impl PostgresRepository {
+    pub async fn connect(connection_string: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let (client, connection) = tokio_postgres::connect(connection_string, NoTls).await?;
+
+        // Spawn connection task
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                eprintln!("PostgreSQL connection error: {}", e);
+            }
+        });
+
+        // Create table
+        client.execute(
+            r#"
+            CREATE TABLE IF NOT EXISTS records (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                data TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            "#,
+            &[],
+        ).await?;
+
+        client.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_type ON records(type)",
+            &[],
+        ).await?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(client)),
+        })
+    }
+
+    fn generate_id() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        format!("{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn now() -> String {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string()
+    }
+}
+
+#[async_trait]
+impl Repository for PostgresRepository {
+    async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        let id = Self::generate_id();
+        let now = Self::now();
+        let data_json = serde_json::to_string(&record.data)?;
+
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO records (id, type, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+            &[&id, &record.record_type, &data_json, &now, &now],
+        ).await?;
+
+        Ok(Record {
+            id,
+            record_type: record.record_type.clone(),
+            data: record.data.clone(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn.query(
+            "SELECT id, type, data, created_at, updated_at FROM records WHERE id = $1",
+            &[&id],
+        ).await?;
+
+        if let Some(row) = rows.get(0) {
+            let data_json: String = row.get(2);
+            Ok(Some(Record {
+                id: row.get(0),
+                record_type: row.get(1),
+                data: serde_json::from_str(&data_json)?,
+                created_at: row.get(3),
+                updated_at: row.get(4),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn update(&self, id: &str, record: &UpdateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        let now = Self::now();
+        let data_json = serde_json::to_string(&record.data)?;
+
+        let conn = self.conn.lock().await;
+
+        // Get current record type
+        let rows = conn.query("SELECT type FROM records WHERE id = $1", &[&id]).await?;
+        let record_type: String = rows.get(0).ok_or("Document not found")?.get(0);
+
+        conn.execute(
+            "UPDATE records SET data = $1, updated_at = $2 WHERE id = $3",
+            &[&data_json, &now, &id],
+        ).await?;
+
+        Ok(Record {
+            id: id.to_string(),
+            record_type,
+            data: record.data.clone(),
+            created_at: String::new(),
+            updated_at: now,
+        })
+    }
+
+    async fn delete(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let affected = conn.execute("DELETE FROM records WHERE id = $1", &[&id]).await?;
+        Ok(affected > 0)
+    }
+
+    async fn list(&self, record_type: &str, limit: usize, offset: usize) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn.query(
+            "SELECT id, type, data, created_at, updated_at FROM records WHERE type = $1 LIMIT $2 OFFSET $3",
+            &[&record_type, &(limit as i64), &(offset as i64)],
+        ).await?;
+
+        let mut records = Vec::new();
+        for row in rows {
+            let data_json: String = row.get(2);
+            records.push(Record {
+                id: row.get(0),
+                record_type: row.get(1),
+                data: serde_json::from_str(&data_json)?,
+                created_at: row.get(3),
+                updated_at: row.get(4),
+            });
+        }
+
+        Ok(records)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // PostgreSQL tests require running PostgreSQL instance
+    // Skip by default, run with: TEST_POSTGRES=1 cargo test
+
+    fn should_test_postgres() -> bool {
+        std::env::var("TEST_POSTGRES").is_ok()
+    }
+
+    async fn test_repo() -> Option<PostgresRepository> {
+        if !should_test_postgres() {
+            return None;
+        }
+
+        let conn_str = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "host=localhost user=postgres password=postgres dbname=seder_test".to_string());
+
+        PostgresRepository::connect(&conn_str).await.ok()
+    }
+
+    #[tokio::test]
+    async fn test_create_read() {
+        let Some(repo) = test_repo().await else { return };
+
+        let create = CreateRecord {
+            record_type: "articles".to_string(),
+            data: json!({"title": "Test"}),
+        };
+
+        let record = repo.create(&create).await.unwrap();
+        assert_eq!(record.record_type, "articles");
+
+        let fetched = repo.read(&record.id).await.unwrap().unwrap();
+        assert_eq!(fetched.data["title"], "Test");
+    }
+
+    #[tokio::test]
+    async fn test_update() {
+        let Some(repo) = test_repo().await else { return };
+
+        let create = CreateRecord {
+            record_type: "articles".to_string(),
+            data: json!({"title": "Original"}),
+        };
+
+        let record = repo.create(&create).await.unwrap();
+        let update = UpdateRecord {
+            data: json!({"title": "Updated"}),
+        };
+
+        repo.update(&record.id, &update).await.unwrap();
+        let fetched = repo.read(&record.id).await.unwrap().unwrap();
+        assert_eq!(fetched.data["title"], "Updated");
+    }
+
+    #[tokio::test]
+    async fn test_delete() {
+        let Some(repo) = test_repo().await else { return };
+
+        let create = CreateRecord {
+            record_type: "articles".to_string(),
+            data: json!({"title": "Delete me"}),
+        };
+
+        let record = repo.create(&create).await.unwrap();
+        assert!(repo.delete(&record.id).await.unwrap());
+        assert!(repo.read(&record.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_list() {
+        let Some(repo) = test_repo().await else { return };
+
+        for i in 0..3 {
+            repo.create(&CreateRecord {
+                record_type: "test_articles".to_string(),
+                data: json!({"title": format!("Article {}", i)}),
+            }).await.unwrap();
+        }
+
+        let records = repo.list("test_articles", 10, 0).await.unwrap();
+        assert!(records.len() >= 3);
+    }
+}

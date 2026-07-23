@@ -40,7 +40,7 @@ impl QueryRoot {
         id: String,
     ) -> Result<Option<Document>> {
         let repo = ctx.data::<Arc<dyn Repository>>()?;
-        let record = repo.read(&id).map_err(|e| e.to_string())?;
+        let record = repo.read(&id).await.map_err(|e| e.to_string())?;
         Ok(record.map(|r| Document {
             id: r.id,
             record_type: r.record_type,
@@ -58,7 +58,7 @@ impl QueryRoot {
         #[graphql(default = 0)] offset: i32,
     ) -> Result<Vec<Document>> {
         let repo = ctx.data::<Arc<dyn Repository>>()?;
-        let records = repo.list(&record_type, limit as usize, offset as usize).map_err(|e| e.to_string())?;
+        let records = repo.list(&record_type, limit as usize, offset as usize).await.map_err(|e| e.to_string())?;
         Ok(records
             .into_iter()
             .map(|r| Document {
@@ -94,7 +94,7 @@ impl MutationRoot {
             record_type,
             data,
         };
-        let record = repo.create(&create).map_err(|e| e.to_string())?;
+        let record = repo.create(&create).await.map_err(|e| e.to_string())?;
 
         Ok(Document {
             id: record.id,
@@ -115,7 +115,7 @@ impl MutationRoot {
         let repo = ctx.data::<Arc<dyn Repository>>()?;
 
         // Get existing to validate type
-        let existing = repo.read(&id).map_err(|e| e.to_string())?
+        let existing = repo.read(&id).await.map_err(|e| e.to_string())?
             .ok_or("Document not found")?;
 
         // Validate
@@ -124,7 +124,7 @@ impl MutationRoot {
 
         // Update
         let update = UpdateRecord { data };
-        let record = repo.update(&id, &update).map_err(|e| e.to_string())?;
+        let record = repo.update(&id, &update).await.map_err(|e| e.to_string())?;
 
         Ok(Document {
             id: record.id,
@@ -141,7 +141,7 @@ impl MutationRoot {
         id: String,
     ) -> Result<bool> {
         let repo = ctx.data::<Arc<dyn Repository>>()?;
-        Ok(repo.delete(&id).map_err(|e| e.to_string())?)
+        Ok(repo.delete(&id).await.map_err(|e| e.to_string())?)
     }
 }
 

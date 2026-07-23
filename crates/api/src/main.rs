@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::{env, sync::Arc};
 use async_graphql::{EmptySubscription, Schema};
 use schema::Registry;
-use storage::{Repository, sqlite::SqliteRepository};
+use storage::Repository;
 
 mod graphql;
 use graphql::{MutationRoot, QueryRoot};
@@ -26,9 +26,8 @@ async fn main() {
     println!("Database connected");
 
     // Initialize storage
-    let storage_conn = rusqlite::Connection::open(&db_path).expect("Failed to open storage database");
-    let repo = SqliteRepository::new(storage_conn).expect("Failed to initialize storage");
-    let repo: Arc<dyn Repository> = Arc::new(repo);
+    let repo = storage::create_repository(&db_path).await.expect("Failed to initialize storage");
+    let repo: Arc<dyn Repository> = Arc::from(repo);
     println!("Storage initialized");
 
     // Load schema

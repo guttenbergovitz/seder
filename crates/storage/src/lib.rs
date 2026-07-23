@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
+use async_trait::async_trait;
 
 pub mod sqlite;
+pub mod postgres;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
@@ -26,10 +28,22 @@ pub struct UpdateRecord {
     pub data: Value,
 }
 
+#[async_trait]
 pub trait Repository: Send + Sync {
-    fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error>>;
-    fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error>>;
-    fn update(&self, id: &str, record: &UpdateRecord) -> Result<Record, Box<dyn Error>>;
-    fn delete(&self, id: &str) -> Result<bool, Box<dyn Error>>;
-    fn list(&self, record_type: &str, limit: usize, offset: usize) -> Result<Vec<Record>, Box<dyn Error>>;
+    async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>>;
+    async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>>;
+    async fn update(&self, id: &str, record: &UpdateRecord) -> Result<Record, Box<dyn Error + Send + Sync>>;
+    async fn delete(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn list(&self, record_type: &str, limit: usize, offset: usize) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
+}
+
+pub async fn create_repository(database_url: &str) -> Result<Box<dyn Repository>, Box<dyn Error + Send + Sync>> {
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        let repo = postgres::PostgresRepository::connect(database_url).await?;
+        Ok(Box::new(repo))
+    } else {
+        // Default to SQLite
+        let repo = sqlite::SqliteRepository::connect(database_url).await?;
+        Ok(Box::new(repo))
+    }
 }

@@ -2,14 +2,13 @@ use async_graphql::{EmptySubscription, Request, Schema};
 use schema::Registry;
 use std::sync::Arc;
 use storage::{Repository, sqlite::SqliteRepository};
-use rusqlite::Connection;
 
 mod graphql {
     include!("../src/graphql.rs");
 }
 use graphql::{MutationRoot, QueryRoot};
 
-fn create_test_schema() -> Schema<QueryRoot, MutationRoot, EmptySubscription> {
+async fn create_test_schema() -> Schema<QueryRoot, MutationRoot, EmptySubscription> {
     let yaml = r#"
 collections:
   articles:
@@ -29,8 +28,7 @@ collections:
 "#;
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
 
-    let conn = Connection::open_in_memory().unwrap();
-    let repo = SqliteRepository::new(conn).unwrap();
+    let repo = SqliteRepository::connect(":memory:").await.unwrap();
     let repo: Arc<dyn Repository> = Arc::new(repo);
 
     Schema::build(QueryRoot, MutationRoot, EmptySubscription)
@@ -41,7 +39,7 @@ collections:
 
 #[tokio::test]
 async fn test_graphql_valid_document() {
-    let schema = create_test_schema();
+    let schema = create_test_schema().await;
     let query = r#"
         query {
             validateDocument(type: "articles", data: {title: "Hello", published: false, views: 0}) {
@@ -60,7 +58,7 @@ async fn test_graphql_valid_document() {
 
 #[tokio::test]
 async fn test_graphql_missing_required() {
-    let schema = create_test_schema();
+    let schema = create_test_schema().await;
     let query = r#"
         query {
             validateDocument(type: "articles", data: {published: false}) {
@@ -82,7 +80,7 @@ async fn test_graphql_missing_required() {
 
 #[tokio::test]
 async fn test_graphql_max_length_violation() {
-    let schema = create_test_schema();
+    let schema = create_test_schema().await;
     let long_title = "x".repeat(101);
     let query = format!(
         r#"
@@ -107,7 +105,7 @@ async fn test_graphql_max_length_violation() {
 
 #[tokio::test]
 async fn test_graphql_unknown_field() {
-    let schema = create_test_schema();
+    let schema = create_test_schema().await;
     let query = r#"
         query {
             validateDocument(type: "articles", data: {title: "OK", unknown: "bad"}) {
@@ -128,7 +126,7 @@ async fn test_graphql_unknown_field() {
 
 #[tokio::test]
 async fn test_graphql_create_document() {
-    let schema = create_test_schema();
+    let schema = create_test_schema().await;
     let query = r#"
         mutation {
             createDocument(type: "articles", data: {title: "Test Article", published: true, views: 42}) {
@@ -150,7 +148,7 @@ async fn test_graphql_create_document() {
 
 #[tokio::test]
 async fn test_graphql_crud_flow() {
-    let schema = create_test_schema();
+    let schema = create_test_schema().await;
 
     // Create
     let create_query = r#"
@@ -202,7 +200,7 @@ async fn test_graphql_crud_flow() {
 
 #[tokio::test]
 async fn test_graphql_list_documents() {
-    let schema = create_test_schema();
+    let schema = create_test_schema().await;
 
     // Create multiple documents
     for i in 1..=3 {
