@@ -9,7 +9,7 @@ control. The same definitions drive storage, validation, a GraphQL API, and an
 admin panel. No database migrations for content model changes, no UI-driven
 schema editing.
 
-**Current status:** Phases 0-5 complete. Schema validation, CRUD operations, dual database support, schema drift detection, and relations/references working.
+**Current status:** Phases 0-6 complete. Schema validation, CRUD, dual DB, schema drift, relations, filtering & sorting working.
 
 ## Key characteristics
 
@@ -94,6 +94,13 @@ open http://localhost:3000/graphql
 - Type checking for referenced documents
 - GraphQL mutation validation
 - Tests for valid and invalid references
+
+**Phase 6 (List Queries and Filtering) - Complete** ✓
+- JSON-based filtering in listDocuments query
+- Field-based sorting (ascending/descending)
+- SQL WHERE clause generation from JSON filters
+- ORDER BY clause for sorting
+- Works with both SQLite and PostgreSQL
 
 See `documentation/ROADMAP.md` for full implementation plan.
 
