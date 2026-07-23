@@ -9,7 +9,7 @@ control. The same definitions drive storage, validation, a GraphQL API, and an
 admin panel. No database migrations for content model changes, no UI-driven
 schema editing.
 
-**Current status:** Documentation and architecture phase. No production code yet.
+**Current status:** Phase 0 and Phase 1 complete. Schema validation via GraphQL working. Storage layer in progress.
 
 ## Key characteristics
 
@@ -39,14 +39,43 @@ Reading order for newcomers:
 
 ## Quick start
 
-Not yet implemented. Development setup documented in ADR 0021.
-
-Planned:
 ```bash
-task dev      # Start development environment
-task test     # Run tests
-task build    # Compile production binary
+# Development environment (Docker-based)
+task dev
+
+# Run tests
+task test
+
+# Test GraphQL endpoint
+curl -X POST localhost:3000/graphql \
+  -H "Content-Type: application/json" \
+  -d '{"query":"query { validateDocument(type: \"articles\", data: {title: \"Hello\"}) { valid errors { path message } } }"}'
+
+# GraphQL playground
+open http://localhost:3000/graphql
 ```
+
+## Implementation progress
+
+**Phase 0 (Groundwork) - Complete** ✓
+- HTTP server (Axum)
+- SQLite connection
+- Docker dev environment
+- Production build
+
+**Phase 1 (Schema Validation) - Complete** ✓
+- Schema crate (Registry, RecordType, Field types)
+- Validation engine (scalars: text, integer, boolean; sets)
+- GraphQL endpoint (`validateDocument` query)
+- Field-level error reporting
+- Integration tests (14 tests passing)
+
+**Phase 2 (Storage) - In Progress**
+- Storage abstraction layer
+- SQLite CRUD operations
+- GraphQL mutations (create, update, delete)
+
+See `documentation/ROADMAP.md` for full implementation plan.
 
 ## License
 
