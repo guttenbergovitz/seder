@@ -79,7 +79,7 @@ documentation/
 │   ├── development.md         ← setup, cargo-watch/bacon, tests, commit conventions
 │   └── deployment-aws.md      ← release build, container image, ECS/Fargate, RDS, S3, secrets
 │
-└── roadmap.md                 ← milestones: done, next, explicitly out of scope
+└── ROADMAP.md                 ← incremental implementation plan (Phase 0-20)
 ```
 
 ## Reading order for newcomers

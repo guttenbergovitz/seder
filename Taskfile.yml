@@ -1,0 +1,28 @@
+version: '3'
+
+tasks:
+  dev:
+    desc: Start development environment
+    cmds:
+      - docker compose -f docker/docker-compose.yml up
+
+  build:
+    desc: Build production binary (musl)
+    cmds:
+      - cargo build --release --target x86_64-unknown-linux-musl
+
+  test:
+    desc: Run tests
+    cmds:
+      - cargo test
+
+  lint:
+    desc: Run clippy
+    cmds:
+      - cargo clippy -- -D warnings
+
+  clean:
+    desc: Clean build artifacts
+    cmds:
+      - cargo clean
+      - rm -rf data/

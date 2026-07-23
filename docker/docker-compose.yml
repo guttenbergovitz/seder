@@ -1,0 +1,35 @@
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.dev
+    ports:
+      - "3000:3000"
+    volumes:
+      - ..:/app
+      - cargo-cache:/usr/local/cargo/registry
+      - target-cache:/app/target
+    environment:
+      - HOST=0.0.0.0
+      - PORT=3000
+      # Use SQLite by default, uncomment PostgreSQL to switch
+      - DATABASE_URL=/app/data/seder.db
+      # - DATABASE_URL=postgresql://seder:seder@postgres:5432/seder
+    depends_on:
+      - postgres
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=seder
+      - POSTGRES_PASSWORD=seder
+      - POSTGRES_DB=seder
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+volumes:
+  cargo-cache:
+  target-cache:
+  postgres-data:

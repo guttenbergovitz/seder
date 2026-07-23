@@ -9,7 +9,7 @@ control. The same definitions drive storage, validation, a GraphQL API, and an
 admin panel. No database migrations for content model changes, no UI-driven
 schema editing.
 
-**Current status:** Documentation and architecture phase. No production code yet.
+**Current status:** Phases 0-6 complete. Schema validation, CRUD, dual DB, schema drift, relations, filtering & sorting working.
 
 ## Key characteristics
 
@@ -39,14 +39,70 @@ Reading order for newcomers:
 
 ## Quick start
 
-Not yet implemented. Development setup documented in ADR 0021.
-
-Planned:
 ```bash
-task dev      # Start development environment
-task test     # Run tests
-task build    # Compile production binary
+# Development environment (Docker-based)
+task dev
+
+# Run tests
+task test
+
+# Test GraphQL endpoint
+curl -X POST localhost:3000/graphql \
+  -H "Content-Type: application/json" \
+  -d '{"query":"query { validateDocument(type: \"articles\", data: {title: \"Hello\"}) { valid errors { path message } } }"}'
+
+# GraphQL playground
+open http://localhost:3000/graphql
 ```
+
+## Implementation progress
+
+**Phase 0 (Groundwork) - Complete** ✓
+- HTTP server (Axum)
+- SQLite connection
+- Docker dev environment
+- Production build
+
+**Phase 1 (Schema Validation) - Complete** ✓
+- Schema crate (Registry, RecordType, Field types)
+- Validation engine (scalars: text, integer, boolean; sets)
+- GraphQL endpoint (`validateDocument` query)
+- Field-level error reporting
+- Integration tests (14 tests passing)
+
+**Phase 2 (Storage) - Complete** ✓
+- Storage abstraction layer
+- SQLite CRUD operations
+- GraphQL mutations (create, update, delete)
+
+**Phase 3 (PostgreSQL) - Complete** ✓
+- PostgreSQL repository implementation
+- Async repository pattern
+- Multi-database support (SQLite/PostgreSQL)
+- Connection string routing
+
+**Phase 4 (Schema Drift Detection) - Complete** ✓
+- SHA256 hash of contenttypes.yaml
+- Schema metadata storage
+- Startup hash verification
+- Maintenance mode on mismatch
+- ACCEPT_SCHEMA_CHANGE override
+
+**Phase 5 (Relations and References) - Complete** ✓
+- Relation field type (single and multiple)
+- Reference ID validation against target collection
+- Type checking for referenced documents
+- GraphQL mutation validation
+- Tests for valid and invalid references
+
+**Phase 6 (List Queries and Filtering) - Complete** ✓
+- JSON-based filtering in listDocuments query
+- Field-based sorting (ascending/descending)
+- SQL WHERE clause generation from JSON filters
+- ORDER BY clause for sorting
+- Works with both SQLite and PostgreSQL
+
+See `documentation/ROADMAP.md` for full implementation plan.
 
 ## License
 

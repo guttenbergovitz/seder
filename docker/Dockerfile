@@ -1,0 +1,31 @@
+# Builder stage
+FROM rust:1.83 AS builder
+
+WORKDIR /build
+
+# Copy workspace
+COPY Cargo.toml .
+COPY crates/ crates/
+
+# Build release binary
+RUN cargo build --release --bin api
+
+# Strip binary
+RUN strip target/release/api
+
+# Runtime stage
+FROM debian:bookworm-slim
+
+RUN apt-get update && \
+    apt-get install -y ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/target/release/api /api
+
+ENV HOST=0.0.0.0
+ENV PORT=3000
+ENV DATABASE_URL=/data/seder.db
+
+EXPOSE 3000
+
+CMD ["/api"]
