@@ -1,0 +1,15 @@
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+        max_length: 100
+      published:
+        type: boolean
+        default: false
+      views:
+        type: integer
+        min: 0

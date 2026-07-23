@@ -1,6 +1,11 @@
 use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
-use std::env;
+use std::{env, sync::Arc};
+use async_graphql::{EmptyMutation, EmptySubscription, Schema};
+use schema::Registry;
+
+mod graphql;
+use graphql::QueryRoot;
 
 #[tokio::main]
 async fn main() {
@@ -19,8 +24,25 @@ async fn main() {
     let _: i32 = conn.query_row("SELECT 1", [], |row| row.get(0)).expect("Database connection test failed");
     println!("Database connected");
 
+    // Load schema
+    let schema_path = env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
+    let schema_yaml = std::fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("Failed to read schema at {}: {}", schema_path, e));
+    let registry = Registry::from_yaml(&schema_yaml)
+        .unwrap_or_else(|e| panic!("Failed to parse schema: {}", e));
+    let registry = Arc::new(registry);
+    println!("Schema loaded");
+
+    // Build GraphQL schema
+    let graphql_schema = Schema::build(QueryRoot, EmptyMutation, EmptySubscription)
+        .data(registry.clone())
+        .finish();
+
     // Build router
-    let app = Router::new().route("/health", get(health));
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/graphql", get(graphql_playground).post(graphql_handler))
+        .with_state(graphql_schema);
 
     // Bind and serve
     let addr = format!("{}:{}", host, port);
@@ -37,4 +59,17 @@ async fn main() {
 
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
+}
+
+async fn graphql_handler(
+    schema: axum::extract::State<Schema<QueryRoot, EmptyMutation, EmptySubscription>>,
+    req: async_graphql_axum::GraphQLRequest,
+) -> async_graphql_axum::GraphQLResponse {
+    schema.execute(req.into_inner()).await.into()
+}
+
+async fn graphql_playground() -> impl axum::response::IntoResponse {
+    axum::response::Html(async_graphql::http::playground_source(
+        async_graphql::http::GraphQLPlaygroundConfig::new("/graphql"),
+    ))
 }
