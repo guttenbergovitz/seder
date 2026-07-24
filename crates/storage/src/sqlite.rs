@@ -21,11 +21,17 @@ impl SqliteRepository {
                     type TEXT NOT NULL,
                     data TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    locale TEXT,
+                    base_id TEXT
                 )
                 "#,
                 [],
             )?;
+
+            // ponytail: ALTER TABLE for existing DBs - fails silently if columns exist
+            let _ = conn.execute("ALTER TABLE records ADD COLUMN locale TEXT", []);
+            let _ = conn.execute("ALTER TABLE records ADD COLUMN base_id TEXT", []);
 
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_records_type ON records(type)",
@@ -80,11 +86,14 @@ impl Repository for SqliteRepository {
         let data_json_clone = data_json.clone();
         let now_clone = now.clone();
 
+        let locale_clone = record.locale.clone();
+        let base_id_clone = record.base_id.clone();
+
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().unwrap();
             conn.execute(
-                "INSERT INTO records (id, type, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![&id_clone, &record_type_clone, &data_json_clone, &now_clone, &now_clone],
+                "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![&id_clone, &record_type_clone, &data_json_clone, &now_clone, &now_clone, &locale_clone, &base_id_clone],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
@@ -97,6 +106,8 @@ impl Repository for SqliteRepository {
             data,
             created_at: now.clone(),
             updated_at: now,
+            locale: record.locale.clone(),
+            base_id: record.base_id.clone(),
         })
     }
 
@@ -107,7 +118,7 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT id, type, data, created_at, updated_at FROM records WHERE id = ?1"
+                "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE id = ?1"
             )?;
 
             let mut rows = stmt.query(params![&id])?;
@@ -120,6 +131,8 @@ impl Repository for SqliteRepository {
                     data: serde_json::from_str(&data_json)?,
                     created_at: row.get(3)?,
                     updated_at: row.get(4)?,
+                    locale: row.get(5)?,
+                    base_id: row.get(6)?,
                 }))
             } else {
                 Ok(None)
@@ -164,6 +177,8 @@ impl Repository for SqliteRepository {
             data,
             created_at: String::new(),
             updated_at: now,
+            locale: None,
+            base_id: None,
         })
     }
 
@@ -187,7 +202,7 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT id, type, data, created_at, updated_at FROM records WHERE type = ?1 LIMIT ?2 OFFSET ?3"
+                "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = ?1 LIMIT ?2 OFFSET ?3"
             )?;
 
             let rows = stmt.query_map(params![&record_type, limit, offset], |row| {
@@ -198,6 +213,8 @@ impl Repository for SqliteRepository {
                     data: serde_json::from_str(&data_json).unwrap(),
                     created_at: row.get(3)?,
                     updated_at: row.get(4)?,
+                    locale: row.get(5)?,
+                    base_id: row.get(6)?,
                 })
             })?;
 
@@ -290,7 +307,7 @@ impl Repository for SqliteRepository {
 
             if let Some(fj) = filter_json {
                 let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at FROM records WHERE type = ?1{}{} LIMIT ?3 OFFSET ?4",
+                    "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = ?1{}{} LIMIT ?3 OFFSET ?4",
                     where_clause,
                     order_clause
                 );
@@ -303,6 +320,8 @@ impl Repository for SqliteRepository {
                         data: serde_json::from_str(&data_json).unwrap(),
                         created_at: row.get(3)?,
                         updated_at: row.get(4)?,
+                        locale: row.get(5)?,
+                        base_id: row.get(6)?,
                     })
                 })?;
                 for record in rows {
@@ -310,7 +329,7 @@ impl Repository for SqliteRepository {
                 }
             } else {
                 let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at FROM records WHERE type = ?1{} LIMIT ?2 OFFSET ?3",
+                    "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = ?1{} LIMIT ?2 OFFSET ?3",
                     order_clause
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -322,6 +341,8 @@ impl Repository for SqliteRepository {
                         data: serde_json::from_str(&data_json).unwrap(),
                         created_at: row.get(3)?,
                         updated_at: row.get(4)?,
+                        locale: row.get(5)?,
+                        base_id: row.get(6)?,
                     })
                 })?;
                 for record in rows {
@@ -351,6 +372,8 @@ mod tests {
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Test"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -368,6 +391,8 @@ mod tests {
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Original"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -388,6 +413,8 @@ mod tests {
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Delete me"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -403,6 +430,8 @@ mod tests {
             repo.create(&CreateRecord {
                 record_type: "articles".to_string(),
                 data: json!({"title": format!("Article {}", i)}),
+                locale: None,
+                base_id: None,
             }).await.unwrap();
         }
 

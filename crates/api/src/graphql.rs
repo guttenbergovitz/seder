@@ -168,6 +168,8 @@ impl MutationRoot {
         let create = CreateRecord {
             record_type,
             data,
+            locale: None,
+            base_id: None,
         };
         let record = repo.create(&create).await.map_err(|e| e.to_string())?;
 

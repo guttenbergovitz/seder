@@ -29,11 +29,17 @@ impl PostgresRepository {
                 type TEXT NOT NULL,
                 data TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                locale TEXT,
+                base_id TEXT
             )
             "#,
             &[],
         ).await?;
+
+        // ponytail: ALTER TABLE for existing DBs - safe to run, errors ignored
+        let _ = client.execute("ALTER TABLE records ADD COLUMN IF NOT EXISTS locale TEXT", &[]).await;
+        let _ = client.execute("ALTER TABLE records ADD COLUMN IF NOT EXISTS base_id TEXT", &[]).await;
 
         client.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_type ON records(type)",
@@ -79,8 +85,8 @@ impl Repository for PostgresRepository {
 
         let conn = self.conn.lock().await;
         conn.execute(
-            "INSERT INTO records (id, type, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
-            &[&id, &record.record_type, &data_json, &now, &now],
+            "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[&id, &record.record_type, &data_json, &now, &now, &record.locale, &record.base_id],
         ).await?;
 
         Ok(Record {
@@ -89,13 +95,15 @@ impl Repository for PostgresRepository {
             data: record.data.clone(),
             created_at: now.clone(),
             updated_at: now,
+            locale: record.locale.clone(),
+            base_id: record.base_id.clone(),
         })
     }
 
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at FROM records WHERE id = $1",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE id = $1",
             &[&id],
         ).await?;
 
@@ -107,6 +115,8 @@ impl Repository for PostgresRepository {
                 data: serde_json::from_str(&data_json)?,
                 created_at: row.get(3),
                 updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
             }))
         } else {
             Ok(None)
@@ -134,6 +144,8 @@ impl Repository for PostgresRepository {
             data: record.data.clone(),
             created_at: String::new(),
             updated_at: now,
+            locale: None,
+            base_id: None,
         })
     }
 
@@ -146,7 +158,7 @@ impl Repository for PostgresRepository {
     async fn list(&self, record_type: &str, limit: usize, offset: usize) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at FROM records WHERE type = $1 LIMIT $2 OFFSET $3",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1 LIMIT $2 OFFSET $3",
             &[&record_type, &(limit as i64), &(offset as i64)],
         ).await?;
 
@@ -159,6 +171,8 @@ impl Repository for PostgresRepository {
                 data: serde_json::from_str(&data_json)?,
                 created_at: row.get(3),
                 updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
             });
         }
 
@@ -231,7 +245,7 @@ impl Repository for PostgresRepository {
         };
 
         let sql = format!(
-            "SELECT id, type, data, created_at, updated_at FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
             where_clause,
             order_clause,
             filter_values.len() / 2 + 2,
@@ -260,6 +274,8 @@ impl Repository for PostgresRepository {
                 data: serde_json::from_str(&data_json)?,
                 created_at: row.get(3),
                 updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
             });
         }
 
@@ -297,6 +313,8 @@ mod tests {
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Test"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -313,6 +331,8 @@ mod tests {
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Original"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -332,6 +352,8 @@ mod tests {
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Delete me"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -347,6 +369,8 @@ mod tests {
             repo.create(&CreateRecord {
                 record_type: "test_articles".to_string(),
                 data: json!({"title": format!("Article {}", i)}),
+                locale: None,
+                base_id: None,
             }).await.unwrap();
         }
 
