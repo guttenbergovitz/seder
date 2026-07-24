@@ -98,6 +98,8 @@ impl QueryRoot {
             data: r.data,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            locale: r.locale,
+            base_id: r.base_id,
         }))
     }
 
@@ -106,6 +108,7 @@ impl QueryRoot {
         ctx: &Context<'_>,
         #[graphql(name = "type")] record_type: String,
         filter: Option<String>,
+        locale: Option<String>,
         sort_by: Option<String>,
         #[graphql(default = "asc")] sort_order: String,
         #[graphql(default = 10)] limit: i32,
@@ -123,13 +126,19 @@ impl QueryRoot {
             ascending: sort_order.to_lowercase() == "asc",
         });
 
-        let records = repo.list_filtered(
+        // ponytail: locale filtering implemented in next phase with fallback logic
+        let mut records = repo.list_filtered(
             &record_type,
             filter_value.as_ref(),
             sort.as_ref(),
             limit as usize,
             offset as usize
         ).await.map_err(|e| e.to_string())?;
+
+        // Filter by locale if specified
+        if let Some(loc) = locale {
+            records.retain(|r| r.locale.as_ref() == Some(&loc));
+        }
 
         Ok(records
             .into_iter()
@@ -139,6 +148,8 @@ impl QueryRoot {
                 data: r.data,
                 created_at: r.created_at,
                 updated_at: r.updated_at,
+                locale: r.locale,
+                base_id: r.base_id,
             })
             .collect())
     }
@@ -153,6 +164,8 @@ impl MutationRoot {
         ctx: &Context<'_>,
         #[graphql(name = "type")] record_type: String,
         data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
     ) -> Result<Document> {
         let registry = ctx.data::<Arc<Registry>>()?;
         let repo = ctx.data::<Arc<dyn Repository>>()?;
@@ -168,8 +181,8 @@ impl MutationRoot {
         let create = CreateRecord {
             record_type,
             data,
-            locale: None,
-            base_id: None,
+            locale,
+            base_id,
         };
         let record = repo.create(&create).await.map_err(|e| e.to_string())?;
 
@@ -179,6 +192,8 @@ impl MutationRoot {
             data: record.data,
             created_at: record.created_at,
             updated_at: record.updated_at,
+            locale: record.locale,
+            base_id: record.base_id,
         })
     }
 
@@ -212,6 +227,8 @@ impl MutationRoot {
             data: record.data,
             created_at: record.created_at,
             updated_at: record.updated_at,
+            locale: record.locale,
+            base_id: record.base_id,
         })
     }
 
@@ -233,6 +250,8 @@ pub struct Document {
     pub data: Value,
     pub created_at: String,
     pub updated_at: String,
+    pub locale: Option<String>,
+    pub base_id: Option<String>,
 }
 
 #[derive(SimpleObject)]
