@@ -103,6 +103,50 @@ impl QueryRoot {
         }))
     }
 
+    // ponytail: locale fallback query - finds translation or base
+    async fn get_localized_document(
+        &self,
+        ctx: &Context<'_>,
+        base_id: String,
+        locale: String,
+    ) -> Result<Option<Document>> {
+        let repo = ctx.data::<Arc<dyn Repository>>()?;
+
+        // Try base document first to get type
+        let base = repo.read(&base_id).await.map_err(|e| e.to_string())?;
+        let record_type = match base {
+            Some(ref r) => r.record_type.clone(),
+            None => return Ok(None),
+        };
+
+        // Search for translation
+        let records = repo.list(&record_type, 100, 0).await.map_err(|e| e.to_string())?;
+        for record in records {
+            if record.base_id.as_ref() == Some(&base_id) && record.locale.as_ref() == Some(&locale) {
+                return Ok(Some(Document {
+                    id: record.id,
+                    record_type: record.record_type,
+                    data: record.data,
+                    created_at: record.created_at,
+                    updated_at: record.updated_at,
+                    locale: record.locale,
+                    base_id: record.base_id,
+                }));
+            }
+        }
+
+        // Fallback to base
+        Ok(base.map(|r| Document {
+            id: r.id,
+            record_type: r.record_type,
+            data: r.data,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            locale: r.locale,
+            base_id: r.base_id,
+        }))
+    }
+
     async fn list_documents(
         &self,
         ctx: &Context<'_>,
