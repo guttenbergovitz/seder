@@ -102,6 +102,14 @@ open http://localhost:3000/graphql
 - ORDER BY clause for sorting
 - Works with both SQLite and PostgreSQL
 
+**Phase 7 (Localization) - Complete** ✓
+- Locale and base_id fields in storage layer
+- GraphQL locale/base_id parameters
+- getLocalizedDocument query with fallback
+- Locale filtering in listDocuments
+- Translation grouping via base_id
+- Tests for locale fallback behavior
+
 See `documentation/ROADMAP.md` for full implementation plan.
 
 ## License
