@@ -20,6 +20,10 @@ pub struct Record {
     pub data: Value,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +31,10 @@ pub struct CreateRecord {
     #[serde(rename = "type")]
     pub record_type: String,
     pub data: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

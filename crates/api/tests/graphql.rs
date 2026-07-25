@@ -416,3 +416,56 @@ async fn test_graphql_filter_and_sort() {
     assert_eq!(docs[0]["data"]["views"], 30); // A
     assert_eq!(docs[1]["data"]["views"], 10); // C
 }
+
+#[tokio::test]
+async fn test_graphql_localization() {
+    let schema = create_test_schema().await;
+
+    // Create base document (no locale)
+    let create_base = r#"mutation { createDocument(type: "articles", data: {title: "Hello", published: true, views: 0}) { id locale baseId } }"#;
+    let response = schema.execute(Request::new(create_base)).await;
+    let data = response.data.into_json().unwrap();
+    let base_id = data["createDocument"]["id"].as_str().unwrap().to_string();
+    assert!(data["createDocument"]["locale"].is_null());
+    assert!(data["createDocument"]["baseId"].is_null());
+
+    // Create translation
+    let create_pl = format!(
+        r#"mutation {{ createDocument(type: "articles", data: {{title: "Cześć", published: true, views: 0}}, locale: "pl", baseId: "{}") {{ id locale baseId }} }}"#,
+        base_id
+    );
+    let response = schema.execute(Request::new(create_pl)).await;
+    let data = response.data.into_json().unwrap();
+    let pl_id = data["createDocument"]["id"].as_str().unwrap();
+    assert_eq!(data["createDocument"]["locale"], "pl");
+    assert_eq!(data["createDocument"]["baseId"], base_id);
+
+    // Query for Polish translation using getLocalizedDocument
+    let query_pl = format!(
+        r#"query {{ getLocalizedDocument(baseId: "{}", locale: "pl") {{ id locale data }} }}"#,
+        base_id
+    );
+    let response = schema.execute(Request::new(query_pl)).await;
+    let data = response.data.into_json().unwrap();
+    assert_eq!(data["getLocalizedDocument"]["id"], pl_id);
+    assert_eq!(data["getLocalizedDocument"]["locale"], "pl");
+    assert_eq!(data["getLocalizedDocument"]["data"]["title"], "Cześć");
+
+    // Query for non-existent locale - should fallback to base
+    let query_de = format!(
+        r#"query {{ getLocalizedDocument(baseId: "{}", locale: "de") {{ id locale data }} }}"#,
+        base_id
+    );
+    let response = schema.execute(Request::new(query_de)).await;
+    let data = response.data.into_json().unwrap();
+    assert_eq!(data["getLocalizedDocument"]["id"], base_id);
+    assert_eq!(data["getLocalizedDocument"]["data"]["title"], "Hello");
+
+    // List with locale filter
+    let list_pl = r#"query { listDocuments(type: "articles", locale: "pl") { id locale } }"#;
+    let response = schema.execute(Request::new(list_pl)).await;
+    let data = response.data.into_json().unwrap();
+    let docs = data["listDocuments"].as_array().unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0]["locale"], "pl");
+}
