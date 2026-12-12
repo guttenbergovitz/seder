@@ -8,22 +8,20 @@ pub struct FieldError {
     pub message: String,
 }
 
-pub fn validate(
-    type_key: &str,
-    data: &Value,
-    registry: &Registry,
-) -> Result<(), Vec<FieldError>> {
-    let record_type = registry
-        .get_type(type_key)
-        .ok_or_else(|| vec![FieldError {
+pub fn validate(type_key: &str, data: &Value, registry: &Registry) -> Result<(), Vec<FieldError>> {
+    let record_type = registry.get_type(type_key).ok_or_else(|| {
+        vec![FieldError {
             path: String::new(),
             message: format!("unknown type: {}", type_key),
-        }])?;
+        }]
+    })?;
 
-    let obj = data.as_object().ok_or_else(|| vec![FieldError {
-        path: String::new(),
-        message: "expected object".to_string(),
-    }])?;
+    let obj = data.as_object().ok_or_else(|| {
+        vec![FieldError {
+            path: String::new(),
+            message: "expected object".to_string(),
+        }]
+    })?;
 
     let mut errors = Vec::new();
 
@@ -50,12 +48,7 @@ pub fn validate(
     }
 }
 
-fn validate_field(
-    path: &str,
-    field: &Field,
-    value: Option<&Value>,
-    errors: &mut Vec<FieldError>,
-) {
+fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut Vec<FieldError>) {
     match value {
         None | Some(Value::Null) => {
             if field.is_required() {

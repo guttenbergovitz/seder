@@ -1,10 +1,28 @@
 # Admin
 
-The admin panel is a thin client of the public API (ADR 0002):
-server-rendered, no SPA framework. "No SPA" does not mean "no JavaScript" —
-dynamic field types require client-side interactivity.
+**Status:** Slice 1 admin routes are implemented in the API crate. The
+capability assessment records verified behaviour and remaining limits.
 
-## Stack
+## Current Slice 1 implementation
+
+Axum serves login, a registry-driven collection list, record forms, draft
+preview and publish actions. Handlers call the shared application service
+directly. The session cookie is HttpOnly and SameSite Strict; state is held
+in process memory, mutations require a session CSRF token, and the Secure
+cookie flag defaults on. Administrator setup uses ADMIN_USERNAME and
+ADMIN_PASSWORD; no default account or registration page exists.
+
+MiniJinja renders the public route from a prefetched record using HTML
+autoescaping. Template files are read from disk on each render, which permits
+manual reloads without a Cargo build. Rich text remains escaped.
+
+The initial forms support the existing text, integer, boolean, set and
+relation field definitions. Forms preserve submitted values after validation
+errors. Singletons, taxonomy editing, field help text, media selection,
+revision history, concurrent edit detection, user roles and audit history are
+not part of this slice.
+
+## Future admin work
 
 - **Templates**: `askama` (compile-time checked, no runtime template
   engine cost).
@@ -26,11 +44,8 @@ more client code.
 
 ## Data flow
 
-Admin handlers (session-authenticated) call the API layer in-process —
-the same handlers external consumers hit over HTTP. There is no second
-data path; admin-only endpoints (submission inbox, file streaming per
-ADR 0014) are explicitly marked and excluded from the public OpenAPI
-document.
+Admin handlers call the application service in-process. GraphQL remains the
+external content API; it is not called over local HTTP by the admin.
 
 ## Known hard parts
 

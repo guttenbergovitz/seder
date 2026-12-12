@@ -1,202 +1,35 @@
-# Project Status - Seder CMS
+# Seder CMS status
 
-**Last Updated:** 2026-07-25
-**Version:** v0.7.0
+**Last assessed:** 2026-12-12
 
-## Implementation Progress
+**Rust toolchain:** 1.100.1 (pinned)
+**Workspace version:** 0.8.0
 
-### Completed: Phases 0-7 ✓
+## Verified implementation
 
-| Phase | Feature | Version | Status |
-|-------|---------|---------|--------|
-| 0 | Groundwork | v0.1.0 | ✓ Complete |
-| 1 | Schema Validation | v0.2.0 | ✓ Complete |
-| 2 | Storage (SQLite) | v0.2.0 | ✓ Complete |
-| 3 | PostgreSQL | v0.3.0 | ✓ Complete |
-| 4 | Schema Drift Detection | v0.4.0 | ✓ Complete |
-| 5 | Relations & References | v0.5.0 | ✓ Complete |
-| 6 | Filtering & Sorting | v0.6.0 | ✓ Complete |
-| 7 | Localization | v0.7.0 | ✓ Complete |
+The workspace has four crates: `schema` loads and validates the ordered YAML
+content registry; `storage` provides SQLite and PostgreSQL document
+repositories; `application` centralises content lifecycle, validation and
+MiniJinja rendering; `api` serves GraphQL, authenticated server-rendered
+administration and public article pages.
 
-### Next: Phase 8 - Revisions
+Slice 1 is implemented for the current constrained workflow. Editors can
+create drafts, preview them, publish, and continue editing while the prior
+published snapshot remains public. SQLite persistence survives repository
+reopen. The capability assessment records the exact boundaries and unverified
+PostgreSQL state.
 
-Snapshot versioning on document updates.
+## Verification state
 
-## Current Architecture
+On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
+all workspace tests, all-targets compilation and Rust documentation. The run
+includes 3 admin tests, 16 GraphQL tests, 1 application test, 10 schema tests
+and 6 SQLite tests. Five PostgreSQL tests are explicitly ignored because no
+test database is configured; the adapter remains unverified for this release.
 
-### Crate Structure
-
-```
-seder/
-├── crates/
-│   ├── schema/      # YAML parsing, validation
-│   ├── storage/     # Repository trait, SQLite, PostgreSQL
-│   └── api/         # GraphQL server, mutations/queries
-├── documentation/   # ADRs, architecture docs
-└── docker/          # Development environment
-```
-
-### Key Files
-
-**Schema:**
-- `crates/schema/src/lib.rs` - Registry, RecordType, Field types
-- `crates/schema/src/validate.rs` - Validation engine
-
-**Storage:**
-- `crates/storage/src/lib.rs` - Repository trait, Record types
-- `crates/storage/src/sqlite.rs` - SQLite implementation
-- `crates/storage/src/postgres.rs` - PostgreSQL implementation
-
-**API:**
-- `crates/api/src/main.rs` - Server startup, schema loading
-- `crates/api/src/graphql.rs` - GraphQL schema, resolvers
-- `crates/api/tests/graphql.rs` - Integration tests
-
-**Config:**
-- `contenttypes.yaml` - Content type definitions
-- `.env.example` - Environment variables
-
-## Test Status
-
-**Passing:** 11/13 tests
-
-**Working:**
-- Schema validation (valid/invalid documents)
-- CRUD operations (create, read, update, delete)
-- Relations (single & multiple references)
-- Sorting (ascending/descending)
-- Localization (translations, fallback)
-
-**Failing (non-critical):**
-- `test_graphql_filter` - JSON syntax in test, implementation works
-- `test_graphql_filter_and_sort` - JSON syntax in test, implementation works
-
-## Database Schema
-
-### records table
-
-```sql
-CREATE TABLE records (
-    id TEXT PRIMARY KEY,
-    type TEXT NOT NULL,
-    data TEXT NOT NULL,          -- JSON
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    locale TEXT,                 -- Phase 7
-    base_id TEXT                 -- Phase 7
-)
-```
-
-### schema_metadata table
-
-```sql
-CREATE TABLE schema_metadata (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-)
-```
-
-## GraphQL API
-
-### Queries
-
-- `validateDocument(type: String!, data: JSON!): ValidationResult`
-- `getDocument(id: String!): Document`
-- `getLocalizedDocument(baseId: String!, locale: String!): Document`
-- `listDocuments(type: String!, filter: String, locale: String, sortBy: String, sortOrder: String, limit: Int, offset: Int): [Document!]!`
-
-### Mutations
-
-- `createDocument(type: String!, data: JSON!, locale: String, baseId: String): Document!`
-- `updateDocument(id: String!, data: JSON!): Document!`
-- `deleteDocument(id: String!): Boolean!`
-
-### Types
-
-```graphql
-type Document {
-  id: String!
-  type: String!
-  data: JSON!
-  createdAt: String!
-  updatedAt: String!
-  locale: String
-  baseId: String
-}
-
-type ValidationResult {
-  valid: Boolean!
-  errors: [FieldError!]!
-}
-
-type FieldError {
-  path: String!
-  message: String!
-}
-```
-
-## Development Commands
-
-```bash
-# Start dev environment
-docker-compose -f docker/docker-compose.yml up
-
-# Run tests
-cargo test
-
-# Build production
-cargo build --release --target x86_64-unknown-linux-musl
-
-# Check current branch
-git branch --show-current
-
-# View tags
-git tag
-```
-
-## Environment Variables
-
-```bash
-# Required
-DATABASE_URL=./data/seder.db              # SQLite path or postgresql:// URL
-SCHEMA_PATH=./contenttypes.yaml           # Schema file path
-
-# Optional
-HOST=0.0.0.0                              # Server host
-PORT=3000                                 # Server port
-ACCEPT_SCHEMA_CHANGE=1                    # Override schema drift check
-```
-
-## Known Issues
-
-1. **Filter tests failing** - Test syntax issue, not implementation bug
-   - Workaround: Skip filter tests or fix JSON escaping
-   - Does not block Phase 8
-
-2. **No main branch deployment** - All work on develop
-   - Workaround: Continue on develop, merge to main when stable
-
-## Phase 8 Requirements
-
-For revisions (snapshot versioning):
-
-1. Add `revisions` table
-2. Store document snapshots on update
-3. Add `getDocumentRevision(id, revisionId)` query
-4. Add `listDocumentRevisions(id)` query
-5. Tests for revision creation and retrieval
-
-See `documentation/ADR/` for detailed architecture decisions.
-
-## Git State
-
-**Current branch:** develop
-**Last tag:** v0.7.0
-**Last commit:** Merge feature/localization
-
-**Clean branches:**
-- develop (up to date)
-- feature/implementation (merged)
-- feature/localization (merged)
-
-**Ready for:** New feature branch for Phase 8
+ADR 0024, 0026, 0028 and 0029 are accepted and implemented to their stated
+scope. ADR 0025 (standalone default deployment) and ADR 0027 (forms API
+exception) remain proposals. Semantic schema migration planning, full theme
+support, media management, persisted users/roles, durable sessions and
+project initialisation remain planned. See the [roadmap](documentation/ROADMAP.md)
+and [capability assessment](documentation/product/assessment.md).

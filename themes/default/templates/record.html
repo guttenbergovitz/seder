@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ record.data.title }}</title>
+  </head>
+  <body>
+    <main>
+      <article>
+        <h1>{{ record.data.title }}</h1>
+        {% if record.data.introduction %}<p>{{ record.data.introduction }}</p>{% endif %}
+        {% if record.data.body %}<div>{{ record.data.body }}</div>{% endif %}
+      </article>
+    </main>
+  </body>
+</html>

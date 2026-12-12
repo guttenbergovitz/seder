@@ -1,6 +1,6 @@
 # 2. Headless-first architecture
 
-- Status: accepted
+- Status: superseded in part by ADR 0026 (public rendering exclusion)
 - Date: 2026-07-22
 
 ## Context
@@ -26,3 +26,6 @@ that external consumers use.
 - The admin panel stays deliberately thin: server-rendered, no SPA framework.
 - Preview of unpublished content must be solved through the API (draft tokens),
   because there is no built-in site to preview against.
+
+The public-rendering exclusion above is superseded by ADR 0026. The headless
+API remains a supported interface.
