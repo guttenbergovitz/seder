@@ -25,10 +25,10 @@ ADRs describe decisions, not project progress. Track implementation status in
 | Number | Title | Status |
 | --- | --- | --- |
 | 0001 | Rust as the implementation language | Accepted |
-| 0002 | Headless-first architecture | Accepted |
+| 0002 | Headless-first architecture | Superseded in part by 0026 |
 | 0003 | Multi-database storage | Accepted |
 | 0004 | Content types defined in YAML | Accepted |
-| 0005 | GraphQL-only API | Accepted |
+| 0005 | GraphQL-only API | Superseded in part by 0024 |
 | 0006 | API standards and sane defaults | Accepted |
 | 0007 | Unified record engine with three kinds | Accepted |
 | 0008 | Localisation model | Accepted |
@@ -47,3 +47,9 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0021 | Development and deployment setup | Accepted |
 | 0022 | Richtext field type | Accepted |
 | 0023 | Pin the Rust toolchain | Accepted |
+| 0024 | Shared application services and template rendering | Accepted |
+| 0025 | Standalone default deployment | Proposed |
+| 0026 | Headless capability with template-rendered sites | Accepted |
+| 0027 | GraphQL content API with a forms exception | Proposed |
+| 0028 | Group GraphQL list query options | Accepted |
+| 0029 | Slice 1 authentication and lifecycle bootstrap | Accepted |

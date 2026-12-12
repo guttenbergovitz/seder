@@ -14,9 +14,34 @@ Common commands:
 | `task format` | Format the workspace |
 | `task format-check` | Check formatting without changing files |
 | `task test` | Run workspace tests |
+| `task test-postgres` | Run ignored PostgreSQL tests using `DATABASE_URL` |
 | `task lint` | Run Clippy across targets with warnings denied |
 | `task check` | Run the local formatting, lint, test, compile, and documentation checks |
 | `task doc` | Build Rust documentation and reject rustdoc warnings |
+
+PostgreSQL tests are ignored in the default workspace run and shown as ignored
+by Cargo. Start a test database, set `DATABASE_URL` to its connection string,
+then run `task test-postgres`. Connection failures fail the explicitly invoked
+suite instead of silently passing.
+
+## Run the editorial workflow
+
+From the repository root, set an administrator username and password. A
+GraphQL bearer token is optional for browser editing but required for GraphQL
+mutations. Disable Secure cookies only when testing over local plain HTTP:
+
+    export ADMIN_USERNAME=editor
+    export ADMIN_PASSWORD='<choose a private password>'
+    export GRAPHQL_ADMIN_TOKEN='<choose a separate private token>'
+    export COOKIE_SECURE=0
+    cargo run --locked -p api
+
+Open /admin/login, create an article, save the draft, preview it, then use
+Publish to expose it at /articles/<record-id>. Public GraphQL queries return
+only published snapshots. A draft can be requested through an authorised
+admin preview; it is not publicly visible. Restarting the process preserves
+content and publication state, but clears in-memory admin sessions. Set
+COOKIE_SECURE back to its default (enabled) behind HTTPS.
 
 ## Change workflow
 

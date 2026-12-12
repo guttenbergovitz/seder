@@ -26,6 +26,12 @@ tasks:
     desc: Run workspace tests
     cmds: [cargo test --workspace --locked]
 
+  test-postgres:
+    desc: Run PostgreSQL integration tests (requires DATABASE_URL)
+    env:
+      TEST_POSTGRES: "1"
+    cmds: [cargo test -p storage --locked -- --ignored]
+
   lint:
     desc: Run Clippy with warnings denied
     cmds: [cargo clippy --workspace --all-targets --locked -- -D warnings]
@@ -41,7 +47,9 @@ tasks:
 
   doc:
     desc: Build Rust documentation and deny rustdoc warnings
-    cmds: [cargo doc --workspace --no-deps --document-private-items --locked -- -D warnings]
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    cmds: [cargo doc --workspace --no-deps --document-private-items --locked]
 
   clean:
     desc: Clean build artifacts

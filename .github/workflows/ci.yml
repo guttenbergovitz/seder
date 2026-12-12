@@ -28,4 +28,6 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --all-targets --locked
       - name: Build documentation
-        run: cargo doc --workspace --no-deps --document-private-items --locked -- -D warnings
+        run: cargo doc --workspace --no-deps --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: "-D warnings"

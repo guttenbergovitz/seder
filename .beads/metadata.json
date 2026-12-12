@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "seder",
+  "project_id": "45ab40a0-8ae9-4a60-9ddf-5b463407bc04"
+}

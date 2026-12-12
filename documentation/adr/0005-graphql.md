@@ -1,6 +1,6 @@
 # 5. GraphQL-only API
 
-- Status: accepted
+- Status: superseded in part by ADR 0024 (admin service access)
 - Date: 2026-07-22
 - Amended: 2026-07-22 (GraphQL-only for v1)
 
@@ -32,7 +32,8 @@ maintenance cost.
 
 - The GraphQL schema is built dynamically at startup from the schema registry
   (`async-graphql` dynamic schema). No code generation step.
-- Admin panel uses GraphQL for all data fetching.
+- The original admin panel design used GraphQL for all data fetching. ADR 0024
+  supersedes that requirement for in-process admin operations.
 - Consumers unfamiliar with GraphQL face learning curve. Documentation must
   include query examples for common patterns.
 - Subscriptions are out of scope for the initial milestones.
@@ -42,3 +43,7 @@ maintenance cost.
 Originally planned REST + GraphQL. Double API surface = double testing burden,
 double edge cases, double docs. GraphQL covers all REST use cases. Ship one
 well-tested interface, add REST later if users demand it. YAGNI.
+
+GraphQL remains the external content API. ADR 0024 supersedes only the
+requirement that the in-process admin panel use GraphQL as its service
+boundary.

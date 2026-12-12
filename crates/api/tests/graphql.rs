@@ -1,12 +1,13 @@
+use application::ContentService;
 use async_graphql::{EmptySubscription, Request, Schema, Variables};
 use schema::Registry;
 use std::sync::Arc;
-use storage::{Repository, sqlite::SqliteRepository};
+use storage::{sqlite::SqliteRepository, Repository};
 
 mod graphql {
     include!("../src/graphql.rs");
 }
-use graphql::{MutationRoot, QueryRoot};
+use graphql::{MutationAccess, MutationRoot, QueryRoot};
 
 async fn create_test_schema() -> Schema<QueryRoot, MutationRoot, EmptySubscription> {
     let yaml = r#"
@@ -30,10 +31,12 @@ collections:
 
     let repo = SqliteRepository::connect(":memory:").await.unwrap();
     let repo: Arc<dyn Repository> = Arc::new(repo);
+    let service = Arc::new(ContentService::new(registry.clone(), repo));
 
     Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(repo)
+        .data(service)
+        .data(MutationAccess(true))
         .finish()
 }
 
@@ -53,7 +56,10 @@ async fn test_graphql_valid_document() {
     let data = response.data.into_json().unwrap();
 
     assert_eq!(data["validateDocument"]["valid"], true);
-    assert_eq!(data["validateDocument"]["errors"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        data["validateDocument"]["errors"].as_array().unwrap().len(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -100,7 +106,10 @@ async fn test_graphql_max_length_violation() {
     assert_eq!(data["validateDocument"]["valid"], false);
     let errors = data["validateDocument"]["errors"].as_array().unwrap();
     assert_eq!(errors[0]["path"], "title");
-    assert!(errors[0]["message"].as_str().unwrap().contains("max_length"));
+    assert!(errors[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("max_length"));
 }
 
 #[tokio::test]
@@ -189,10 +198,7 @@ async fn test_graphql_crud_flow() {
     assert_eq!(data["deleteDocument"], true);
 
     // Verify deleted
-    let read_query = format!(
-        r#"query {{ getDocument(id: "{}") {{ id }} }}"#,
-        id
-    );
+    let read_query = format!(r#"query {{ getDocument(id: "{}") {{ id }} }}"#, id);
     let response = schema.execute(Request::new(read_query)).await;
     let data = response.data.into_json().unwrap();
     assert!(data["getDocument"].is_null());
@@ -206,7 +212,8 @@ async fn test_graphql_list_documents() {
     for i in 1..=3 {
         let query = format!(
             r#"mutation {{ createDocument(type: "articles", data: {{title: "Article {}", published: true, views: {}}}) {{ id }} }}"#,
-            i, i * 10
+            i,
+            i * 10
         );
         schema.execute(Request::new(query)).await;
     }
@@ -217,6 +224,73 @@ async fn test_graphql_list_documents() {
     let data = response.data.into_json().unwrap();
     let docs = data["listDocuments"].as_array().unwrap();
     assert_eq!(docs.len(), 3);
+}
+
+#[tokio::test]
+async fn test_graphql_list_options_defaults() {
+    let schema = create_test_schema().await;
+
+    for views in 0..12 {
+        let query = format!(
+            r#"mutation {{ createDocument(type: "articles", data: {{title: "Article {}", published: true, views: {}}}) {{ id }} }}"#,
+            views, views
+        );
+        schema.execute(Request::new(query)).await;
+    }
+
+    let query = r#"query { listDocuments(type: "articles", options: {sortBy: "views"}) { data } }"#;
+    let response = schema.execute(Request::new(query)).await;
+    assert!(response.errors.is_empty());
+    let data = response.data.into_json().unwrap();
+    let docs = data["listDocuments"].as_array().unwrap();
+    assert_eq!(docs.len(), 10);
+    assert_eq!(docs[0]["data"]["views"], 0);
+    assert_eq!(docs[9]["data"]["views"], 9);
+}
+
+#[tokio::test]
+async fn test_graphql_list_options_pagination() {
+    let schema = create_test_schema().await;
+
+    for (title, views) in [("First", 10), ("Second", 20), ("Third", 30)] {
+        let query = format!(
+            r#"mutation {{ createDocument(type: "articles", data: {{title: "{}", published: true, views: {}}}) {{ id }} }}"#,
+            title, views
+        );
+        schema.execute(Request::new(query)).await;
+    }
+
+    let query = r#"query { listDocuments(type: "articles", options: {sortBy: "views", sortOrder: "asc", limit: 1, offset: 1}) { data } }"#;
+    let response = schema.execute(Request::new(query)).await;
+    assert!(response.errors.is_empty());
+    let data = response.data.into_json().unwrap();
+    let docs = data["listDocuments"].as_array().unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0]["data"]["views"], 20);
+}
+
+#[tokio::test]
+async fn test_graphql_list_options_introspection() {
+    let schema = create_test_schema().await;
+
+    let query = r#"{ __type(name: "ListDocumentsOptions") { kind inputFields { name } } }"#;
+    let response = schema.execute(Request::new(query)).await;
+    assert!(response.errors.is_empty());
+    let data = response.data.into_json().unwrap();
+    let input_type = &data["__type"];
+    assert_eq!(input_type["kind"], "INPUT_OBJECT");
+
+    let mut fields: Vec<&str> = input_type["inputFields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field["name"].as_str().unwrap())
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        ["filter", "limit", "locale", "offset", "sortBy", "sortOrder"]
+    );
 }
 
 #[tokio::test]
@@ -246,14 +320,17 @@ collections:
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repo = SqliteRepository::connect(":memory:").await.unwrap();
     let repo: Arc<dyn Repository> = Arc::new(repo);
+    let service = Arc::new(ContentService::new(registry.clone(), repo));
 
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(repo)
+        .data(service)
+        .data(MutationAccess(true))
         .finish();
 
     // Create author
-    let create_author = r#"mutation { createDocument(type: "authors", data: {name: "John Doe"}) { id } }"#;
+    let create_author =
+        r#"mutation { createDocument(type: "authors", data: {name: "John Doe"}) { id } }"#;
     let response = schema.execute(Request::new(create_author)).await;
     let data = response.data.into_json().unwrap();
     let author_id = data["createDocument"]["id"].as_str().unwrap();
@@ -301,18 +378,34 @@ collections:
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repo = SqliteRepository::connect(":memory:").await.unwrap();
     let repo: Arc<dyn Repository> = Arc::new(repo);
+    let service = Arc::new(ContentService::new(registry.clone(), repo));
 
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(repo)
+        .data(service)
+        .data(MutationAccess(true))
         .finish();
 
     // Create tags
-    let tag1 = schema.execute(Request::new(r#"mutation { createDocument(type: "tags", data: {name: "Rust"}) { id } }"#)).await;
-    let tag1_id = tag1.data.into_json().unwrap()["createDocument"]["id"].as_str().unwrap().to_string();
+    let tag1 = schema
+        .execute(Request::new(
+            r#"mutation { createDocument(type: "tags", data: {name: "Rust"}) { id } }"#,
+        ))
+        .await;
+    let tag1_id = tag1.data.into_json().unwrap()["createDocument"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    let tag2 = schema.execute(Request::new(r#"mutation { createDocument(type: "tags", data: {name: "GraphQL"}) { id } }"#)).await;
-    let tag2_id = tag2.data.into_json().unwrap()["createDocument"]["id"].as_str().unwrap().to_string();
+    let tag2 = schema
+        .execute(Request::new(
+            r#"mutation { createDocument(type: "tags", data: {name: "GraphQL"}) { id } }"#,
+        ))
+        .await;
+    let tag2_id = tag2.data.into_json().unwrap()["createDocument"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Create article with multiple tags
     let create_article = format!(
@@ -339,13 +432,15 @@ async fn test_graphql_filter() {
     for i in 1..=5 {
         let query = format!(
             r#"mutation {{ createDocument(type: "articles", data: {{title: "Article {}", published: {}, views: {}}}) {{ id }} }}"#,
-            i, i % 2 == 0, i * 10
+            i,
+            i % 2 == 0,
+            i * 10
         );
         schema.execute(Request::new(query)).await;
     }
 
     // Filter by published=true
-    let filter_query_with_vars = r#"query($filter: String) { listDocuments(type: "articles", filter: $filter) { data } }"#;
+    let filter_query_with_vars = r#"query($filter: String) { listDocuments(type: "articles", options: {filter: $filter}) { data } }"#;
     let mut request = Request::new(filter_query_with_vars);
     request = request.variables(Variables::from_json(serde_json::json!({
         "filter": r#"{"published":true}"#
@@ -378,7 +473,7 @@ async fn test_graphql_sort() {
     }
 
     // Sort by views ascending
-    let sort_query = r#"query { listDocuments(type: "articles", sortBy: "views", sortOrder: "asc") { data } }"#;
+    let sort_query = r#"query { listDocuments(type: "articles", options: {sortBy: "views", sortOrder: "asc"}) { data } }"#;
     let response = schema.execute(Request::new(sort_query)).await;
     let data = response.data.into_json().unwrap();
     let docs = data["listDocuments"].as_array().unwrap();
@@ -394,7 +489,12 @@ async fn test_graphql_filter_and_sort() {
     let schema = create_test_schema().await;
 
     // Create mixed documents
-    for (title, published, views) in [("A", true, 30), ("B", false, 20), ("C", true, 10), ("D", false, 40)] {
+    for (title, published, views) in [
+        ("A", true, 30),
+        ("B", false, 20),
+        ("C", true, 10),
+        ("D", false, 40),
+    ] {
         let query = format!(
             r#"mutation {{ createDocument(type: "articles", data: {{title: "{}", published: {}, views: {}}}) {{ id }} }}"#,
             title, published, views
@@ -403,8 +503,11 @@ async fn test_graphql_filter_and_sort() {
     }
 
     // Filter published=true AND sort by views desc
-    let query = r#"query { listDocuments(type: "articles", filter: "{\"published\":true}", sortBy: "views", sortOrder: "desc") { data } }"#;
-    let response = schema.execute(Request::new(query)).await;
+    let query = r#"query($filter: String) { listDocuments(type: "articles", options: {filter: $filter, sortBy: "views", sortOrder: "desc"}) { data } }"#;
+    let request = Request::new(query).variables(Variables::from_json(serde_json::json!({
+        "filter": r#"{"published":true}"#
+    })));
+    let response = schema.execute(request).await;
     if !response.errors.is_empty() {
         panic!("GraphQL errors: {:?}", response.errors);
     }
@@ -462,7 +565,8 @@ async fn test_graphql_localization() {
     assert_eq!(data["getLocalizedDocument"]["data"]["title"], "Hello");
 
     // List with locale filter
-    let list_pl = r#"query { listDocuments(type: "articles", locale: "pl") { id locale } }"#;
+    let list_pl =
+        r#"query { listDocuments(type: "articles", options: {locale: "pl"}) { id locale } }"#;
     let response = schema.execute(Request::new(list_pl)).await;
     let data = response.data.into_json().unwrap();
     let docs = data["listDocuments"].as_array().unwrap();
