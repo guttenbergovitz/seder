@@ -1,5 +1,11 @@
 # Storage
 
+**Status:** The target design below remains aspirational. SQLite and
+PostgreSQL repositories currently store JSON records and revision snapshots;
+the implemented lifecycle subset is described below. Typed query builders,
+the remaining tables and safe schema migrations are not implemented. See the
+[capability assessment](../product/assessment.md).
+
 Implements ADR 0003 (multi-database), ADR 0007 (one record engine), ADR
 0009 (revisions), ADR 0013 (overlay documents), ADR 0015 (advisory locks),
 ADR 0016 (schema hash, migrations).
@@ -16,6 +22,21 @@ ADR 0016 (schema hash, migrations).
   queries are unusable under a dynamic schema.
 
 ## Tables
+
+### Implemented lifecycle subset
+
+Both repository adapters maintain `records.revision` and
+`records.published_revision`, plus a `record_revisions` table containing each
+JSON snapshot and its creation time. Creating or updating a record creates a
+revision. Updating a draft leaves the published pointer unchanged; publishing
+moves it to the latest revision, and unpublishing clears it. Public repository
+reads join through that pointer. Existing databases receive a one-time
+compatibility migration that snapshots their current records and marks those
+records published. PostgreSQL parity is implemented but has not been run
+against a configured PostgreSQL service.
+
+This is the first lifecycle slice of ADR 0009. Revision authors, restoration,
+retention, scheduling and transactional schema migration remain unimplemented.
 
 ### records
 

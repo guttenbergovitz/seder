@@ -1,109 +1,63 @@
-# Seder
+# Seder CMS
 
-A headless-first content management system written in Rust.
+**A little order in a world of content.**
 
-## What is this?
+In memory of Bob den Otter, creator of Bolt CMS. A focused and kind man.
 
-Seder is a CMS where content types are defined in YAML files kept under version
-control. The same definitions drive storage, validation, a GraphQL API, and an
-admin panel. No database migrations for content model changes, no UI-driven
-schema editing.
+Seder is an independent Rust CMS project, evolving toward a lightweight,
+self-hosted, content-first system inspired by Bolt's declarative content
+model, editorial experience and template-driven rendering.
 
-**Current status:** Phases 0-6 complete. Schema validation, CRUD, dual DB, schema drift, relations, filtering & sorting working.
+## Current state
 
-## Key characteristics
+The first editorial workflow is implemented: YAML-defined collections drive
+server-rendered admin forms, authenticated editors can save drafts, preview and
+publish them, and public routes render published records. GraphQL remains
+available for public reads and authenticated content mutations. SQLite is the
+default; PostgreSQL has an adapter but needs a configured database for parity
+verification. Project initialisation, theme inheritance, media management,
+roles and user management remain future work. See the
+[capability assessment](documentation/product/assessment.md) and
+[status](STATUS.md) for verified details.
 
-- **Code-defined schema:** Content types in `contenttypes.yaml`, diffable and
-  reviewable
-- **GraphQL API:** Single API interface derived from content type definitions
-- **Headless-first:** The admin panel is a thin client of the public API
-- **Multi-database:** SQLite for development, PostgreSQL for production
-- **Pure Rust:** Static musl binaries, no runtime dependencies
-- **Standards-based:** RFC 9110 HTTP semantics, RFC 9457 problem details, RFC
-  3339 timestamps, schema.org mappings
+The product direction is in the [charter](documentation/product/charter.md).
+See the [changelog](CHANGELOG.md) for release history and the [ADR index](documentation/adr/README.md)
+for accepted decisions and proposals.
 
-## Documentation
+## Development
 
-All architectural decisions and specifications live in `documentation/`:
+Requirements: Rust 1.100.1 (provided by `rust-toolchain.toml`), Task and a
+Docker-compatible runtime for `task dev`.
 
-- **`architecture/`** — system overview, content model, storage, admin panel
-- **`adr/`** — 21 Architecture Decision Records explaining design choices
-- **`reference/`** — YAML grammar, API authentication, field types
-- **`research/`** — analysis of existing CMS platforms (Drupal, Wagtail,
-  Directus, Payload, etc.)
-
-Reading order for newcomers:
-1. `documentation/architecture/00-overview.md`
-2. `documentation/adr/` (numbered 0001–0021)
-3. `documentation/reference/contenttypes-yaml.md`
-
-## Quick start
-
-```bash
-# Development environment (Docker-based)
+```sh
+task --list
 task dev
-
-# Run tests
 task test
-
-# Test GraphQL endpoint
-curl -X POST localhost:3000/graphql \
-  -H "Content-Type: application/json" \
-  -d '{"query":"query { validateDocument(type: \"articles\", data: {title: \"Hello\"}) { valid errors { path message } } }"}'
-
-# GraphQL playground
-open http://localhost:3000/graphql
 ```
 
-## Implementation progress
+The API listens on port 3000 by default. `DATABASE_URL` selects a SQLite path
+or PostgreSQL connection; `SCHEMA_PATH` selects the content type YAML. See
+`.env.example` and [the development guide](documentation/guides/development.md).
 
-**Phase 0 (Groundwork) - Complete** ✓
-- HTTP server (Axum)
-- SQLite connection
-- Docker dev environment
-- Production build
+The server listens on port 3000 by default. Set ADMIN_USERNAME and
+ADMIN_PASSWORD together to enable /admin/login; there is no default account.
+Set GRAPHQL_ADMIN_TOKEN to enable GraphQL mutations. For local plain-HTTP
+development, set COOKIE_SECURE=0. DATABASE_URL selects a SQLite path or
+PostgreSQL connection, SCHEMA_PATH selects the content type YAML, and
+TEMPLATE_PATH selects the HTML record template. Run with
+cargo run --locked -p api from the project root. See the
+[development guide](documentation/guides/development.md) and
+[authentication reference](documentation/reference/api-authentication.md).
 
-**Phase 1 (Schema Validation) - Complete** ✓
-- Schema crate (Registry, RecordType, Field types)
-- Validation engine (scalars: text, integer, boolean; sets)
-- GraphQL endpoint (`validateDocument` query)
-- Field-level error reporting
-- Integration tests (14 tests passing)
+## Product and contributor documentation
 
-**Phase 2 (Storage) - Complete** ✓
-- Storage abstraction layer
-- SQLite CRUD operations
-- GraphQL mutations (create, update, delete)
+- [Product charter](documentation/product/charter.md): mission and target developer experience.
+- [Capability assessment](documentation/product/assessment.md): verified implementation, gaps, test results and baselines.
+- [Roadmap](documentation/ROADMAP.md): product slices and acceptance intent; durable work is tracked in Beads.
+- [ADR process](documentation/adr/README.md): accepted decisions and proposals.
+- [Contributor instructions](AGENTS.md): repository workflow, Rust idioms and Beads conventions.
+- [Changelog](CHANGELOG.md): user-facing release history.
 
-**Phase 3 (PostgreSQL) - Complete** ✓
-- PostgreSQL repository implementation
-- Async repository pattern
-- Multi-database support (SQLite/PostgreSQL)
-- Connection string routing
-
-**Phase 4 (Schema Drift Detection) - Complete** ✓
-- SHA256 hash of contenttypes.yaml
-- Schema metadata storage
-- Startup hash verification
-- Maintenance mode on mismatch
-- ACCEPT_SCHEMA_CHANGE override
-
-**Phase 5 (Relations and References) - Complete** ✓
-- Relation field type (single and multiple)
-- Reference ID validation against target collection
-- Type checking for referenced documents
-- GraphQL mutation validation
-- Tests for valid and invalid references
-
-**Phase 6 (List Queries and Filtering) - Complete** ✓
-- JSON-based filtering in listDocuments query
-- Field-based sorting (ascending/descending)
-- SQL WHERE clause generation from JSON filters
-- ORDER BY clause for sorting
-- Works with both SQLite and PostgreSQL
-
-See `documentation/ROADMAP.md` for full implementation plan.
-
-## License
+## Licence
 
 Not yet specified.

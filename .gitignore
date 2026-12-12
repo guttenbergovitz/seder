@@ -4,11 +4,16 @@ custody/
 # llm
 .claude/
 .opencodeignore
-AGENTS.md
+
+# Local editor and agent state. Keep shared instructions and skills versioned.
+.idea/
+.vscode/
+.DS_Store
+.codex/*.local.*
+.agents/**/*.local.*
 
 # Rust
 target/
-Cargo.lock
 *.db
 *.db-shm
 *.db-wal
@@ -16,3 +21,12 @@ Cargo.lock
 # Environment
 .env
 data/
+
+# Generated coverage
+coverage/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

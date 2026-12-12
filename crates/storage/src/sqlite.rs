@@ -1,12 +1,43 @@
 use crate::{CreateRecord, Record, Repository, SortOptions, UpdateRecord};
 use async_trait::async_trait;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 pub struct SqliteRepository {
     conn: Arc<Mutex<Connection>>,
+}
+
+fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
+    let data_json: String = row.get(2)?;
+    let data = serde_json::from_str(&data_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(Record {
+        id: row.get(0)?,
+        record_type: row.get(1)?,
+        data,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        locale: row.get(5)?,
+        base_id: row.get(6)?,
+    })
+}
+
+fn ensure_record_column(
+    connection: &Connection,
+    column: &str,
+    declaration: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut statement = connection.prepare("PRAGMA table_info(records)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|name| name == column) {
+        connection.execute(&format!("ALTER TABLE records ADD COLUMN {declaration}"), [])?;
+    }
+    Ok(())
 }
 
 impl SqliteRepository {
@@ -21,11 +52,16 @@ impl SqliteRepository {
                     type TEXT NOT NULL,
                     data TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    locale TEXT,
+                    base_id TEXT
                 )
                 "#,
                 [],
             )?;
+
+            ensure_record_column(&conn, "locale", "locale TEXT")?;
+            ensure_record_column(&conn, "base_id", "base_id TEXT")?;
 
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_records_type ON records(type)",
@@ -42,6 +78,47 @@ impl SqliteRepository {
                 [],
             )?;
 
+            ensure_record_column(&conn, "revision", "revision INTEGER NOT NULL DEFAULT 1")?;
+            ensure_record_column(
+                &conn,
+                "published_revision",
+                "published_revision INTEGER",
+            )?;
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS record_revisions (
+                    record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    data TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (record_id, revision)
+                );",
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
+                 SELECT id, revision, data, updated_at FROM records",
+                [],
+            )?;
+
+            let migrated: Option<String> = match conn.query_row(
+                    "SELECT value FROM schema_metadata WHERE key = 'publication_migration_v1'",
+                    [],
+                    |row| row.get(0),
+                ) {
+                    Ok(value) => Some(value),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(error) => return Err(Box::new(error) as Box<dyn Error + Send + Sync>),
+                };
+            if migrated.is_none() {
+                conn.execute(
+                    "UPDATE records SET published_revision = revision WHERE published_revision IS NULL",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO schema_metadata (key, value) VALUES ('publication_migration_v1', 'done')",
+                    [],
+                )?;
+            }
+
             Ok::<_, Box<dyn Error + Send + Sync>>(Self {
                 conn: Arc::new(Mutex::new(conn)),
             })
@@ -50,26 +127,30 @@ impl SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    fn generate_id() -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        format!("{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+    fn generate_id() -> Result<String, getrandom::Error> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes)?;
+        let mut id = String::with_capacity(bytes.len() * 2);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for byte in bytes {
+            id.push(HEX[usize::from(byte >> 4)] as char);
+            id.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+        Ok(id)
     }
 
-    fn now() -> String {
+    fn now() -> Result<String, std::time::SystemTimeError> {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .to_string()
+            .map(|duration| duration.as_secs().to_string())
     }
 }
 
 #[async_trait]
 impl Repository for SqliteRepository {
     async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        let id = Self::generate_id();
-        let now = Self::now();
+        let id = Self::generate_id()?;
+        let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
         let record_type = record.record_type.clone();
         let data = record.data.clone();
@@ -80,12 +161,21 @@ impl Repository for SqliteRepository {
         let data_json_clone = data_json.clone();
         let now_clone = now.clone();
 
+        let locale_clone = record.locale.clone();
+        let base_id_clone = record.base_id.clone();
+
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO records (id, type, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![&id_clone, &record_type_clone, &data_json_clone, &now_clone, &now_clone],
+            let mut conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction()?;
+            transaction.execute(
+                "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![&id_clone, &record_type_clone, &data_json_clone, &now_clone, &now_clone, &locale_clone, &base_id_clone],
             )?;
+            transaction.execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES (?1, 1, ?2, ?3)",
+                params![&id_clone, &data_json_clone, &now_clone],
+            )?;
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await
@@ -97,6 +187,8 @@ impl Repository for SqliteRepository {
             data,
             created_at: now.clone(),
             updated_at: now,
+            locale: record.locale.clone(),
+            base_id: record.base_id.clone(),
         })
     }
 
@@ -105,9 +197,9 @@ impl Repository for SqliteRepository {
         let conn = self.conn.clone();
 
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap();
+            let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut stmt = conn.prepare(
-                "SELECT id, type, data, created_at, updated_at FROM records WHERE id = ?1"
+                "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE id = ?1"
             )?;
 
             let mut rows = stmt.query(params![&id])?;
@@ -120,6 +212,8 @@ impl Repository for SqliteRepository {
                     data: serde_json::from_str(&data_json)?,
                     created_at: row.get(3)?,
                     updated_at: row.get(4)?,
+                    locale: row.get(5)?,
+                    base_id: row.get(6)?,
                 }))
             } else {
                 Ok(None)
@@ -129,8 +223,12 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn update(&self, id: &str, record: &UpdateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        let now = Self::now();
+    async fn update(
+        &self,
+        id: &str,
+        record: &UpdateRecord,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
         let id = id.to_string();
         let data = record.data.clone();
@@ -141,17 +239,23 @@ impl Repository for SqliteRepository {
         let now_clone = now.clone();
 
         let record_type = tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap();
-            let record_type: String = conn.query_row(
-                "SELECT type FROM records WHERE id = ?1",
+            let mut conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction()?;
+            let (record_type, next_revision): (String, i64) = transaction.query_row(
+                "SELECT type, revision + 1 FROM records WHERE id = ?1",
                 params![&id_clone],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
 
-            conn.execute(
-                "UPDATE records SET data = ?1, updated_at = ?2 WHERE id = ?3",
-                params![&data_json_clone, &now_clone, &id_clone],
+            transaction.execute(
+                "UPDATE records SET data = ?1, updated_at = ?2, revision = ?3 WHERE id = ?4",
+                params![&data_json_clone, &now_clone, next_revision, &id_clone],
             )?;
+            transaction.execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![&id_clone, next_revision, &data_json_clone, &now_clone],
+            )?;
+            transaction.commit()?;
 
             Ok::<_, Box<dyn Error + Send + Sync>>(record_type)
         })
@@ -164,6 +268,8 @@ impl Repository for SqliteRepository {
             data,
             created_at: String::new(),
             updated_at: now,
+            locale: None,
+            base_id: None,
         })
     }
 
@@ -172,34 +278,159 @@ impl Repository for SqliteRepository {
         let conn = self.conn.clone();
 
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap();
-            let affected = conn.execute("DELETE FROM records WHERE id = ?1", params![&id])?;
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction()?;
+            transaction.execute(
+                "DELETE FROM record_revisions WHERE record_id = ?1",
+                params![&id],
+            )?;
+            let affected =
+                transaction.execute("DELETE FROM records WHERE id = ?1", params![&id])?;
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn list(&self, record_type: &str, limit: usize, offset: usize) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+    async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let changed = conn.execute(
+                "UPDATE records SET published_revision = revision WHERE id = ?1",
+                params![id],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await
+        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let changed = conn.execute(
+                "UPDATE records SET published_revision = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await
+        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn read_published(
+        &self,
+        id: &str,
+    ) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id
+                 FROM records r JOIN record_revisions v
+                   ON v.record_id = r.id AND v.revision = r.published_revision
+                 WHERE r.id = ?1",
+            )?;
+            let mut rows = statement.query(params![id])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let data: String = row.get(2)?;
+            Ok(Some(Record {
+                id: row.get(0)?,
+                record_type: row.get(1)?,
+                data: serde_json::from_str(&data)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+                locale: row.get(5)?,
+                base_id: row.get(6)?,
+            }))
+        })
+        .await
+        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_published(
+        &self,
+        record_type: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+        let record_type = record_type.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id
+                 FROM records r JOIN record_revisions v
+                   ON v.record_id = r.id AND v.revision = r.published_revision
+                 WHERE r.type = ?1 ORDER BY r.id LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = statement.query_map(params![record_type, limit, offset], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })?;
+            let raw_records = rows.collect::<Result<Vec<_>, _>>()?;
+            raw_records
+                .into_iter()
+                .map(
+                    |(id, record_type, data, created_at, updated_at, locale, base_id)| {
+                        Ok(Record {
+                            id,
+                            record_type,
+                            data: serde_json::from_str(&data)?,
+                            created_at,
+                            updated_at,
+                            locale,
+                            base_id,
+                        })
+                    },
+                )
+                .collect()
+        })
+        .await
+        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list(
+        &self,
+        record_type: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let record_type = record_type.to_string();
         let conn = self.conn.clone();
 
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap();
+            let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut stmt = conn.prepare(
-                "SELECT id, type, data, created_at, updated_at FROM records WHERE type = ?1 LIMIT ?2 OFFSET ?3"
+                "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = ?1 LIMIT ?2 OFFSET ?3"
             )?;
 
-            let rows = stmt.query_map(params![&record_type, limit, offset], |row| {
-                let data_json: String = row.get(2)?;
-                Ok(Record {
-                    id: row.get(0)?,
-                    record_type: row.get(1)?,
-                    data: serde_json::from_str(&data_json).unwrap(),
-                    created_at: row.get(3)?,
-                    updated_at: row.get(4)?,
-                })
-            })?;
+            let rows = stmt.query_map(params![&record_type, limit, offset], record_from_row)?;
 
             let mut records = Vec::new();
             for record in rows {
@@ -212,12 +443,17 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn get_metadata(&self, key: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+    async fn get_metadata(
+        &self,
+        key: &str,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
         let key = key.to_string();
         let conn = self.conn.clone();
 
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap();
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut stmt = conn.prepare("SELECT value FROM schema_metadata WHERE key = ?1")?;
             let mut rows = stmt.query(params![&key])?;
 
@@ -231,13 +467,19 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn set_metadata(&self, key: &str, value: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    async fn set_metadata(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let key = key.to_string();
         let value = value.to_string();
         let conn = self.conn.clone();
 
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap();
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             conn.execute(
                 "INSERT OR REPLACE INTO schema_metadata (key, value) VALUES (?1, ?2)",
                 params![&key, &value],
@@ -254,7 +496,7 @@ impl Repository for SqliteRepository {
         filter: Option<&Value>,
         sort: Option<&SortOptions>,
         limit: usize,
-        offset: usize
+        offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let record_type = record_type.to_string();
         let conn = self.conn.clone();
@@ -262,13 +504,22 @@ impl Repository for SqliteRepository {
         // Build WHERE clause from filter
         let (where_clause, filter_json) = if let Some(f) = filter {
             let obj = f.as_object().ok_or("Filter must be JSON object")?;
-            let conditions: Vec<String> = obj.keys()
-                .map(|k| format!("json_extract(data, '$.{}') = json_extract(?1, '$.{}')", k, k))
+            let conditions: Vec<String> = obj
+                .keys()
+                .map(|k| {
+                    format!(
+                        "json_extract(data, '$.{}') = json_extract(?2, '$.{}')",
+                        k, k
+                    )
+                })
                 .collect();
             if conditions.is_empty() {
                 (String::new(), None)
             } else {
-                (format!(" AND {}", conditions.join(" AND ")), Some(serde_json::to_string(f)?))
+                (
+                    format!(" AND {}", conditions.join(" AND ")),
+                    Some(serde_json::to_string(f)?),
+                )
             }
         } else {
             (String::new(), None)
@@ -276,54 +527,38 @@ impl Repository for SqliteRepository {
 
         // Build ORDER BY clause
         let order_clause = if let Some(s) = sort {
-            format!(" ORDER BY json_extract(data, '$.{}') {}",
-                    s.field,
-                    if s.ascending { "ASC" } else { "DESC" })
+            format!(
+                " ORDER BY json_extract(data, '$.{}') {}",
+                s.field,
+                if s.ascending { "ASC" } else { "DESC" }
+            )
         } else {
             String::new()
         };
 
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap();
+            let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
 
             let mut records = Vec::new();
 
             if let Some(fj) = filter_json {
                 let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at FROM records WHERE type = ?1{}{} LIMIT ?3 OFFSET ?4",
+                    "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = ?1{}{} LIMIT ?3 OFFSET ?4",
                     where_clause,
                     order_clause
                 );
                 let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params![&record_type, &fj, limit, offset], |row| {
-                    let data_json: String = row.get(2)?;
-                    Ok(Record {
-                        id: row.get(0)?,
-                        record_type: row.get(1)?,
-                        data: serde_json::from_str(&data_json).unwrap(),
-                        created_at: row.get(3)?,
-                        updated_at: row.get(4)?,
-                    })
-                })?;
+                let rows = stmt.query_map(params![&record_type, &fj, limit, offset], record_from_row)?;
                 for record in rows {
                     records.push(record?);
                 }
             } else {
                 let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at FROM records WHERE type = ?1{} LIMIT ?2 OFFSET ?3",
+                    "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = ?1{} LIMIT ?2 OFFSET ?3",
                     order_clause
                 );
                 let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params![&record_type, limit, offset], |row| {
-                    let data_json: String = row.get(2)?;
-                    Ok(Record {
-                        id: row.get(0)?,
-                        record_type: row.get(1)?,
-                        data: serde_json::from_str(&data_json).unwrap(),
-                        created_at: row.get(3)?,
-                        updated_at: row.get(4)?,
-                    })
-                })?;
+                let rows = stmt.query_map(params![&record_type, limit, offset], record_from_row)?;
                 for record in rows {
                     records.push(record?);
                 }
@@ -351,6 +586,8 @@ mod tests {
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Test"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -368,6 +605,8 @@ mod tests {
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Original"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -388,6 +627,8 @@ mod tests {
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Delete me"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -403,7 +644,11 @@ mod tests {
             repo.create(&CreateRecord {
                 record_type: "articles".to_string(),
                 data: json!({"title": format!("Article {}", i)}),
-            }).await.unwrap();
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
         }
 
         let records = repo.list("articles", 10, 0).await.unwrap();
@@ -444,5 +689,83 @@ mod tests {
         // Original key unchanged
         let result = repo.get_metadata("schema_hash").await.unwrap();
         assert_eq!(result, Some("def456".to_string()));
+    }
+
+    #[tokio::test]
+    async fn published_snapshot_survives_draft_edits_and_repository_restart() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_DB: AtomicU64 = AtomicU64::new(1);
+        let path = std::env::temp_dir().join(format!(
+            "seder-workflow-{}-{}.db",
+            std::process::id(),
+            NEXT_DB.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+
+        let repo = SqliteRepository::connect(&path_string).await.unwrap();
+        let record = repo
+            .create(&CreateRecord {
+                record_type: "articles".to_string(),
+                data: json!({"title": "Published title"}),
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(repo.read_published(&record.id).await.unwrap().is_none());
+        assert!(repo.publish(&record.id).await.unwrap());
+
+        repo.update(
+            &record.id,
+            &UpdateRecord {
+                data: json!({"title": "Draft title"}),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.read(&record.id).await.unwrap().unwrap().data["title"],
+            "Draft title"
+        );
+        assert_eq!(
+            repo.read_published(&record.id).await.unwrap().unwrap().data["title"],
+            "Published title"
+        );
+        drop(repo);
+
+        let reopened = SqliteRepository::connect(&path_string).await.unwrap();
+        assert_eq!(
+            reopened
+                .read_published(&record.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .data["title"],
+            "Published title"
+        );
+        let next_record = reopened
+            .create(&CreateRecord {
+                record_type: "articles".to_string(),
+                data: json!({"title": "After restart"}),
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
+        assert_ne!(record.id, next_record.id);
+        assert!(reopened.publish(&record.id).await.unwrap());
+        assert_eq!(
+            reopened
+                .read_published(&record.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .data["title"],
+            "Draft title"
+        );
+        assert!(reopened.unpublish(&record.id).await.unwrap());
+        assert!(reopened.read_published(&record.id).await.unwrap().is_none());
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
     }
 }

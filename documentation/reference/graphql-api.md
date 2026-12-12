@@ -1,0 +1,53 @@
+# GraphQL API: list documents
+
+**Status:** This describes the current `listDocuments` query contract. The
+API is exposed at `/graphql`.
+
+## Query
+
+`type` is required. Optional filtering, locale, sorting and pagination are
+grouped in the `ListDocumentsOptions` input object:
+
+```graphql
+query {
+  listDocuments(
+    type: "articles"
+    options: {
+      filter: "{\"published\":true}"
+      locale: "en"
+      sortBy: "published_at"
+      sortOrder: "desc"
+      limit: 10
+      offset: 0
+    }
+  ) {
+    id
+    type
+    data
+  }
+}
+```
+
+The options fields are all optional:
+
+| Field | Type | Default | Behaviour |
+| --- | --- | --- | --- |
+| `filter` | `String` | none | A JSON object with equality conditions on record fields. |
+| `locale` | `String` | none | Retains records with the requested locale. |
+| `sortBy` | `String` | none | Field used for ordering. |
+| `sortOrder` | `String` | `asc` | `asc` sorts ascending; other values currently sort descending. |
+| `limit` | `Int` | `10` | Maximum number of records returned; values are capped at 100. |
+| `offset` | `Int` | `0` | Number of matching records skipped before returning records. |
+
+Omitting `options` preserves those defaults. Reads return published snapshots only. Filtering, sorting, locale and pagination use the shared application service. It validates field names against the registry, reads at most 10,000 published records for an operation, then filters, sorts and paginates them in memory. Locale filtering currently happens after pagination, so a page can contain fewer than `limit` records. This bound is intended for the first editorial slice; a storage-level query plan is future work.
+
+## Content mutations
+
+GraphQL create, update, delete and publish mutations require the configured
+GRAPHQL_ADMIN_TOKEN as a Bearer token. If the setting is absent or empty, all
+content mutations are disabled. The API does not issue tokens in this slice.
+
+Create and update retain their previous immediate-publication behaviour by
+default. Pass publish: false to save a draft. Publishing moves the public
+pointer to the latest revision; edits to a published record do not change the
+public snapshot until the draft is published. Admin forms always save drafts.

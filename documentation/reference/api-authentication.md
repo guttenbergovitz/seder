@@ -1,9 +1,34 @@
 # API authentication and authorisation — reference
 
-Status: normative. This document defines authentication mechanisms, token
-formats, and authorisation behaviour.
+Status: Slice 1 bootstrap authentication is implemented. Full persisted users,
+roles and JWT issuance from ADR 0017 remain planned.
 
-Implements: ADR 0017 (authentication and authorisation).
+Current decision: ADR 0029 (Slice 1 authentication and lifecycle bootstrap).
+
+## Implemented Slice 1 behaviour
+
+- Set ADMIN_USERNAME and ADMIN_PASSWORD together to enable the single
+  administrator login. No default credentials or registration route exist.
+  Setting neither disables admin login; setting only one prevents startup.
+- The password is hashed with Argon2id at startup and held as a PHC hash in
+  process memory. Changing it requires restarting Seder.
+- Login uses an opaque random session stored in process memory for at most
+  seven days. The cookie is HttpOnly, SameSite Strict and Secure by default.
+  Set COOKIE_SECURE=0 only for local plain-HTTP development. Restarting Seder
+  invalidates sessions.
+- Admin POST routes require a session-bound CSRF token.
+- Set GRAPHQL_ADMIN_TOKEN to enable GraphQL mutations. Requests must include
+  Authorization: Bearer followed by that configured token. When unset or
+  empty, GraphQL mutations are disabled. The token is a shared operator
+  secret; this slice does not issue JWTs or manage API keys.
+- Public GraphQL reads expose only published snapshots. Admin preview uses
+  the latest draft. GraphQL create and update publish immediately by default
+  to preserve the existing API behaviour; passing publish: false leaves a
+  draft.
+- There is no login rate limit, persistent user table, role management,
+  persistent session store, audit trail or API token revocation UI yet.
+
+## Full ADR 0017 model (planned, not implemented)
 
 ## 1. Authentication mechanisms
 

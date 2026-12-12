@@ -1,5 +1,11 @@
 # Content model
 
+**Status:** Target design, not a description of the current `schema` crate.
+The current registry and supported fields are documented in
+[the current YAML grammar](../reference/contenttypes-yaml.md). See the
+[capability assessment](../product/assessment.md) before relying on planned
+fields, localisation or lifecycle behaviour below.
+
 How `contenttypes.yaml` maps to Rust types in the `schema` crate.
 Implements ADR 0004, 0007, 0008/0013, 0016. The crate has no I/O: it parses
 definitions, validates values, splits and merges localisation overlays, and

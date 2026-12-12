@@ -1,7 +1,8 @@
 [workspace]
-members = ["crates/api", "crates/schema", "crates/storage"]
+members = ["crates/api", "crates/application", "crates/schema", "crates/storage"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.8.0"
 edition = "2021"
+rust-version = "1.100"

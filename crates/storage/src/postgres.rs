@@ -22,66 +22,152 @@ impl PostgresRepository {
         });
 
         // Create table
-        client.execute(
-            r#"
+        client
+            .execute(
+                r#"
             CREATE TABLE IF NOT EXISTS records (
                 id TEXT PRIMARY KEY,
                 type TEXT NOT NULL,
                 data TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                locale TEXT,
+                base_id TEXT
             )
             "#,
-            &[],
-        ).await?;
+                &[],
+            )
+            .await?;
 
-        client.execute(
-            "CREATE INDEX IF NOT EXISTS idx_records_type ON records(type)",
-            &[],
-        ).await?;
+        // ponytail: ALTER TABLE for existing DBs - safe to run, errors ignored
+        let _ = client
+            .execute(
+                "ALTER TABLE records ADD COLUMN IF NOT EXISTS locale TEXT",
+                &[],
+            )
+            .await;
+        let _ = client
+            .execute(
+                "ALTER TABLE records ADD COLUMN IF NOT EXISTS base_id TEXT",
+                &[],
+            )
+            .await;
 
-        client.execute(
-            r#"
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_records_type ON records(type)",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "ALTER TABLE records ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 1",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "ALTER TABLE records ADD COLUMN IF NOT EXISTS published_revision INTEGER",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS record_revisions (
+                    record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    data TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (record_id, revision)
+                )",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                r#"
             CREATE TABLE IF NOT EXISTS schema_metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             )
             "#,
-            &[],
-        ).await?;
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                 SELECT r.id, r.revision, r.data, r.updated_at FROM records r
+                 WHERE NOT EXISTS (SELECT 1 FROM record_revisions v WHERE v.record_id = r.id AND v.revision = r.revision)",
+                &[],
+            )
+            .await?;
+        let migration = client
+            .query_opt(
+                "SELECT value FROM schema_metadata WHERE key = 'publication_migration_v1'",
+                &[],
+            )
+            .await?;
+        if migration.is_none() {
+            client
+                .execute(
+                    "UPDATE records SET published_revision = revision WHERE published_revision IS NULL",
+                    &[],
+                )
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO schema_metadata (key, value) VALUES ('publication_migration_v1', 'done')",
+                    &[],
+                )
+                .await?;
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(client)),
         })
     }
 
-    fn generate_id() -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        format!("{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+    fn generate_id() -> Result<String, getrandom::Error> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes)?;
+        let mut id = String::with_capacity(bytes.len() * 2);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for byte in bytes {
+            id.push(HEX[usize::from(byte >> 4)] as char);
+            id.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+        Ok(id)
     }
 
-    fn now() -> String {
+    fn now() -> Result<String, std::time::SystemTimeError> {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .to_string()
+            .map(|duration| duration.as_secs().to_string())
     }
 }
 
 #[async_trait]
 impl Repository for PostgresRepository {
     async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        let id = Self::generate_id();
-        let now = Self::now();
+        let id = Self::generate_id()?;
+        let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
 
-        let conn = self.conn.lock().await;
-        conn.execute(
-            "INSERT INTO records (id, type, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
-            &[&id, &record.record_type, &data_json, &now, &now],
+        let mut conn = self.conn.lock().await;
+        let transaction = conn.transaction().await?;
+        transaction.execute(
+            "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[&id, &record.record_type, &data_json, &now, &now, &record.locale, &record.base_id],
         ).await?;
+        transaction.execute(
+            "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, 1, $2, $3)",
+            &[&id, &1_i32, &data_json, &now],
+        ).await?;
+        transaction.commit().await?;
 
         Ok(Record {
             id,
@@ -89,17 +175,19 @@ impl Repository for PostgresRepository {
             data: record.data.clone(),
             created_at: now.clone(),
             updated_at: now,
+            locale: record.locale.clone(),
+            base_id: record.base_id.clone(),
         })
     }
 
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at FROM records WHERE id = $1",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE id = $1",
             &[&id],
         ).await?;
 
-        if let Some(row) = rows.get(0) {
+        if let Some(row) = rows.first() {
             let data_json: String = row.get(2);
             Ok(Some(Record {
                 id: row.get(0),
@@ -107,26 +195,47 @@ impl Repository for PostgresRepository {
                 data: serde_json::from_str(&data_json)?,
                 created_at: row.get(3),
                 updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
             }))
         } else {
             Ok(None)
         }
     }
 
-    async fn update(&self, id: &str, record: &UpdateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        let now = Self::now();
+    async fn update(
+        &self,
+        id: &str,
+        record: &UpdateRecord,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
 
-        let conn = self.conn.lock().await;
+        let mut conn = self.conn.lock().await;
+        let transaction = conn.transaction().await?;
+        let row = transaction
+            .query_opt(
+                "SELECT type, revision + 1 FROM records WHERE id = $1",
+                &[&id],
+            )
+            .await?
+            .ok_or("Document not found")?;
+        let record_type: String = row.get(0);
+        let next_revision: i32 = row.get(1);
 
-        // Get current record type
-        let rows = conn.query("SELECT type FROM records WHERE id = $1", &[&id]).await?;
-        let record_type: String = rows.get(0).ok_or("Document not found")?.get(0);
-
-        conn.execute(
-            "UPDATE records SET data = $1, updated_at = $2 WHERE id = $3",
-            &[&data_json, &now, &id],
-        ).await?;
+        transaction
+            .execute(
+                "UPDATE records SET data = $1, updated_at = $2, revision = $3 WHERE id = $4",
+                &[&data_json, &now, &next_revision, &id],
+            )
+            .await?;
+        transaction
+            .execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, $2, $3, $4)",
+                &[&id, &next_revision, &data_json, &now],
+            )
+            .await?;
+        transaction.commit().await?;
 
         Ok(Record {
             id: id.to_string(),
@@ -134,19 +243,116 @@ impl Repository for PostgresRepository {
             data: record.data.clone(),
             created_at: String::new(),
             updated_at: now,
+            locale: None,
+            base_id: None,
         })
     }
 
     async fn delete(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
-        let affected = conn.execute("DELETE FROM records WHERE id = $1", &[&id]).await?;
+        let mut conn = self.conn.lock().await;
+        let transaction = conn.transaction().await?;
+        transaction
+            .execute("DELETE FROM record_revisions WHERE record_id = $1", &[&id])
+            .await?;
+        let affected = transaction
+            .execute("DELETE FROM records WHERE id = $1", &[&id])
+            .await?;
+        transaction.commit().await?;
         Ok(affected > 0)
     }
 
-    async fn list(&self, record_type: &str, limit: usize, offset: usize) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+    async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let changed = conn
+            .execute(
+                "UPDATE records SET published_revision = revision WHERE id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let changed = conn
+            .execute(
+                "UPDATE records SET published_revision = NULL WHERE id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    async fn read_published(
+        &self,
+        id: &str,
+    ) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let row = conn
+            .query_opt(
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id
+             FROM records r JOIN record_revisions v
+               ON v.record_id = r.id AND v.revision = r.published_revision
+             WHERE r.id = $1",
+                &[&id],
+            )
+            .await?;
+        row.map(|row| {
+            let data: String = row.get(2);
+            Ok(Record {
+                id: row.get(0),
+                record_type: row.get(1),
+                data: serde_json::from_str(&data)?,
+                created_at: row.get(3),
+                updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
+            })
+        })
+        .transpose()
+    }
+
+    async fn list_published(
+        &self,
+        record_type: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn
+            .query(
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id
+             FROM records r JOIN record_revisions v
+               ON v.record_id = r.id AND v.revision = r.published_revision
+             WHERE r.type = $1 ORDER BY r.id LIMIT $2 OFFSET $3",
+                &[&record_type, &(limit as i64), &(offset as i64)],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let data: String = row.get(2);
+                Ok(Record {
+                    id: row.get(0),
+                    record_type: row.get(1),
+                    data: serde_json::from_str(&data)?,
+                    created_at: row.get(3),
+                    updated_at: row.get(4),
+                    locale: row.get(5),
+                    base_id: row.get(6),
+                })
+            })
+            .collect()
+    }
+
+    async fn list(
+        &self,
+        record_type: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at FROM records WHERE type = $1 LIMIT $2 OFFSET $3",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1 LIMIT $2 OFFSET $3",
             &[&record_type, &(limit as i64), &(offset as i64)],
         ).await?;
 
@@ -159,27 +365,35 @@ impl Repository for PostgresRepository {
                 data: serde_json::from_str(&data_json)?,
                 created_at: row.get(3),
                 updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
             });
         }
 
         Ok(records)
     }
 
-    async fn get_metadata(&self, key: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+    async fn get_metadata(
+        &self,
+        key: &str,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
-        let rows = conn.query(
-            "SELECT value FROM schema_metadata WHERE key = $1",
-            &[&key],
-        ).await?;
+        let rows = conn
+            .query("SELECT value FROM schema_metadata WHERE key = $1", &[&key])
+            .await?;
 
-        if let Some(row) = rows.get(0) {
+        if let Some(row) = rows.first() {
             Ok(Some(row.get(0)))
         } else {
             Ok(None)
         }
     }
 
-    async fn set_metadata(&self, key: &str, value: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    async fn set_metadata(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         conn.execute(
             "INSERT INTO schema_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2",
@@ -194,7 +408,7 @@ impl Repository for PostgresRepository {
         filter: Option<&Value>,
         sort: Option<&SortOptions>,
         limit: usize,
-        offset: usize
+        offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
 
@@ -206,7 +420,11 @@ impl Repository for PostgresRepository {
             let mut param_num = 2; // $1 is for record_type
 
             for (key, value) in obj {
-                conditions.push(format!("data->>${}::text = ${}::text", param_num, param_num + 1));
+                conditions.push(format!(
+                    "data->>${}::text = ${}::text",
+                    param_num,
+                    param_num + 1
+                ));
                 values.push(key.clone());
                 values.push(value.as_str().unwrap_or("").to_string());
                 param_num += 2;
@@ -223,15 +441,17 @@ impl Repository for PostgresRepository {
 
         // Build ORDER BY clause
         let order_clause = if let Some(s) = sort {
-            format!(" ORDER BY data->>'{}' {}",
-                    s.field,
-                    if s.ascending { "ASC" } else { "DESC" })
+            format!(
+                " ORDER BY data->>'{}' {}",
+                s.field,
+                if s.ascending { "ASC" } else { "DESC" }
+            )
         } else {
             String::new()
         };
 
         let sql = format!(
-            "SELECT id, type, data, created_at, updated_at FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
             where_clause,
             order_clause,
             filter_values.len() / 2 + 2,
@@ -260,6 +480,8 @@ impl Repository for PostgresRepository {
                 data: serde_json::from_str(&data_json)?,
                 created_at: row.get(3),
                 updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
             });
         }
 
@@ -272,31 +494,37 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // PostgreSQL tests require running PostgreSQL instance
-    // Skip by default, run with: TEST_POSTGRES=1 cargo test
-
     fn should_test_postgres() -> bool {
         std::env::var("TEST_POSTGRES").is_ok()
     }
 
-    async fn test_repo() -> Option<PostgresRepository> {
-        if !should_test_postgres() {
-            return None;
-        }
+    async fn test_repo() -> PostgresRepository {
+        assert!(
+            should_test_postgres(),
+            "set TEST_POSTGRES=1 when running ignored PostgreSQL tests"
+        );
 
-        let conn_str = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "host=localhost user=postgres password=postgres dbname=seder_test".to_string());
+        let conn_str = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "host=localhost user=postgres password=postgres dbname=seder_test".to_string()
+        });
 
-        PostgresRepository::connect(&conn_str).await.ok()
+        PostgresRepository::connect(&conn_str)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("failed to connect to PostgreSQL test database: {error}")
+            })
     }
 
     #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn test_create_read() {
-        let Some(repo) = test_repo().await else { return };
+        let repo = test_repo().await;
 
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Test"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -307,12 +535,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn test_update() {
-        let Some(repo) = test_repo().await else { return };
+        let repo = test_repo().await;
 
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Original"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -326,12 +557,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn test_delete() {
-        let Some(repo) = test_repo().await else { return };
+        let repo = test_repo().await;
 
         let create = CreateRecord {
             record_type: "articles".to_string(),
             data: json!({"title": "Delete me"}),
+            locale: None,
+            base_id: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -340,14 +574,19 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn test_list() {
-        let Some(repo) = test_repo().await else { return };
+        let repo = test_repo().await;
 
         for i in 0..3 {
             repo.create(&CreateRecord {
                 record_type: "test_articles".to_string(),
                 data: json!({"title": format!("Article {}", i)}),
-            }).await.unwrap();
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
         }
 
         let records = repo.list("test_articles", 10, 0).await.unwrap();
@@ -355,8 +594,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn test_schema_metadata() {
-        let Some(repo) = test_repo().await else { return };
+        let repo = test_repo().await;
 
         // Set and get metadata
         repo.set_metadata("schema_hash", "abc123").await.unwrap();

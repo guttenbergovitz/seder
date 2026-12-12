@@ -1,7 +1,8 @@
 # forms.yaml — specification
 
-Status: normative. Implements ADR 0010. The schema registry must reject any
-file that violates this grammar.
+Status: proposed contract, not implemented. ADR 0010 records the intended
+form feature; no forms parser, submission API or admin inbox currently exists.
+This grammar must not be treated as an implemented contract.
 
 Forms reuse the field machinery of `contenttypes.yaml` (ADR 0004): same
 deserialisation, same validator. This document defines only the differences
