@@ -5,10 +5,11 @@ WORKDIR /build
 
 # Copy workspace
 COPY Cargo.toml .
+COPY Cargo.lock .
 COPY crates/ crates/
 
 # Build release binary
-RUN cargo build --release --bin api
+RUN cargo build --release --locked --bin api
 
 # Strip binary
 RUN strip target/release/api

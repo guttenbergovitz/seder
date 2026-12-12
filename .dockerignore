@@ -1,0 +1,17 @@
+.git/
+.github/
+.agents/
+.claude/
+.codex/
+.opencode/
+.env
+.env.*
+!.env.example
+target/
+data/
+custody/
+scratchpad/
+coverage/
+*.db
+*.db-shm
+*.db-wal

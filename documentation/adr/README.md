@@ -1,0 +1,48 @@
+# Architecture Decision Records
+
+ADRs explain decisions that affect system structure or impose lasting costs.
+Use them for system boundaries, dependencies, storage and data modelling, API
+contracts, security posture, and operational requirements. Routine
+implementation details do not need an ADR.
+
+## Process
+
+1. Search existing ADRs for the same decision or relevant constraints.
+2. Copy `0000-template.md` to the next four-digit number and a short kebab-case
+   title. Update this index when the record is accepted.
+3. Record the context, forces, options, decision, consequences, and status.
+   Include links to relevant research and implementation when useful.
+4. Mark a new proposal `Proposed`. Discuss it before implementation. Once
+   accepted, change its status to `Accepted` and implement against it.
+5. Do not erase decision history. When a decision changes, mark the old ADR
+   `Superseded by ADR NNNN` and add a new record.
+
+ADRs describe decisions, not project progress. Track implementation status in
+`STATUS.md` and `ROADMAP.md`.
+
+## Records
+
+| Number | Title | Status |
+| --- | --- | --- |
+| 0001 | Rust as the implementation language | Accepted |
+| 0002 | Headless-first architecture | Accepted |
+| 0003 | Multi-database storage | Accepted |
+| 0004 | Content types defined in YAML | Accepted |
+| 0005 | GraphQL-only API | Accepted |
+| 0006 | API standards and sane defaults | Accepted |
+| 0007 | Unified record engine with three kinds | Accepted |
+| 0008 | Localisation model | Accepted |
+| 0009 | Versioning model | Accepted |
+| 0010 | Forms and submissions | Accepted |
+| 0011 | Navigation menus | Accepted |
+| 0012 | Media library | Accepted |
+| 0013 | Localisation storage: overlay documents | Accepted |
+| 0014 | Private storage for form uploads | Accepted |
+| 0015 | Derivative generation under concurrency | Accepted |
+| 0016 | Schema evolution and data migration | Accepted |
+| 0017 | Authentication and authorisation | Accepted |
+| 0018 | Webhooks | Accepted |
+| 0019 | Full-text search | Accepted |
+| 0020 | Performance requirements | Accepted |
+| 0021 | Development and deployment setup | Accepted |
+| 0022 | Richtext field type | Accepted |

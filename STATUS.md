@@ -2,7 +2,6 @@
 
 **Last Updated:** 2026-07-25
 **Version:** v0.7.0
-**Branch:** develop
 
 ## Implementation Progress
 

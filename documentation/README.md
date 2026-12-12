@@ -4,9 +4,10 @@
 
 - All documentation is written in British English.
 - Tone: no-nonsense. State facts, decisions and constraints. Omit filler.
-- Every architectural decision is recorded in `adr/` before code is written, not after.
-- Documents describe the current state. Plans live in `roadmap.md` and nowhere else.
-- When code changes behaviour described here, the document is updated in the same commit.
+- Architectural decisions with lasting impact are proposed in `adr/` before implementation. See [the ADR process](adr/README.md).
+- Architecture and reference documents describe implemented behaviour. Plans live in `ROADMAP.md`; current progress lives in `../STATUS.md`.
+- When code changes behaviour described here, update the relevant document in the same change.
+- Keep implementation status out of ADRs. Mark plans and proposals clearly.
 
 ## Standards and sane defaults
 

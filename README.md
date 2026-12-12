@@ -9,7 +9,7 @@ control. The same definitions drive storage, validation, a GraphQL API, and an
 admin panel. No database migrations for content model changes, no UI-driven
 schema editing.
 
-**Current status:** Phases 0-6 complete. Schema validation, CRUD, dual DB, schema drift, relations, filtering & sorting working.
+**Current status:** Phases 0-7 complete. Schema validation, CRUD, dual DB, schema drift, relations, filtering, sorting, and localisation working.
 
 ## Key characteristics
 
@@ -34,8 +34,10 @@ All architectural decisions and specifications live in `documentation/`:
 
 Reading order for newcomers:
 1. `documentation/architecture/00-overview.md`
-2. `documentation/adr/` (numbered 0001–0021)
+2. `documentation/adr/` (numbered 0001–0022; see its index and process)
 3. `documentation/reference/contenttypes-yaml.md`
+
+Contributor workflow: `AGENTS.md` and `documentation/guides/development.md`.
 
 ## Quick start
 

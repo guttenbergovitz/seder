@@ -1,25 +1,47 @@
 version: '3'
 
 tasks:
+  default:
+    desc: Show available tasks
+    cmds: [task --list]
+
   dev:
-    desc: Start development environment
+    desc: Start the Docker development environment
     cmds:
       - docker compose -f docker/docker-compose.yml up
 
+  format:
+    desc: Format Rust source
+    cmds: [cargo fmt --all]
+
+  format-check:
+    desc: Check Rust formatting
+    cmds: [cargo fmt --all -- --check]
+
   build:
-    desc: Build production binary (musl)
-    cmds:
-      - cargo build --release --target x86_64-unknown-linux-musl
+    desc: Build production binary for Linux musl
+    cmds: [cargo build --release --locked --bin api --target x86_64-unknown-linux-musl]
 
   test:
-    desc: Run tests
-    cmds:
-      - cargo test
+    desc: Run workspace tests
+    cmds: [cargo test --workspace --locked]
 
   lint:
-    desc: Run clippy
+    desc: Run Clippy with warnings denied
+    cmds: [cargo clippy --workspace --all-targets --locked -- -D warnings]
+
+  check:
+    desc: Run formatting, lint, tests and build checks
     cmds:
-      - cargo clippy -- -D warnings
+      - task: format-check
+      - task: lint
+      - task: test
+      - cargo check --workspace --all-targets --locked
+      - task: doc
+
+  doc:
+    desc: Build Rust documentation and deny rustdoc warnings
+    cmds: [cargo doc --workspace --no-deps --document-private-items --locked -- -D warnings]
 
   clean:
     desc: Clean build artifacts
