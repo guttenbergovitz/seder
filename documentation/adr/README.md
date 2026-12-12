@@ -46,3 +46,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0020 | Performance requirements | Accepted |
 | 0021 | Development and deployment setup | Accepted |
 | 0022 | Richtext field type | Accepted |
+| 0023 | Pin the Rust toolchain | Accepted |

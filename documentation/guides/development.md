@@ -2,8 +2,9 @@
 
 ## Setup and commands
 
-Install Rust using rustup and install [Task](https://taskfile.dev/). Run
-`task --list` for the available project commands. `task dev` starts the local
+Install rustup and [Task](https://taskfile.dev/). The repository's
+`rust-toolchain.toml` selects the exact compiler and required components. Run
+`task --list` for available project commands. `task dev` starts the local
 Docker Compose environment. Rust dependencies are resolved with Cargo.
 
 Common commands:

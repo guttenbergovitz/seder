@@ -21,6 +21,9 @@ all code and documentation work in this repository.
 - Do not add a dependency without a concrete need. Keep workspace dependencies
   and `Cargo.lock` in sync; `Cargo.lock` is committed for reproducible builds.
 - Keep code, comments, commits, and repository documentation in British English.
+- Follow `.agents/skills/rust-idioms/SKILL.md`: production code must propagate
+  expected failures instead of using `unwrap`, avoid clones and heap ownership
+  added only to satisfy the borrow checker, and justify necessary exceptions.
 
 ## Architecture and documentation
 
@@ -52,5 +55,7 @@ all code and documentation work in this repository.
 
 - For creating or reviewing an architectural decision, follow
   `.agents/skills/architecture-decisions/SKILL.md`.
+- For Rust implementation or review, follow
+  `.agents/skills/rust-idioms/SKILL.md`.
 - Use normal, clear English in files and messages intended for the repository.
   Personal chat style preferences do not change project artefacts.
