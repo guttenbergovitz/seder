@@ -46,6 +46,40 @@ collections:
         type: number
         min: 0
         max: 5
+      email:
+        type: email
+      links:
+        type: collection
+        fields:
+          website:
+            type: url
+            required: true
+            default: "HTTPS://Bücher.example/Über"
+      topics:
+        type: select
+        multiple: true
+        limit: 2
+        options: {news: News, guide: Guide}
+        default: [guide, news]
+      body_blocks:
+        type: block
+        blocks:
+          text:
+            fields:
+              content: {type: textarea, required: true}
+              url: {type: url, default: "https://example.com/intro"}
+          quote:
+            fields:
+              content: {type: textarea, required: true}
+              source: {type: relation, to: articles}
+          cta:
+            component: calls_to_action
+components:
+  calls_to_action:
+    name: Calls to action
+    singular_name: Call to action
+    fields:
+      label: {type: text, required: true}
 "#;
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
 
@@ -232,6 +266,300 @@ async fn publishing_scalar_fields_round_trip_through_graphql() {
         response.data.into_json().unwrap()["getDocument"]["data"],
         updated["updateDocument"]["data"]
     );
+}
+
+#[tokio::test]
+async fn address_fields_round_trip_through_graphql() {
+    let schema = create_test_schema().await;
+    let result = schema
+        .execute(
+            r#"mutation {
+            createDocument(type: "articles", publish: false, data: {
+                title: "Contact", email: "Editor+News@Bücher.example", links: [{}]
+            }) { id data }
+        }"#,
+        )
+        .await;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let created = result.data.into_json().unwrap();
+    let id = created["createDocument"]["id"].as_str().unwrap();
+    let data = &created["createDocument"]["data"];
+    assert_eq!(data["email"], "Editor+News@Bücher.example");
+    assert_eq!(data["links"][0]["website"], "HTTPS://Bücher.example/Über");
+
+    let result = schema
+        .execute(format!(
+            r#"mutation {{
+            updateDocument(id: "{id}", data: {{
+                title: "Contact", email: 12, links: [{{website: "ftp://example.com"}}]
+            }}) {{ id }}
+        }}"#
+        ))
+        .await;
+    assert!(result.errors[0].message.contains("path: \"email\""));
+    assert!(result.errors[0].message.contains("links[0].website"));
+
+    let result = schema
+        .execute(format!(r#"mutation {{ publishDocument(id: "{id}") }}"#))
+        .await;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let result = schema
+        .execute(format!(r#"{{ getDocument(id: "{id}") {{ data }} }}"#))
+        .await;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        &result.data.into_json().unwrap()["getDocument"]["data"],
+        data
+    );
+}
+
+#[tokio::test]
+async fn multiple_select_preserves_order_and_can_clear_a_default_through_graphql() {
+    let schema = create_test_schema().await;
+    let created = schema
+        .execute(
+            r#"mutation {
+        createDocument(type: "articles", publish: false, data: {title: "Choices"}) { id data }
+    }"#,
+        )
+        .await;
+    assert!(created.errors.is_empty(), "{:?}", created.errors);
+    let created = created.data.into_json().unwrap();
+    let id = created["createDocument"]["id"].as_str().unwrap();
+    assert_eq!(
+        created["createDocument"]["data"]["topics"],
+        serde_json::json!(["guide", "news"])
+    );
+    assert_eq!(created["createDocument"]["data"]["status"], "draft");
+
+    for (submitted, expected) in [
+        (r#"["news", "guide"]"#, serde_json::json!(["news", "guide"])),
+        ("[]", serde_json::json!([])),
+    ] {
+        let updated = schema
+            .execute(format!(
+                r#"mutation {{
+            updateDocument(id: "{id}", data: {{title: "Choices", topics: {submitted}}}) {{ data }}
+        }}"#
+            ))
+            .await;
+        assert!(updated.errors.is_empty(), "{:?}", updated.errors);
+        let updated = updated.data.into_json().unwrap();
+        assert_eq!(updated["updateDocument"]["data"]["topics"], expected);
+    }
+
+    let invalid = schema
+        .execute(format!(
+            r#"mutation {{
+        updateDocument(id: "{id}", data: {{title: "Choices", topics: ["news", "news"]}}) {{ id }}
+    }}"#
+        ))
+        .await;
+    assert!(invalid.errors[0].message.contains("topics[1]"));
+
+    let public = schema
+        .execute(format!(r#"{{ getDocument(id: "{id}") {{ data }} }}"#))
+        .await;
+    assert!(public.errors.is_empty(), "{:?}", public.errors);
+    assert_eq!(
+        public.data.into_json().unwrap()["getDocument"]["data"]["topics"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn typed_blocks_keep_variants_order_and_relations_through_graphql() {
+    let schema = create_test_schema().await;
+    let result = schema
+        .execute(
+            r#"mutation {
+        createDocument(type: "articles", publish: false, data: {title: "Blocks"}) { id }
+    }"#,
+        )
+        .await;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let created = result.data.into_json().unwrap();
+    let id = created["createDocument"]["id"].as_str().unwrap();
+    let mut entries = serde_json::json!([
+        {"type": "text", "data": {"content": "Opening"}},
+        {"type": "quote", "data": {"content": "Keep going.", "source": id}},
+        {"type": "text", "data": {"content": "Closing"}}
+    ]);
+    let update = |entries| {
+        Request::new(
+            r#"mutation($id: String!, $data: JSON!) {
+            updateDocument(id: $id, data: $data) { data }
+        }"#,
+        )
+        .variables(Variables::from_json(serde_json::json!({
+            "id": id, "data": {"title": "Blocks", "body_blocks": entries}
+        })))
+    };
+    let valid = schema.execute(update(entries.clone())).await;
+    assert!(valid.errors.is_empty(), "{:?}", valid.errors);
+    let valid = valid.data.into_json().unwrap();
+    let stored = &valid["updateDocument"]["data"]["body_blocks"];
+    assert_eq!(stored[0]["data"]["url"], "https://example.com/intro");
+    assert_eq!(stored[1], entries[1]);
+    assert_eq!(stored[2]["data"]["content"], "Closing");
+
+    entries[1]["data"]["source"] = serde_json::json!("unavailable");
+    let invalid = schema.execute(update(entries.clone())).await;
+    assert!(
+        invalid.errors[0]
+            .message
+            .contains("body_blocks[1].data.source"),
+        "{:?}",
+        invalid.errors
+    );
+    entries[1]["type"] = serde_json::json!("unknown");
+    let invalid = schema.execute(update(entries)).await;
+    assert!(invalid.errors[0].message.contains("body_blocks[1].type"));
+
+    let public = schema
+        .execute(format!(r#"{{ getDocument(id: "{id}") {{ data }} }}"#))
+        .await;
+    assert!(public.errors.is_empty(), "{:?}", public.errors);
+    assert_eq!(
+        &public.data.into_json().unwrap()["getDocument"]["data"]["body_blocks"],
+        stored
+    );
+}
+
+#[tokio::test]
+async fn deleting_referenced_document_checks_draft_and_published_block_payloads() {
+    let schema = create_test_schema().await;
+    let target = schema
+        .execute(
+            r#"mutation {
+        createDocument(type: "articles", data: {title: "Target"}) { id }
+    }"#,
+        )
+        .await;
+    assert!(target.errors.is_empty(), "{:?}", target.errors);
+    let target = target.data.into_json().unwrap();
+    let id = target["createDocument"]["id"].as_str().unwrap();
+    let create_host = format!(
+        r#"mutation {{
+        createDocument(type: "articles", publish: false, data: {{
+            title: "Host", body_blocks: [
+                {{type: "text", data: {{content: "{id}"}}}},
+                {{type: "quote", data: {{content: "Opening", source: "{id}"}}}}
+            ]
+        }}) {{ id }}
+    }}"#
+    );
+    let host = schema.execute(create_host).await;
+    assert!(host.errors.is_empty(), "{:?}", host.errors);
+    let host = host.data.into_json().unwrap();
+    let host_id = host["createDocument"]["id"].as_str().unwrap();
+    let delete = format!(r#"mutation {{ deleteDocument(id: "{id}") }}"#);
+
+    let blocked = schema.execute(&delete).await;
+    let message = &blocked.errors[0].message;
+    assert!(message.contains("current document"));
+    assert!(message.contains(host_id));
+    assert!(message.contains("body_blocks[1].data.source"));
+
+    let publish_host = format!(r#"mutation {{ publishDocument(id: "{host_id}") }}"#);
+    let publish = schema.execute(&publish_host).await;
+    assert!(publish.errors.is_empty(), "{:?}", publish.errors);
+    let update = schema
+        .execute(format!(
+            r#"mutation {{
+        updateDocument(id: "{host_id}", publish: false, data: {{
+            title: "Host", body_blocks: [{{type: "text", data: {{content: "{id}"}}}}]
+        }}) {{ id }}
+    }}"#
+        ))
+        .await;
+    assert!(update.errors.is_empty(), "{:?}", update.errors);
+    let blocked = schema.execute(&delete).await;
+    let message = &blocked.errors[0].message;
+    assert!(message.contains("published snapshot"));
+    assert!(message.contains(host_id));
+    assert!(message.contains("body_blocks[1].data.source"));
+    let published = schema
+        .execute(format!(r#"{{ getDocument(id: "{id}") {{ id }} }}"#))
+        .await;
+    assert!(published.errors.is_empty());
+    assert_eq!(published.data.into_json().unwrap()["getDocument"]["id"], id);
+
+    let update_target = schema.execute(format!(r#"mutation {{
+        updateDocument(id: "{id}", data: {{
+            title: "Target", body_blocks: [{{type: "quote", data: {{content: "Self", source: "{id}"}}}}]
+        }}) {{ id }}
+    }}"#)).await;
+    assert!(
+        update_target.errors.is_empty(),
+        "{:?}",
+        update_target.errors
+    );
+    let publish = schema.execute(&publish_host).await;
+    assert!(publish.errors.is_empty(), "{:?}", publish.errors);
+    let deleted = schema.execute(&delete).await;
+    assert!(deleted.errors.is_empty(), "{:?}", deleted.errors);
+    assert_eq!(deleted.data.into_json().unwrap()["deleteDocument"], true);
+    let missing = schema.execute(&delete).await;
+    assert!(missing.errors.is_empty());
+    assert_eq!(missing.data.into_json().unwrap()["deleteDocument"], false);
+}
+
+#[tokio::test]
+async fn component_references_validate_target_type_and_protect_deletion_in_graphql() {
+    let schema = create_test_schema().await;
+    let component = schema
+        .execute(
+            r#"mutation {
+        createDocument(type: "calls_to_action", publish: false, data: {label: "Join"}) { id }
+    }"#,
+        )
+        .await;
+    assert!(component.errors.is_empty(), "{:?}", component.errors);
+    let component = component.data.into_json().unwrap();
+    let id = component["createDocument"]["id"].as_str().unwrap();
+    let host = schema
+        .execute(format!(
+            r#"mutation {{
+        createDocument(type: "articles", data: {{title: "Host", body_blocks: [
+            {{type: "text", data: {{content: "Opening"}}}},
+            {{type: "cta", ref: "{id}"}}
+        ]}}) {{ id data }}
+    }}"#
+        ))
+        .await;
+    assert!(host.errors.is_empty(), "{:?}", host.errors);
+    let host = host.data.into_json().unwrap();
+    let host_id = host["createDocument"]["id"].as_str().unwrap();
+    assert_eq!(
+        host["createDocument"]["data"]["body_blocks"][1],
+        serde_json::json!({"type":"cta", "ref":id})
+    );
+
+    for target in [host_id, "missing"] {
+        let rejected = schema.execute(format!(r#"mutation {{
+            createDocument(type: "articles", data: {{title: "Invalid", body_blocks: [{{type: "cta", ref: "{target}"}}]}}) {{ id }}
+        }}"#)).await;
+        assert!(rejected.errors[0].message.contains("body_blocks[0].ref"));
+        assert!(rejected.errors[0].message.contains("calls_to_action"));
+    }
+    let delete = format!(r#"mutation {{ deleteDocument(id: "{id}") }}"#);
+    let blocked = schema.execute(&delete).await;
+    assert!(blocked.errors[0].message.contains("body_blocks[1].ref"));
+    let updated = schema.execute(format!(r#"mutation {{
+        updateDocument(id: "{host_id}", publish: false, data: {{title: "Host", body_blocks: []}}) {{ id }}
+    }}"#)).await;
+    assert!(updated.errors.is_empty(), "{:?}", updated.errors);
+    let blocked = schema.execute(&delete).await;
+    assert!(blocked.errors[0].message.contains("published snapshot"));
+    let locale = schema
+        .execute(
+            r#"mutation {
+        createDocument(type: "calls_to_action", locale: "pl", data: {label: "Dołącz"}) { id }
+    }"#,
+        )
+        .await;
+    assert!(locale.errors[0].message.contains("shared values"));
 }
 
 #[tokio::test]

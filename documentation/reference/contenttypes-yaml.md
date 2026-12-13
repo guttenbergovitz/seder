@@ -8,7 +8,8 @@ The root [example file](../../contenttypes.yaml) uses this grammar.
 
 The file is parsed with Serde YAML into `schema::Registry`. Unknown fields are
 rejected by `deny_unknown_fields` on registry, record type and field enums.
-Top-level `collections`, `singletons` and `taxonomies` maps default to empty.
+Top-level `collections`, `singletons`, `taxonomies` and `components` maps
+default to empty.
 Their keys and field order are retained in `IndexMap` values.
 
 ```yaml
@@ -50,13 +51,18 @@ collections:
             type: boolean
     taxonomies: []
     versioning: false
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text, required: true}
 ```
 
 `name`, `singular_name` and `fields` are required for each record type.
 `taxonomies` defaults to an empty list and `versioning` to `false`.
 Collection, singleton and taxonomy entries currently use the same
-`RecordType`; the registry does not enforce category-specific configuration
-rules.
+`RecordType`. Component entries use the same structure and require a key
+that is unique across all four maps.
 
 ## Supported field variants
 
@@ -66,21 +72,25 @@ All field variants accept `required`, defaulting to `false`.
 | --- | --- | --- |
 | `text` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` when present. |
 | `textarea` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` by Unicode scalar value count and renders a multiline editor. |
-| `select` | `options: map<string, string>`, `default: string?` | JSON string matching a declared option key; the map value is the editor label. Empty option maps, empty keys and unknown defaults are rejected. |
+| `select` | `options: map<string, string>`, `multiple: boolean?`, `limit: integer?`, `default: string or array?` | A declared option key as a JSON string or, with `multiple: true`, an ordered array of unique declared keys. The map values supply editor labels. |
 | `slug` | `max_length: integer?`, `default: string?`, `uses: string?` | JSON string of lowercase ASCII letters and digits separated by single hyphens. The length limit applies after normalisation. |
 | `date` | `default: string?` | JSON string containing a calendar date in strict `YYYY-MM-DD` form. |
 | `datetime` | `default: string?` | RFC 3339 JSON string with an explicit offset. Writes and defaults are stored in UTC with a `Z` suffix. The admin edits datetimes in UTC. |
+| `email` | `default: string?` | One email address with an ASCII dot-atom local part and a DNS-style domain, including internationalised domains. |
+| `url` | `default: string?` | An absolute HTTP or HTTPS URL with a host. Internationalised domains and Unicode paths are supported. |
 | `number` | `min: number?`, `max: number?`, `default: number?` | Finite JSON number, including integers and fractions. Bounds are inclusive and use binary floating-point comparisons. |
 | `integer` | `min: integer?`, `max: integer?`, `default: integer?` | JSON signed 64-bit integer and configured bounds. |
 | `boolean` | `default: boolean?` | JSON boolean. |
 | `set` | `fields: map<string, field>` | JSON object; rejects unknown nested keys and validates nested fields. |
 | `collection` | `fields: map<string, field>`, `limit: integer?` | Ordered array of JSON objects; rejects unknown fields in each entry, validates nested values and enforces the configured limit. When omitted, the limit is 100. |
-| `relation` | `to: string`, `multiple: boolean?` | A string ID, or an array of string IDs when `multiple` is true. GraphQL create/update also checks that referenced records exist and match `to`. |
+| `block` | `blocks: map<string, variant>`, `limit: integer?` | Ordered array of entries with a declared `type` key. Inline entries carry `data` and reusable entries carry a record ID in `ref`. |
+| `relation` | `to: string`, `multiple: boolean?` | A record ID, or an ordered array of IDs with `multiple: true`. The target type must be declared in the registry. Writes check that referenced records exist and match `to`. |
 
 Absent and `null` values pass for optional fields. The application service
-applies defaults to missing publishing scalar values, including those in
-existing set objects and collection entries, before validation. Scalar
-defaults must conform to the declared format and limits. Number bounds and
+applies defaults to missing publishing scalar, email, URL and multiple-select
+values, including those in existing sets, collection entries and block
+payloads, before validation. Scalar defaults must conform to the declared
+format and limits. Number bounds and
 defaults must be finite, and the minimum cannot exceed the maximum.
 Collection `limit` must be between 1
 and 100. Collection fields cannot contain another collection, and all
@@ -88,6 +98,55 @@ structured field nesting is limited to four levels. The field kinds shown in
 the product mandate, such as rich text, image and exact decimal, remain on
 the roadmap. The `text` and `textarea` `max_length`
 constraints count Unicode scalar values.
+
+### Select fields
+
+Single selection is the default. Use `multiple: true` to store an ordered
+array. With multiple selection, `limit` defaults to 100 and accepts 1 through
+100. A required field needs at least one choice. An optional field can store
+`[]` to clear its selections even when a default is configured. A supplied
+default must have the same shape as the field and obey the same limits and
+option rules. Option maps must have at least one key, and keys must be non-empty.
+Keep option keys stable when editing or translating labels.
+
+```yaml
+topics:
+  type: select
+  multiple: true
+  limit: 2
+  options:
+    news: News
+    guide: Guide
+  default: [guide, news]
+```
+
+Changing cardinality changes the stored JSON shape. On schema drift
+acknowledgement, startup checks select value shapes in current documents and
+published snapshots. Migrate incompatible values before accepting the new
+schema. See [ADR 0036](../adr/0036-validated-text-and-multiple-choices.md)
+and the [development guide](../guides/development.md#setup-and-commands).
+
+### Address fields
+
+Email and URL fields store the original spelling, including case and Unicode.
+Both reject whitespace, control characters and empty strings. URLs use
+`http://` or `https://` followed by a host, with valid percent escapes and
+forward slashes. Validation performs syntax checks only. A blank admin input
+omits the field, so a declared default can apply. GraphQL writers can send
+`null` to clear an optional field while bypassing its default.
+See [ADR 0036](../adr/0036-validated-text-and-multiple-choices.md).
+
+```yaml
+contact_email:
+  type: email
+  required: true
+  default: "Editor+News@bücher.example"
+website:
+  type: url
+  default: "https://bücher.example/Über"
+```
+
+### Slug fields
 
 On a write, a supplied slug is transliterated, lowercased and joined with
 hyphens. For example, `Zażółć gęślą jaźń` becomes `zazolc-gesla-jazn`.
@@ -102,11 +161,101 @@ are outside this contract. See [ADR 0032](../adr/0032-publishing-scalar-fields.m
 
 The admin collection editor renders each entry's declared fields and provides
 controls to add, remove and move entries. `set` remains one fixed object;
-`collection` is the repeatable ordered structure. See [ADR
+`collection` repeats entries with a uniform structure. See [ADR
 0030](../adr/0030-repeatable-collection-field.md) and the [Seder
 glossary](../../GLOSSARY.md) for the terminology and design rationale.
 Textarea and select decisions are recorded in [ADR
 0031](../adr/0031-textarea-and-select-fields.md).
+
+### Typed blocks
+
+Declare `block` at the record root. Each variant key must be non-empty and
+have a `fields` map. The map can contain scalar fields, relations and sets
+within the structured depth limit. The limit accepts 1 through 100 and
+defaults to 100. A required block field accepts any non-null array within
+that limit, including an empty array.
+
+```yaml
+body_blocks:
+  type: block
+  limit: 12
+  blocks:
+    text:
+      fields:
+        content: {type: textarea, required: true}
+    quote:
+      fields:
+        content: {type: textarea, required: true}
+        attribution: {type: text}
+```
+
+Each inline entry has exactly two keys. `type` is the variant key, and `data` holds
+the variant's fields. For example, `{"type":"quote","data":{"content":"Keep going.","attribution":"Ada"}}`.
+The array order is preserved in storage, GraphQL and templates. Validation
+identifies nested errors with paths such as `body_blocks[1].data.content`.
+Keep variant keys stable when records already use them. The default theme
+renders the example article's `text` and `quote` variants in order.
+See [ADR 0033](../adr/0033-typed-block-field.md).
+
+### Reusable components
+
+Declare component record types at the root and allow a component type in a
+host block variant using `component`. The two relevant parts of the example
+schema are:
+
+```yaml
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      body_blocks:
+        type: block
+        blocks:
+          cta:
+            component: calls_to_action
+components:
+  calls_to_action:
+    name: Calls to action
+    singular_name: Call to action
+    fields:
+      title: {type: text, required: true}
+      label: {type: text, required: true}
+      destination: {type: url, required: true}
+```
+
+In this example, a placement stores
+`{"type":"cta","ref":"signup-cta-id"}`. Inline variants still declare
+`fields`; a single variant chooses one declaration. The reference ID must
+belong to the configured component type. A component can contain inline
+blocks. Rendering follows one level of references from the host, up to each
+block field's limit.
+
+The admin edits components independently. A public host resolves the
+published component or skips that placement while it is unavailable. Draft
+preview uses the component's current document and provides unresolved
+references to the template. Templates receive component fields in
+`block_components[field_name][index]` and preview diagnostics in
+`unresolved_components`. The index follows the host list, including any
+inline or unresolved entries. The default CTA template uses `web_url` to
+accept valid HTTP and HTTPS destinations. Component records use shared values
+until the localisation policy is implemented.
+See [ADR 0038](../adr/0038-reusable-content-components.md).
+
+### Relation fields
+
+`to` names a collection, singleton or taxonomy declared in the same file.
+References may target the source type itself. In the authenticated editor,
+relation fields suggest up to 100 records of the target type using their
+title or name, with the ID as a fallback. Editors can also enter an ID
+directly. The options can include drafts.
+
+With `multiple: true`, the editor provides a row for each referenced record
+and saves IDs in the row order. Remove all rows to save an empty array.
+Existing duplicates and optional values keep their representation. The same
+control is available inside collection entries and block payloads. Sets are
+edited as JSON.
+See [ADR 0039](../adr/0039-declared-relation-targets.md).
 
 ## Validation boundaries
 
@@ -115,11 +264,11 @@ value is an object, unknown fields are rejected, and present field values
 match the supported scalar or nested shapes. It returns field paths and
 messages.
 
-This is not yet a full schema registry validation pass. It does not resolve
-all relation targets at registry load, apply field defaults, report source
-locations, compare registry semantics, or provide configuration reload
-recovery. GraphQL create/update adds a storage lookup for relation IDs;
-`validateDocument` only performs schema value validation.
+Registry validation resolves relation types at startup and reports their field
+paths. It validates field declarations and defaults. The application service
+applies defaults on writes and checks relation IDs against storage. GraphQL
+`validateDocument` checks the schema and value only. Source locations, semantic
+registry comparisons and configuration reload recovery remain planned.
 
 See [the capability assessment](../product/assessment.md) for verified gaps
 and the [product charter](../product/charter.md) for the target direction.

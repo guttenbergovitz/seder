@@ -32,11 +32,19 @@ revision. Updating a draft leaves the published pointer unchanged; publishing
 moves it to the latest revision, and unpublishing clears it. Public repository
 reads join through that pointer. Existing databases receive a one-time
 compatibility migration that snapshots their current records and marks those
-records published. PostgreSQL parity is implemented but has not been run
-against a configured PostgreSQL service.
+records published. The lifecycle tests run against SQLite and are exercised
+separately against PostgreSQL.
 
 This is the first lifecycle slice of ADR 0009. Revision authors, restoration,
 retention, scheduling and transactional schema migration remain unimplemented.
+
+The application supplies schema-aware references for create, update and
+delete. Both adapters enforce target existence and type during the write
+transaction. Deletion examines other records' current JSON and published
+snapshots under the SQLite writer lock or a PostgreSQL table lock that
+excludes writers. It reads active content in bounded batches on PostgreSQL
+and streams rows on SQLite. The index described below remains planned.
+See [ADR 0040](../adr/0040-restrict-deletion-of-referenced-records.md).
 
 ### records
 

@@ -1,13 +1,79 @@
-use crate::{CreateRecord, Record, Repository, SortOptions, UpdateRecord};
+use crate::{
+    inspect_active_references, CreateRecord, InvalidReference, Record, ReferenceInspector,
+    RelationReference, Repository, SortOptions, UpdateRecord,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::error::Error;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, IsolationLevel, NoTls, Transaction};
 
 pub struct PostgresRepository {
     conn: Arc<Mutex<Client>>,
+}
+
+async fn check_relation_targets(
+    transaction: &Transaction<'_>,
+    references: Vec<RelationReference>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // Take the writer lock before checking targets so a guarded delete cannot pass between the check and the write.
+    transaction
+        .execute("LOCK TABLE records IN ROW EXCLUSIVE MODE", &[])
+        .await?;
+    for reference in references {
+        let target = transaction
+            .query_opt(
+                "SELECT type FROM records WHERE id = $1",
+                &[&reference.target_id],
+            )
+            .await?;
+        if !target.is_some_and(|row| row.get::<_, String>(0) == reference.target_type) {
+            return Err(Box::new(InvalidReference(reference)));
+        }
+    }
+    Ok(())
+}
+
+async fn check_inbound_references(
+    transaction: &Transaction<'_>,
+    id: &str,
+    inspector: &ReferenceInspector,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let Some(target) = transaction
+        .query_opt("SELECT type FROM records WHERE id = $1", &[&id])
+        .await?
+    else {
+        return Ok(());
+    };
+    let target_type: String = target.get(0);
+    let mut cursor: Option<String> = None;
+    loop {
+        let records = transaction
+            .query(
+                "SELECT r.id, r.type, r.data, v.data
+             FROM records r LEFT JOIN record_revisions v
+               ON v.record_id = r.id AND v.revision = r.published_revision
+             WHERE r.id <> $1 AND ($2::TEXT IS NULL OR r.id > $2)
+             ORDER BY r.id LIMIT 100",
+                &[&id, &cursor],
+            )
+            .await?;
+        for row in &records {
+            inspect_active_references(
+                inspector,
+                &target_type,
+                row.get(0),
+                row.get(1),
+                row.get(2),
+                row.get(3),
+            )?;
+        }
+        let Some(last) = records.last() else {
+            return Ok(());
+        };
+        cursor = Some(last.get(0));
+    }
 }
 
 impl PostgresRepository {
@@ -152,13 +218,24 @@ impl PostgresRepository {
 
 #[async_trait]
 impl Repository for PostgresRepository {
-    async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
+    async fn create_with_references(
+        &self,
+        record: &CreateRecord,
+        references: Vec<RelationReference>,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let id = Self::generate_id()?;
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
 
         let mut conn = self.conn.lock().await;
-        let transaction = conn.transaction().await?;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        if !references.is_empty() {
+            check_relation_targets(&transaction, references).await?;
+        }
         transaction.execute(
             "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             &[&id, &record.record_type, &data_json, &now, &now, &record.locale, &record.base_id],
@@ -203,19 +280,25 @@ impl Repository for PostgresRepository {
         }
     }
 
-    async fn update(
+    async fn update_with_references(
         &self,
         id: &str,
         record: &UpdateRecord,
+        references: Vec<RelationReference>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
 
         let mut conn = self.conn.lock().await;
-        let transaction = conn.transaction().await?;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        check_relation_targets(&transaction, references).await?;
         let row = transaction
             .query_opt(
-                "SELECT type, revision + 1 FROM records WHERE id = $1",
+                "SELECT type, revision + 1 FROM records WHERE id = $1 FOR UPDATE",
                 &[&id],
             )
             .await?
@@ -248,9 +331,30 @@ impl Repository for PostgresRepository {
         })
     }
 
-    async fn delete(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn delete_with_reference_check(
+        &self,
+        id: &str,
+        inspector: Option<ReferenceInspector>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let mut conn = self.conn.lock().await;
-        let transaction = conn.transaction().await?;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        if let Some(inspector) = inspector {
+            transaction
+                .execute("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE", &[])
+                .await?;
+            check_inbound_references(&transaction, id, &inspector).await?;
+        } else {
+            transaction
+                .execute("LOCK TABLE records IN ROW EXCLUSIVE MODE", &[])
+                .await?;
+            transaction
+                .query_opt("SELECT id FROM records WHERE id = $1 FOR UPDATE", &[&id])
+                .await?;
+        }
         transaction
             .execute("DELETE FROM record_revisions WHERE record_id = $1", &[&id])
             .await?;
@@ -352,7 +456,7 @@ impl Repository for PostgresRepository {
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1 LIMIT $2 OFFSET $3",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1 ORDER BY id LIMIT $2 OFFSET $3",
             &[&record_type, &(limit as i64), &(offset as i64)],
         ).await?;
 
@@ -513,6 +617,14 @@ mod tests {
             .unwrap_or_else(|error| {
                 panic!("failed to connect to PostgreSQL test database: {error}")
             })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn references_prevent_concurrent_deletion_across_connections() {
+        let writer = test_repo().await;
+        let deleter = test_repo().await;
+        crate::verify_reference_guard_across_connections(&writer, &deleter).await;
     }
 
     #[tokio::test]

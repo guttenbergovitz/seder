@@ -2,6 +2,7 @@ use time::{
     format_description::{self, well_known::Rfc3339},
     Date, OffsetDateTime, PrimitiveDateTime, UtcOffset,
 };
+use url::{Host, Url};
 
 const DATE_FORMAT: &str = "[year]-[month]-[day]";
 const DATETIME_INPUT_FORMAT: &str = "[year]-[month]-[day]T[hour]:[minute]:[second]";
@@ -33,6 +34,67 @@ pub fn is_valid_date(input: &str) -> bool {
         return false;
     };
     Date::parse(input, &format).is_ok()
+}
+
+pub(crate) fn is_valid_email(input: &str) -> bool {
+    let Some((local, domain)) = input.split_once('@') else {
+        return false;
+    };
+    if local.len() > 64
+        || !local.split('.').all(|atom| {
+            !atom.is_empty()
+                && atom.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_\x60{|}~".contains(&byte)
+                })
+        })
+        || has_space_or_control(domain)
+        || domain
+            .bytes()
+            .any(|byte| byte.is_ascii() && !byte.is_ascii_alphanumeric() && !b".-".contains(&byte))
+    {
+        return false;
+    }
+
+    let Ok(Host::Domain(domain)) = Host::parse(domain) else {
+        return false;
+    };
+    local.len() + 1 + domain.len() <= 254
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+pub fn is_valid_web_url(input: &str) -> bool {
+    let Some((scheme, remainder)) = input.split_once("://") else {
+        return false;
+    };
+    let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || authority.is_empty()
+        || has_space_or_control(input)
+        || input.contains('\\')
+        || input.split('%').skip(1).any(|escape| {
+            !escape
+                .as_bytes()
+                .get(..2)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return false;
+    }
+    Url::parse(input).is_ok_and(|url| url.has_host())
+}
+
+fn has_space_or_control(input: &str) -> bool {
+    input
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
 }
 
 pub fn normalise_datetime(input: &str) -> Option<String> {

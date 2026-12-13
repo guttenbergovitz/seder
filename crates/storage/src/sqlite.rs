@@ -1,6 +1,9 @@
-use crate::{CreateRecord, Record, Repository, SortOptions, UpdateRecord};
+use crate::{
+    inspect_active_references, CreateRecord, InvalidReference, Record, ReferenceInspector,
+    RelationReference, Repository, SortOptions, UpdateRecord,
+};
 use async_trait::async_trait;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -36,6 +39,55 @@ fn ensure_record_column(
         .collect::<Result<Vec<_>, _>>()?;
     if !columns.iter().any(|name| name == column) {
         connection.execute(&format!("ALTER TABLE records ADD COLUMN {declaration}"), [])?;
+    }
+    Ok(())
+}
+
+fn check_relation_targets(
+    connection: &Connection,
+    references: Vec<RelationReference>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut statement = connection.prepare("SELECT type FROM records WHERE id = ?1")?;
+    for reference in references {
+        let target: Option<String> = statement
+            .query_row([&reference.target_id], |row| row.get(0))
+            .optional()?;
+        if target.as_deref() != Some(&reference.target_type) {
+            return Err(Box::new(InvalidReference(reference)));
+        }
+    }
+    Ok(())
+}
+
+fn check_inbound_references(
+    connection: &Connection,
+    id: &str,
+    inspector: &ReferenceInspector,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let Some(target_type): Option<String> = connection
+        .query_row("SELECT type FROM records WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut statement = connection.prepare(
+        "SELECT r.id, r.type, r.data, v.data
+         FROM records r LEFT JOIN record_revisions v
+           ON v.record_id = r.id AND v.revision = r.published_revision
+         WHERE r.id <> ?1 ORDER BY r.id",
+    )?;
+    let mut rows = statement.query([id])?;
+    while let Some(row) = rows.next()? {
+        inspect_active_references(
+            inspector,
+            &target_type,
+            &row.get::<_, String>(0)?,
+            &row.get::<_, String>(1)?,
+            &row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -148,7 +200,11 @@ impl SqliteRepository {
 
 #[async_trait]
 impl Repository for SqliteRepository {
-    async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
+    async fn create_with_references(
+        &self,
+        record: &CreateRecord,
+        references: Vec<RelationReference>,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let id = Self::generate_id()?;
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
@@ -166,7 +222,10 @@ impl Repository for SqliteRepository {
 
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let transaction = conn.transaction()?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !references.is_empty() {
+                check_relation_targets(&transaction, references)?;
+            }
             transaction.execute(
                 "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![&id_clone, &record_type_clone, &data_json_clone, &now_clone, &now_clone, &locale_clone, &base_id_clone],
@@ -223,10 +282,11 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn update(
+    async fn update_with_references(
         &self,
         id: &str,
         record: &UpdateRecord,
+        references: Vec<RelationReference>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
@@ -240,7 +300,10 @@ impl Repository for SqliteRepository {
 
         let record_type = tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let transaction = conn.transaction()?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !references.is_empty() {
+                check_relation_targets(&transaction, references)?;
+            }
             let (record_type, next_revision): (String, i64) = transaction.query_row(
                 "SELECT type, revision + 1 FROM records WHERE id = ?1",
                 params![&id_clone],
@@ -273,7 +336,11 @@ impl Repository for SqliteRepository {
         })
     }
 
-    async fn delete(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn delete_with_reference_check(
+        &self,
+        id: &str,
+        inspector: Option<ReferenceInspector>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let conn = self.conn.clone();
 
@@ -281,7 +348,10 @@ impl Repository for SqliteRepository {
             let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let transaction = conn.transaction()?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(inspector) = inspector {
+                check_inbound_references(&transaction, &id, &inspector)?;
+            }
             transaction.execute(
                 "DELETE FROM record_revisions WHERE record_id = ?1",
                 params![&id],
@@ -427,7 +497,7 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut stmt = conn.prepare(
-                "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = ?1 LIMIT ?2 OFFSET ?3"
+                "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = ?1 ORDER BY id LIMIT ?2 OFFSET ?3"
             )?;
 
             let rows = stmt.query_map(params![&record_type, limit, offset], record_from_row)?;
@@ -578,6 +648,24 @@ mod tests {
 
     async fn test_repo() -> SqliteRepository {
         SqliteRepository::connect(":memory:").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn references_prevent_concurrent_deletion_across_connections() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-reference-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let writer = SqliteRepository::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let deleter = SqliteRepository::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        crate::verify_reference_guard_across_connections(&writer, &deleter).await;
+        drop(writer);
+        drop(deleter);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

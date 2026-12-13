@@ -61,9 +61,31 @@ declared field types, are limited to 100 by default, and cannot contain another
 collection. See the [current YAML grammar](../reference/contenttypes-yaml.md)
 and [ADR 0030](../adr/0030-repeatable-collection-field.md) for the implemented
 contract. It also supports `text`, `textarea`, `select`, `integer`, `boolean`,
-`relation`, `slug`, `date`, `datetime` and `number`. Their current definitions
+`relation`, `slug`, `date`, `datetime`, `number`, `email` and `url`. Their current definitions
 are in the YAML reference, with publishing scalar decisions recorded in [ADR
-0032](../adr/0032-publishing-scalar-fields.md).
+0032](../adr/0032-publishing-scalar-fields.md) and address validation in
+[ADR 0036](../adr/0036-validated-text-and-multiple-choices.md).
+Select fields store a stable string key or, with `multiple: true`, an
+ordered array of unique keys. The same representation applies to defaults
+and to nested fields.
+
+A record-level `block` field holds an ordered sequence of variants. Each
+entry carries a stable `type` key and a `data` object with that variant's
+declared fields. Block payloads support scalar values, sets and relations.
+The array is one field value for future localisation overlays. See
+[ADR 0033](../adr/0033-typed-block-field.md).
+
+Reusable component types store independently published records in the same
+engine. A reference variant in a host block list stores an ID and resolves
+one component separately. The host owns the position and the component
+owns its content. See [ADR 0038](../adr/0038-reusable-content-components.md).
+
+Relations store stable record IDs. The registry resolves `to` across the
+three record kinds and the service verifies existence and type on writes.
+See [ADR 0039](../adr/0039-declared-relation-targets.md).
+Deletion is blocked when a declared relation still points from another
+record's current document or published snapshot. See
+[ADR 0040](../adr/0040-restrict-deletion-of-referenced-records.md).
 
 ## Field paths
 

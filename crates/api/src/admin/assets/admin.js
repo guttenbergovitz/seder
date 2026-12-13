@@ -27,21 +27,41 @@ document.addEventListener('click', event => {
   saveTheme(theme);
 });
 
+function renameOrderedInputs(scope, from, to) {
+  const rename = value => value.startsWith(from) ? to + value.slice(from.length) : value;
+  scope.querySelectorAll('[name]').forEach(input => {
+    input.name = rename(input.name);
+  });
+  scope.querySelectorAll('[data-field-name]').forEach(group => {
+    group.dataset.fieldName = rename(group.dataset.fieldName);
+  });
+  scope.querySelectorAll('template').forEach(template => {
+    renameOrderedInputs(template.content, from, to);
+  });
+}
+
 document.addEventListener('click', event => {
   const button = event.target.closest('button[data-collection-action]');
   if (!button) return;
   const group = button.closest('[data-collection]');
-  const items = group.querySelector('[data-collection-items]');
+  const items = group.querySelector(':scope > [data-collection-items]');
   const action = button.dataset.collectionAction;
-  const add = group.querySelector('[data-collection-action="add"]');
+  const add = group.querySelector(':scope > [data-collection-action="add"]');
+  const limit = group.dataset.limit === undefined ? Infinity : Number(group.dataset.limit);
+  const relationState = group.querySelector(':scope > [data-relation-state]');
   let nextFocus = button;
-  if (action === 'add' && items.children.length < Number(group.dataset.limit)) {
+  if (action === 'add' && items.children.length < limit) {
+    const picker = group.querySelector(':scope > label > [data-block-picker]');
+    const template = picker
+      ? Array.from(group.querySelectorAll(':scope > template[data-block-template]'))
+        .find(template => template.dataset.blockTemplate === picker.value)
+      : group.querySelector(':scope > template');
+    if (!template) return;
     const index = group.dataset.nextIndex++;
-    const fragment = group.querySelector('template').content.cloneNode(true);
+    const fragment = template.content.cloneNode(true);
     fragment.querySelector('[data-collection-item]').dataset.collectionIndex = index;
-    fragment.querySelectorAll('[name]').forEach(input => {
-      input.name = input.name.replaceAll('__INDEX__', index);
-    });
+    const prefix = group.dataset.fieldName;
+    renameOrderedInputs(fragment, `${prefix}.__INDEX__.`, `${prefix}.${index}.`);
     const firstField = fragment.querySelector('input:not([type="hidden"]), textarea, select');
     items.append(fragment);
     nextFocus = firstField ?? items.lastElementChild.querySelector('button');
@@ -57,7 +77,8 @@ document.addEventListener('click', event => {
     const row = button.closest('[data-collection-item]');
     if (row.nextElementSibling) items.insertBefore(row.nextElementSibling, row);
   }
-  add.disabled = items.children.length >= Number(group.dataset.limit);
+  if (relationState && (action === 'add' || action === 'remove')) relationState.value = 'array';
+  add.disabled = items.children.length >= limit;
   Array.from(items.children).forEach((row, index) => {
     row.querySelector('[data-collection-label]').textContent = `Item ${index + 1}`;
   });
@@ -65,16 +86,48 @@ document.addEventListener('click', event => {
 });
 
 document.querySelectorAll('form').forEach(form => form.addEventListener('submit', () => {
-  form.querySelectorAll('[data-collection]').forEach(group => {
+  // Renumber children while their names still contain the original parent prefix.
+  Array.from(form.querySelectorAll('[data-collection]')).reverse().forEach(group => {
     const prefix = group.dataset.fieldName;
-    group.querySelectorAll('[data-collection-item]').forEach((row, index) => {
+    group.querySelectorAll(':scope > [data-collection-items] > [data-collection-item]').forEach((row, index) => {
       const oldIndex = row.dataset.collectionIndex;
-      row.querySelectorAll('[name]').forEach(input => {
-        input.name = input.name.replace(`${prefix}.${oldIndex}.`, `${prefix}.${index}.`);
-      });
+      renameOrderedInputs(row, `${prefix}.${oldIndex}.`, `${prefix}.${index}.`);
+      row.dataset.collectionIndex = index;
     });
   });
 }));
+
+function showRelationLabel(input) {
+  const label = input.closest('[data-collection-item]').querySelector('[data-relation-label]');
+  const option = Array.from(input.list?.options ?? []).find(option => option.value === input.value);
+  label.textContent = option && option.label !== input.value ? option.label : '';
+}
+
+document.querySelectorAll('[data-relation-input]').forEach(showRelationLabel);
+for (const eventName of ['input', 'change', 'focusin']) {
+  document.addEventListener(eventName, event => {
+    if (event.target.matches('[data-relation-input]')) showRelationLabel(event.target);
+  });
+}
+
+root.dataset.choiceOrdering = '';
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('button[data-choice-move]');
+  if (!button) return;
+  const row = button.closest('li');
+  const list = row.parentElement;
+  if (button.dataset.choiceMove === 'up' && row.previousElementSibling) {
+    list.insertBefore(row, row.previousElementSibling);
+  } else if (button.dataset.choiceMove === 'down' && row.nextElementSibling) {
+    list.insertBefore(row.nextElementSibling, row);
+  }
+  Array.from(list.children).forEach((choice, index) => {
+    const input = choice.querySelector('input');
+    input.name = input.name.replace(/\.\d+$/, `.${index}`);
+  });
+  button.focus();
+});
 const slugCharacters = {
   'ß': 'ss',
   'æ': 'ae',

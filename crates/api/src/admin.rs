@@ -2,7 +2,7 @@ mod catalogue;
 mod ui;
 
 use crate::AppSchema;
-use application::{render_record, ApplicationError};
+use application::{ApplicationError, RenderMode};
 use axum::{
     body::Body,
     extract::{Form, Path, Request, State},
@@ -13,14 +13,14 @@ use axum::{
     Extension, Router,
 };
 use schema::{
-    validate::MAX_COLLECTION_ITEMS,
+    validate::{MAX_COLLECTION_ITEMS, MAX_SELECT_ITEMS},
     value::{datetime_from_input, datetime_to_input, is_valid_date},
-    Field, FieldMap, Registry,
+    BlockVariant, BlockVariants, Field, FieldMap, RecordType, Registry,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -318,33 +318,31 @@ async fn dashboard(
     State(state): State<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
 ) -> Html<String> {
-    let mut content = "<div class='dashboard-intro'><p class='eyebrow'>Your editorial workspace</p><h1>A little order in a world of content.</h1><p>Choose a collection and pick up where you left off. Your drafts, stories and published work all start here.</p></div><div class='section-heading'><h2>Content collections</h2>".to_owned();
-    let collection_count = state.registry.collections.len();
-    content.push_str(&format!(
-        "<span>{collection_count} {}</span></div><div class='collection-grid'>",
-        if collection_count == 1 {
-            "collection"
-        } else {
-            "collections"
+    let mut content = "<div class='dashboard-intro'><p class='eyebrow'>Your editorial workspace</p><h1>A little order in a world of content.</h1><p>Choose a content type to edit drafts and publish changes.</p></div>".to_owned();
+    for (heading, definitions) in [
+        ("Content collections", &state.registry.collections),
+        ("Reusable components", &state.registry.components),
+    ] {
+        if definitions.is_empty() {
+            continue;
         }
-    ));
-    for (key, definition) in &state.registry.collections {
         content.push_str(&format!(
-            "<a class='collection-card' href='/admin/{}'><span class='collection-card-icon'>{}</span><h3>{}</h3><p>{} · {} {}</p><span class='card-link'>View collection {}</span></a>",
-            escape_html(key),
-            icon(Icon::Folder),
-            escape_html(&definition.name),
-            escape_html(&definition.singular_name),
-            definition.fields.len(),
-            if definition.fields.len() == 1 {
-                "field"
-            } else {
-                "fields"
-            },
-            icon(Icon::ChevronRight)
+            "<div class='section-heading'><h2>{heading}</h2></div><div class='collection-grid'>"
         ));
+        for (key, definition) in definitions {
+            content.push_str(&format!(
+                "<a class='collection-card' href='/admin/{}'><span class='collection-card-icon'>{}</span><h3>{}</h3><p>{} · {} {}</p><span class='card-link'>View records {}</span></a>",
+                escape_html(key),
+                icon(Icon::Folder),
+                escape_html(&definition.name),
+                escape_html(&definition.singular_name),
+                definition.fields.len(),
+                if definition.fields.len() == 1 { "field" } else { "fields" },
+                icon(Icon::ChevronRight)
+            ));
+        }
+        content.push_str("</div>");
     }
-    content.push_str("</div>");
     Html(admin_page(
         &state.registry,
         Some("dashboard"),
@@ -354,12 +352,19 @@ async fn dashboard(
     ))
 }
 
+fn editable_type<'a>(registry: &'a Registry, key: &str) -> Option<&'a RecordType> {
+    registry
+        .collections
+        .get(key)
+        .or_else(|| registry.components.get(key))
+}
+
 async fn record_list(
     State(state): State<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(record_type): Path<String>,
 ) -> Response {
-    let Some(definition) = state.registry.collections.get(&record_type) else {
+    let Some(definition) = editable_type(&state.registry, &record_type) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let records = match state.service.draft_records(&record_type, 100, 0).await {
@@ -371,8 +376,13 @@ async fn record_list(
     let singular_name = escape_html(&definition.singular_name);
     let record_type_html = escape_html(&record_type);
     let record_count = records.len();
+    let kind = if state.registry.components.contains_key(&record_type) {
+        "Reusable components"
+    } else {
+        "Content collection"
+    };
     let mut content = format!(
-        "<div class='page-header'><div class='page-heading'><p class='eyebrow'>Content collection</p><h1>{name}</h1><p>Write, review and publish {name_lower} from one quiet workspace.</p></div><div class='page-actions'><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div></div><section class='panel' aria-labelledby='records-title'>{}",
+        "<div class='page-header'><div class='page-heading'><p class='eyebrow'>{kind}</p><h1>{name}</h1><p>Write, review and publish {name_lower} from one quiet workspace.</p></div><div class='page-actions'><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div></div><section class='panel' aria-labelledby='records-title'>{}",
         icon(Icon::Plus),
         panel_header(
             "records-title",
@@ -382,7 +392,7 @@ async fn record_list(
     );
     if records.is_empty() {
         content.push_str(&format!(
-            "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><p>Create the first {singular_name} and give this collection a story to tell.</p><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
+            "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
             icon(Icon::File),
             icon(Icon::Plus)
         ));
@@ -422,18 +432,10 @@ async fn new_record(
     Extension(session): Extension<AuthenticatedSession>,
     Path(record_type): Path<String>,
 ) -> Response {
-    if !state.registry.collections.contains_key(&record_type) {
+    if editable_type(&state.registry, &record_type).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    Html(render_editor(
-        &state.registry,
-        &record_type,
-        None,
-        None,
-        &session.csrf_token,
-        &[],
-    ))
-    .into_response()
+    editor_response(&state, &record_type, None, None, &session.csrf_token, &[]).await
 }
 
 async fn create_record(
@@ -447,40 +449,29 @@ async fn create_record(
     }
     let (data, input_errors) = record_data(&state.registry, &record_type, &form.fields);
     if !input_errors.is_empty() {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Html(render_editor(
-                &state.registry,
-                &record_type,
-                Some(&data),
-                None,
-                &session.csrf_token,
-                &input_errors,
-            )),
+        return editor_response(
+            &state,
+            &record_type,
+            Some(&data),
+            None,
+            &session.csrf_token,
+            &input_errors,
         )
-            .into_response();
+        .await;
     }
     match state.service.create_draft(&record_type, data).await {
         Ok(record) => Redirect::to(&format!("/admin/records/{}/edit", record.id)).into_response(),
-        Err(ApplicationError::Validation(errors)) => {
-            let (preserved, _) = record_data(&state.registry, &record_type, &form.fields);
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Html(render_editor(
-                    &state.registry,
-                    &record_type,
-                    Some(&preserved),
-                    None,
-                    &session.csrf_token,
-                    &errors
-                        .iter()
-                        .map(|error| error.message.clone())
-                        .collect::<Vec<_>>(),
-                )),
+        Err(error) => {
+            render_write_error(
+                &state,
+                &record_type,
+                None,
+                &form.fields,
+                &session.csrf_token,
+                error,
             )
-                .into_response()
+            .await
         }
-        Err(error) => internal_error(error),
     }
 }
 
@@ -494,16 +485,15 @@ async fn edit_record(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
-    let record_type = record.record_type.clone();
-    Html(render_editor(
-        &state.registry,
-        &record_type,
+    editor_response(
+        &state,
+        &record.record_type,
         Some(&record.data),
         Some(&record.id),
         &session.csrf_token,
         &[],
-    ))
-    .into_response()
+    )
+    .await
 }
 
 async fn update_record(
@@ -522,40 +512,62 @@ async fn update_record(
     };
     let (data, input_errors) = record_data(&state.registry, &current.record_type, &form.fields);
     if !input_errors.is_empty() {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Html(render_editor(
-                &state.registry,
-                &current.record_type,
-                Some(&data),
-                Some(&id),
-                &session.csrf_token,
-                &input_errors,
-            )),
+        return editor_response(
+            &state,
+            &current.record_type,
+            Some(&data),
+            Some(&id),
+            &session.csrf_token,
+            &input_errors,
         )
-            .into_response();
+        .await;
     }
     match state.service.update_draft(&id, data).await {
         Ok(_) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
-        Err(ApplicationError::Validation(errors)) => {
-            let (preserved, _) = record_data(&state.registry, &current.record_type, &form.fields);
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Html(render_editor(
-                    &state.registry,
-                    &current.record_type,
-                    Some(&preserved),
-                    Some(&id),
-                    &session.csrf_token,
-                    &errors
-                        .iter()
-                        .map(|error| error.message.clone())
-                        .collect::<Vec<_>>(),
-                )),
+        Err(error) => {
+            render_write_error(
+                &state,
+                &current.record_type,
+                Some(&id),
+                &form.fields,
+                &session.csrf_token,
+                error,
             )
-                .into_response()
+            .await
         }
-        Err(error) => internal_error(error),
+    }
+}
+
+async fn render_write_error(
+    state: &AppState,
+    record_type: &str,
+    id: Option<&str>,
+    fields: &HashMap<String, String>,
+    csrf_token: &str,
+    error: ApplicationError,
+) -> Response {
+    let Some(messages) = editor_error_messages(&error) else {
+        return internal_error(error);
+    };
+    let (preserved, _) = record_data(&state.registry, record_type, fields);
+    editor_response(
+        state,
+        record_type,
+        Some(&preserved),
+        id,
+        csrf_token,
+        &messages,
+    )
+    .await
+}
+
+fn editor_error_messages(error: &ApplicationError) -> Option<Vec<String>> {
+    match error {
+        ApplicationError::Validation(errors) => {
+            Some(errors.iter().map(format_field_error).collect())
+        }
+        ApplicationError::InvalidRelation(message) => Some(vec![message.clone()]),
+        _ => None,
     }
 }
 
@@ -565,7 +577,11 @@ async fn preview_record(State(state): State<AppState>, Path(id): Path<String>) -
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
-    render_template(&state, &record).await
+    let mut response = render_template(&state, &record, RenderMode::Draft).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn publish_record(
@@ -580,7 +596,26 @@ async fn publish_record(
     match state.service.publish(&id).await {
         Ok(true) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(error) => internal_error(error),
+        Err(error) => {
+            let Some(messages) = editor_error_messages(&error) else {
+                return internal_error(error);
+            };
+            match state.service.preview(&id).await {
+                Ok(Some(record)) => {
+                    editor_response(
+                        &state,
+                        &record.record_type,
+                        Some(&record.data),
+                        Some(&id),
+                        &session.csrf_token,
+                        &messages,
+                    )
+                    .await
+                }
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(error) => internal_error(error),
+            }
+        }
     }
 }
 
@@ -610,15 +645,18 @@ async fn public_record(
     State(state): State<AppState>,
     Path((record_type, id)): Path<(String, String)>,
 ) -> Response {
+    if state.registry.components.contains_key(&record_type) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let record = match state.service.public_record(&id).await {
         Ok(Some(record)) if record.record_type == record_type => record,
         Ok(_) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
-    render_template(&state, &record).await
+    render_template(&state, &record, RenderMode::Published).await
 }
 
-async fn render_template(state: &AppState, record: &storage::Record) -> Response {
+async fn render_template(state: &AppState, record: &storage::Record, mode: RenderMode) -> Response {
     let source = match tokio::fs::read_to_string(&state.template_path).await {
         Ok(source) => source,
         Err(error) => {
@@ -629,13 +667,121 @@ async fn render_template(state: &AppState, record: &storage::Record) -> Response
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    match render_record(&source, record) {
+    match state
+        .service
+        .render_composition(&source, record, mode)
+        .await
+    {
         Ok(html) => Html(html).into_response(),
         Err(error) => {
             eprintln!("failed to render template: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+async fn editor_response(
+    state: &AppState,
+    record_type: &str,
+    data: Option<&Value>,
+    record_id: Option<&str>,
+    csrf_token: &str,
+    errors: &[String],
+) -> Response {
+    let datalists = match relation_datalists(state, record_type).await {
+        Ok(datalists) => datalists,
+        Err(error) => return internal_error(error),
+    };
+    let status = if errors.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(render_editor(
+            &state.registry,
+            record_type,
+            data,
+            record_id,
+            csrf_token,
+            errors,
+            &datalists,
+        )),
+    )
+        .into_response()
+}
+
+fn collect_relation_targets<'a>(fields: &'a FieldMap, targets: &mut BTreeSet<&'a str>) {
+    for field in fields.values() {
+        match field {
+            Field::Relation { to, .. } => {
+                targets.insert(to);
+            }
+            Field::Collection { fields, .. } => collect_relation_targets(fields, targets),
+            Field::Block { blocks, .. } => {
+                for variant in blocks.values() {
+                    match variant {
+                        BlockVariant::Inline { fields } => {
+                            collect_relation_targets(fields, targets)
+                        }
+                        BlockVariant::Reference { component } => {
+                            targets.insert(component);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn relation_datalist_id(target: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::from("relation-options-");
+    id.extend(target.bytes().flat_map(|byte| {
+        [
+            char::from(HEX[usize::from(byte >> 4)]),
+            char::from(HEX[usize::from(byte & 15)]),
+        ]
+    }));
+    id
+}
+
+async fn relation_datalists(
+    state: &AppState,
+    record_type: &str,
+) -> Result<String, ApplicationError> {
+    let mut targets = BTreeSet::new();
+    if let Some(definition) = editable_type(&state.registry, record_type) {
+        collect_relation_targets(&definition.fields, &mut targets);
+    }
+    let mut html = String::new();
+    for target in targets {
+        let records = state.service.draft_records(target, 100, 0).await?;
+        html.push_str(&format!("<datalist id='{}'>", relation_datalist_id(target)));
+        for record in records {
+            let label = ["title", "name"]
+                .into_iter()
+                .find_map(|key| {
+                    record
+                        .data
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|label| !label.is_empty())
+                })
+                .unwrap_or(&record.id);
+            html.push_str(&format!(
+                "<option value='{}'>{}</option>",
+                escape_html(&record.id),
+                escape_html(label)
+            ));
+        }
+        html.push_str("</datalist>");
+    }
+    Ok(html)
 }
 
 fn render_editor(
@@ -645,8 +791,9 @@ fn render_editor(
     record_id: Option<&str>,
     csrf_token: &str,
     errors: &[String],
+    relation_datalists: &str,
 ) -> String {
-    let Some(definition) = registry.collections.get(record_type) else {
+    let Some(definition) = editable_type(registry, record_type) else {
         return document(
             "Unknown collection",
             "<main class='login-page'><section class='login-card'><h1>Unknown collection</h1><p>This content type is not present in the registry.</p></section></main>",
@@ -681,18 +828,25 @@ fn render_editor(
     content.push_str("'>");
     for (name, field) in &definition.fields {
         let current = data.and_then(|data| data.get(name));
-        if let Field::Collection { fields, limit, .. } = field {
-            render_collection_editor(
+        match field {
+            Field::Collection { fields, limit, .. } => render_collection_editor(
                 &mut content,
                 name,
                 fields,
                 limit.unwrap_or(MAX_COLLECTION_ITEMS),
                 current,
-            );
-            continue;
+            ),
+            Field::Block { blocks, limit, .. } => render_block_editor(
+                &mut content,
+                name,
+                blocks,
+                limit.unwrap_or(MAX_COLLECTION_ITEMS),
+                current,
+            ),
+            _ => render_field(&mut content, name, name, field, current),
         }
-        render_field(&mut content, name, name, field, current);
     }
+    content.push_str(relation_datalists);
     content.push_str(&format!(
         "</div><div class='form-actions'>{}</div></section></form><aside class='publish-card'><h2>Publishing</h2><p>Save your changes as a draft or make the current version public.</p><div class='status-box'><span class='status-dot'></span>Draft changes</div>",
         button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), true, false)
@@ -710,6 +864,14 @@ fn render_editor(
     admin_page(registry, Some(record_type), &title, &content, csrf_token)
 }
 
+fn format_field_error(error: &schema::validate::FieldError) -> String {
+    if error.path.is_empty() {
+        error.message.clone()
+    } else {
+        format!("{}: {}", error.path, error.message)
+    }
+}
+
 fn render_scalar_input(
     page: &mut String,
     input_name: &str,
@@ -719,9 +881,9 @@ fn render_scalar_input(
     let default = match field {
         Field::Slug { default, .. }
         | Field::Date { default, .. }
-        | Field::Datetime { default, .. } => {
-            default.as_ref().map(|value| Value::String(value.clone()))
-        }
+        | Field::Datetime { default, .. }
+        | Field::Email { default, .. }
+        | Field::Url { default, .. } => default.as_ref().map(|value| Value::String(value.clone())),
         Field::Number { default, .. } => default.map(Value::from),
         _ => None,
     };
@@ -740,7 +902,7 @@ fn render_scalar_input(
     let text = datetime.as_deref().unwrap_or(&text);
     // Native controls silently clear invalid values and datetimes finer than milliseconds.
     let input_type = match field {
-        Field::Integer { .. } => "number",
+        Field::Integer { .. } if text.is_empty() || current.is_some_and(Value::is_i64) => "number",
         Field::Number { .. } if text.is_empty() || current.is_some_and(Value::is_number) => {
             "number"
         }
@@ -773,7 +935,7 @@ fn render_scalar_input(
                 attributes.push_str(&format!(" data-slug-source='{}'", escape_html(source)));
             }
         }
-        Field::Integer { min, max, .. } => {
+        Field::Integer { min, max, .. } if input_type == "number" => {
             attributes.push_str(" step='1'");
             if let Some(min) = min {
                 attributes.push_str(&format!(" min='{min}'"));
@@ -794,6 +956,9 @@ fn render_scalar_input(
         Field::Datetime { .. } if input_type == "datetime-local" => {
             attributes.push_str(" step='1'")
         }
+        // Text inputs preserve the spelling submitted to shared validation.
+        Field::Email { .. } => attributes.push_str(" inputmode='email' autocomplete='email'"),
+        Field::Url { .. } => attributes.push_str(" inputmode='url' autocomplete='url'"),
         _ => {}
     }
     page.push_str(&format!(
@@ -849,13 +1014,9 @@ fn render_collection_editor(
     limit: usize,
     current: Option<&Value>,
 ) {
-    let input_name = escape_html(name);
     let items = current.and_then(Value::as_array);
     let count = items.map_or(0, Vec::len);
-    page.push_str(&format!(
-        "<fieldset class='collection-field' data-collection data-field-name='{input_name}' data-limit='{limit}' data-next-index='{count}'><legend><span class='field-label'>{}</span></legend><ol class='collection-list' data-collection-items>",
-        field_label(name)
-    ));
+    begin_ordered_editor(page, name, name, Some(limit), count);
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
             render_collection_item(page, name, fields, &index.to_string(), Some(item));
@@ -864,9 +1025,142 @@ fn render_collection_editor(
     page.push_str("</ol><template>");
     render_collection_item(page, name, fields, "__INDEX__", None);
     page.push_str("</template>");
+    end_ordered_editor(page, count >= limit, "Add item");
+}
+
+fn render_block_editor(
+    page: &mut String,
+    name: &str,
+    blocks: &BlockVariants,
+    limit: usize,
+    current: Option<&Value>,
+) {
+    let items = current.and_then(Value::as_array);
+    let count = items.map_or(0, Vec::len);
+    begin_ordered_editor(page, name, name, Some(limit), count);
+    if let Some(items) = items {
+        for (index, item) in items.iter().enumerate() {
+            let key = item.get("type").and_then(Value::as_str).unwrap_or_default();
+            render_block_item(
+                page,
+                name,
+                &index.to_string(),
+                key,
+                blocks.get(key),
+                Some(item),
+            );
+        }
+    }
+    page.push_str("</ol><label class='field'><span class='field-label'>Block type</span><select data-block-picker>");
+    for key in blocks.keys() {
+        page.push_str(&format!(
+            "<option value='{}'>{}</option>",
+            escape_html(key),
+            field_label(key)
+        ));
+    }
+    page.push_str("</select></label>");
+    for (key, variant) in blocks {
+        page.push_str(&format!(
+            "<template data-block-template='{}'>",
+            escape_html(key)
+        ));
+        render_block_item(page, name, "__INDEX__", key, Some(variant), None);
+        page.push_str("</template>");
+    }
+    end_ordered_editor(page, count >= limit, "Add block");
+}
+
+fn render_relation_editor(
+    page: &mut String,
+    name: &str,
+    label: &str,
+    target: &str,
+    required: bool,
+    current: Option<&Value>,
+) {
+    let items = current.and_then(Value::as_array);
+    begin_ordered_editor(page, name, label, None, items.map_or(0, Vec::len));
+    if let Some(items) = items {
+        for (index, item) in items.iter().enumerate() {
+            render_relation_item(
+                page,
+                name,
+                &index.to_string(),
+                target,
+                item.as_str().unwrap_or_default(),
+            );
+        }
+    }
+    let state = match current {
+        Some(Value::Null) => "null",
+        Some(Value::Array(_)) => "array",
+        _ if required => "array",
+        _ => "absent",
+    };
     page.push_str(&format!(
-        "<button class='button button-secondary button-small' type='button' data-collection-action='add'{}>{} Add item</button></fieldset>",
-        if count >= limit { " disabled" } else { "" },
+        "</ol><input type='hidden' name='{}.__relations' value='{state}' data-relation-state><template>",
+        escape_html(name)
+    ));
+    render_relation_item(page, name, "__INDEX__", target, "");
+    page.push_str("</template>");
+    end_ordered_editor(page, false, "Add reference");
+}
+
+fn render_relation_item(page: &mut String, name: &str, index: &str, target: &str, id: &str) {
+    let prefix = format!("{name}.{index}");
+    begin_ordered_item(page, &prefix, index, "");
+    page.push_str("<label class='field'><span class='field-label'>Record ID</span>");
+    render_reference_input(
+        page,
+        &escape_html(&format!("{prefix}.__record")),
+        target,
+        id,
+        true,
+    );
+    page.push_str(
+        "</label><span class='field-note' data-relation-label aria-live='polite'></span></li>",
+    );
+}
+
+fn render_reference_input(
+    page: &mut String,
+    escaped_name: &str,
+    target: &str,
+    id: &str,
+    show_label: bool,
+) {
+    let list = relation_datalist_id(target);
+    let id = escape_html(id);
+    let label_hook = if show_label {
+        " data-relation-input"
+    } else {
+        ""
+    };
+    page.push_str(&format!(
+        "<input type='text' name='{escaped_name}' value='{id}' list='{list}' autocomplete='off'{label_hook}>"
+    ));
+}
+
+fn begin_ordered_editor(
+    page: &mut String,
+    name: &str,
+    label: &str,
+    limit: Option<usize>,
+    count: usize,
+) {
+    let input_name = escape_html(name);
+    let limit = limit.map_or_else(String::new, |limit| format!(" data-limit='{limit}'"));
+    page.push_str(&format!(
+        "<fieldset class='collection-field' data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'><legend><span class='field-label'>{}</span></legend><ol class='collection-list' data-collection-items>",
+        field_label(label)
+    ));
+}
+
+fn end_ordered_editor(page: &mut String, disabled: bool, label: &str) {
+    page.push_str(&format!(
+        "<button class='button button-secondary button-small' type='button' data-collection-action='add'{}>{} {label}</button></fieldset>",
+        if disabled { " disabled" } else { "" },
         icon(Icon::Plus)
     ));
 }
@@ -879,23 +1173,84 @@ fn render_collection_item(
     current: Option<&Value>,
 ) {
     let prefix = format!("{collection_name}.{index}");
-    let escaped_prefix = escape_html(&prefix);
-    let object = current.and_then(Value::as_object);
+    begin_ordered_item(page, &prefix, index, "");
+    render_ordered_item_fields(page, &prefix, fields, current);
+    page.push_str("</li>");
+}
+
+fn render_block_item(
+    page: &mut String,
+    name: &str,
+    index: &str,
+    key: &str,
+    variant: Option<&BlockVariant>,
+    item: Option<&Value>,
+) {
+    let prefix = format!("{name}.{index}");
+    let label = if variant.is_some() {
+        field_label(key)
+    } else {
+        "Unknown block".to_string()
+    };
+    begin_ordered_item(page, &prefix, index, &format!(" · {label}"));
+    page.push_str(&format!(
+        "<input type='hidden' name='{}.__type' value='{}'>",
+        escape_html(&prefix),
+        escape_html(key)
+    ));
+    match variant {
+        Some(BlockVariant::Inline { fields }) => {
+            let data = item.and_then(|item| item.get("data"));
+            render_ordered_item_fields(page, &format!("{prefix}.data"), fields, data);
+        }
+        Some(BlockVariant::Reference { component }) => {
+            let id = item
+                .and_then(|item| item.get("ref"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            page.push_str(
+                "<label class='field'><span class='field-label'>Component record ID</span>",
+            );
+            render_reference_input(
+                page,
+                &escape_html(&format!("{prefix}.ref")),
+                component,
+                id,
+                true,
+            );
+            page.push_str(
+                "</label><span class='field-note' data-relation-label aria-live='polite'></span>",
+            );
+        }
+        None => {}
+    }
+    page.push_str("</li>");
+}
+
+fn begin_ordered_item(page: &mut String, prefix: &str, index: &str, label_suffix: &str) {
+    let escaped_prefix = escape_html(prefix);
     let item_label = index
         .parse::<usize>()
         .map(|index| format!("Item {}", index + 1))
         .unwrap_or_else(|_| "New item".to_string());
     page.push_str(&format!(
-        "<li class='collection-item' data-collection-item data-collection-index='{index}'><div class='collection-item-header'><strong data-collection-label>{item_label}</strong><div class='collection-controls'><button class='icon-button' type='button' data-collection-action='up' aria-label='Move item up' title='Move up'>{}</button><button class='icon-button' type='button' data-collection-action='down' aria-label='Move item down' title='Move down'>{}</button><button class='icon-button collection-remove' type='button' data-collection-action='remove' aria-label='Remove item' title='Remove item'>{}</button></div></div><input type='hidden' name='{escaped_prefix}.__present' value='true'>",
+        "<li class='collection-item' data-collection-item data-collection-index='{index}'><div class='collection-item-header'><strong><span data-collection-label>{item_label}</span>{label_suffix}</strong><div class='collection-controls'><button class='icon-button' type='button' data-collection-action='up' aria-label='Move item up' title='Move up'>{}</button><button class='icon-button' type='button' data-collection-action='down' aria-label='Move item down' title='Move down'>{}</button><button class='icon-button collection-remove' type='button' data-collection-action='remove' aria-label='Remove item' title='Remove item'>{}</button></div></div><input type='hidden' name='{escaped_prefix}.__present' value='true'>",
         icon(Icon::ArrowUp),
         icon(Icon::ArrowDown),
         icon(Icon::Trash)
     ));
+}
+
+fn render_ordered_item_fields(
+    page: &mut String,
+    prefix: &str,
+    fields: &FieldMap,
+    current: Option<&Value>,
+) {
     for (name, field) in fields {
-        let value = object.and_then(|object| object.get(name));
+        let value = current.and_then(|object| object.get(name));
         render_field(page, &format!("{prefix}.{name}"), name, field, value);
     }
-    page.push_str("</li>");
 }
 
 fn render_field(
@@ -905,7 +1260,35 @@ fn render_field(
     field: &Field,
     current: Option<&Value>,
 ) {
+    if let Field::Relation {
+        to,
+        multiple: true,
+        required,
+    } = field
+    {
+        render_relation_editor(page, input_name, label, to, *required, current);
+        return;
+    }
     let input_name = escape_html(input_name);
+    if let Field::Select {
+        multiple: true,
+        options,
+        default,
+        required,
+        limit,
+    } = field
+    {
+        render_multiple_select(
+            page,
+            &input_name,
+            label,
+            current.or(default.as_ref()),
+            options,
+            *required,
+            limit.unwrap_or(MAX_SELECT_ITEMS),
+        );
+        return;
+    }
     let required = if field.is_required() {
         "<span class='required-mark' aria-label='required'>*</span>"
     } else {
@@ -948,13 +1331,14 @@ fn render_field(
             options,
             default,
             required,
+            ..
         } => {
             render_select_input(
                 page,
                 &input_name,
                 current,
                 options,
-                default.as_deref(),
+                default.as_ref().and_then(Value::as_str),
                 *required,
             );
         }
@@ -968,17 +1352,74 @@ fn render_field(
                 if checked { " checked" } else { "" }
             ));
         }
-        Field::Set { .. } | Field::Relation { multiple: true, .. } => {
-            let text = current.map(Value::to_string).unwrap_or_default();
+        Field::Set { .. } => {
+            let text = current
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_owned)
+                })
+                .unwrap_or_default();
             page.push_str(&format!(
                 "<textarea class='code-input' name='{input_name}'>{}</textarea>",
                 escape_html(&text)
             ));
         }
-        Field::Collection { .. } => page.push_str("Nested collections are not supported."),
+        Field::Relation { to, .. } => {
+            let id = current.and_then(Value::as_str).unwrap_or_default();
+            render_reference_input(page, &input_name, to, id, false);
+        }
+        Field::Collection { .. } | Field::Block { .. } => {
+            page.push_str("Nested repeatable fields are not supported.")
+        }
         _ => render_scalar_input(page, &input_name, field, current),
     }
     page.push_str("</label>");
+}
+
+fn render_multiple_select(
+    page: &mut String,
+    input_name: &str,
+    label: &str,
+    current: Option<&Value>,
+    options: &schema::FieldOptions,
+    required: bool,
+    limit: usize,
+) {
+    let label = field_label(label);
+    let min = usize::from(required);
+    page.push_str(&format!(
+        "<fieldset class='collection-field' data-multiple-select><legend><span class='field-label'>{label}</span></legend><p class='field-note'>Choose {min} to {limit} options. Selected options are saved in list order.</p><ol class='collection-list'>"
+    ));
+
+    let mut ordered = Vec::with_capacity(options.len());
+    let mut seen = HashSet::new();
+    if let Some(values) = current.and_then(Value::as_array) {
+        for key in values.iter().filter_map(Value::as_str) {
+            if let Some((key, label)) = options.get_key_value(key) {
+                if seen.insert(key) {
+                    ordered.push((key, label));
+                }
+            }
+        }
+    }
+    let selected_count = ordered.len();
+    ordered.extend(options.iter().filter(|(key, _)| !seen.contains(key)));
+    for (index, (key, label)) in ordered.into_iter().enumerate() {
+        let label = escape_html(label);
+        let checked = if index < selected_count {
+            " checked"
+        } else {
+            ""
+        };
+        page.push_str(&format!(
+            "<li class='collection-item-header'><label class='ui-choice'><input type='checkbox' name='{input_name}.__choice.{index}' value='{}'{checked}> {label}</label><div class='collection-controls' data-choice-controls><button class='icon-button' type='button' data-choice-move='up' aria-label='Move {label} up'>{}</button><button class='icon-button' type='button' data-choice-move='down' aria-label='Move {label} down'>{}</button></div></li>",
+            escape_html(key), icon(Icon::ArrowUp), icon(Icon::ArrowDown)
+        ));
+    }
+    page.push_str(&format!(
+        "</ol><input type='hidden' name='{input_name}.__choices' value='true'></fieldset>"
+    ));
 }
 
 fn render_select_input(
@@ -1022,7 +1463,7 @@ fn record_data(
     record_type: &str,
     fields: &HashMap<String, String>,
 ) -> (Value, Vec<String>) {
-    let Some(definition) = registry.collections.get(record_type) else {
+    let Some(definition) = editable_type(registry, record_type) else {
         return (
             Value::Object(Map::new()),
             vec!["Unknown collection".to_string()],
@@ -1031,9 +1472,29 @@ fn record_data(
     let mut data = Map::new();
     let mut errors = Vec::new();
     for (name, field) in &definition.fields {
-        if let Field::Collection { fields: nested, .. } = field {
-            let items = parse_collection_input(name, nested, fields, &mut errors);
-            data.insert(name.clone(), Value::Array(items));
+        match field {
+            Field::Collection { fields: nested, .. } => {
+                let items = parse_collection_input(name, nested, fields, &mut errors);
+                data.insert(name.clone(), Value::Array(items));
+                continue;
+            }
+            Field::Relation { multiple: true, .. } => {
+                if let Some(value) = parse_relation_form(name, name, field, fields, &mut errors) {
+                    data.insert(name.clone(), value);
+                }
+                continue;
+            }
+            Field::Block { blocks, .. } => {
+                let items = parse_block_input(name, blocks, fields, &mut errors);
+                data.insert(name.clone(), Value::Array(items));
+                continue;
+            }
+            _ => {}
+        }
+        if let Field::Select { multiple: true, .. } = field {
+            if let Some(value) = parse_multiple_select(name, fields) {
+                data.insert(name.clone(), value);
+            }
             continue;
         }
         if matches!(field, Field::Boolean { .. }) {
@@ -1057,14 +1518,9 @@ fn record_data(
     (Value::Object(data), errors)
 }
 
-fn parse_collection_input(
-    name: &str,
-    fields_definition: &FieldMap,
-    fields: &HashMap<String, String>,
-    errors: &mut Vec<String>,
-) -> Vec<Value> {
+fn ordered_item_indices(name: &str, fields: &HashMap<String, String>) -> BTreeSet<usize> {
     let prefix = format!("{name}.");
-    let indices = fields
+    fields
         .keys()
         .filter_map(|key| {
             let suffix = key.strip_prefix(&prefix)?;
@@ -1073,36 +1529,191 @@ fn parse_collection_input(
                 .then(|| index.parse::<usize>().ok())
                 .flatten()
         })
-        .collect::<BTreeSet<_>>();
-    indices
+        .collect()
+}
+
+fn parse_collection_input(
+    name: &str,
+    definition: &FieldMap,
+    fields: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Vec<Value> {
+    ordered_item_indices(name, fields)
         .into_iter()
         .map(|index| {
-            let mut item = Map::new();
-            for (field_name, field) in fields_definition.iter() {
-                let input_name = format!("{name}.{index}.{field_name}");
-                if matches!(field, Field::Boolean { .. }) {
-                    if fields.contains_key(&format!("{input_name}_present")) {
-                        item.insert(
-                            field_name.clone(),
-                            Value::Bool(
-                                fields
-                                    .get(&input_name)
-                                    .is_some_and(|value| value == "true" || value == "on"),
-                            ),
-                        );
-                    }
-                    continue;
-                }
-                let Some(value) = fields.get(&input_name) else {
-                    continue;
-                };
-                if let Some(value) = parse_field_input(&input_name, field, value, errors) {
-                    item.insert(field_name.clone(), value);
-                }
-            }
-            Value::Object(item)
+            let prefix = format!("{name}.{index}");
+            parse_ordered_item(&prefix, &prefix, definition, fields, errors)
         })
         .collect()
+}
+
+fn parse_block_input(
+    name: &str,
+    blocks: &BlockVariants,
+    fields: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Vec<Value> {
+    ordered_item_indices(name, fields)
+        .into_iter()
+        .enumerate()
+        .map(|(position, index)| {
+            let prefix = format!("{name}.{index}");
+            let key = fields.get(&format!("{prefix}.__type")).map(String::as_str);
+            let path = format!("{name}[{position}]");
+            let reference = fields.get(&format!("{prefix}.ref"));
+            let data_prefix = format!("{prefix}.data");
+            let data_fields_prefix = format!("{data_prefix}.");
+            match key.and_then(|key| blocks.get(key)) {
+                Some(BlockVariant::Inline { fields: definition }) => {
+                    if reference.is_some() {
+                        errors.push(format!("{path}.ref: unknown block entry key"));
+                    }
+                    for input in fields
+                        .keys()
+                        .filter_map(|input| input.strip_prefix(&data_fields_prefix))
+                    {
+                        if !is_block_field_input(definition, input) {
+                            errors.push(format!("{path}.data.{input}: unknown field"));
+                        }
+                    }
+                    let data = parse_ordered_item(
+                        &data_prefix,
+                        &format!("{path}.data"),
+                        definition,
+                        fields,
+                        errors,
+                    );
+                    serde_json::json!({"type": key, "data": data})
+                }
+                Some(BlockVariant::Reference { .. }) => {
+                    if fields
+                        .keys()
+                        .any(|name| name == &data_prefix || name.starts_with(&data_fields_prefix))
+                    {
+                        errors.push(format!("{path}.data: unknown block entry key"));
+                    }
+                    serde_json::json!({"type": key, "ref": reference})
+                }
+                None => serde_json::json!({"type": key}),
+            }
+        })
+        .collect()
+}
+
+fn is_block_field_input(fields: &FieldMap, input: &str) -> bool {
+    if let Some(field) = fields.get(input) {
+        return !matches!(field, Field::Select { multiple: true, .. });
+    }
+    if input
+        .strip_suffix("_present")
+        .is_some_and(|name| matches!(fields.get(name), Some(Field::Boolean { .. })))
+    {
+        return true;
+    }
+    let relation = input.strip_suffix(".__relations").or_else(|| {
+        let (prefix, marker) = input.rsplit_once('.')?;
+        if !matches!(marker, "__present" | "__record") {
+            return None;
+        }
+        let (name, index) = prefix.rsplit_once('.')?;
+        index.parse::<usize>().ok().map(|_| name)
+    });
+    if let Some(name) = relation {
+        return matches!(
+            fields.get(name),
+            Some(Field::Relation { multiple: true, .. })
+        );
+    }
+    let multiple_select = input.strip_suffix(".__choices").or_else(|| {
+        let (name, index) = input.rsplit_once(".__choice.")?;
+        index.parse::<usize>().ok().map(|_| name)
+    });
+    matches!(
+        multiple_select.and_then(|name| fields.get(name)),
+        Some(Field::Select { multiple: true, .. })
+    )
+}
+
+fn parse_ordered_item(
+    prefix: &str,
+    path: &str,
+    definition: &FieldMap,
+    fields: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Value {
+    let mut item = Map::new();
+    for (name, field) in definition {
+        let input = format!("{prefix}.{name}");
+        let value = match field {
+            Field::Select { multiple: true, .. } => parse_multiple_select(&input, fields),
+            Field::Relation { multiple: true, .. } => {
+                parse_relation_form(&input, &format!("{path}.{name}"), field, fields, errors)
+            }
+            Field::Boolean { .. } => fields.contains_key(&format!("{input}_present")).then(|| {
+                Value::Bool(
+                    fields
+                        .get(&input)
+                        .is_some_and(|value| value == "true" || value == "on"),
+                )
+            }),
+            _ => fields.get(&input).and_then(|value| {
+                parse_field_input(&format!("{path}.{name}"), field, value, errors)
+            }),
+        };
+        if let Some(value) = value {
+            item.insert(name.clone(), value);
+        }
+    }
+    Value::Object(item)
+}
+
+fn parse_relation_form(
+    name: &str,
+    path: &str,
+    field: &Field,
+    fields: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Option<Value> {
+    let Some(state) = fields.get(&format!("{name}.__relations")) else {
+        // Accept an editor form opened before the ordered control was deployed.
+        return fields
+            .get(name)
+            .and_then(|value| parse_field_input(path, field, value, errors));
+    };
+    let values: Vec<_> = ordered_item_indices(name, fields)
+        .into_iter()
+        .filter_map(|index| fields.get(&format!("{name}.{index}.__record")))
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| Value::from(id.as_str()))
+        .collect();
+    if !values.is_empty() || state == "array" {
+        Some(Value::Array(values))
+    } else if state == "null" {
+        Some(Value::Null)
+    } else {
+        None
+    }
+}
+
+fn parse_multiple_select(name: &str, fields: &HashMap<String, String>) -> Option<Value> {
+    let prefix = format!("{name}.__choice.");
+    let mut choices: Vec<_> = fields
+        .iter()
+        .filter_map(|(name, value)| {
+            let index = name.strip_prefix(&prefix)?.parse::<usize>().ok()?;
+            Some((index, value))
+        })
+        .collect();
+    if choices.is_empty() && !fields.contains_key(&format!("{name}.__choices")) {
+        return None;
+    }
+    choices.sort_unstable();
+    Some(Value::Array(
+        choices
+            .into_iter()
+            .map(|(_, key)| Value::from(key.as_str()))
+            .collect(),
+    ))
 }
 
 fn parse_field_input(
@@ -1114,7 +1725,7 @@ fn parse_field_input(
     match field {
         Field::Text { .. } | Field::Textarea { .. } => Some(Value::String(value.to_string())),
         Field::Slug { uses: Some(_), .. } => Some(Value::String(value.to_string())),
-        Field::Slug { .. } | Field::Date { .. } => {
+        Field::Slug { .. } | Field::Date { .. } | Field::Email { .. } | Field::Url { .. } => {
             (!value.is_empty()).then(|| Value::String(value.to_string()))
         }
         Field::Datetime { .. } => {
@@ -1150,24 +1761,25 @@ fn parse_field_input(
             Err(_) if value.is_empty() => None,
             Err(_) => {
                 errors.push(format!("{name} must be an integer"));
-                None
+                Some(Value::String(value.to_string()))
             }
         },
         Field::Boolean { .. } => Some(Value::Bool(value == "true" || value == "on")),
+        Field::Set { .. } | Field::Relation { multiple: true, .. } if value.is_empty() => None,
         Field::Set { .. } | Field::Relation { multiple: true, .. } => {
             match serde_json::from_str::<Value>(value) {
                 Ok(value) => Some(value),
                 Err(_) => {
                     errors.push(format!("{name} must be valid JSON"));
-                    None
+                    Some(Value::String(value.to_string()))
                 }
             }
         }
         Field::Relation {
             multiple: false, ..
         } => (!value.trim().is_empty()).then(|| Value::String(value.to_string())),
-        Field::Collection { .. } => {
-            errors.push(format!("{name} cannot contain a nested collection"));
+        Field::Collection { .. } | Field::Block { .. } => {
+            errors.push(format!("{name} cannot contain a nested repeatable field"));
             None
         }
     }
@@ -1270,7 +1882,7 @@ mod tests {
         assert_eq!(data["summary"], "First line\nSecond line");
         assert_eq!(data["status"], "live");
 
-        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[]);
+        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
         assert!(page.contains("<textarea name='summary' maxlength='80'>"));
         assert!(page.contains("value='live' selected>Live &amp; public"));
     }
@@ -1302,7 +1914,7 @@ mod tests {
         assert_eq!(data["rating"], 4.5);
         assert_eq!(data["sections"][0]["rating"], 2.5);
 
-        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[]);
+        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
         assert!(page.contains("data-slug-source='title'"));
         assert!(page.contains("maxlength='80'"));
         assert!(page.contains("type='date' name='publication_date'"));
@@ -1320,9 +1932,125 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert_eq!(data["published_at"], "not-a-date");
         assert_eq!(data["rating"], "not-a-number");
-        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[]);
+        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
         assert!(page.contains("type='text' name='published_at' value='not-a-date'"));
         assert!(page.contains("type='text' name='rating' value='not-a-number'"));
+    }
+
+    #[test]
+    fn relation_forms_preserve_order_duplicates_and_optional_shapes() {
+        let registry = Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      related: {type: relation, to: articles, multiple: true}
+      missing: {type: relation, to: articles, multiple: true}
+      unknown: {type: relation, to: articles, multiple: true}
+      empty: {type: relation, to: articles, multiple: true}
+      body:
+        type: block
+        blocks:
+          text:
+            fields:
+              related: {type: relation, to: articles, multiple: true}
+"#,
+        )
+        .unwrap();
+        let form: HashMap<_, _> = [
+            ("related.__relations", "array"),
+            ("related.8.__present", "true"),
+            ("related.8.__record", "beta"),
+            ("related.2.__present", "true"),
+            ("related.2.__record", "alpha"),
+            ("related.9.__present", "true"),
+            ("related.9.__record", "alpha"),
+            ("related.10.__present", "true"),
+            ("related.10.__record", ""),
+            ("missing.__relations", "absent"),
+            ("unknown.__relations", "null"),
+            ("empty.__relations", "array"),
+            ("body.1.__present", "true"),
+            ("body.1.__type", "text"),
+            ("body.1.data.related.__relations", "array"),
+            ("body.1.data.related.0.__present", "true"),
+            ("body.1.data.related.0.__record", "<invalid ID>"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let (data, errors) = record_data(&registry, "articles", &form);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            data["related"],
+            serde_json::json!(["alpha", "beta", "alpha"])
+        );
+        assert!(data.get("missing").is_none());
+        assert_eq!(data.get("unknown"), Some(&Value::Null));
+        assert_eq!(data["empty"], serde_json::json!([]));
+        assert_eq!(
+            data["body"][0]["data"]["related"],
+            serde_json::json!(["<invalid ID>"])
+        );
+        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
+        assert!(page.contains("name='body.0.data.related.0.__record' value='&lt;invalid ID&gt;'"));
+
+        let legacy = HashMap::from([("related".to_string(), r#"["beta","alpha"]"#.to_string())]);
+        let (data, errors) = record_data(&registry, "articles", &legacy);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(data["related"], serde_json::json!(["beta", "alpha"]));
+    }
+
+    #[test]
+    fn multiple_select_forms_preserve_order_and_distinguish_empty_from_omitted() {
+        let registry = Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      topics:
+        type: select
+        multiple: true
+        options: {news: News, guide: 'Guide & help'}
+        default: [news]
+      sections:
+        type: collection
+        fields:
+          topics:
+            type: select
+            multiple: true
+            options: {news: News, guide: Guide}
+"#,
+        )
+        .unwrap();
+        let form = HashMap::from([
+            ("topics.__choices".to_string(), "true".to_string()),
+            ("topics.__choice.10".to_string(), "news".to_string()),
+            ("topics.__choice.2".to_string(), "guide".to_string()),
+            ("sections.0.__present".to_string(), "true".to_string()),
+            (
+                "sections.0.topics.__choices".to_string(),
+                "true".to_string(),
+            ),
+        ]);
+        let (data, errors) = record_data(&registry, "articles", &form);
+        assert!(errors.is_empty());
+        assert_eq!(data["topics"], serde_json::json!(["guide", "news"]));
+        assert_eq!(data["sections"][0]["topics"], serde_json::json!([]));
+        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
+        assert!(page.contains("name='topics.__choice.0' value='guide' checked"));
+        assert!(page.contains("Guide &amp; help"));
+        assert!(page.contains("name='sections.0.topics.__choice.0' value='news'>"));
+
+        let empty = HashMap::from([("topics.__choices".to_string(), "true".to_string())]);
+        let (data, _) = record_data(&registry, "articles", &empty);
+        assert_eq!(data["topics"], serde_json::json!([]));
+        let (data, _) = record_data(&registry, "articles", &HashMap::new());
+        assert!(data.get("topics").is_none());
     }
 
     #[test]
@@ -1348,7 +2076,7 @@ mod tests {
         assert_eq!(data["sections"][0]["featured"], true);
         assert_eq!(data["sections"][1]["heading"], "Second");
 
-        let page = render_editor(&registry, "pages", Some(&data), None, "csrf", &[]);
+        let page = render_editor(&registry, "pages", Some(&data), None, "csrf", &[], "");
         assert!(page.contains("data-limit='3'"));
         assert!(page.contains("data-collection-action='add'"));
         assert!(page.contains("data-collection-action='remove'"));
@@ -1368,7 +2096,55 @@ mod tests {
         let database_url = database_path.to_string_lossy().into_owned();
         let registry = Arc::new(
             Registry::from_yaml(
-                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n        required: true\n      featured:\n        type: boolean\n        default: true\n      views:\n        type: integer\n        min: 0\n      sections:\n        type: collection\n        limit: 3\n        fields:\n          heading:\n            type: text\n            required: true\n",
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+      featured:
+        type: boolean
+        default: true
+      views:
+        type: integer
+        min: 0
+      email:
+        type: email
+      author: {type: relation, to: authors}
+      contributors: {type: relation, to: authors, multiple: true}
+      sections:
+        type: collection
+        limit: 3
+        fields:
+          heading:
+            type: text
+            required: true
+          website:
+            type: url
+            default: "https://example.com"
+          author: {type: relation, to: authors}
+          contributors: {type: relation, to: authors, multiple: true}
+      body_blocks:
+        type: block
+        blocks:
+          text:
+            fields:
+              content: {type: textarea, required: true}
+          quote:
+            fields:
+              content: {type: textarea, required: true}
+              attribution: {type: text}
+              source: {type: relation, to: authors}
+              contributors: {type: relation, to: authors, multiple: true}
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text}
+"#,
             )
             .unwrap(),
         );
@@ -1376,8 +2152,17 @@ mod tests {
         let repository: Arc<dyn Repository> = Arc::new(repository);
         let service = Arc::new(application::ContentService::new(
             registry.clone(),
-            repository,
+            repository.clone(),
         ));
+        let author = service
+            .create_draft("authors", serde_json::json!({"name": "Ada & <friends>"}))
+            .await
+            .unwrap();
+        let unrelated = service
+            .create_draft("articles", serde_json::json!({"title": "Unrelated draft"}))
+            .await
+            .unwrap();
+        assert!(service.public_record(&author.id).await.unwrap().is_none());
         let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
             .data(registry.clone())
             .data(service.clone())
@@ -1509,9 +2294,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(new_record.status(), StatusCode::OK);
+        assert_eq!(new_record.headers()[header::CACHE_CONTROL], "no-store");
         let page = to_bytes(new_record.into_body(), usize::MAX).await.unwrap();
         let page = String::from_utf8(page.to_vec()).unwrap();
         assert!(page.contains("data-collection-action='add'"));
+        assert!(page.contains("name='email' value='' inputmode='email'"));
+        assert!(page.contains("value='https://example.com' inputmode='url'"));
+        assert!(page.contains("data-block-template='quote'"));
+        let author_list = relation_datalist_id("authors");
+        assert_eq!(
+            page.matches(&format!("<datalist id='{author_list}'>"))
+                .count(),
+            1
+        );
+        assert!(page.contains(&format!("name='author' value='' list='{author_list}'")));
+        assert!(page.contains(&format!(
+            "name='sections.__INDEX__.author' value='' list='{author_list}'"
+        )));
+        assert!(page.contains(&format!(
+            "name='body_blocks.__INDEX__.data.source' value='' list='{author_list}'"
+        )));
+        assert!(page.contains(&format!(
+            "name='body_blocks.__INDEX__.data.contributors.__INDEX__.__record' value='' list='{author_list}'"
+        )));
+        assert!(page.contains(&format!(
+            "<option value='{}'>Ada &amp; &lt;friends&gt;</option>",
+            author.id
+        )));
+        assert!(!page.contains("Unrelated draft"));
         assert!(page.contains("<form method='post' action='/admin/articles' class='editor-form'>"));
         let marker = "name='csrf_token' value='";
         let csrf_token = page
@@ -1520,6 +2330,42 @@ mod tests {
             .map(|(value, _)| value)
             .unwrap();
 
+        let stale_draft = repository.create(&storage::CreateRecord {
+            record_type: "articles".to_string(),
+            data: serde_json::json!({"title": "Stale draft", "body_blocks": [
+                {"type": "quote", "data": {"content": "Preserve draft", "source": "unavailable"}}
+            ]}),
+            locale: None,
+            base_id: None,
+        }).await.unwrap();
+        let publish_error = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/admin/records/{}/publish", stale_draft.id))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf_token={csrf_token}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(publish_error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let publish_error = to_bytes(publish_error.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let publish_error = std::str::from_utf8(&publish_error).unwrap();
+        assert!(publish_error.contains("body_blocks[0].data.source"));
+        assert!(publish_error.contains("Preserve draft"));
+        assert!(repository
+            .read_published(&stale_draft.id)
+            .await
+            .unwrap()
+            .is_none());
+        drop(repository);
+
+        let invalid_blocks = "body_blocks.3.__present=true&body_blocks.3.__type=text&body_blocks.3.data.content=Opening&body_blocks.6.__present=true&body_blocks.6.__type=quote&body_blocks.6.data.attribution=Ada";
         let invalid_form = router
             .clone()
             .oneshot(
@@ -1529,7 +2375,7 @@ mod tests {
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "csrf_token={csrf_token}&title=Invalid&featured_present=true&featured=true&views=-1"
+                        "csrf_token={csrf_token}&title=Invalid&featured_present=true&featured=true&views=-1&email=Editor%20%3Ceditor%40example.com%3E&sections.0.__present=true&sections.0.heading=Intro&sections.0.website=ftp%3A%2F%2Fexample.com&{invalid_blocks}"
                     )))
                     .unwrap(),
             )
@@ -1541,6 +2387,40 @@ mod tests {
             .unwrap();
         let invalid_page = String::from_utf8(invalid_page.to_vec()).unwrap();
         assert!(invalid_page.contains("name='featured' value='true' checked"));
+        assert!(invalid_page.contains("email: expected a valid email address"));
+        assert!(
+            invalid_page.contains("sections[0].website: expected an absolute HTTP or HTTPS URL")
+        );
+        assert!(invalid_page.contains("name='email' value='Editor &lt;editor@example.com&gt;'"));
+        assert!(invalid_page.contains("name='sections.0.website' value='ftp://example.com'"));
+        assert!(invalid_page.contains("body_blocks[1].data.content: required field missing"));
+        assert!(invalid_page.contains("name='body_blocks.0.data.content'>Opening"));
+        assert!(invalid_page.contains("name='body_blocks.1.data.attribution' value='Ada'"));
+
+        let invalid_relation = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/admin/articles")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf_token={csrf_token}&title=Invalid+relation&author={}",
+                        unrelated.id
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid_relation.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let invalid_relation = to_bytes(invalid_relation.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let invalid_relation = std::str::from_utf8(&invalid_relation).unwrap();
+        assert!(invalid_relation.contains("field &#x27;author&#x27; references"));
+        assert!(invalid_relation.contains(&format!("name='author' value='{}'", unrelated.id)));
+        assert!(invalid_relation.contains("Ada &amp; &lt;friends&gt;"));
 
         let missing_csrf = router
             .clone()
@@ -1557,6 +2437,9 @@ mod tests {
             .unwrap();
         assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
 
+        let author_id = &author.id;
+        let valid_blocks = format!("{invalid_blocks}&body_blocks.6.data.content=Keep%20going&body_blocks.6.data.source={author_id}&body_blocks.6.data.contributors.__relations=array&body_blocks.6.data.contributors.4.__present=true&body_blocks.6.data.contributors.4.__record={author_id}&body_blocks.9.__present=true&body_blocks.9.__type=text&body_blocks.9.data.content=Closing");
+        let references = format!("contributors.__relations=array&contributors.0.__present=true&contributors.0.__record={author_id}&sections.0.contributors.__relations=array&sections.0.contributors.2.__present=true&sections.0.contributors.2.__record={author_id}");
         let create = router
             .clone()
             .oneshot(
@@ -1566,7 +2449,7 @@ mod tests {
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "csrf_token={csrf_token}&title=%3Cscript%3Ehello%3C%2Fscript%3E&sections.0.__present=true&sections.0.heading=Intro&sections.1.__present=true&sections.1.heading=Details"
+                        "csrf_token={csrf_token}&title=%3Cscript%3Ehello%3C%2Fscript%3E&email=Editor%2BNews%40B%C3%BCcher.example&author={author_id}&sections.0.__present=true&sections.0.heading=Intro&sections.0.author={author_id}&sections.0.website=HTTPS%3A%2F%2FB%C3%BCcher.example%2F%C3%9Cber&sections.1.__present=true&sections.1.heading=Details&sections.1.website=&{valid_blocks}&{references}"
                     )))
                     .unwrap(),
             )
@@ -1643,6 +2526,11 @@ mod tests {
         let preview_html = to_bytes(preview.into_body(), usize::MAX).await.unwrap();
         let preview_html = String::from_utf8(preview_html.to_vec()).unwrap();
         assert!(preview_html.contains("&lt;script&gt;hello"));
+        assert!(preview_html.contains("<p>Opening</p>"));
+        assert!(preview_html.contains("<blockquote>Keep going</blockquote>"));
+        assert!(preview_html.contains("<p>Closing</p>"));
+        assert!(preview_html.find("<p>Opening") < preview_html.find("<blockquote>Keep going"));
+        assert!(preview_html.find("<blockquote>Keep going") < preview_html.find("<p>Closing"));
 
         let public_before_publish = router
             .clone()
@@ -1724,6 +2612,26 @@ mod tests {
             .unwrap();
         let edit_body = to_bytes(edit.into_body(), usize::MAX).await.unwrap();
         let edit_page = String::from_utf8(edit_body.to_vec()).unwrap();
+        assert!(edit_page.contains("name='email' value='Editor+News@Bücher.example'"));
+        assert!(edit_page.contains("name='sections.0.website' value='HTTPS://Bücher.example/Über'"));
+        assert!(edit_page.contains("name='sections.1.website' value='https://example.com'"));
+        assert!(edit_page.contains("name='body_blocks.1.__type' value='quote'"));
+        assert!(edit_page.contains("name='body_blocks.1.data.attribution' value='Ada'"));
+        assert!(edit_page.contains(&format!(
+            "name='author' value='{author_id}' list='{author_list}'"
+        )));
+        assert!(edit_page.contains(&format!(
+            "name='sections.0.author' value='{author_id}' list='{author_list}'"
+        )));
+        assert!(edit_page.contains(&format!(
+            "name='body_blocks.1.data.source' value='{author_id}' list='{author_list}'"
+        )));
+        assert!(edit_page.contains(&format!(
+            "name='body_blocks.1.data.contributors.0.__record' value='{author_id}' list='{author_list}'"
+        )));
+        assert!(edit_page.contains(&format!(
+            "name='sections.0.contributors.0.__record' value='{author_id}' list='{author_list}'"
+        )));
         let edit_csrf = edit_page
             .split_once(marker)
             .and_then(|(_, tail)| tail.split_once('\''))
@@ -1760,6 +2668,7 @@ mod tests {
             .unwrap();
         let public_after_edit_html = String::from_utf8(public_after_edit_body.to_vec()).unwrap();
         assert!(public_after_edit_html.contains("&lt;script&gt;hello"));
+        assert!(public_after_edit_html.contains("<blockquote>Keep going</blockquote>"));
         assert!(!public_after_edit_html.contains("New draft"));
 
         drop(router);
@@ -1768,6 +2677,27 @@ mod tests {
             Arc::from(storage::create_repository(&database_url).await.unwrap());
         let persisted = reopened.read_published(record_id).await.unwrap().unwrap();
         assert_eq!(persisted.data["title"], "<script>hello</script>");
+        assert_eq!(persisted.data["email"], "Editor+News@Bücher.example");
+        assert_eq!(
+            persisted.data["body_blocks"],
+            serde_json::json!([
+                {"type": "text", "data": {"content": "Opening"}},
+                {"type": "quote", "data": {"content": "Keep going", "attribution": "Ada", "source": author_id, "contributors": [author_id]}},
+                {"type": "text", "data": {"content": "Closing"}}
+            ])
+        );
+        assert_eq!(
+            persisted.data["contributors"],
+            serde_json::json!([author_id])
+        );
+        assert_eq!(
+            persisted.data["sections"][0]["contributors"],
+            serde_json::json!([author_id])
+        );
+        assert_eq!(
+            persisted.data["sections"][0]["website"],
+            "HTTPS://Bücher.example/Über"
+        );
         drop(reopened);
         std::fs::remove_file(database_path).unwrap();
     }

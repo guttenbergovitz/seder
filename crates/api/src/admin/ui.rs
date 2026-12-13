@@ -50,7 +50,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js' defer></script><script src='/admin/assets/components.js' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=2' defer></script><script src='/admin/assets/components.js' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -64,23 +64,36 @@ pub fn admin_page(
 ) -> String {
     let mut body = String::from("<div class='admin-shell'><aside class='admin-sidebar'><a class='brand' href='/admin/dashboard'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><nav aria-label='Administration'><p class='nav-label'>Workspace</p>");
     body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/dashboard'>{}<span>Overview</span></a><p class='nav-label'>Content</p>",
-        if active == Some("dashboard") { " active" } else { "" },
+        "<a class='nav-link{}' href='/admin/dashboard'>{}<span>Overview</span></a>",
+        if active == Some("dashboard") {
+            " active"
+        } else {
+            ""
+        },
         icon(Icon::Layout)
     ));
-    for (key, definition) in &registry.collections {
-        body.push_str(&format!(
-            "<a class='nav-link{}' href='/admin/{}'>{}<span>{}</span>{}</a>",
-            if active == Some(key.as_str()) {
-                " active"
-            } else {
-                ""
-            },
-            escape_html(key),
-            icon(Icon::File),
-            escape_html(&definition.name),
-            icon(Icon::ChevronRight)
-        ));
+    for (heading, definitions) in [
+        ("Content", &registry.collections),
+        ("Components", &registry.components),
+    ] {
+        if definitions.is_empty() {
+            continue;
+        }
+        body.push_str(&format!("<p class='nav-label'>{heading}</p>"));
+        for (key, definition) in definitions {
+            body.push_str(&format!(
+                "<a class='nav-link{}' href='/admin/{}'>{}<span>{}</span>{}</a>",
+                if active == Some(key.as_str()) {
+                    " active"
+                } else {
+                    ""
+                },
+                escape_html(key),
+                icon(Icon::File),
+                escape_html(&definition.name),
+                icon(Icon::ChevronRight)
+            ));
+        }
     }
     body.push_str("</nav><div class='sidebar-footer'><div class='workspace-note'><span class='workspace-dot'></span><span>Content workspace</span></div>");
     body.push_str(&format!(

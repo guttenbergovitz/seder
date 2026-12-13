@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::error::Error;
+use std::{error::Error, fmt};
 
 pub mod postgres;
 pub mod sqlite;
@@ -42,16 +42,112 @@ pub struct UpdateRecord {
     pub data: Value,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct RelationReference {
+    pub path: String,
+    pub target_type: String,
+    pub target_id: String,
+}
+
+#[derive(Debug)]
+pub struct InvalidReference(pub RelationReference);
+
+impl fmt::Display for InvalidReference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reference = &self.0;
+        write!(
+            formatter,
+            "field '{}' references '{}', which is missing or not a '{}' record",
+            reference.path, reference.target_id, reference.target_type
+        )
+    }
+}
+
+impl Error for InvalidReference {}
+
+#[derive(Debug)]
+pub struct InboundReference {
+    pub record_id: String,
+    pub record_type: String,
+    pub published: bool,
+    pub field_path: String,
+}
+
+impl fmt::Display for InboundReference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let version = if self.published {
+            "published snapshot"
+        } else {
+            "current document"
+        };
+        write!(
+            formatter,
+            "cannot delete a referenced record: {version} '{}' ({}) uses it at '{}'",
+            self.record_id, self.record_type, self.field_path
+        )
+    }
+}
+
+impl Error for InboundReference {}
+
+pub type ReferenceInspector = Box<dyn Fn(&str, &str, &Value) -> Option<String> + Send + Sync>;
+
+fn inspect_active_references(
+    inspect: &ReferenceInspector,
+    target_type: &str,
+    id: &str,
+    record_type: &str,
+    draft: &str,
+    published: Option<&str>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    for (published, data) in [(false, Some(draft)), (true, published)] {
+        if let Some(data) = data {
+            let data = serde_json::from_str(data)?;
+            if let Some(field_path) = inspect(target_type, record_type, &data) {
+                return Err(Box::new(InboundReference {
+                    record_id: id.to_string(),
+                    record_type: record_type.to_string(),
+                    published,
+                    field_path,
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
-    async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>>;
+    async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        self.create_with_references(record, Vec::new()).await
+    }
+    async fn create_with_references(
+        &self,
+        record: &CreateRecord,
+        references: Vec<RelationReference>,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>>;
     async fn update(
         &self,
         id: &str,
         record: &UpdateRecord,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        self.update_with_references(id, record, Vec::new()).await
+    }
+    async fn update_with_references(
+        &self,
+        id: &str,
+        record: &UpdateRecord,
+        references: Vec<RelationReference>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
-    async fn delete(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn delete(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        self.delete_with_reference_check(id, None).await
+    }
+    async fn delete_with_reference_check(
+        &self,
+        id: &str,
+        inspector: Option<ReferenceInspector>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn read_published(
@@ -97,5 +193,133 @@ pub async fn create_repository(
         // Default to SQLite
         let repo = sqlite::SqliteRepository::connect(database_url).await?;
         Ok(Box::new(repo))
+    }
+}
+
+#[cfg(test)]
+async fn verify_reference_guard_across_connections(
+    writer: &dyn Repository,
+    deleter: &dyn Repository,
+) {
+    use serde_json::json;
+
+    fn document(record_type: &str, data: Value) -> CreateRecord {
+        CreateRecord {
+            record_type: record_type.to_string(),
+            data,
+            locale: None,
+            base_id: None,
+        }
+    }
+
+    fn inspector(target: &str) -> ReferenceInspector {
+        let target = target.to_string();
+        Box::new(move |target_type, source_type, data| {
+            (target_type == "race_targets"
+                && source_type == "race_hosts"
+                && data["related"] == target)
+                .then(|| "related".to_string())
+        })
+    }
+
+    fn references(target: &str) -> Vec<RelationReference> {
+        vec![RelationReference {
+            path: "related".to_string(),
+            target_type: "race_targets".to_string(),
+            target_id: target.to_string(),
+        }]
+    }
+
+    let target = writer
+        .create(&document("race_targets", json!({})))
+        .await
+        .unwrap();
+    let source = writer
+        .create_with_references(
+            &document("race_hosts", json!({"related": target.id})),
+            references(&target.id),
+        )
+        .await
+        .unwrap();
+    assert!(writer.publish(&source.id).await.unwrap());
+    writer
+        .update(&source.id, &UpdateRecord { data: json!({}) })
+        .await
+        .unwrap();
+    let error = deleter
+        .delete_with_reference_check(&target.id, Some(inspector(&target.id)))
+        .await
+        .unwrap_err();
+    let conflict = error.downcast_ref::<InboundReference>().unwrap();
+    assert!(conflict.published);
+    assert_eq!(conflict.record_id, source.id);
+    assert_eq!(conflict.field_path, "related");
+    assert!(writer.unpublish(&source.id).await.unwrap());
+    assert!(deleter
+        .delete_with_reference_check(&target.id, Some(inspector(&target.id)))
+        .await
+        .unwrap());
+    assert!(writer.delete(&source.id).await.unwrap());
+
+    for update in [false, true] {
+        for _ in 0..5 {
+            let target = writer
+                .create(&document("race_targets", json!({})))
+                .await
+                .unwrap();
+            let source = if update {
+                Some(
+                    writer
+                        .create(&document("race_hosts", json!({})))
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let save = async {
+                let data = json!({"related": target.id});
+                if let Some(source) = &source {
+                    writer
+                        .update_with_references(
+                            &source.id,
+                            &UpdateRecord { data },
+                            references(&target.id),
+                        )
+                        .await
+                } else {
+                    writer
+                        .create_with_references(
+                            &document("race_hosts", data),
+                            references(&target.id),
+                        )
+                        .await
+                }
+            };
+            let delete =
+                deleter.delete_with_reference_check(&target.id, Some(inspector(&target.id)));
+            let (save, delete) = tokio::join!(save, delete);
+            match (save, delete) {
+                (Ok(saved), Err(error)) => {
+                    assert!(error.is::<InboundReference>(), "{error}");
+                    assert_eq!(saved.data["related"], target.id);
+                    assert!(deleter.read(&target.id).await.unwrap().is_some());
+                    assert!(writer.delete(&saved.id).await.unwrap());
+                    assert!(deleter.delete(&target.id).await.unwrap());
+                }
+                (Err(error), Ok(true)) => {
+                    assert!(error.is::<InvalidReference>(), "{error}");
+                    assert!(writer.read(&target.id).await.unwrap().is_none());
+                    if let Some(source) = source {
+                        assert_eq!(
+                            writer.read(&source.id).await.unwrap().unwrap().data,
+                            json!({})
+                        );
+                        assert!(writer.delete(&source.id).await.unwrap());
+                    }
+                }
+                outcome => panic!("write and delete must have exactly one winner: {outcome:?}"),
+            }
+        }
     }
 }
