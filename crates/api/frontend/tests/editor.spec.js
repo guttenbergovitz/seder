@@ -363,3 +363,48 @@ test('uploads media, sets its focal point and picks it as an article cover', asy
   const html = await preview.text();
   expect(html).toContain('alt="Harbour at dusk"');
 });
+
+test('inserts a library image into rich text with per-use alt text and caption', async ({ page }) => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEElEQVR4nGM4UWEDRwzIHACe2gvhFuP11QAAAABJRU5ErkJggg==', 'base64');
+  await page.goto('/admin/media');
+  await page.locator('[data-media-file]').setInputFiles({ name: 'Lighthouse.png', mimeType: 'image/png', buffer: png });
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  const mediaId = page.url().split('/records/')[1].split('/')[0];
+
+  await page.goto('/admin/articles/new');
+  await page.locator('input[name=title]').fill('Coastline');
+  const editor = page.locator('[data-rich-editor]').first();
+  await editor.locator('.rich-content').click();
+  await page.keyboard.type('Before the image');
+  await editor.getByRole('button', { name: 'Image from the media library' }).click();
+  const panel = editor.getByRole('group', { name: 'Image' });
+  await expect(panel.getByRole('button', { name: 'Remove image' })).toBeHidden();
+  await panel.getByLabel('Search images').fill('light');
+  await panel.getByRole('button', { name: 'Lighthouse' }).click();
+  await panel.getByLabel('Alternative text').fill('Lighthouse <at> dawn');
+  await panel.getByLabel('Caption').fill('Hel & beyond');
+  await panel.getByRole('button', { name: 'Insert image' }).click();
+  await expect(editor.locator('.rich-content figure img')).toHaveAttribute('alt', 'Lighthouse <at> dawn');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const saved = JSON.parse(await page.locator('textarea[name=body]').inputValue());
+  expect(saved.content.at(-1)).toEqual({ type: 'image', attrs: { media: mediaId, alt: 'Lighthouse <at> dawn', caption: 'Hel & beyond' } });
+  const figure = editor.locator('.rich-content figure');
+  await expect(figure.locator('figcaption')).toHaveText('Hel & beyond');
+
+  await figure.click();
+  await editor.getByRole('button', { name: 'Image from the media library' }).click();
+  await expect(panel.getByRole('button', { name: 'Update image' })).toBeVisible();
+  await panel.getByLabel('Caption').fill('');
+  await panel.getByRole('button', { name: 'Update image' }).click();
+  await expect(figure.locator('figcaption')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const preview = await page.request.get(page.url().replace('/edit', '/preview'));
+  const html = await preview.text();
+  expect(html).toContain('alt="Lighthouse &lt;at&gt; dawn"');
+  expect(html).toContain(`/admin/media/${mediaId}/original`);
+  expect(html).not.toContain('<figcaption>');
+});

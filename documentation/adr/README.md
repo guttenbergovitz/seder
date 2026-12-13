@@ -74,3 +74,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0048 | [Image delivery through embedded Murklet](0048-image-delivery-through-embedded-murklet.md) | Accepted |
 | 0049 | [Media uploads and original delivery](0049-media-uploads-and-original-delivery.md) | Accepted |
 | 0050 | [File and image fields](0050-file-and-image-fields.md) | Accepted |
+| 0051 | [Images in rich text](0051-images-in-rich-text.md) | Accepted |

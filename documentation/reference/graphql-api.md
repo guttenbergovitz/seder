@@ -81,7 +81,7 @@ Media records are documents of type `media`. `mediaUrl` returns the path of
 the original, `/media/{id}/original.{ext}`, for media documents and `null`
 otherwise. The path serves the file while the record is published.
 Every document also exposes `assets`, the published media it references
-through `file`, `image` or relation fields. Each asset has `id`, `url`,
+through `file`, `image` or relation fields and rich text image nodes. Each asset has `id`, `url`,
 `mime` and, when known, `title`, `alt`, `filename`, `width`, `height`,
 `focal_x` and `focal_y`. `data` keeps the referenced IDs in their saved
 order ([ADR 0050](../adr/0050-file-and-image-fields.md)).

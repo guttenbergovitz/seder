@@ -20,6 +20,9 @@ to the product contract.
   show thumbnails, GraphQL documents expose resolved `assets`, and the
   default theme renders the cover image and gallery with alternative text
   (ADR 0050).
+- Images from the media library in rich text, with per-use alternative text
+  and captions. Documents store media IDs, references follow the deletion
+  rules, and rendering omits unpublished media (ADR 0051).
 
 ### Changed
 

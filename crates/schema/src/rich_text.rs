@@ -5,19 +5,75 @@ const MAX_DEPTH: usize = 16;
 const MAX_NODES: usize = 2_048;
 const MAX_TEXT_LENGTH: usize = 100_000;
 const MAX_LINK_LENGTH: usize = 2_048;
+const MAX_ALT_LENGTH: usize = 1_000;
+const MAX_CAPTION_LENGTH: usize = 500;
+
+/// How an image node's media reference is delivered (ADR 0051).
+pub struct ImageSource {
+    pub url: String,
+    /// The media item's own alternative text, used when the node has none.
+    pub alt: Option<String>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+}
+
+/// Looks up how an image node's media ID is delivered.
+pub type ImageResolver<'r> = &'r dyn Fn(&str) -> Option<ImageSource>;
 
 pub fn validate(document: &Value, path: &str) -> Result<(), FieldError> {
     let mut writer = DocumentWriter::default();
     writer.node(document, path, Kind::Document, 0)
 }
 
+/// Renders escaped HTML. Image nodes are omitted; use [`render_html_with`]
+/// to deliver them.
 pub fn render_html(document: &Value, path: &str) -> Result<String, FieldError> {
+    render_html_with(document, path, &|_| None)
+}
+
+/// Renders escaped HTML, delivering image nodes through `resolve`. A node
+/// whose media item `resolve` does not return is omitted, so unpublished
+/// media never appear.
+pub fn render_html_with(
+    document: &Value,
+    path: &str,
+    resolve: ImageResolver<'_>,
+) -> Result<String, FieldError> {
     let mut writer = DocumentWriter {
         html: Some(String::new()),
+        resolve: Some(resolve),
         ..DocumentWriter::default()
     };
     writer.node(document, path, Kind::Document, 0)?;
     Ok(writer.html.unwrap_or_default())
+}
+
+/// Media IDs referenced by image nodes, with the path of each `media`
+/// attribute. Malformed nodes are skipped; validation reports them.
+pub fn media_references(document: &Value, path: &str) -> Vec<(String, String)> {
+    fn walk(value: &Value, path: &str, found: &mut Vec<(String, String)>) {
+        let Some(object) = value.as_object() else {
+            return;
+        };
+        if object.get("type").and_then(Value::as_str) == Some("image") {
+            if let Some(id) = object
+                .get("attrs")
+                .and_then(|attrs| attrs.get("media"))
+                .and_then(Value::as_str)
+            {
+                found.push((format!("{path}.attrs.media"), id.to_string()));
+            }
+            return;
+        }
+        if let Some(Value::Array(children)) = object.get("content") {
+            for (index, child) in children.iter().enumerate() {
+                walk(child, &format!("{path}.content[{index}]"), found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(document, path, &mut found);
+    found
 }
 
 #[derive(Clone, Copy)]
@@ -35,7 +91,7 @@ impl Kind {
             Self::Document => node == "doc",
             Self::Block => matches!(
                 node,
-                "paragraph" | "heading" | "blockquote" | "bulletList" | "orderedList"
+                "paragraph" | "heading" | "blockquote" | "bulletList" | "orderedList" | "image"
             ),
             Self::Inline => matches!(node, "text" | "hardBreak"),
             Self::ListItem => node == "listItem",
@@ -45,13 +101,14 @@ impl Kind {
 }
 
 #[derive(Default)]
-struct DocumentWriter {
+struct DocumentWriter<'r> {
     html: Option<String>,
+    resolve: Option<ImageResolver<'r>>,
     nodes: usize,
     text_length: usize,
 }
 
-impl DocumentWriter {
+impl DocumentWriter<'_> {
     fn node(
         &mut self,
         value: &Value,
@@ -79,6 +136,9 @@ impl DocumentWriter {
         }
         if matches!(expected, Kind::Inline) {
             return self.inline(object, node, path);
+        }
+        if node == "image" {
+            return self.image(object, path);
         }
         self.container(object, node, path, depth)
     }
@@ -233,6 +293,70 @@ impl DocumentWriter {
         for tag in opened.into_iter().rev() {
             self.close(tag);
         }
+        Ok(())
+    }
+
+    /// A block image: `attrs.media` names a media record; optional `alt`
+    /// and `caption` belong to this use (ADR 0051).
+    fn image(&mut self, node: &Map<String, Value>, path: &str) -> Result<(), FieldError> {
+        check_keys(node, path, &["type", "attrs"])?;
+        let attrs_path = format!("{path}.attrs");
+        let attrs = node
+            .get("attrs")
+            .and_then(Value::as_object)
+            .ok_or_else(|| error(&attrs_path, "expected image attributes"))?;
+        check_keys(attrs, &attrs_path, &["media", "alt", "caption"])?;
+        let media = attrs
+            .get("media")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 64
+                    && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+            .ok_or_else(|| error(&format!("{attrs_path}.media"), "expected a media record ID"))?;
+        let text = |key: &str, max: usize| -> Result<Option<&str>, FieldError> {
+            match attrs.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) if text.chars().count() <= max => Ok(Some(text.as_str())),
+                _ => Err(error(
+                    &format!("{attrs_path}.{key}"),
+                    format!("expected text of at most {max} characters"),
+                )),
+            }
+        };
+        let alt = text("alt", MAX_ALT_LENGTH)?;
+        let caption =
+            text("caption", MAX_CAPTION_LENGTH)?.filter(|caption| !caption.trim().is_empty());
+        self.text_length += alt.map_or(0, |alt| alt.chars().count())
+            + caption.map_or(0, |caption| caption.chars().count());
+        if self.text_length > MAX_TEXT_LENGTH {
+            return Err(error(
+                &attrs_path,
+                format!("rich text exceeds {MAX_TEXT_LENGTH} Unicode scalar values"),
+            ));
+        }
+        let Some(source) = self.resolve.and_then(|resolve| resolve(media)) else {
+            return Ok(());
+        };
+        let alt = alt.map(str::to_string).or(source.alt).unwrap_or_default();
+        let mut tag = String::new();
+        self.write("<figure><img src=\"");
+        self.escaped(&source.url);
+        self.write("\" alt=\"");
+        self.escaped(&alt);
+        self.write("\"");
+        if let (Some(width), Some(height)) = (source.width, source.height) {
+            tag.push_str(&format!(" width=\"{width}\" height=\"{height}\""));
+        }
+        tag.push_str(" loading=\"lazy\">");
+        self.write(&tag);
+        if let Some(caption) = caption {
+            self.write("<figcaption>");
+            self.escaped(caption);
+            self.write("</figcaption>");
+        }
+        self.write("</figure>");
         Ok(())
     }
 
@@ -406,6 +530,73 @@ mod tests {
             assert!(validate(&value, "body").is_err(), "{value}");
         }
         assert!(validate(&bad_link("/path#frag"), "body").is_ok());
+    }
+
+    #[test]
+    fn image_nodes_store_ids_and_render_per_use_text() {
+        let image = |attrs: Value| json!({"type": "image", "attrs": attrs});
+        let value = doc(json!([
+            image(json!({"media": "abc123", "alt": "Pier \"North\"", "caption": "<b>Gdańsk</b> at dusk"})),
+            {"type": "blockquote", "content": [image(json!({"media": "def456"}))]},
+            image(json!({"media": "gone"}))
+        ]));
+        assert!(validate(&value, "body").is_ok());
+        assert_eq!(
+            media_references(&value, "body"),
+            [
+                (
+                    "body.content[0].attrs.media".to_string(),
+                    "abc123".to_string()
+                ),
+                (
+                    "body.content[1].content[0].attrs.media".to_string(),
+                    "def456".to_string()
+                ),
+                (
+                    "body.content[2].attrs.media".to_string(),
+                    "gone".to_string()
+                ),
+            ]
+        );
+        let html = render_html_with(&value, "body", &|id| match id {
+            "abc123" => Some(ImageSource {
+                url: "/media/abc123/original.png".into(),
+                alt: Some("ignored".into()),
+                width: Some(3),
+                height: Some(2),
+            }),
+            "def456" => Some(ImageSource {
+                url: "/m/d.png".into(),
+                alt: Some("Library alt".into()),
+                width: None,
+                height: None,
+            }),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            html,
+            "<figure><img src=\"/media/abc123/original.png\" alt=\"Pier &quot;North&quot;\" width=\"3\" height=\"2\" loading=\"lazy\"><figcaption>&lt;b&gt;Gdańsk&lt;/b&gt; at dusk</figcaption></figure><blockquote><figure><img src=\"/m/d.png\" alt=\"Library alt\" loading=\"lazy\"></figure></blockquote>"
+        );
+        assert_eq!(
+            render_html(&value, "body").unwrap(),
+            "<blockquote></blockquote>"
+        );
+
+        for invalid in [
+            image(json!({"src": "https://example.com/x.png", "media": "a"})),
+            image(json!({"media": "../x"})),
+            image(json!({})),
+            image(json!({"media": "a", "alt": 3})),
+            image(json!({"media": "a", "caption": "x".repeat(501)})),
+            json!({"type": "image", "attrs": {"media": "a"}, "content": []}),
+            json!({"type": "paragraph", "content": [image(json!({"media": "a"}))]}),
+        ] {
+            assert!(
+                validate(&doc(json!([invalid.clone()])), "body").is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

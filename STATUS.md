@@ -133,7 +133,7 @@ fallback under ADR 0044.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Image derivatives, image nodes in rich text, record-backed choices, embeds, and field help and visibility. |
+| Editorial fields | Image derivatives, record-backed choices, embeds, and field help and visibility. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
@@ -161,6 +161,8 @@ relation fields and deletion checks
 `file` and `image` fields reference media singly or in ordered lists,
 reject non-images in image fields and resolve published assets for GraphQL
 and themes ([ADR 0050](documentation/adr/0050-file-and-image-fields.md)).
+Rich text can include library images with per-use alternative text and
+captions ([ADR 0051](documentation/adr/0051-images-in-rich-text.md)).
 Image derivatives through embedded Murklet wait for Murklet's embedding API
 (`seder-aze.8.2`, [ADR 0048](documentation/adr/0048-image-delivery-through-embedded-murklet.md)).
 

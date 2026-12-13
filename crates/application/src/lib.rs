@@ -1157,6 +1157,18 @@ fn collect_references(
         _ => ("", false, false),
     };
     match field {
+        Field::Richtext { .. } => {
+            for (path, id) in schema::rich_text::media_references(value, field_path) {
+                references(
+                    RelationReference {
+                        path,
+                        target_type: MEDIA_TYPE.to_string(),
+                        target_id: id,
+                    },
+                    true,
+                );
+            }
+        }
         Field::Relation { .. } | Field::File(_) | Field::Image(_) => {
             let ids: Vec<(String, &str)> = if multiple {
                 value
@@ -1238,7 +1250,6 @@ fn collect_references(
         }
         Field::Text { .. }
         | Field::Textarea { .. }
-        | Field::Richtext { .. }
         | Field::Slug { .. }
         | Field::Date { .. }
         | Field::Datetime { .. }
@@ -1292,17 +1303,29 @@ fn render_with_components(
     environment.add_filter("web_url", |value: Option<String>| {
         value.filter(|value| is_valid_web_url(value))
     });
+    // Filters must own their data; the asset map is small per page.
+    let images = Arc::new(assets.clone());
     environment.add_filter(
         "rich_text",
-        |document: minijinja::value::ViaDeserialize<Value>| {
-            schema::rich_text::render_html(&document.0, "rich text")
-                .map(minijinja::value::Value::from_safe_string)
-                .map_err(|error| {
-                    minijinja::Error::new(
-                        minijinja::ErrorKind::InvalidOperation,
-                        format!("{}: {}", error.path, error.message),
-                    )
+        move |document: minijinja::value::ViaDeserialize<Value>| {
+            schema::rich_text::render_html_with(&document.0, "rich text", &|id| {
+                let asset = images.get(id)?;
+                asset["mime"].as_str()?.starts_with("image/").then(|| {
+                    schema::rich_text::ImageSource {
+                        url: asset["url"].as_str().unwrap_or_default().to_string(),
+                        alt: asset["alt"].as_str().map(str::to_string),
+                        width: asset["width"].as_u64(),
+                        height: asset["height"].as_u64(),
+                    }
                 })
+            })
+            .map(minijinja::value::Value::from_safe_string)
+            .map_err(|error| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    format!("{}: {}", error.path, error.message),
+                )
+            })
         },
     );
     environment.add_template("record.html", template_source)?;
@@ -1471,6 +1494,88 @@ mod tests {
             .join("originals")
             .join(format!("{}.png", media.id))
             .exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rich_text_images_reference_media_and_render_per_use_text() {
+        let registry =
+            Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let root = std::env::temp_dir().join(format!("seder-rich-images-{}", std::process::id()));
+        let service = ContentService::new(registry, repository)
+            .with_media_store(MediaStore::new(&root, 1024));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+        let image = service.upload_media("pier.png", png).await.unwrap();
+        let pdf = service
+            .upload_media("notes.pdf", b"%PDF-1.7\n")
+            .await
+            .unwrap();
+        let body = |media: &str| {
+            json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "Before"}]},
+                {"type": "image", "attrs": {"media": media, "alt": "Pier <north>", "caption": "Gdańsk & Sopot"}}
+            ]})
+        };
+        let Err(ApplicationError::Validation(errors)) = service
+            .create_draft("articles", json!({"title": "x", "body": body(&pdf.id)}))
+            .await
+        else {
+            panic!("a PDF was accepted as a rich text image");
+        };
+        assert_eq!(errors[0].path, "body.content[1].attrs.media");
+        assert!(matches!(
+            service
+                .create_draft("articles", json!({"title": "x", "body": body("missing")}))
+                .await,
+            Err(ApplicationError::InvalidRelation(_))
+        ));
+
+        let article = service
+            .create_draft(
+                "articles",
+                json!({"title": "Harbour", "body": body(&image.id)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            article.data["body"]["content"][1]["attrs"]["media"],
+            image.id
+        );
+        service.publish(&article.id).await.unwrap();
+        assert!(matches!(
+            service.delete_draft(&image.id).await,
+            Err(ApplicationError::RecordReferenced(_))
+        ));
+        let public = service.public_record(&article.id).await.unwrap().unwrap();
+        let template = include_str!("../../../themes/default/templates/record.html");
+        let html = service
+            .render_composition(template, &public, RenderMode::Published)
+            .await
+            .unwrap();
+        assert!(html.contains(&format!(
+            "<figure><img src=\"/media/{}/original.png\" alt=\"Pier &lt;north&gt;\" width=\"3\" height=\"2\" loading=\"lazy\"><figcaption>Gdańsk &amp; Sopot</figcaption></figure>",
+            image.id
+        )), "{html}");
+
+        service.unpublish(&image.id).await.unwrap();
+        let html = service
+            .render_composition(template, &public, RenderMode::Published)
+            .await
+            .unwrap();
+        assert!(
+            !html.contains("<figure><img"),
+            "unpublished media stay out of public pages"
+        );
+        let preview = service
+            .render_composition(template, &public, RenderMode::Draft)
+            .await
+            .unwrap();
+        assert!(preview.contains(&format!("/admin/media/{}/original", image.id)));
         std::fs::remove_dir_all(root).unwrap();
     }
 
