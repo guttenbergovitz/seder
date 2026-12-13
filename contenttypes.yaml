@@ -7,9 +7,39 @@ collections:
         type: text
         required: true
         max_length: 100
+      summary:
+        type: textarea
+        max_length: 500
+      slug:
+        type: slug
+        uses: title
+        max_length: 100
+      publication_date:
+        type: date
+      published_at:
+        type: datetime
+      rating:
+        type: number
+        min: 0
+        max: 5
+      category:
+        type: select
+        options:
+          news: News
+          guide: Guide
+        default: news
       published:
         type: boolean
         default: false
       views:
         type: integer
         min: 0
+      sections:
+        type: collection
+        limit: 12
+        fields:
+          heading:
+            type: text
+            required: true
+          introduction:
+            type: text

@@ -1,3 +1,6 @@
+mod catalogue;
+mod ui;
+
 use crate::AppSchema;
 use application::{render_record, ApplicationError};
 use axum::{
@@ -9,14 +12,22 @@ use axum::{
     routing::{get, post},
     Extension, Router,
 };
-use schema::{Field, Registry};
+use schema::{
+    validate::MAX_COLLECTION_ITEMS,
+    value::{datetime_from_input, datetime_to_input, is_valid_date},
+    Field, FieldMap, Registry,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
+};
+use ui::{
+    admin_page, button, document, escape_html, icon, panel_header, theme_toggle, validation_alert,
+    ButtonVariant, Icon,
 };
 
 #[derive(Clone)]
@@ -84,8 +95,10 @@ struct MutationForm {
     fields: HashMap<String, String>,
 }
 
-pub fn auth_router(state: AppState) -> Router {
-    let login = Router::new().route("/login", get(login_page).post(login));
+pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
+    let login = Router::new()
+        .route("/login", get(login_page).post(login))
+        .route("/assets/{*path}", get(admin_asset));
     let protected = Router::new()
         .route("/dashboard", get(dashboard))
         .route("/logout", post(logout))
@@ -99,20 +112,101 @@ pub fn auth_router(state: AppState) -> Router {
             require_authentication,
         ));
 
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health))
+        .route("/favicon.ico", get(favicon))
         .route("/admin", get(|| async { Redirect::to("/admin/dashboard") }))
         .route("/{record_type}/{id}", get(public_record))
         .route(
             "/graphql",
             get(crate::graphql_playground).post(crate::graphql_handler),
         )
-        .nest("/admin", login.merge(protected))
-        .with_state(state)
+        .nest("/admin", login.merge(protected));
+    let router = if catalogue_enabled {
+        router.route("/design-system", get(catalogue::page))
+    } else {
+        router
+    };
+    router.with_state(state)
 }
 
 async fn health() -> impl IntoResponse {
     (StatusCode::OK, "ok")
+}
+
+async fn favicon() -> Response {
+    static_asset(
+        include_str!("admin/assets/favicon.svg").as_bytes(),
+        "image/svg+xml",
+    )
+}
+
+async fn admin_asset(Path(path): Path<String>) -> Response {
+    match path.as_str() {
+        "admin.css" => static_asset(
+            include_str!("admin/assets/admin.css").as_bytes(),
+            "text/css; charset=utf-8",
+        ),
+        "admin.js" => static_asset(
+            include_str!("admin/assets/admin.js").as_bytes(),
+            "text/javascript; charset=utf-8",
+        ),
+        "catalogue.css" => static_asset(
+            include_str!("admin/assets/catalogue.css").as_bytes(),
+            "text/css; charset=utf-8",
+        ),
+        "components.css" => static_asset(
+            include_str!("admin/assets/components.css").as_bytes(),
+            "text/css; charset=utf-8",
+        ),
+        "components.js" => static_asset(
+            include_str!("admin/assets/components.js").as_bytes(),
+            "text/javascript; charset=utf-8",
+        ),
+        "catalogue.js" => static_asset(
+            include_str!("admin/assets/catalogue.js").as_bytes(),
+            "text/javascript; charset=utf-8",
+        ),
+        "favicon.svg" => static_asset(
+            include_str!("admin/assets/favicon.svg").as_bytes(),
+            "image/svg+xml",
+        ),
+        "fonts/dm-sans-latin.woff2" => {
+            font_asset(include_bytes!("admin/assets/fonts/dm-sans-latin.woff2"))
+        }
+        "fonts/dm-sans-latin-ext.woff2" => {
+            font_asset(include_bytes!("admin/assets/fonts/dm-sans-latin-ext.woff2"))
+        }
+        "fonts/dm-serif-text-latin.woff2" => font_asset(include_bytes!(
+            "admin/assets/fonts/dm-serif-text-latin.woff2"
+        )),
+        "fonts/dm-serif-text-latin-ext.woff2" => font_asset(include_bytes!(
+            "admin/assets/fonts/dm-serif-text-latin-ext.woff2"
+        )),
+        "fonts/dm-mono-latin.woff2" => {
+            font_asset(include_bytes!("admin/assets/fonts/dm-mono-latin.woff2"))
+        }
+        "fonts/dm-mono-latin-ext.woff2" => {
+            font_asset(include_bytes!("admin/assets/fonts/dm-mono-latin-ext.woff2"))
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn font_asset(bytes: &'static [u8]) -> Response {
+    static_asset(bytes, "font/woff2")
+}
+
+fn static_asset(bytes: &'static [u8], content_type: &'static str) -> Response {
+    let mut response = Body::from(bytes).into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    response
 }
 
 async fn require_authentication(
@@ -137,17 +231,33 @@ async fn require_authentication(
 }
 
 async fn login_page() -> Html<String> {
-    Html(
-        "<!doctype html><html lang='en'><meta charset='utf-8'><title>Sign in</title><h1>Sign in</h1><form method='post'><label>Username <input name='username' autocomplete='username' required></label><label>Password <input type='password' name='password' autocomplete='current-password' required></label><button>Sign in</button></form></html>"
-            .to_string(),
-    )
+    Html(render_login(None))
+}
+
+fn render_login(error: Option<&str>) -> String {
+    let error = error.map_or_else(String::new, |message| {
+        format!(
+            "<div class='alert login-error' role='alert'>{}<p>{}</p></div>",
+            icon(Icon::Alert),
+            escape_html(message)
+        )
+    });
+    let body = format!(
+        "<main class='login-page'><div class='login-theme'>{}</div><section class='login-card'><a class='brand login-brand' href='/admin/login'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><p class='eyebrow'>Your editorial workspace</p><h1>Welcome back.</h1><p class='login-intro'>Sign in to shape something worth reading.</p>{}<form method='post'><label class='field'><span class='field-label'>Username</span><input type='text' name='username' autocomplete='username' required autofocus></label><label class='field'><span class='field-label'>Password</span><input type='password' name='password' autocomplete='current-password' required></label><button class='button button-primary' type='submit'>Sign in {}</button></form><p class='login-footer'>CONTENT, THOUGHTFULLY KEPT.</p></section></main>",
+        theme_toggle(),
+        error,
+        icon(Icon::ChevronRight)
+    );
+    document("Sign in", &body)
 }
 
 async fn login(State(state): State<AppState>, Form(form): Form<LoginForm>) -> Response {
     let Some(credentials) = state.admin_credentials.clone() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "Set ADMIN_USERNAME and ADMIN_PASSWORD to enable administrator login.",
+            Html(render_login(Some(
+                "Set ADMIN_USERNAME and ADMIN_PASSWORD to enable administrator login.",
+            ))),
         )
             .into_response();
     };
@@ -169,10 +279,9 @@ async fn login(State(state): State<AppState>, Form(form): Form<LoginForm>) -> Re
     if form.username != expected_username || !password_valid {
         return (
             StatusCode::UNAUTHORIZED,
-            Html(
-                "<p>Invalid username or password.</p><a href='/admin/login'>Try again</a>"
-                    .to_string(),
-            ),
+            Html(render_login(Some(
+                "Invalid username or password. Please try again.",
+            ))),
         )
             .into_response();
     }
@@ -209,17 +318,40 @@ async fn dashboard(
     State(state): State<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
 ) -> Html<String> {
-    let mut page = "<!doctype html><html lang='en'><meta charset='utf-8'><title>Seder administration</title><h1>Content</h1><ul>".to_owned();
+    let mut content = "<div class='dashboard-intro'><p class='eyebrow'>Your editorial workspace</p><h1>A little order in a world of content.</h1><p>Choose a collection and pick up where you left off. Your drafts, stories and published work all start here.</p></div><div class='section-heading'><h2>Content collections</h2>".to_owned();
+    let collection_count = state.registry.collections.len();
+    content.push_str(&format!(
+        "<span>{collection_count} {}</span></div><div class='collection-grid'>",
+        if collection_count == 1 {
+            "collection"
+        } else {
+            "collections"
+        }
+    ));
     for (key, definition) in &state.registry.collections {
-        page.push_str(&format!(
-            "<li><a href='/admin/{}'>{}</a></li>",
+        content.push_str(&format!(
+            "<a class='collection-card' href='/admin/{}'><span class='collection-card-icon'>{}</span><h3>{}</h3><p>{} · {} {}</p><span class='card-link'>View collection {}</span></a>",
             escape_html(key),
-            escape_html(&definition.name)
+            icon(Icon::Folder),
+            escape_html(&definition.name),
+            escape_html(&definition.singular_name),
+            definition.fields.len(),
+            if definition.fields.len() == 1 {
+                "field"
+            } else {
+                "fields"
+            },
+            icon(Icon::ChevronRight)
         ));
     }
-    page.push_str("</ul>");
-    page.push_str(&logout_form(&session.csrf_token));
-    Html(page)
+    content.push_str("</div>");
+    Html(admin_page(
+        &state.registry,
+        Some("dashboard"),
+        "Overview",
+        &content,
+        &session.csrf_token,
+    ))
 }
 
 async fn record_list(
@@ -234,29 +366,55 @@ async fn record_list(
         Ok(records) => records,
         Err(error) => return internal_error(error),
     };
-    let mut page = format!(
-        "<!doctype html><html lang='en'><meta charset='utf-8'><title>{}</title><h1>{}</h1><a href='/admin/{}/new'>Create {}</a><ul>",
-        escape_html(&definition.name),
-        escape_html(&definition.name),
-        escape_html(&record_type),
-        escape_html(&definition.singular_name)
+    let name = escape_html(&definition.name);
+    let name_lower = escape_html(&definition.name.to_lowercase());
+    let singular_name = escape_html(&definition.singular_name);
+    let record_type_html = escape_html(&record_type);
+    let record_count = records.len();
+    let mut content = format!(
+        "<div class='page-header'><div class='page-heading'><p class='eyebrow'>Content collection</p><h1>{name}</h1><p>Write, review and publish {name_lower} from one quiet workspace.</p></div><div class='page-actions'><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div></div><section class='panel' aria-labelledby='records-title'>{}",
+        icon(Icon::Plus),
+        panel_header(
+            "records-title",
+            &format!("All {}", definition.name),
+            Some(&format!("{record_count} {}", if record_count == 1 { "entry" } else { "entries" }))
+        )
     );
-    for record in records {
-        let label = record
-            .data
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(&record.id);
-        page.push_str(&format!(
-            "<li><a href='/admin/records/{}/edit'>{}</a> · <a href='/admin/records/{}/preview'>Preview</a></li>",
-            escape_html(&record.id),
-            escape_html(label),
-            escape_html(&record.id)
+    if records.is_empty() {
+        content.push_str(&format!(
+            "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><p>Create the first {singular_name} and give this collection a story to tell.</p><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
+            icon(Icon::File),
+            icon(Icon::Plus)
         ));
+    } else {
+        content.push_str("<table class='record-table'><thead><tr><th>Title</th><th>Last modified</th><th><span class='sr-only'>Actions</span></th></tr></thead><tbody>");
+        for record in records {
+            let label = record
+                .data
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&record.id);
+            let id = escape_html(&record.id);
+            let label_html = escape_html(label);
+            content.push_str(&format!(
+                "<tr><td><a class='record-title' href='/admin/records/{id}/edit'><span class='record-icon'>{}</span><span><strong>{label_html}</strong><small>{id}</small></span></a></td><td><span class='record-date'>{}</span></td><td><div class='record-actions'><a class='icon-button' href='/admin/records/{id}/preview' aria-label='Preview {label_html}' title='Preview draft'>{}</a><a class='icon-button' href='/admin/records/{id}/edit' aria-label='Edit {label_html}' title='Edit record'>{}</a></div></td></tr>",
+                icon(Icon::File),
+                escape_html(&display_timestamp(&record.updated_at)),
+                icon(Icon::Eye),
+                icon(Icon::Edit)
+            ));
+        }
+        content.push_str("</tbody></table>");
     }
-    page.push_str("</ul><a href='/admin/'>Back</a>");
-    page.push_str(&logout_form(&session.csrf_token));
-    Html(page).into_response()
+    content.push_str("</section>");
+    Html(admin_page(
+        &state.registry,
+        Some(&record_type),
+        &definition.name,
+        &content,
+        &session.csrf_token,
+    ))
+    .into_response()
 }
 
 async fn new_record(
@@ -489,91 +647,374 @@ fn render_editor(
     errors: &[String],
 ) -> String {
     let Some(definition) = registry.collections.get(record_type) else {
-        return "<!doctype html><html><h1>Unknown collection</h1></html>".to_string();
+        return document(
+            "Unknown collection",
+            "<main class='login-page'><section class='login-card'><h1>Unknown collection</h1><p>This content type is not present in the registry.</p></section></main>",
+        );
     };
-    let mut page = format!(
-        "<!doctype html><html lang='en'><meta charset='utf-8'><title>Edit {}</title><h1>{}</h1>",
-        escape_html(&definition.singular_name),
-        escape_html(&definition.singular_name)
+    let singular_name = escape_html(&definition.singular_name);
+    let collection_name = escape_html(&definition.name);
+    let record_type_html = escape_html(record_type);
+    let title = if record_id.is_some() {
+        format!("Edit {}", definition.singular_name)
+    } else {
+        format!("New {}", definition.singular_name)
+    };
+    let mut content = format!(
+        "<a class='back-link' href='/admin/{record_type_html}'>{} Back to {collection_name}</a><div class='page-header'><div class='page-heading'><p class='eyebrow'>{}</p><h1>{title}</h1><p>Shape your {singular_name}, save a draft and publish when it is ready.</p></div></div>",
+        icon(Icon::ArrowLeft),
+        if record_id.is_some() { "Edit record" } else { "Create record" }
     );
     if !errors.is_empty() {
-        page.push_str("<div role='alert'><h2>Please correct these errors</h2><ul>");
-        for error in errors {
-            page.push_str(&format!("<li>{}</li>", escape_html(error)));
-        }
-        page.push_str("</ul></div>");
+        let messages: Vec<_> = errors.iter().map(String::as_str).collect();
+        content.push_str(&validation_alert(&messages));
     }
-    page.push_str("<form method='post'><input type='hidden' name='csrf_token' value='");
-    page.push_str(&escape_html(csrf_token));
-    page.push_str("'>");
+    let form_action = record_id.map_or_else(
+        || format!("/admin/{record_type}"),
+        |id| format!("/admin/records/{id}/edit"),
+    );
+    content.push_str(&format!(
+        "<div class='editor-grid'><form method='post' action='{}' class='editor-form'><section class='form-card'><div class='form-section'><h2 class='form-section-title'>Content</h2><input type='hidden' name='csrf_token' value='",
+        escape_html(&form_action)
+    ));
+    content.push_str(&escape_html(csrf_token));
+    content.push_str("'>");
     for (name, field) in &definition.fields {
         let current = data.and_then(|data| data.get(name));
-        let label = escape_html(name);
-        page.push_str(&format!("<label>{label}"));
-        match field {
-            Field::Boolean { .. } => {
-                let checked = current
-                    .and_then(Value::as_bool)
-                    .or(match field {
-                        Field::Boolean { default, .. } => *default,
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                page.push_str(&format!(
-                    "<input type='hidden' name='{}_present' value='true'>",
-                    label
-                ));
-                page.push_str(&format!(
-                    " <input type='checkbox' name='{}' value='true'{}>",
-                    label,
-                    if checked { " checked" } else { "" }
-                ));
-            }
-            Field::Set { .. } | Field::Relation { multiple: true, .. } => {
-                let text = current.map(Value::to_string).unwrap_or_default();
-                page.push_str(&format!(
-                    "<textarea name='{}'>{}</textarea>",
-                    label,
-                    escape_html(&text)
-                ));
-            }
-            _ => {
-                let text = current
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| value.to_string())
-                    })
-                    .unwrap_or_default();
-                page.push_str(&format!(
-                    " <input type='{}' name='{}' value='{}'>",
-                    if matches!(field, Field::Integer { .. }) {
-                        "number"
-                    } else {
-                        "text"
-                    },
-                    label,
-                    escape_html(&text)
-                ));
-            }
+        if let Field::Collection { fields, limit, .. } = field {
+            render_collection_editor(
+                &mut content,
+                name,
+                fields,
+                limit.unwrap_or(MAX_COLLECTION_ITEMS),
+                current,
+            );
+            continue;
         }
-        if field.is_required() {
-            page.push_str(" <span aria-label='required'>*</span>");
-        }
-        page.push_str("</label>");
+        render_field(&mut content, name, name, field, current);
     }
-    page.push_str("<button type='submit'>Save draft</button></form>");
+    content.push_str(&format!(
+        "</div><div class='form-actions'>{}</div></section></form><aside class='publish-card'><h2>Publishing</h2><p>Save your changes as a draft or make the current version public.</p><div class='status-box'><span class='status-dot'></span>Draft changes</div>",
+        button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), true, false)
+    ));
     if let Some(id) = record_id {
-        page.push_str(&format!(
-            "<a href='/admin/records/{}/preview'>Preview draft</a><form method='post' action='/admin/records/{}/publish'><input type='hidden' name='csrf_token' value='{}'><button>Publish</button></form>",
-            escape_html(id),
-            escape_html(id),
-            escape_html(csrf_token)
+        let id = escape_html(id);
+        content.push_str(&format!(
+            "<a class='button button-secondary' href='/admin/records/{id}/preview'>{} Preview draft</a><form method='post' action='/admin/records/{id}/publish'><input type='hidden' name='csrf_token' value='{}'>{}</form>",
+            icon(Icon::Eye),
+            escape_html(csrf_token),
+            button(ButtonVariant::Primary, "Publish", Some(Icon::Check), true, false)
         ));
     }
-    page.push_str("</html>");
-    page
+    content.push_str("</aside></div>");
+    admin_page(registry, Some(record_type), &title, &content, csrf_token)
+}
+
+fn render_scalar_input(
+    page: &mut String,
+    input_name: &str,
+    field: &Field,
+    current: Option<&Value>,
+) {
+    let default = match field {
+        Field::Slug { default, .. }
+        | Field::Date { default, .. }
+        | Field::Datetime { default, .. } => {
+            default.as_ref().map(|value| Value::String(value.clone()))
+        }
+        Field::Number { default, .. } => default.map(Value::from),
+        _ => None,
+    };
+    let current = current.or(default.as_ref());
+    let text = current
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| value.to_string())
+        })
+        .unwrap_or_default();
+    let datetime = matches!(field, Field::Datetime { .. })
+        .then(|| datetime_to_input(&text))
+        .flatten();
+    let text = datetime.as_deref().unwrap_or(&text);
+    // Native controls silently clear invalid values and datetimes finer than milliseconds.
+    let input_type = match field {
+        Field::Integer { .. } => "number",
+        Field::Number { .. } if text.is_empty() || current.is_some_and(Value::is_number) => {
+            "number"
+        }
+        Field::Date { .. }
+            if text.is_empty() || (is_valid_date(text) && !text.starts_with("0000")) =>
+        {
+            "date"
+        }
+        Field::Datetime { .. }
+            if text.is_empty()
+                || (datetime.is_some()
+                    && !text.starts_with("0000")
+                    && text
+                        .split_once('.')
+                        .is_none_or(|(_, fraction)| fraction.len() <= 3)) =>
+        {
+            "datetime-local"
+        }
+        _ => "text",
+    };
+    let mut attributes = String::new();
+    match field {
+        Field::Slug {
+            max_length, uses, ..
+        } => {
+            if let Some(max) = max_length {
+                attributes.push_str(&format!(" maxlength='{max}'"));
+            }
+            if let Some(source) = uses {
+                attributes.push_str(&format!(" data-slug-source='{}'", escape_html(source)));
+            }
+        }
+        Field::Integer { min, max, .. } => {
+            attributes.push_str(" step='1'");
+            if let Some(min) = min {
+                attributes.push_str(&format!(" min='{min}'"));
+            }
+            if let Some(max) = max {
+                attributes.push_str(&format!(" max='{max}'"));
+            }
+        }
+        Field::Number { min, max, .. } if input_type == "number" => {
+            attributes.push_str(" step='any'");
+            if let Some(min) = min {
+                attributes.push_str(&format!(" min='{min}'"));
+            }
+            if let Some(max) = max {
+                attributes.push_str(&format!(" max='{max}'"));
+            }
+        }
+        Field::Datetime { .. } if input_type == "datetime-local" => {
+            attributes.push_str(" step='1'")
+        }
+        _ => {}
+    }
+    page.push_str(&format!(
+        "<input type='{input_type}' name='{input_name}' value='{}'{attributes}>",
+        escape_html(text)
+    ));
+}
+
+fn field_label(name: &str) -> String {
+    let name = name.replace('_', " ");
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    escape_html(&format!("{}{}", first.to_uppercase(), chars.as_str()))
+}
+
+fn display_timestamp(value: &str) -> String {
+    let Ok(seconds) = value.parse::<i64>() else {
+        return value.to_string();
+    };
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(month - 1) as usize];
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    format!("{day:02} {month} {year} · {hour:02}:{minute:02} UTC")
+}
+
+fn render_collection_editor(
+    page: &mut String,
+    name: &str,
+    fields: &FieldMap,
+    limit: usize,
+    current: Option<&Value>,
+) {
+    let input_name = escape_html(name);
+    let items = current.and_then(Value::as_array);
+    let count = items.map_or(0, Vec::len);
+    page.push_str(&format!(
+        "<fieldset class='collection-field' data-collection data-field-name='{input_name}' data-limit='{limit}' data-next-index='{count}'><legend><span class='field-label'>{}</span></legend><ol class='collection-list' data-collection-items>",
+        field_label(name)
+    ));
+    if let Some(items) = items {
+        for (index, item) in items.iter().enumerate() {
+            render_collection_item(page, name, fields, &index.to_string(), Some(item));
+        }
+    }
+    page.push_str("</ol><template>");
+    render_collection_item(page, name, fields, "__INDEX__", None);
+    page.push_str("</template>");
+    page.push_str(&format!(
+        "<button class='button button-secondary button-small' type='button' data-collection-action='add'{}>{} Add item</button></fieldset>",
+        if count >= limit { " disabled" } else { "" },
+        icon(Icon::Plus)
+    ));
+}
+
+fn render_collection_item(
+    page: &mut String,
+    collection_name: &str,
+    fields: &FieldMap,
+    index: &str,
+    current: Option<&Value>,
+) {
+    let prefix = format!("{collection_name}.{index}");
+    let escaped_prefix = escape_html(&prefix);
+    let object = current.and_then(Value::as_object);
+    let item_label = index
+        .parse::<usize>()
+        .map(|index| format!("Item {}", index + 1))
+        .unwrap_or_else(|_| "New item".to_string());
+    page.push_str(&format!(
+        "<li class='collection-item' data-collection-item data-collection-index='{index}'><div class='collection-item-header'><strong data-collection-label>{item_label}</strong><div class='collection-controls'><button class='icon-button' type='button' data-collection-action='up' aria-label='Move item up' title='Move up'>{}</button><button class='icon-button' type='button' data-collection-action='down' aria-label='Move item down' title='Move down'>{}</button><button class='icon-button collection-remove' type='button' data-collection-action='remove' aria-label='Remove item' title='Remove item'>{}</button></div></div><input type='hidden' name='{escaped_prefix}.__present' value='true'>",
+        icon(Icon::ArrowUp),
+        icon(Icon::ArrowDown),
+        icon(Icon::Trash)
+    ));
+    for (name, field) in fields {
+        let value = object.and_then(|object| object.get(name));
+        render_field(page, &format!("{prefix}.{name}"), name, field, value);
+    }
+    page.push_str("</li>");
+}
+
+fn render_field(
+    page: &mut String,
+    input_name: &str,
+    label: &str,
+    field: &Field,
+    current: Option<&Value>,
+) {
+    let input_name = escape_html(input_name);
+    let required = if field.is_required() {
+        "<span class='required-mark' aria-label='required'>*</span>"
+    } else {
+        ""
+    };
+    page.push_str(&format!(
+        "<label class='field{}'><span class='field-label'>{}{}{}</span>",
+        if matches!(field, Field::Boolean { .. }) {
+            " field-boolean"
+        } else {
+            ""
+        },
+        field_label(label),
+        required,
+        if matches!(field, Field::Datetime { .. }) {
+            " <small class='field-note'>(UTC)</small>"
+        } else {
+            ""
+        }
+    ));
+    match field {
+        Field::Textarea {
+            default,
+            max_length,
+            ..
+        } => {
+            let text = current
+                .and_then(Value::as_str)
+                .or(default.as_deref())
+                .unwrap_or_default();
+            let max_length = max_length
+                .map(|max| format!(" maxlength='{max}'"))
+                .unwrap_or_default();
+            page.push_str(&format!(
+                "<textarea name='{input_name}'{max_length}>{}</textarea>",
+                escape_html(text)
+            ));
+        }
+        Field::Select {
+            options,
+            default,
+            required,
+        } => {
+            render_select_input(
+                page,
+                &input_name,
+                current,
+                options,
+                default.as_deref(),
+                *required,
+            );
+        }
+        Field::Boolean { default, .. } => {
+            let checked = current
+                .and_then(Value::as_bool)
+                .or(*default)
+                .unwrap_or(false);
+            page.push_str(&format!(
+                "<input type='hidden' name='{input_name}_present' value='true'><input type='checkbox' name='{input_name}' value='true'{}>",
+                if checked { " checked" } else { "" }
+            ));
+        }
+        Field::Set { .. } | Field::Relation { multiple: true, .. } => {
+            let text = current.map(Value::to_string).unwrap_or_default();
+            page.push_str(&format!(
+                "<textarea class='code-input' name='{input_name}'>{}</textarea>",
+                escape_html(&text)
+            ));
+        }
+        Field::Collection { .. } => page.push_str("Nested collections are not supported."),
+        _ => render_scalar_input(page, &input_name, field, current),
+    }
+    page.push_str("</label>");
+}
+
+fn render_select_input(
+    page: &mut String,
+    input_name: &str,
+    current: Option<&Value>,
+    options: &schema::FieldOptions,
+    default: Option<&str>,
+    required: bool,
+) {
+    let selected = current
+        .and_then(Value::as_str)
+        .or(default)
+        .unwrap_or_default();
+    page.push_str(&format!(
+        "<select name='{input_name}'{}>",
+        if required { " required" } else { "" }
+    ));
+    page.push_str(&format!(
+        "<option value=''{}{}>Choose an option</option>",
+        if selected.is_empty() { " selected" } else { "" },
+        if required { " disabled hidden" } else { "" }
+    ));
+    for (option_value, label) in options {
+        let value = escape_html(option_value);
+        page.push_str(&format!(
+            "<option value='{value}'{}>{}</option>",
+            if option_value == selected {
+                " selected"
+            } else {
+                ""
+            },
+            escape_html(label)
+        ));
+    }
+    page.push_str("</select>");
 }
 
 fn record_data(
@@ -590,6 +1031,11 @@ fn record_data(
     let mut data = Map::new();
     let mut errors = Vec::new();
     for (name, field) in &definition.fields {
+        if let Field::Collection { fields: nested, .. } = field {
+            let items = parse_collection_input(name, nested, fields, &mut errors);
+            data.insert(name.clone(), Value::Array(items));
+            continue;
+        }
         if matches!(field, Field::Boolean { .. }) {
             let present = fields.contains_key(&format!("{name}_present"));
             if present || fields.contains_key(name) {
@@ -603,30 +1049,7 @@ fn record_data(
         let Some(value) = fields.get(name) else {
             continue;
         };
-        let parsed = match field {
-            Field::Text { .. } => Some(Value::String(value.clone())),
-            Field::Integer { .. } => match value.parse::<i64>() {
-                Ok(number) => Some(Value::from(number)),
-                Err(_) if value.is_empty() => None,
-                Err(_) => {
-                    errors.push(format!("{name} must be an integer"));
-                    None
-                }
-            },
-            Field::Boolean { .. } => Some(Value::Bool(value == "true" || value == "on")),
-            Field::Set { .. } | Field::Relation { multiple: true, .. } => {
-                match serde_json::from_str::<Value>(value) {
-                    Ok(value) => Some(value),
-                    Err(_) => {
-                        errors.push(format!("{name} must be valid JSON"));
-                        None
-                    }
-                }
-            }
-            Field::Relation {
-                multiple: false, ..
-            } => (!value.trim().is_empty()).then(|| Value::String(value.clone())),
-        };
+        let parsed = parse_field_input(name, field, value, &mut errors);
         if let Some(value) = parsed {
             data.insert(name.clone(), value);
         }
@@ -634,11 +1057,120 @@ fn record_data(
     (Value::Object(data), errors)
 }
 
-fn logout_form(csrf_token: &str) -> String {
-    format!(
-        "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button>Sign out</button></form>",
-        escape_html(csrf_token)
-    )
+fn parse_collection_input(
+    name: &str,
+    fields_definition: &FieldMap,
+    fields: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Vec<Value> {
+    let prefix = format!("{name}.");
+    let indices = fields
+        .keys()
+        .filter_map(|key| {
+            let suffix = key.strip_prefix(&prefix)?;
+            let (index, marker) = suffix.split_once('.')?;
+            (marker == "__present")
+                .then(|| index.parse::<usize>().ok())
+                .flatten()
+        })
+        .collect::<BTreeSet<_>>();
+    indices
+        .into_iter()
+        .map(|index| {
+            let mut item = Map::new();
+            for (field_name, field) in fields_definition.iter() {
+                let input_name = format!("{name}.{index}.{field_name}");
+                if matches!(field, Field::Boolean { .. }) {
+                    if fields.contains_key(&format!("{input_name}_present")) {
+                        item.insert(
+                            field_name.clone(),
+                            Value::Bool(
+                                fields
+                                    .get(&input_name)
+                                    .is_some_and(|value| value == "true" || value == "on"),
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                let Some(value) = fields.get(&input_name) else {
+                    continue;
+                };
+                if let Some(value) = parse_field_input(&input_name, field, value, errors) {
+                    item.insert(field_name.clone(), value);
+                }
+            }
+            Value::Object(item)
+        })
+        .collect()
+}
+
+fn parse_field_input(
+    name: &str,
+    field: &Field,
+    value: &str,
+    errors: &mut Vec<String>,
+) -> Option<Value> {
+    match field {
+        Field::Text { .. } | Field::Textarea { .. } => Some(Value::String(value.to_string())),
+        Field::Slug { uses: Some(_), .. } => Some(Value::String(value.to_string())),
+        Field::Slug { .. } | Field::Date { .. } => {
+            (!value.is_empty()).then(|| Value::String(value.to_string()))
+        }
+        Field::Datetime { .. } => {
+            if value.is_empty() {
+                None
+            } else if let Some(datetime) = datetime_from_input(value) {
+                Some(Value::String(datetime))
+            } else {
+                errors.push(format!("{name} must be a valid UTC date and time"));
+                Some(Value::String(value.to_string()))
+            }
+        }
+        Field::Number { .. } => {
+            if value.is_empty() {
+                None
+            } else {
+                match value
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                {
+                    Some(number) => Some(Value::Number(number)),
+                    None => {
+                        errors.push(format!("{name} must be a finite number"));
+                        Some(Value::String(value.to_string()))
+                    }
+                }
+            }
+        }
+        Field::Select { .. } => (!value.is_empty()).then(|| Value::String(value.to_string())),
+        Field::Integer { .. } => match value.parse::<i64>() {
+            Ok(number) => Some(Value::from(number)),
+            Err(_) if value.is_empty() => None,
+            Err(_) => {
+                errors.push(format!("{name} must be an integer"));
+                None
+            }
+        },
+        Field::Boolean { .. } => Some(Value::Bool(value == "true" || value == "on")),
+        Field::Set { .. } | Field::Relation { multiple: true, .. } => {
+            match serde_json::from_str::<Value>(value) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    errors.push(format!("{name} must be valid JSON"));
+                    None
+                }
+            }
+        }
+        Field::Relation {
+            multiple: false, ..
+        } => (!value.trim().is_empty()).then(|| Value::String(value.to_string())),
+        Field::Collection { .. } => {
+            errors.push(format!("{name} cannot contain a nested collection"));
+            None
+        }
+    }
 }
 
 fn internal_error(error: impl std::fmt::Display) -> Response {
@@ -692,15 +1224,6 @@ fn session_cookie(token: &str, active: bool, secure: bool) -> String {
     }
 }
 
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,9 +1243,118 @@ mod tests {
     }
 
     #[test]
+    fn timestamps_use_a_readable_utc_date() {
+        assert_eq!(display_timestamp("0"), "01 Jan 1970 · 00:00 UTC");
+        assert_eq!(display_timestamp("1784793293"), "23 Jul 2026 · 07:54 UTC");
+        assert_eq!(display_timestamp("not-a-date"), "not-a-date");
+    }
+
+    #[test]
     fn csrf_comparison_rejects_mismatch_and_accepts_equal_values() {
         assert!(csrf_valid("token", "token"));
         assert!(!csrf_valid("token", "other"));
+    }
+
+    #[test]
+    fn textarea_and_select_forms_round_trip_values_and_escape_option_labels() {
+        let registry = Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      summary:\n        type: textarea\n        max_length: 80\n      status:\n        type: select\n        options:\n          draft: Draft\n          live: 'Live & public'\n        default: draft\n",
+        )
+        .unwrap();
+        let form = HashMap::from([
+            ("summary".to_string(), "First line\nSecond line".to_string()),
+            ("status".to_string(), "live".to_string()),
+        ]);
+        let (data, errors) = record_data(&registry, "articles", &form);
+        assert!(errors.is_empty());
+        assert_eq!(data["summary"], "First line\nSecond line");
+        assert_eq!(data["status"], "live");
+
+        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[]);
+        assert!(page.contains("<textarea name='summary' maxlength='80'>"));
+        assert!(page.contains("value='live' selected>Live &amp; public"));
+    }
+
+    #[test]
+    fn publishing_scalar_forms_parse_render_and_preserve_invalid_values() {
+        let registry = Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n      slug:\n        type: slug\n        uses: title\n        max_length: 80\n      publication_date:\n        type: date\n      published_at:\n        type: datetime\n      rating:\n        type: number\n        min: 0\n        max: 5\n      sections:\n        type: collection\n        fields:\n          slug:\n            type: slug\n          publication_date:\n            type: date\n          rating:\n            type: number\n",
+        )
+        .unwrap();
+        let form = HashMap::from([
+            ("title".to_string(), "Zażółć gęślą jaźń".to_string()),
+            ("slug".to_string(), String::new()),
+            ("publication_date".to_string(), "2026-12-13".to_string()),
+            ("published_at".to_string(), "2026-12-13T10:15".to_string()),
+            ("rating".to_string(), "4.5".to_string()),
+            ("sections.0.__present".to_string(), "true".to_string()),
+            ("sections.0.slug".to_string(), "Déjà vu".to_string()),
+            (
+                "sections.0.publication_date".to_string(),
+                "2026-12-13".to_string(),
+            ),
+            ("sections.0.rating".to_string(), "2.5".to_string()),
+        ]);
+        let (data, errors) = record_data(&registry, "articles", &form);
+        assert!(errors.is_empty());
+        assert_eq!(data["slug"], "");
+        assert_eq!(data["published_at"], "2026-12-13T10:15:00Z");
+        assert_eq!(data["rating"], 4.5);
+        assert_eq!(data["sections"][0]["rating"], 2.5);
+
+        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[]);
+        assert!(page.contains("data-slug-source='title'"));
+        assert!(page.contains("maxlength='80'"));
+        assert!(page.contains("type='date' name='publication_date'"));
+        assert!(page.contains("type='datetime-local' name='published_at'"));
+        assert!(page.contains("value='2026-12-13T10:15:00'"));
+        assert!(page.contains("type='number' name='rating' value='4.5' step='any' min='0' max='5'"));
+        assert!(page.contains("(UTC)"));
+        assert!(page.contains("type='date' name='sections.0.publication_date'"));
+
+        let invalid = HashMap::from([
+            ("published_at".to_string(), "not-a-date".to_string()),
+            ("rating".to_string(), "not-a-number".to_string()),
+        ]);
+        let (data, errors) = record_data(&registry, "articles", &invalid);
+        assert_eq!(errors.len(), 2);
+        assert_eq!(data["published_at"], "not-a-date");
+        assert_eq!(data["rating"], "not-a-number");
+        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[]);
+        assert!(page.contains("type='text' name='published_at' value='not-a-date'"));
+        assert!(page.contains("type='text' name='rating' value='not-a-number'"));
+    }
+
+    #[test]
+    fn collection_editor_preserves_order_and_exposes_item_controls() {
+        let registry = Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      sections:\n        type: collection\n        limit: 3\n        fields:\n          heading:\n            type: text\n            required: true\n          featured:\n            type: boolean\n",
+        )
+        .unwrap();
+        let form = HashMap::from([
+            ("sections.1.__present".to_string(), "true".to_string()),
+            ("sections.1.heading".to_string(), "Second".to_string()),
+            ("sections.0.heading".to_string(), "First".to_string()),
+            ("sections.0.__present".to_string(), "true".to_string()),
+            (
+                "sections.0.featured_present".to_string(),
+                "true".to_string(),
+            ),
+            ("sections.0.featured".to_string(), "on".to_string()),
+        ]);
+        let (data, errors) = record_data(&registry, "pages", &form);
+        assert!(errors.is_empty());
+        assert_eq!(data["sections"][0]["heading"], "First");
+        assert_eq!(data["sections"][0]["featured"], true);
+        assert_eq!(data["sections"][1]["heading"], "Second");
+
+        let page = render_editor(&registry, "pages", Some(&data), None, "csrf", &[]);
+        assert!(page.contains("data-limit='3'"));
+        assert!(page.contains("data-collection-action='add'"));
+        assert!(page.contains("data-collection-action='remove'"));
+        assert!(page.contains("data-collection-action='up'"));
+        assert!(page.contains("data-collection-action='down'"));
+        assert!(page.contains("sections.0.heading"));
     }
 
     #[tokio::test]
@@ -736,7 +1368,7 @@ mod tests {
         let database_url = database_path.to_string_lossy().into_owned();
         let registry = Arc::new(
             Registry::from_yaml(
-                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n        required: true\n      featured:\n        type: boolean\n        default: true\n      views:\n        type: integer\n        min: 0\n",
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n        required: true\n      featured:\n        type: boolean\n        default: true\n      views:\n        type: integer\n        min: 0\n      sections:\n        type: collection\n        limit: 3\n        fields:\n          heading:\n            type: text\n            required: true\n",
             )
             .unwrap(),
         );
@@ -760,7 +1392,7 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        let router = auth_router(AppState::new(
+        let state = AppState::new(
             service,
             registry.clone(),
             graphql_schema,
@@ -772,7 +1404,30 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../themes/default/templates/record.html"),
             false,
-        ));
+        );
+        for (enabled, status) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
+            let catalogue = auth_router(state.clone(), enabled)
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/design-system")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(catalogue.status(), status);
+            if enabled {
+                let page = to_bytes(catalogue.into_body(), usize::MAX).await.unwrap();
+                let page = std::str::from_utf8(&page).unwrap();
+                assert!(page.contains("Component catalogue"));
+                assert!(page.contains("data-story-link"));
+                assert!(page.contains("Copy HTML"));
+                assert!(page.contains("Layout primitives"));
+                assert!(page.contains("data-collection-action='up'"));
+                assert!(!page.contains("<form"));
+            }
+        }
+        let router = auth_router(state, false);
 
         let unauthenticated = router
             .clone()
@@ -785,6 +1440,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauthenticated.status(), StatusCode::SEE_OTHER);
+
+        let styles = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/admin/assets/admin.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(styles.status(), StatusCode::OK);
+        let styles = to_bytes(styles.into_body(), usize::MAX).await.unwrap();
+        let styles = String::from_utf8(styles.to_vec()).unwrap();
+        assert!(styles.contains("data-theme='dark'"));
 
         let login = router
             .clone()
@@ -822,6 +1492,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dashboard.status(), StatusCode::OK);
+        let dashboard = to_bytes(dashboard.into_body(), usize::MAX).await.unwrap();
+        let dashboard = String::from_utf8(dashboard.to_vec()).unwrap();
+        assert!(dashboard.contains("/admin/assets/admin.css"));
+        assert!(dashboard.contains("class='admin-shell'"));
 
         let new_record = router
             .clone()
@@ -837,6 +1511,8 @@ mod tests {
         assert_eq!(new_record.status(), StatusCode::OK);
         let page = to_bytes(new_record.into_body(), usize::MAX).await.unwrap();
         let page = String::from_utf8(page.to_vec()).unwrap();
+        assert!(page.contains("data-collection-action='add'"));
+        assert!(page.contains("<form method='post' action='/admin/articles' class='editor-form'>"));
         let marker = "name='csrf_token' value='";
         let csrf_token = page
             .split_once(marker)
@@ -890,7 +1566,7 @@ mod tests {
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "csrf_token={csrf_token}&title=%3Cscript%3Ehello%3C%2Fscript%3E"
+                        "csrf_token={csrf_token}&title=%3Cscript%3Ehello%3C%2Fscript%3E&sections.0.__present=true&sections.0.heading=Intro&sections.1.__present=true&sections.1.heading=Details"
                     )))
                     .unwrap(),
             )
@@ -1012,7 +1688,7 @@ mod tests {
         assert!(!html.contains("<script>hello"));
 
         let visible_record_query = serde_json::json!({
-            "query": format!("query {{ getDocument(id: \"{record_id}\") {{ id }} }}")
+            "query": format!("query {{ getDocument(id: \"{record_id}\") {{ id data }} }}")
         });
         let visible_record = router
             .clone()
@@ -1031,6 +1707,9 @@ mod tests {
             .unwrap();
         let visible_record_body = String::from_utf8(visible_record_body.to_vec()).unwrap();
         assert!(visible_record_body.contains(record_id));
+        assert!(visible_record_body.contains("\"heading\":\"Intro\""));
+        assert!(visible_record_body.contains("\"heading\":\"Details\""));
+        assert!(visible_record_body.find("Intro") < visible_record_body.find("Details"));
 
         let edit = router
             .clone()

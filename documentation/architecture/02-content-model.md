@@ -43,7 +43,7 @@ enum Field {
     // … one variant per grammar type …
     Relation { target: TypeKey, multiple: bool, common: Common },
     Set { fields: Vec<Field>, common: Common },
-    Repeater { fields: Vec<Field>, min_items: usize, max_items: Option<usize>, common: Common },
+    Collection { fields: Vec<Field>, limit: Option<usize>, common: Common },
     Block { blocks: IndexMap<BlockKey, Vec<Field>>, min_items: usize, common: Common },
 }
 
@@ -54,6 +54,16 @@ struct Common { label: Option<String>, required: bool, default: Option<Value>,
 The tagged enum is where Rust pays off (ADR 0001): every validator,
 serializer and admin renderer matches exhaustively; adding a field type
 forces compiler-checked updates everywhere.
+
+The current implementation supports `set` as one fixed object and
+`collection` as an ordered array of entries. Collection entries reuse the
+declared field types, are limited to 100 by default, and cannot contain another
+collection. See the [current YAML grammar](../reference/contenttypes-yaml.md)
+and [ADR 0030](../adr/0030-repeatable-collection-field.md) for the implemented
+contract. It also supports `text`, `textarea`, `select`, `integer`, `boolean`,
+`relation`, `slug`, `date`, `datetime` and `number`. Their current definitions
+are in the YAML reference, with publishing scalar decisions recorded in [ADR
+0032](../adr/0032-publishing-scalar-fields.md).
 
 ## Field paths
 

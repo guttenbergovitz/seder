@@ -20,12 +20,32 @@ collections:
         type: text
         required: true
         max_length: 100
+      summary:
+        type: textarea
+        max_length: 1000
+      status:
+        type: select
+        options:
+          draft: Draft
+          published: Published
+        default: draft
       published:
         type: boolean
         default: false
       views:
         type: integer
         min: 0
+      slug:
+        type: slug
+        uses: title
+      publication_date:
+        type: date
+      published_at:
+        type: datetime
+      rating:
+        type: number
+        min: 0
+        max: 5
 "#;
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
 
@@ -138,7 +158,7 @@ async fn test_graphql_create_document() {
     let schema = create_test_schema().await;
     let query = r#"
         mutation {
-            createDocument(type: "articles", data: {title: "Test Article", published: true, views: 42}) {
+            createDocument(type: "articles", data: {title: "Test Article", summary: "A short summary", status: "published", published: true, views: 42}) {
                 id
                 type
                 data
@@ -153,6 +173,82 @@ async fn test_graphql_create_document() {
     assert_eq!(data["createDocument"]["data"]["title"], "Test Article");
     assert_eq!(data["createDocument"]["data"]["published"], true);
     assert_eq!(data["createDocument"]["data"]["views"], 42);
+    assert_eq!(data["createDocument"]["data"]["summary"], "A short summary");
+    assert_eq!(data["createDocument"]["data"]["status"], "published");
+}
+
+#[tokio::test]
+async fn publishing_scalar_fields_round_trip_through_graphql() {
+    let schema = create_test_schema().await;
+    let response = schema
+        .execute(
+            r#"mutation {
+                createDocument(type: "articles", publish: false, data: {
+                    title: "Zażółć gęślą jaźń", publication_date: "2026-12-13",
+                    published_at: "2026-12-13T12:15:30.123+02:00", rating: 4.5
+                }) { id data }
+            }"#,
+        )
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let created = response.data.into_json().unwrap();
+    let id = created["createDocument"]["id"].as_str().unwrap();
+    let data = &created["createDocument"]["data"];
+    assert_eq!(data["slug"], "zazolc-gesla-jazn");
+    assert_eq!(data["publication_date"], "2026-12-13");
+    assert_eq!(data["published_at"], "2026-12-13T10:15:30.123Z");
+    assert_eq!(data["rating"], 4.5);
+
+    let response = schema
+        .execute(format!(
+            r#"mutation {{
+                updateDocument(id: "{id}", publish: false, data: {{
+                    title: "Changed title", slug: "Własny Slug", rating: 4
+                }}) {{ data }}
+            }}"#,
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let updated = response.data.into_json().unwrap();
+    assert_eq!(updated["updateDocument"]["data"]["slug"], "wlasny-slug");
+    assert_eq!(updated["updateDocument"]["data"]["rating"], 4);
+
+    let response = schema
+        .execute(format!(
+            r#"mutation {{ updateDocument(id: "{id}", data: {{title: "Changed again", slug: 123}}) {{ id }} }}"#,
+        ))
+        .await;
+    assert!(response.errors[0].message.contains("expected string slug"));
+
+    let response = schema
+        .execute(format!(r#"mutation {{ publishDocument(id: "{id}") }}"#))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(response.data.into_json().unwrap()["publishDocument"], true);
+    let response = schema
+        .execute(format!(r#"{{ getDocument(id: "{id}") {{ data }} }}"#))
+        .await;
+    assert_eq!(
+        response.data.into_json().unwrap()["getDocument"]["data"],
+        updated["updateDocument"]["data"]
+    );
+}
+
+#[tokio::test]
+async fn test_graphql_rejects_unknown_select_option() {
+    let schema = create_test_schema().await;
+    let query = r#"
+        mutation {
+            createDocument(type: "articles", data: {title: "Test", status: "hidden"}) {
+                id
+            }
+        }
+    "#;
+
+    let response = schema.execute(Request::new(query)).await;
+    assert!(response.errors[0]
+        .message
+        .contains("value is not one of the configured options"));
 }
 
 #[tokio::test]

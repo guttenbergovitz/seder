@@ -7,10 +7,19 @@ Install rustup and [Task](https://taskfile.dev/). The repository's
 `task --list` for available project commands. `task dev` starts the local
 Docker Compose environment. Rust dependencies are resolved with Cargo.
 
+The Compose app is available at `http://127.0.0.1:3000` and sets
+`admin` as both the username and password for local development. The app
+and PostgreSQL ports are bound to the host loopback address.
+
+Compose enables the [component catalogue](../design-system/catalogue.md)
+at `http://127.0.0.1:3000/design-system`. The catalogue guide covers
+direct server runs and how to verify UI changes.
+
 Common commands:
 
 | Command | Purpose |
 | --- | --- |
+| `task dev:force` | Start the local app and acknowledge a reviewed content schema change |
 | `task format` | Format the workspace |
 | `task format-check` | Check formatting without changing files |
 | `task test` | Run workspace tests |
@@ -21,8 +30,15 @@ Common commands:
 
 PostgreSQL tests are ignored in the default workspace run and shown as ignored
 by Cargo. Start a test database, set `DATABASE_URL` to its connection string,
-then run `task test-postgres`. Connection failures fail the explicitly invoked
-suite instead of silently passing.
+then run `RUST_TEST_THREADS=1 task test-postgres` for a fresh database.
+Serial execution avoids concurrent schema initialisation (Beads issue
+`seder-aze.19`). Connection errors fail the explicitly invoked suite.
+
+After intentionally changing `contenttypes.yaml`, Seder may refuse to start
+against a database with an earlier schema hash. Review the YAML change first.
+Stop the existing Compose app, run `task dev:force` once against the same
+development database, then stop that run and return to `task dev`. This
+updates the stored schema hash. Existing record data is left as stored.
 
 ## Run the editorial workflow
 

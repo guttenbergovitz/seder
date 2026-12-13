@@ -1,6 +1,12 @@
-use crate::{Field, Registry};
+use crate::{
+    value::{is_valid_date, normalise_datetime, slugify},
+    Field, Registry,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub const MAX_COLLECTION_ITEMS: usize = 100;
+pub const MAX_NESTED_FIELD_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldError {
@@ -8,7 +14,203 @@ pub struct FieldError {
     pub message: String,
 }
 
+pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
+    let mut errors = Vec::new();
+    for (record_type, definition) in registry
+        .collections
+        .iter()
+        .chain(registry.singletons.iter())
+        .chain(registry.taxonomies.iter())
+    {
+        for (field_name, field) in &definition.fields {
+            validate_field_definition(
+                &format!("{record_type}.{field_name}"),
+                field,
+                0,
+                false,
+                &mut errors,
+            );
+            if let Field::Slug {
+                uses: Some(source), ..
+            } = field
+            {
+                if !matches!(
+                    definition.fields.get(source),
+                    Some(Field::Text { .. } | Field::Textarea { .. })
+                ) {
+                    errors.push(FieldError {
+                        path: format!("{record_type}.{field_name}"),
+                        message: format!(
+                            "unknown slug source '{source}'; expected a top-level text or textarea field"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn validate_field_definition(
+    path: &str,
+    field: &Field,
+    depth: usize,
+    inside_collection: bool,
+    errors: &mut Vec<FieldError>,
+) {
+    if depth > MAX_NESTED_FIELD_DEPTH {
+        errors.push(FieldError {
+            path: path.to_string(),
+            message: format!("nested field depth exceeds {MAX_NESTED_FIELD_DEPTH}"),
+        });
+        return;
+    }
+
+    let nested_fields = match field {
+        Field::Set { fields, .. } => Some((fields, false)),
+        Field::Slug {
+            max_length,
+            default,
+            uses,
+            ..
+        } => {
+            if depth > 0 && uses.is_some() {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "slug sources are only supported on top-level fields".to_string(),
+                });
+            }
+            if uses.is_some() && default.is_some() {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "slug uses and default are mutually exclusive".to_string(),
+                });
+            }
+            if let Some(default) = default {
+                if default.is_empty() || slugify(default) != *default {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "slug default must be a non-empty canonical slug".to_string(),
+                    });
+                }
+                if max_length.is_some_and(|max| default.chars().count() > max) {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "slug default exceeds max_length".to_string(),
+                    });
+                }
+            }
+            None
+        }
+        Field::Date { default, .. } => {
+            if default
+                .as_deref()
+                .is_some_and(|default| !is_valid_date(default))
+            {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "date default must be a valid YYYY-MM-DD date".to_string(),
+                });
+            }
+            None
+        }
+        Field::Datetime { default, .. } => {
+            if default
+                .as_deref()
+                .is_some_and(|default| normalise_datetime(default).is_none())
+            {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "datetime default must be a valid RFC 3339 value".to_string(),
+                });
+            }
+            None
+        }
+        Field::Number {
+            min, max, default, ..
+        } => {
+            if min.is_some_and(|min| !min.is_finite())
+                || max.is_some_and(|max| !max.is_finite())
+                || default.is_some_and(|default| !default.is_finite())
+                || min.zip(*max).is_some_and(|(min, max)| min > max)
+                || default
+                    .zip(*min)
+                    .is_some_and(|(default, min)| default < min)
+                || default
+                    .zip(*max)
+                    .is_some_and(|(default, max)| default > max)
+            {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "number bounds and default must be finite and mutually consistent"
+                        .to_string(),
+                });
+            }
+            None
+        }
+        Field::Select {
+            options, default, ..
+        } => {
+            if options.is_empty() {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "select requires at least one option".to_string(),
+                });
+            }
+            if default
+                .as_ref()
+                .is_some_and(|default| !options.contains_key(default))
+            {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "select default must match an option value".to_string(),
+                });
+            }
+            if options.contains_key("") {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "select option values cannot be empty".to_string(),
+                });
+            }
+            None
+        }
+        Field::Collection { fields, limit, .. } => {
+            if inside_collection {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "collection fields cannot contain another collection".to_string(),
+                });
+            }
+            if limit.is_some_and(|limit| limit == 0 || limit > MAX_COLLECTION_ITEMS) {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: format!("limit must be between 1 and {MAX_COLLECTION_ITEMS}"),
+                });
+            }
+            Some((fields, true))
+        }
+        _ => None,
+    };
+
+    if let Some((fields, collection)) = nested_fields {
+        for (nested_name, nested_field) in fields {
+            validate_field_definition(
+                &format!("{path}.{nested_name}"),
+                nested_field,
+                depth + 1,
+                inside_collection || collection,
+                errors,
+            );
+        }
+    }
+}
+
 pub fn validate(type_key: &str, data: &Value, registry: &Registry) -> Result<(), Vec<FieldError>> {
+    validate_registry(registry)?;
     let record_type = registry.get_type(type_key).ok_or_else(|| {
         vec![FieldError {
             path: String::new(),
@@ -59,10 +261,10 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
             }
         }
         Some(val) => match field {
-            Field::Text { max_length, .. } => {
+            Field::Text { max_length, .. } | Field::Textarea { max_length, .. } => {
                 if let Some(s) = val.as_str() {
                     if let Some(max) = max_length {
-                        if s.len() > *max {
+                        if s.chars().count() > *max {
                             errors.push(FieldError {
                                 path: path.to_string(),
                                 message: format!("max_length {} exceeded", max),
@@ -73,6 +275,89 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
                     errors.push(FieldError {
                         path: path.to_string(),
                         message: "expected string".to_string(),
+                    });
+                }
+            }
+            Field::Slug { max_length, .. } => {
+                if let Some(value) = val.as_str() {
+                    if value.is_empty() || slugify(value) != value {
+                        errors.push(FieldError {
+                            path: path.to_string(),
+                            message: "expected a canonical lowercase slug".to_string(),
+                        });
+                    }
+                    if let Some(max) = max_length {
+                        if value.chars().count() > *max {
+                            errors.push(FieldError {
+                                path: path.to_string(),
+                                message: format!("max_length {max} exceeded"),
+                            });
+                        }
+                    }
+                } else {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "expected string slug".to_string(),
+                    });
+                }
+            }
+            Field::Date { .. } => {
+                if !val.as_str().is_some_and(is_valid_date) {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "expected a valid YYYY-MM-DD date".to_string(),
+                    });
+                }
+            }
+            Field::Datetime { .. } => {
+                if !val
+                    .as_str()
+                    .is_some_and(|value| normalise_datetime(value).is_some())
+                {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "expected a valid RFC 3339 datetime representable in UTC"
+                            .to_string(),
+                    });
+                }
+            }
+            Field::Number { min, max, .. } => {
+                if let Some(value) = val.as_f64() {
+                    if let Some(min) = min {
+                        if value < *min {
+                            errors.push(FieldError {
+                                path: path.to_string(),
+                                message: format!("value {value} below min {min}"),
+                            });
+                        }
+                    }
+                    if let Some(max) = max {
+                        if value > *max {
+                            errors.push(FieldError {
+                                path: path.to_string(),
+                                message: format!("value {value} above max {max}"),
+                            });
+                        }
+                    }
+                } else {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "expected number".to_string(),
+                    });
+                }
+            }
+            Field::Select { options, .. } => {
+                if let Some(value) = val.as_str() {
+                    if !options.contains_key(value) {
+                        errors.push(FieldError {
+                            path: path.to_string(),
+                            message: "value is not one of the configured options".to_string(),
+                        });
+                    }
+                } else {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "expected string option value".to_string(),
                     });
                 }
             }
@@ -130,6 +415,48 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
                     errors.push(FieldError {
                         path: path.to_string(),
                         message: "expected object".to_string(),
+                    });
+                }
+            }
+            Field::Collection { fields, limit, .. } => {
+                if let Some(items) = val.as_array() {
+                    let item_limit = limit.unwrap_or(MAX_COLLECTION_ITEMS);
+                    if items.len() > item_limit {
+                        errors.push(FieldError {
+                            path: path.to_string(),
+                            message: format!("collection limit {item_limit} exceeded"),
+                        });
+                    }
+                    for (index, item) in items.iter().enumerate() {
+                        let item_path = format!("{path}[{index}]");
+                        let Some(object) = item.as_object() else {
+                            errors.push(FieldError {
+                                path: item_path,
+                                message: "expected object".to_string(),
+                            });
+                            continue;
+                        };
+                        for key in object.keys() {
+                            if !fields.contains_key(key) {
+                                errors.push(FieldError {
+                                    path: format!("{item_path}.{key}"),
+                                    message: "unknown field".to_string(),
+                                });
+                            }
+                        }
+                        for (nested_name, nested_field) in fields {
+                            validate_field(
+                                &format!("{item_path}.{nested_name}"),
+                                nested_field,
+                                object.get(nested_name),
+                                errors,
+                            );
+                        }
+                    }
+                } else {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "expected array of objects".to_string(),
                     });
                 }
             }

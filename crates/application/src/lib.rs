@@ -1,9 +1,10 @@
 use minijinja::Environment;
 use schema::{
     validate::{validate, FieldError},
-    Field, Registry,
+    value::{normalise_datetime, slugify},
+    Field, FieldMap, Registry,
 };
-use serde_json::Value;
+use serde_json::{Map, Number, Value};
 use std::{error::Error, fmt, sync::Arc};
 use storage::{CreateRecord, Record, Repository, UpdateRecord};
 
@@ -59,7 +60,7 @@ impl ContentService {
         locale: Option<String>,
         base_id: Option<String>,
     ) -> Result<Record, ApplicationError> {
-        self.apply_defaults(record_type, &mut data);
+        self.prepare_record(record_type, &mut data);
         self.validate(record_type, &data).await?;
         self.repository
             .create(&CreateRecord {
@@ -80,7 +81,8 @@ impl ContentService {
             .map_err(ApplicationError::Storage)?
             .ok_or_else(|| ApplicationError::NotFound(format!("record '{id}' was not found")))?;
         let mut data = data;
-        self.apply_defaults(&current.record_type, &mut data);
+        self.preserve_existing_slugs(&current.record_type, &current.data, &mut data);
+        self.prepare_record(&current.record_type, &mut data);
         self.validate(&current.record_type, &data).await?;
         self.repository
             .update(id, &UpdateRecord { data })
@@ -228,73 +230,210 @@ impl ContentService {
             }]));
         };
 
+        let mut references = Vec::new();
         for (field_name, definition) in &record_definition.fields {
-            if let (Field::Relation { to, multiple, .. }, Some(value)) =
-                (definition, object.get(field_name))
-            {
-                let ids = if *multiple {
-                    value
-                        .as_array()
-                        .ok_or_else(|| {
-                            ApplicationError::InvalidRelation(format!(
-                                "field '{field_name}' must be an array"
-                            ))
-                        })?
-                        .iter()
-                        .map(|value| {
-                            value.as_str().ok_or_else(|| {
-                                ApplicationError::InvalidRelation(format!(
-                                    "field '{field_name}' must contain record IDs"
-                                ))
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
-                } else {
-                    vec![value.as_str().ok_or_else(|| {
-                        ApplicationError::InvalidRelation(format!(
-                            "field '{field_name}' must contain a record ID"
-                        ))
-                    })?]
-                };
-
-                for id in ids {
-                    let target = self
-                        .repository
-                        .read(id)
-                        .await
-                        .map_err(ApplicationError::Storage)?;
-                    if !target.is_some_and(|target| target.record_type == *to) {
-                        return Err(ApplicationError::InvalidRelation(format!(
-                            "field '{field_name}' references '{id}', which is missing or not a '{to}' record"
-                        )));
-                    }
-                }
+            if let Some(value) = object.get(field_name) {
+                collect_relation_references(field_name, definition, value, &mut references);
+            }
+        }
+        for (field_path, target_type, id) in references {
+            let target = self
+                .repository
+                .read(&id)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            if !target.is_some_and(|target| target.record_type == target_type) {
+                return Err(ApplicationError::InvalidRelation(format!(
+                    "field '{field_path}' references '{id}', which is missing or not a '{target_type}' record"
+                )));
             }
         }
         Ok(())
     }
 
-    fn apply_defaults(&self, record_type: &str, data: &mut Value) {
+    fn prepare_record(&self, record_type: &str, data: &mut Value) {
         let Some(definition) = self.registry.get_type(record_type) else {
             return;
         };
         let Some(object) = data.as_object_mut() else {
             return;
         };
+        prepare_fields(&definition.fields, object, true);
         for (name, field) in &definition.fields {
-            if object.contains_key(name) {
+            let Field::Slug {
+                uses: Some(source), ..
+            } = field
+            else {
+                continue;
+            };
+            let missing = object
+                .get(name)
+                .is_none_or(|value| value.as_str() == Some(""));
+            if !missing {
                 continue;
             }
-            let default = match field {
-                Field::Text { default, .. } => default.clone().map(Value::String),
-                Field::Integer { default, .. } => default.map(Value::from),
-                Field::Boolean { default, .. } => default.map(Value::Bool),
-                Field::Set { .. } | Field::Relation { .. } => None,
-            };
-            if let Some(value) = default {
-                object.insert(name.clone(), value);
+            let generated = object
+                .get(source)
+                .and_then(Value::as_str)
+                .map(slugify)
+                .filter(|slug| !slug.is_empty());
+            if let Some(slug) = generated {
+                object.insert(name.clone(), Value::String(slug));
+            } else {
+                object.remove(name);
             }
         }
+    }
+
+    fn preserve_existing_slugs(&self, record_type: &str, current: &Value, incoming: &mut Value) {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return;
+        };
+        let (Some(current), Some(incoming)) = (current.as_object(), incoming.as_object_mut())
+        else {
+            return;
+        };
+        for (name, field) in &definition.fields {
+            if matches!(field, Field::Slug { uses: Some(_), .. }) && !incoming.contains_key(name) {
+                if let Some(value) = current.get(name) {
+                    incoming.insert(name.clone(), value.clone());
+                }
+            }
+        }
+    }
+}
+
+fn field_default(field: &Field, top_level: bool) -> Option<Value> {
+    match field {
+        Field::Slug { default, .. }
+        | Field::Date { default, .. }
+        | Field::Datetime { default, .. } => default.clone().map(Value::String),
+        Field::Number { default, .. } => default.and_then(Number::from_f64).map(Value::Number),
+        // Existing field kinds only apply defaults at the record root.
+        _ if !top_level => None,
+        Field::Text { default, .. }
+        | Field::Textarea { default, .. }
+        | Field::Select { default, .. } => default.clone().map(Value::String),
+        Field::Integer { default, .. } => default.map(Value::from),
+        Field::Boolean { default, .. } => default.map(Value::Bool),
+        Field::Collection { .. } => Some(Value::Array(Vec::new())),
+        Field::Set { .. } | Field::Relation { .. } => None,
+    }
+}
+
+fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level: bool) {
+    for (name, field) in fields {
+        if !object.contains_key(name) {
+            if let Some(default) = field_default(field, top_level) {
+                object.insert(name.clone(), default);
+            }
+        }
+        let Some(value) = object.get_mut(name) else {
+            continue;
+        };
+        match field {
+            Field::Slug { .. } => {
+                if let Some(text) = value.as_str() {
+                    let slug = slugify(text);
+                    if !slug.is_empty() {
+                        *value = Value::String(slug);
+                    }
+                }
+            }
+            Field::Datetime { .. } => {
+                if let Some(normalised) = value.as_str().and_then(normalise_datetime) {
+                    *value = Value::String(normalised);
+                }
+            }
+            Field::Set { fields, .. } => {
+                if let Some(nested) = value.as_object_mut() {
+                    prepare_fields(fields, nested, false);
+                }
+            }
+            Field::Collection { fields, .. } => {
+                if let Some(items) = value.as_array_mut() {
+                    for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                        prepare_fields(fields, item, false);
+                    }
+                }
+            }
+            Field::Text { .. }
+            | Field::Textarea { .. }
+            | Field::Date { .. }
+            | Field::Number { .. }
+            | Field::Select { .. }
+            | Field::Integer { .. }
+            | Field::Boolean { .. }
+            | Field::Relation { .. } => {}
+        }
+    }
+}
+
+fn collect_relation_references(
+    field_path: &str,
+    field: &Field,
+    value: &Value,
+    references: &mut Vec<(String, String, String)>,
+) {
+    match field {
+        Field::Relation { to, multiple, .. } => {
+            if *multiple {
+                if let Some(values) = value.as_array() {
+                    for (index, value) in values.iter().enumerate() {
+                        if let Some(id) = value.as_str() {
+                            references.push((
+                                format!("{field_path}[{index}]"),
+                                to.clone(),
+                                id.to_string(),
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(id) = value.as_str() {
+                references.push((field_path.to_string(), to.clone(), id.to_string()));
+            }
+        }
+        Field::Set { fields, .. } => {
+            if let Some(object) = value.as_object() {
+                for (name, nested_field) in fields {
+                    if let Some(nested_value) = object.get(name) {
+                        collect_relation_references(
+                            &format!("{field_path}.{name}"),
+                            nested_field,
+                            nested_value,
+                            references,
+                        );
+                    }
+                }
+            }
+        }
+        Field::Collection { fields, .. } => {
+            if let Some(items) = value.as_array() {
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(object) = item.as_object() {
+                        for (name, nested_field) in fields {
+                            if let Some(nested_value) = object.get(name) {
+                                collect_relation_references(
+                                    &format!("{field_path}[{index}].{name}"),
+                                    nested_field,
+                                    nested_value,
+                                    references,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Field::Text { .. }
+        | Field::Textarea { .. }
+        | Field::Slug { .. }
+        | Field::Date { .. }
+        | Field::Datetime { .. }
+        | Field::Number { .. }
+        | Field::Select { .. }
+        | Field::Integer { .. }
+        | Field::Boolean { .. } => {}
     }
 }
 
@@ -333,11 +472,44 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn collection_relation_values_keep_indexed_paths() {
+        let registry = Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      sections:\n        type: collection\n        fields:\n          author:\n            type: relation\n            to: authors\n  authors:\n    name: Authors\n    singular_name: Author\n    fields:\n      name:\n        type: text\n",
+        )
+        .unwrap();
+        let field = &registry.collections["articles"].fields["sections"];
+        let mut references = Vec::new();
+
+        collect_relation_references(
+            "sections",
+            field,
+            &json!([{"author": "author-1"}, {"author": "author-2"}]),
+            &mut references,
+        );
+
+        assert_eq!(
+            references,
+            vec![
+                (
+                    "sections[0].author".to_string(),
+                    "authors".to_string(),
+                    "author-1".to_string()
+                ),
+                (
+                    "sections[1].author".to_string(),
+                    "authors".to_string(),
+                    "author-2".to_string()
+                ),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn draft_preview_and_published_rendering_share_the_same_content_rules() {
         let registry = Arc::new(
             Registry::from_yaml(
-                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n        required: true\n      published:\n        type: boolean\n        default: false\n",
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n        required: true\n      published:\n        type: boolean\n        default: false\n      summary:\n        type: textarea\n        default: Draft summary\n      status:\n        type: select\n        options:\n          draft: Draft\n          live: Live\n        default: draft\n      sections:\n        type: collection\n        fields:\n          heading:\n            type: text\n",
             )
             .unwrap(),
         );
@@ -350,6 +522,9 @@ mod tests {
 
         assert!(service.public_record(&draft.id).await.unwrap().is_none());
         assert_eq!(draft.data["published"], false);
+        assert_eq!(draft.data["summary"], "Draft summary");
+        assert_eq!(draft.data["status"], "draft");
+        assert_eq!(draft.data["sections"], json!([]));
         let preview = service.preview(&draft.id).await.unwrap().unwrap();
         let html = render_record("<h1>{{ record.data.title }}</h1>", &preview).unwrap();
         assert!(html.contains("&lt;script&gt;"));
@@ -364,5 +539,67 @@ mod tests {
                 .data,
             draft.data
         );
+    }
+
+    #[tokio::test]
+    async fn publishing_scalar_values_are_prepared_across_the_lifecycle() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n        required: true\n      slug:\n        type: slug\n        required: true\n        uses: title\n        max_length: 100\n      publication_date:\n        type: date\n        default: '2026-12-13'\n      published_at:\n        type: datetime\n        default: '2026-12-13T12:15:30+02:00'\n      rating:\n        type: number\n        min: 0\n        max: 5\n        default: 1.5\n      metadata:\n        type: set\n        fields:\n          slug:\n            type: slug\n          published_at:\n            type: datetime\n",
+            )
+            .unwrap(),
+        );
+        let repository = storage::create_repository(":memory:").await.unwrap();
+        let service = ContentService::new(registry, Arc::from(repository));
+        let draft = service
+            .create_draft(
+                "articles",
+                json!({
+                    "title": "Zażółć gęślą jaźń",
+                    "published_at": "2026-12-13T14:30:00+02:00",
+                    "rating": 4.5,
+                    "metadata": {
+                        "slug": "Déjà vu",
+                        "published_at": "2026-12-13T12:15:30+02:00"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(draft.data["slug"], "zazolc-gesla-jazn");
+        assert_eq!(draft.data["publication_date"], "2026-12-13");
+        assert_eq!(draft.data["published_at"], "2026-12-13T12:30:00Z");
+        assert_eq!(draft.data["rating"], 4.5);
+        assert_eq!(draft.data["metadata"]["slug"], "deja-vu");
+        assert_eq!(
+            draft.data["metadata"]["published_at"],
+            "2026-12-13T10:15:30Z"
+        );
+
+        let updated = service
+            .update_draft(&draft.id, json!({"title": "A completely different title"}))
+            .await
+            .unwrap();
+        assert_eq!(updated.data["slug"], "zazolc-gesla-jazn");
+        assert_eq!(updated.data["published_at"], "2026-12-13T10:15:30Z");
+
+        let regenerated = service
+            .update_draft(
+                &draft.id,
+                json!({"title": "A completely different title", "slug": ""}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(regenerated.data["slug"], "a-completely-different-title");
+
+        let overridden = service
+            .update_draft(
+                &draft.id,
+                json!({"title": "Ignored for slug", "slug": "Własny Slug"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overridden.data["slug"], "wlasny-slug");
     }
 }
