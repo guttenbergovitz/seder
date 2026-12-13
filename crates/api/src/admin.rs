@@ -5,10 +5,10 @@ use crate::AppSchema;
 use application::{ApplicationError, RenderMode};
 use axum::{
     body::Body,
-    extract::{Form, Path, Request, State},
+    extract::{Form, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
     Extension, Router,
 };
@@ -104,6 +104,7 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
         .route("/logout", post(logout))
         .route("/{record_type}", get(record_list).post(create_record))
         .route("/{record_type}/new", get(new_record))
+        .route("/{record_type}/options", get(record_options))
         .route("/records/{id}/edit", get(edit_record).post(update_record))
         .route("/records/{id}/preview", get(preview_record))
         .route("/records/{id}/publish", post(publish_record))
@@ -354,6 +355,39 @@ async fn dashboard(
         &content,
         &session.csrf_token,
     ))
+}
+
+#[derive(Deserialize)]
+struct OptionsQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+const MAX_OPTION_QUERY_CHARS: usize = 200;
+
+async fn record_options(
+    State(state): State<AppState>,
+    Path(record_type): Path<String>,
+    Query(query): Query<OptionsQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let search: String = query.q.chars().take(MAX_OPTION_QUERY_CHARS).collect();
+    match state
+        .service
+        .record_options(&record_type, &search, limit)
+        .await
+    {
+        Ok(options) => {
+            let options: Vec<Value> = options
+                .into_iter()
+                .map(|option| serde_json::json!({"id": option.id, "label": option.label}))
+                .collect();
+            ([(header::CACHE_CONTROL, "no-store")], Json(options)).into_response()
+        }
+        Err(ApplicationError::NotFound(_)) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => internal_error(error),
+    }
 }
 
 fn editable_type<'a>(registry: &'a Registry, key: &str) -> Option<&'a RecordType> {
@@ -692,10 +726,32 @@ async fn editor_response(
     csrf_token: &str,
     errors: &[String],
 ) -> Response {
-    let datalists = match relation_datalists(state, record_type).await {
+    let mut datalists = match relation_datalists(state, record_type).await {
         Ok(datalists) => datalists,
         Err(error) => return internal_error(error),
     };
+    if let Some(data) = data {
+        match state.service.reference_labels(record_type, data).await {
+            Ok(labels) if !labels.is_empty() => {
+                // Escape `<` so record text cannot close the script element.
+                let json = serde_json::to_string(&labels)
+                    .unwrap_or_default()
+                    .replace('<', "\\u003c");
+                datalists.push_str(&format!(
+                    "<script type='application/json' data-reference-labels>{json}</script>"
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => return internal_error(error),
+        }
+    }
+    if let Some(id) = record_id {
+        match state.service.preview(id).await {
+            Ok(Some(record)) => datalists.push_str(&api_preview_dialog(&record)),
+            Ok(None) => {}
+            Err(error) => return internal_error(error),
+        }
+    }
     let status = if errors.is_empty() {
         StatusCode::OK
     } else {
@@ -715,6 +771,31 @@ async fn editor_response(
         )),
     )
         .into_response()
+}
+
+/// The saved draft as GraphQL `getDocument` returns it once published.
+fn api_preview_dialog(record: &storage::Record) -> String {
+    // Mirrors `graphql::Document`, whose fields async-graphql names in camelCase.
+    let response = serde_json::json!({"data": {"getDocument": {
+        "id": record.id,
+        "type": record.record_type,
+        "data": record.data,
+        "createdAt": record.created_at,
+        "updatedAt": record.updated_at,
+        "locale": record.locale,
+        "baseId": record.base_id,
+    }}});
+    let query = format!(
+        "query {{\n  getDocument(id: {}) {{\n    id type data createdAt updatedAt locale baseId\n  }}\n}}",
+        Value::from(record.id.as_str())
+    );
+    format!(
+        "<dialog class='ui-dialog json-dialog' id='api-preview' aria-labelledby='api-preview-heading'><div class='json-dialog__header'><div><h2 id='api-preview-heading'>API response</h2><p class='field-note'>The saved draft as <code>getDocument</code> returns it after publishing. Unsaved changes are not included.</p></div><div class='json-dialog__actions'><button class='button button-secondary button-small' type='button' data-json-fold='close'>Collapse all</button><button class='button button-secondary button-small' type='button' data-json-fold='open'>Expand all</button><button class='button button-secondary button-small' type='button' data-json-copy>Copy JSON</button><button class='icon-button' type='button' data-close-dialog aria-label='Close'>{}</button></div></div><details class='json-query'><summary>GraphQL query</summary><pre>{}</pre></details>{}<script type='application/json' data-json-source>{}</script></dialog>",
+        icon(Icon::Close),
+        escape_html(&query),
+        ui::json_tree(&response, 6),
+        response.to_string().replace('<', "\\u003c")
+    )
 }
 
 fn collect_relation_targets<'a>(fields: &'a FieldMap, targets: &mut BTreeSet<&'a str>) {
@@ -858,8 +939,9 @@ fn render_editor(
     if let Some(id) = record_id {
         let id = escape_html(id);
         content.push_str(&format!(
-            "<a class='button button-secondary' href='/admin/records/{id}/preview'>{} Preview draft</a><form method='post' action='/admin/records/{id}/publish'><input type='hidden' name='csrf_token' value='{}'>{}</form>",
+            "<a class='button button-secondary' href='/admin/records/{id}/preview'>{} Preview draft</a><button class='button button-secondary' type='button' data-open-dialog='api-preview'>{} API response</button><form method='post' action='/admin/records/{id}/publish'><input type='hidden' name='csrf_token' value='{}'>{}</form>",
             icon(Icon::Eye),
+            icon(Icon::Code),
             escape_html(csrf_token),
             button(ButtonVariant::Primary, "Publish", Some(Icon::Check), true, false)
         ));
@@ -1126,35 +1208,23 @@ fn render_relation_editor(
 fn render_relation_item(page: &mut String, name: &str, index: &str, target: &str, id: &str) {
     let prefix = format!("{name}.{index}");
     begin_ordered_item(page, &prefix, index, "");
-    page.push_str("<label class='field'><span class='field-label'>Record ID</span>");
+    page.push_str("<label class='field'><span class='field-label'>Record</span>");
     render_reference_input(
         page,
         &escape_html(&format!("{prefix}.__record")),
         target,
         id,
-        true,
     );
-    page.push_str(
-        "</label><span class='field-note' data-relation-label aria-live='polite'></span></li>",
-    );
+    page.push_str("</label></li>");
 }
 
-fn render_reference_input(
-    page: &mut String,
-    escaped_name: &str,
-    target: &str,
-    id: &str,
-    show_label: bool,
-) {
-    let list = relation_datalist_id(target);
-    let id = escape_html(id);
-    let label_hook = if show_label {
-        " data-relation-input"
-    } else {
-        ""
-    };
+fn render_reference_input(page: &mut String, escaped_name: &str, target: &str, id: &str) {
+    // Without the script this stays an ID input backed by the datalist.
     page.push_str(&format!(
-        "<input type='text' name='{escaped_name}' value='{id}' list='{list}' autocomplete='off'{label_hook}>"
+        "<span class='reference-picker' data-reference-picker data-reference-type='{}'><input type='text' name='{escaped_name}' value='{}' list='{}' autocomplete='off' data-reference-value></span>",
+        escape_html(target),
+        escape_html(id),
+        relation_datalist_id(target)
     ));
 }
 
@@ -1224,19 +1294,9 @@ fn render_block_item(
                 .and_then(|item| item.get("ref"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            page.push_str(
-                "<label class='field'><span class='field-label'>Component record ID</span>",
-            );
-            render_reference_input(
-                page,
-                &escape_html(&format!("{prefix}.ref")),
-                component,
-                id,
-                true,
-            );
-            page.push_str(
-                "</label><span class='field-note' data-relation-label aria-live='polite'></span>",
-            );
+            page.push_str("<label class='field'><span class='field-label'>Component</span>");
+            render_reference_input(page, &escape_html(&format!("{prefix}.ref")), component, id);
+            page.push_str("</label>");
         }
         None => {}
     }
@@ -1387,7 +1447,7 @@ fn render_field(
         }
         Field::Relation { to, .. } => {
             let id = current.and_then(Value::as_str).unwrap_or_default();
-            render_reference_input(page, &input_name, to, id, false);
+            render_reference_input(page, &input_name, to, id);
         }
         Field::Collection { .. } | Field::Block { .. } => {
             page.push_str("Nested repeatable fields are not supported.")
@@ -1950,6 +2010,19 @@ mod tests {
         assert!(!page.contains("<label"));
         assert!(page.contains("aria-labelledby='body-label'"));
         assert!(page.contains("&quot;paragraph&quot;"));
+    }
+
+    #[test]
+    fn json_tree_escapes_values_and_folds_deep_containers() {
+        let tree = ui::json_tree(
+            &serde_json::json!({"a<b": "</script>", "list": [1, true, null], "deep": {"x": {}}}),
+            1,
+        );
+        assert!(tree.contains("&quot;a&lt;b&quot;"));
+        assert!(tree.contains("&quot;&lt;/script&gt;&quot;"));
+        assert!(tree.contains("3 items"));
+        assert_eq!(tree.matches("<details class='json-node' open>").count(), 1);
+        assert!(tree.contains("{}"));
     }
 
     #[test]
@@ -2739,6 +2812,39 @@ collections:
         assert!(edit_page.contains(&format!(
             "name='sections.0.contributors.0.__record' value='{author_id}' list='{author_list}'"
         )));
+        assert!(edit_page.contains(&format!(
+            "<script type='application/json' data-reference-labels>{{\"{author_id}\":\"Ada & \\u003cfriends>\"}}</script>"
+        )));
+        assert!(edit_page.contains("data-open-dialog='api-preview'"));
+        assert!(edit_page.contains("<span class='json-key'>&quot;getDocument&quot;</span>"));
+        assert!(edit_page.contains(&format!("&quot;{author_id}&quot;")));
+        for (uri, authenticated, status) in [
+            ("/admin/authors/options?q=ADA%20%26", true, StatusCode::OK),
+            ("/admin/authors/options?q=nobody", true, StatusCode::OK),
+            ("/admin/unknown/options", true, StatusCode::NOT_FOUND),
+            ("/admin/authors/options", false, StatusCode::SEE_OTHER),
+        ] {
+            let mut request = HttpRequest::builder().uri(uri);
+            if authenticated {
+                request = request.header(header::COOKIE, &cookie);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{uri}");
+            if status == StatusCode::OK {
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let options: Value = serde_json::from_slice(&body).unwrap();
+                let expected = if uri.contains("ADA") {
+                    serde_json::json!([{"id": author_id, "label": "Ada & <friends>"}])
+                } else {
+                    serde_json::json!([])
+                };
+                assert_eq!(options, expected, "{uri}");
+            }
+        }
         let edit_csrf = edit_page
             .split_once(marker)
             .and_then(|(_, tail)| tail.split_once('\''))

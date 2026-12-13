@@ -1,7 +1,7 @@
 use super::{Control, Story};
 use crate::admin::{
     relation_datalist_id, render_block_editor, render_collection_editor, render_field,
-    ui::{button, icon, panel_header, validation_alert, ButtonVariant, Icon},
+    ui::{button, icon, json_tree, panel_header, validation_alert, ButtonVariant, Icon},
 };
 use schema::{BlockVariant, BlockVariants, Field, FieldMap, FieldOptions};
 use serde_json::{json, Value};
@@ -173,6 +173,8 @@ fn molecules() -> Vec<Story> {
 
 fn organisms() -> Vec<Story> {
     vec![
+        story!("json-tree", "JSON viewer", "Read an API response with folding and syntax colours.", "Shared renderer",
+            json_tree(&json!({"data": {"getDocument": {"id": "8da8f724", "type": "articles", "data": {"title": "Gdańsk harbour", "views": 42, "published": false, "tags": ["news", "guide"]}, "locale": null}}}), 6)),
         story!("collection-editor", "Editable collection", "Add, remove and reorder items with the same controls used in the editor.", "Shared renderer",
             collection_markup(),
             Control::new("Initial items", "list", &[("filled", "Two items"), ("empty", "Empty")])),

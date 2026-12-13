@@ -60,6 +60,15 @@ collections:
 
 `name`, `singular_name` and `fields` are required for each record type.
 `taxonomies` defaults to an empty list and `versioning` to `false`.
+
+`label` is optional and names records in admin reference pickers
+([ADR 0042](../adr/0042-record-labels-and-reference-pickers.md)). Give a
+field name, such as `label: title`, or a pattern, such as
+`label: "{title} – {label}"`. Placeholders must name top-level text,
+textarea, slug, date, datetime, email, URL, number, integer or
+single-select fields; selects show their option labels. Literal braces are
+not supported. Without `label`, a `title` or `name` value is used, then the
+record ID.
 Collection, singleton and taxonomy entries currently use the same
 `RecordType`. Component entries use the same structure and require a key
 that is unique across all four maps.

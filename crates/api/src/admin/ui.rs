@@ -8,6 +8,8 @@ pub enum Icon {
     ArrowDown,
     Check,
     ChevronRight,
+    Close,
+    Code,
     Edit,
     Eye,
     File,
@@ -29,6 +31,8 @@ pub fn icon(icon: Icon) -> String {
         Icon::ArrowDown => ("icon icon-down", "<path d='m6 9 6 6 6-6'/>"),
         Icon::Check => ("icon", "<path d='m5 12 4 4L19 6'/>"),
         Icon::ChevronRight => ("icon nav-chevron", "<path d='m9 18 6-6-6-6'/>"),
+        Icon::Close => ("icon", "<path d='M18 6 6 18M6 6l12 12'/>"),
+        Icon::Code => ("icon", "<path d='m16 18 6-6-6-6M8 6l-6 6 6 6'/>"),
         Icon::Edit => ("icon", "<path d='M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z'/>"),
         Icon::Eye => ("icon", "<path d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12'/><circle cx='12' cy='12' r='3'/>"),
         Icon::File => ("icon", "<path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><path d='M14 2v6h6M8 13h8M8 17h5'/>"),
@@ -50,7 +54,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=3'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=3' defer></script><script src='/admin/assets/components.js' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=5'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=5' defer></script><script src='/admin/assets/components.js' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -168,4 +172,93 @@ pub fn escape_html(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#x27;")
+}
+
+/// Renders JSON as a foldable tree of `<details>` elements. Containers
+/// deeper than `open_depth` start collapsed.
+pub fn json_tree(value: &serde_json::Value, open_depth: usize) -> String {
+    let mut html = String::from("<div class='json-tree' data-json-tree>");
+    json_node(&mut html, None, value, true, 0, open_depth);
+    html.push_str("</div>");
+    html
+}
+
+fn json_node(
+    html: &mut String,
+    key: Option<&str>,
+    value: &serde_json::Value,
+    last: bool,
+    depth: usize,
+    open_depth: usize,
+) {
+    use serde_json::Value;
+    let key = key
+        .map(|key| {
+            format!(
+                "<span class='json-key'>{}</span><span class='json-punct'>: </span>",
+                escape_html(&Value::from(key).to_string())
+            )
+        })
+        .unwrap_or_default();
+    let comma = if last {
+        ""
+    } else {
+        "<span class='json-punct'>,</span>"
+    };
+    let (open, close, count, children): (_, _, _, Vec<(Option<&str>, &Value)>) = match value {
+        Value::Object(map) if !map.is_empty() => (
+            "{",
+            "}",
+            format!(
+                "{} {}",
+                map.len(),
+                if map.len() == 1 { "key" } else { "keys" }
+            ),
+            map.iter()
+                .map(|(key, value)| (Some(key.as_str()), value))
+                .collect(),
+        ),
+        Value::Array(items) if !items.is_empty() => (
+            "[",
+            "]",
+            format!(
+                "{} {}",
+                items.len(),
+                if items.len() == 1 { "item" } else { "items" }
+            ),
+            items.iter().map(|value| (None, value)).collect(),
+        ),
+        _ => {
+            let class = match value {
+                Value::String(_) => "json-string",
+                Value::Number(_) => "json-number",
+                Value::Bool(_) => "json-boolean",
+                Value::Null => "json-null",
+                _ => "json-punct",
+            };
+            html.push_str(&format!(
+                "<div class='json-line'>{key}<span class='{class}'>{}</span>{comma}</div>",
+                escape_html(&value.to_string())
+            ));
+            return;
+        }
+    };
+    html.push_str(&format!(
+        "<details class='json-node'{}><summary>{key}<span class='json-punct'>{open}</span><span class='json-folded'> <span class='json-count'>{count}</span> <span class='json-punct'>{close}</span>{comma}</span></summary><div class='json-children'>",
+        if depth < open_depth { " open" } else { "" }
+    ));
+    let total = children.len();
+    for (index, (child_key, child)) in children.into_iter().enumerate() {
+        json_node(
+            html,
+            child_key,
+            child,
+            index + 1 == total,
+            depth + 1,
+            open_depth,
+        );
+    }
+    html.push_str(&format!(
+        "</div><div class='json-line json-close'><span class='json-punct'>{close}</span>{comma}</div></details>"
+    ));
 }

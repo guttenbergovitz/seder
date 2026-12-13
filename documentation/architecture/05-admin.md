@@ -61,6 +61,20 @@ taxonomy editing, field help text,
 media selection, revision history, concurrent edit detection, user roles and
 audit history remain future work.
 
+Relation fields and component block references use a combobox that
+searches drafts of the target type by label through
+`GET /admin/{type}/options`
+([ADR 0042](../adr/0042-record-labels-and-reference-pickers.md)). The
+selected record shows its label with Open and Clear controls; multiple
+relations hide records already chosen. Without JavaScript the field is an ID
+input with a datalist of the first 100 drafts.
+
+The editor's API response dialog shows the saved draft in the shape GraphQL
+`getDocument` returns after publishing, with the query, a foldable
+syntax-coloured tree, expand and collapse controls and a Copy JSON action.
+The tree is server-rendered `<details>` markup, so folding works without
+JavaScript. Unsaved form changes are not included.
+
 Rich text fields use a Tiptap editor limited to the node and mark set in
 [ADR 0041](../adr/0041-text-only-rich-text.md). The toolbar offers a text
 style list, bold, italic, links, lists, quotations, moving the current block

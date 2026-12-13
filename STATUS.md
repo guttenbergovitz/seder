@@ -43,10 +43,12 @@ locale-specific policies planned under ADR 0037. See
 [ADR 0038](documentation/adr/0038-reusable-content-components.md).
 
 The registry validates relation targets across record kinds and nested fields.
-Relation inputs suggest records by title or name, and multiple references
-can be reordered in the editor. The editor and GraphQL save stable IDs and
-use the same write-time target checks. See
-[ADR 0039](documentation/adr/0039-declared-relation-targets.md).
+Relation fields and component block references use a combobox that searches
+drafts by a record label, set per type as a field or `{field}` pattern, and
+multiple references can be reordered in the editor. The editor and GraphQL
+save stable IDs and use the same write-time target checks. See
+[ADR 0039](documentation/adr/0039-declared-relation-targets.md) and
+[ADR 0042](documentation/adr/0042-record-labels-and-reference-pickers.md).
 
 GraphQL deletion reports the referring record and field when a current
 document or published snapshot still targets it. SQLite and PostgreSQL

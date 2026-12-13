@@ -1569,3 +1569,248 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   flex: none;
   min-height: 45px;
 }
+
+.reference-picker {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.reference-picker > input[type='text'] {
+  flex: 1;
+  min-width: 0;
+}
+
+.reference-picker.has-value .reference-search {
+  padding-right: 38px;
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.reference-clear {
+  position: absolute;
+  top: 50%;
+  right: 58px;
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  transform: translateY(-50%);
+}
+
+.reference-clear[hidden],
+.reference-open[hidden] {
+  display: none;
+}
+
+.reference-clear:hover {
+  background: var(--surface-muted);
+  color: var(--text-strong);
+}
+
+.reference-open {
+  flex: none;
+  width: 50px;
+  color: var(--accent-action);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.reference-open:hover {
+  text-decoration: underline;
+}
+
+.reference-picker:not(.has-value) .reference-search {
+  margin-right: 58px;
+}
+
+.reference-options {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 58px;
+  left: 0;
+  z-index: 20;
+  max-height: 280px;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow);
+  list-style: none;
+}
+
+.reference-options[hidden] {
+  display: none;
+}
+
+.reference-options [role='option'] {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  color: var(--text-strong);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.reference-options [role='option'][aria-selected='true'] {
+  background: var(--accent-soft);
+}
+
+.reference-options small {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.reference-empty {
+  padding: 8px 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.ui-dialog.json-dialog {
+  width: min(860px, calc(100% - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: hidden;
+}
+
+.json-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.json-dialog__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 20px 22px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.json-dialog__header h2 {
+  margin: 0 0 4px;
+  font-size: 22px;
+}
+
+.json-dialog__header p {
+  margin: 0;
+}
+
+.json-dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.json-query {
+  padding: 10px 22px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.json-query summary {
+  color: var(--muted);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.json-query pre {
+  margin: 10px 0 2px;
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.json-tree {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 22px 22px;
+  overflow: auto;
+  background: var(--surface-raised);
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  white-space: pre;
+}
+
+.json-children {
+  margin-left: 9px;
+  padding-left: 16px;
+  border-left: 1px dashed var(--border);
+}
+
+.json-line,
+.json-node > summary {
+  padding-left: 14px;
+}
+
+.json-node > summary {
+  position: relative;
+  list-style: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.json-node > summary::-webkit-details-marker {
+  display: none;
+}
+
+.json-node > summary::before {
+  position: absolute;
+  left: 0;
+  color: var(--muted);
+  content: '▸';
+}
+
+.json-node[open] > summary::before {
+  content: '▾';
+}
+
+.json-node > summary:hover {
+  background: var(--surface-muted);
+}
+
+.json-node[open] > summary .json-folded {
+  display: none;
+}
+
+.json-key {
+  color: var(--info);
+}
+
+.json-string {
+  color: var(--success);
+}
+
+.json-number,
+.json-boolean {
+  color: var(--accent-action);
+}
+
+.json-null,
+.json-punct,
+.json-count {
+  color: var(--muted);
+}
+
+.json-count {
+  font-style: italic;
+}

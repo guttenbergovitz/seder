@@ -97,18 +97,175 @@ document.querySelectorAll('form').forEach(form => form.addEventListener('submit'
   });
 }));
 
-function showRelationLabel(input) {
-  const label = input.closest('[data-collection-item]').querySelector('[data-relation-label]');
-  const option = Array.from(input.list?.options ?? []).find(option => option.value === input.value);
-  label.textContent = option && option.label !== input.value ? option.label : '';
+const referenceLabels = JSON.parse(document.querySelector('[data-reference-labels]')?.textContent || '{}');
+let referenceCount = 0;
+
+// Turns an ID input into a combobox that searches records by label (ADR 0042).
+function enhanceReference(picker) {
+  if (picker.dataset.ready !== undefined) return;
+  picker.dataset.ready = '';
+  const value = picker.querySelector('[data-reference-value]');
+  const listId = `reference-options-${++referenceCount}`;
+  const search = document.createElement('input');
+  search.type = 'text';
+  search.className = 'reference-search';
+  search.autocomplete = 'off';
+  search.placeholder = 'Search by name or title';
+  search.setAttribute('role', 'combobox');
+  search.setAttribute('aria-autocomplete', 'list');
+  search.setAttribute('aria-expanded', 'false');
+  search.setAttribute('aria-controls', listId);
+  const list = document.createElement('ul');
+  list.id = listId;
+  list.className = 'reference-options';
+  list.setAttribute('role', 'listbox');
+  list.hidden = true;
+  const open = document.createElement('a');
+  open.className = 'reference-open';
+  open.target = '_blank';
+  open.textContent = 'Open';
+  const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.className = 'reference-clear';
+  clear.setAttribute('aria-label', 'Clear selection');
+  clear.textContent = '×';
+  const hadFocus = document.activeElement === value;
+  value.type = 'hidden';
+  value.removeAttribute('list');
+  picker.prepend(search);
+  picker.append(clear, open, list);
+
+  let options = [];
+  let active = -1;
+  let request = 0;
+  let timer;
+  const label = id => referenceLabels[id] ?? id;
+  const showSelection = () => {
+    search.value = value.value ? label(value.value) : '';
+    open.hidden = clear.hidden = !value.value;
+    open.href = `/admin/records/${encodeURIComponent(value.value)}/edit`;
+    picker.classList.toggle('has-value', value.value !== '');
+  };
+  const close = () => {
+    list.hidden = true;
+    search.setAttribute('aria-expanded', 'false');
+    search.removeAttribute('aria-activedescendant');
+    active = -1;
+  };
+  const highlight = index => {
+    active = index;
+    list.querySelectorAll('[role=option]').forEach((item, position) => {
+      item.setAttribute('aria-selected', String(position === index));
+      if (position === index) {
+        search.setAttribute('aria-activedescendant', item.id);
+        item.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  };
+  const choose = option => {
+    value.value = option.id;
+    referenceLabels[option.id] = option.label;
+    close();
+    showSelection();
+  };
+  const taken = () => {
+    const group = picker.closest('[data-collection]');
+    if (!group?.querySelector(':scope > [data-relation-state]')) return new Set();
+    return new Set(Array.from(group.querySelectorAll('[data-reference-value]'))
+      .filter(input => input !== value && input.value)
+      .map(input => input.value));
+  };
+  const render = () => {
+    list.replaceChildren();
+    if (!options.length) {
+      const empty = document.createElement('li');
+      empty.className = 'reference-empty';
+      empty.textContent = 'No matching records';
+      list.append(empty);
+    }
+    options.forEach((option, index) => {
+      const item = document.createElement('li');
+      item.id = `${listId}-${index}`;
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', 'false');
+      const name = document.createElement('span');
+      name.textContent = option.label;
+      item.append(name);
+      if (option.label !== option.id) {
+        const id = document.createElement('small');
+        id.textContent = option.id.slice(0, 8);
+        item.append(id);
+      }
+      item.addEventListener('mousedown', event => event.preventDefault());
+      item.addEventListener('click', () => choose(option));
+      list.append(item);
+    });
+    list.hidden = false;
+    search.setAttribute('aria-expanded', 'true');
+    highlight(options.length ? 0 : -1);
+  };
+  const load = async () => {
+    const current = ++request;
+    const query = search.value === label(value.value) ? '' : search.value;
+    try {
+      const response = await fetch(`/admin/${encodeURIComponent(picker.dataset.referenceType)}/options?q=${encodeURIComponent(query)}`,
+        { headers: { Accept: 'application/json' } });
+      if (!response.ok) throw new Error(response.status);
+      const exclude = taken();
+      const found = (await response.json()).filter(option => !exclude.has(option.id));
+      if (current !== request || document.activeElement !== search) return;
+      options = found;
+      render();
+    } catch {
+      if (current === request) { options = []; render(); }
+    }
+  };
+
+  search.addEventListener('focus', () => { search.select(); load(); });
+  search.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(load, 150);
+  });
+  search.addEventListener('keydown', event => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (list.hidden) return load();
+      if (options.length) highlight((active + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length);
+    } else if (event.key === 'Enter' && !list.hidden) {
+      event.preventDefault();
+      if (options[active]) choose(options[active]);
+    } else if (event.key === 'Escape' && !list.hidden) {
+      event.preventDefault();
+      close();
+      showSelection();
+    }
+  });
+  search.addEventListener('blur', () => {
+    clearTimeout(timer);
+    request++;
+    if (search.value.trim() === '') value.value = '';
+    close();
+    showSelection();
+  });
+  clear.addEventListener('click', () => {
+    value.value = '';
+    showSelection();
+    search.focus();
+  });
+  showSelection();
+  if (hadFocus) search.focus();
 }
 
-document.querySelectorAll('[data-relation-input]').forEach(showRelationLabel);
-for (const eventName of ['input', 'change', 'focusin']) {
-  document.addEventListener(eventName, event => {
-    if (event.target.matches('[data-relation-input]')) showRelationLabel(event.target);
-  });
-}
+document.querySelectorAll('[data-reference-picker]').forEach(enhanceReference);
+new MutationObserver(records => {
+  for (const record of records) {
+    for (const node of record.addedNodes) {
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      if (node.matches('[data-reference-picker]')) enhanceReference(node);
+      node.querySelectorAll('[data-reference-picker]').forEach(enhanceReference);
+    }
+  }
+}).observe(document.body, { childList: true, subtree: true });
 
 root.dataset.choiceOrdering = '';
 
@@ -181,4 +338,27 @@ document.querySelectorAll('[data-slug-source]').forEach(slug => {
     });
   }
   if (!manual) update();
+});
+
+document.addEventListener('click', async event => {
+  const fold = event.target.closest('[data-json-fold]');
+  const copy = event.target.closest('[data-json-copy]');
+  const dialog = (fold ?? copy)?.closest('dialog');
+  if (!dialog) return;
+  if (fold) {
+    const open = fold.dataset.jsonFold === 'open';
+    dialog.querySelectorAll('[data-json-tree] details').forEach((node, index) => {
+      node.open = open || index === 0;
+    });
+    return;
+  }
+  const source = dialog.querySelector('[data-json-source]').textContent;
+  const label = copy.textContent;
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(JSON.parse(source), null, 2));
+    copy.textContent = 'Copied';
+  } catch {
+    copy.textContent = 'Copy failed';
+  }
+  setTimeout(() => { copy.textContent = label; }, 1500);
 });

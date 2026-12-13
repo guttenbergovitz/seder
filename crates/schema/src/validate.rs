@@ -50,6 +50,7 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
         .chain(registry.taxonomies.iter())
         .chain(registry.components.iter())
     {
+        crate::label::validate(record_type, definition, &mut errors);
         for (field_name, field) in &definition.fields {
             validate_field_definition(
                 registry,

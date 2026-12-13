@@ -81,6 +81,7 @@ components:
   calls_to_action:
     name: Calls to action
     singular_name: Call to action
+    label: "{title} – {label}"
     fields:
       title:
         type: text

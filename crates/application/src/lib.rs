@@ -46,6 +46,15 @@ pub struct ContentService {
     repository: Arc<dyn Repository>,
 }
 
+/// A record offered to an editor who is choosing a reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordOption {
+    pub id: String,
+    pub label: String,
+}
+
+const MAX_OPTION_SCAN: usize = 10_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RenderMode {
     Draft,
@@ -252,6 +261,65 @@ impl ContentService {
             .list(record_type, limit, offset)
             .await
             .map_err(ApplicationError::Storage)
+    }
+
+    /// The record's configured label, falling back to its ID.
+    pub fn record_label(&self, record: &Record) -> String {
+        self.registry
+            .get_type(&record.record_type)
+            .and_then(|definition| schema::label::record_label(definition, &record.data))
+            .unwrap_or_else(|| record.id.clone())
+    }
+
+    /// Draft records of `record_type` whose label contains `query`, ignoring
+    /// case, or whose ID equals it.
+    pub async fn record_options(
+        &self,
+        record_type: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RecordOption>, ApplicationError> {
+        if self.registry.get_type(record_type).is_none() {
+            return Err(ApplicationError::NotFound(format!(
+                "unknown record type '{record_type}'"
+            )));
+        }
+        // ponytail: scans at most 10,000 drafts in memory, like GraphQL lists;
+        // a storage-level label search replaces this for larger types.
+        let records = self.draft_records(record_type, MAX_OPTION_SCAN, 0).await?;
+        let query = query.trim().to_lowercase();
+        Ok(records
+            .iter()
+            .map(|record| RecordOption {
+                label: self.record_label(record),
+                id: record.id.clone(),
+            })
+            .filter(|option| {
+                query.is_empty()
+                    || option.id == query
+                    || option.label.to_lowercase().contains(&query)
+            })
+            .take(limit)
+            .collect())
+    }
+
+    /// Labels for the records that `data` references, keyed by record ID.
+    /// Missing records are omitted.
+    pub async fn reference_labels(
+        &self,
+        record_type: &str,
+        data: &Value,
+    ) -> Result<HashMap<String, String>, ApplicationError> {
+        let mut labels = HashMap::new();
+        for reference in record_references(&self.registry, record_type, data) {
+            if labels.contains_key(&reference.target_id) {
+                continue;
+            }
+            if let Some(record) = self.preview(&reference.target_id).await? {
+                labels.insert(reference.target_id, self.record_label(&record));
+            }
+        }
+        Ok(labels)
     }
 
     pub async fn public_records_filtered(
