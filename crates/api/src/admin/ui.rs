@@ -1,0 +1,107 @@
+use schema::Registry;
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Alert,
+    ArrowLeft,
+    ArrowUp,
+    ArrowDown,
+    Check,
+    ChevronRight,
+    Edit,
+    Eye,
+    File,
+    Folder,
+    Layout,
+    LogOut,
+    Moon,
+    Plus,
+    Save,
+    Sun,
+    Trash,
+}
+
+pub fn icon(icon: Icon) -> String {
+    let (class, paths) = match icon {
+        Icon::Alert => ("icon icon-alert", "<path d='M10.3 2.9 1.8 17a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 2.9a2 2 0 0 0-3.4 0z'/><path d='M12 9v4M12 17h.01'/>"),
+        Icon::ArrowLeft => ("icon", "<path d='M19 12H5M12 19l-7-7 7-7'/>"),
+        Icon::ArrowUp => ("icon icon-up", "<path d='m18 15-6-6-6 6'/>"),
+        Icon::ArrowDown => ("icon icon-down", "<path d='m6 9 6 6 6-6'/>"),
+        Icon::Check => ("icon", "<path d='m5 12 4 4L19 6'/>"),
+        Icon::ChevronRight => ("icon nav-chevron", "<path d='m9 18 6-6-6-6'/>"),
+        Icon::Edit => ("icon", "<path d='M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z'/>"),
+        Icon::Eye => ("icon", "<path d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12'/><circle cx='12' cy='12' r='3'/>"),
+        Icon::File => ("icon", "<path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><path d='M14 2v6h6M8 13h8M8 17h5'/>"),
+        Icon::Folder => ("icon", "<path d='M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'/>"),
+        Icon::Layout => ("icon", "<rect x='3' y='3' width='7' height='7' rx='1.5'/><rect x='14' y='3' width='7' height='7' rx='1.5'/><rect x='3' y='14' width='7' height='7' rx='1.5'/><rect x='14' y='14' width='7' height='7' rx='1.5'/>"),
+        Icon::LogOut => ("icon", "<path d='M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9'/>"),
+        Icon::Moon => ("icon icon-moon", "<path d='M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z'/>"),
+        Icon::Plus => ("icon", "<path d='M12 5v14M5 12h14'/>"),
+        Icon::Save => ("icon", "<path d='M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z'/><path d='M17 21v-8H7v8M7 3v5h8'/>"),
+        Icon::Sun => ("icon icon-sun", "<circle cx='12' cy='12' r='4'/><path d='M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19'/>"),
+        Icon::Trash => ("icon", "<path d='M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5'/>"),
+    };
+    format!("<svg class='{class}' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>{paths}</svg>")
+}
+
+pub fn document(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css'><script>try{{document.documentElement.dataset.theme=localStorage.getItem('seder-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script></head><body>{body}<script src='/admin/assets/admin.js' defer></script></body></html>",
+        escape_html(title)
+    )
+}
+
+pub fn admin_page(
+    registry: &Registry,
+    active: Option<&str>,
+    title: &str,
+    content: &str,
+    csrf_token: &str,
+) -> String {
+    let mut body = String::from("<div class='admin-shell'><aside class='admin-sidebar'><a class='brand' href='/admin/dashboard'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><nav aria-label='Administration'><p class='nav-label'>Workspace</p>");
+    body.push_str(&format!(
+        "<a class='nav-link{}' href='/admin/dashboard'>{}<span>Overview</span></a><p class='nav-label'>Content</p>",
+        if active == Some("dashboard") { " active" } else { "" },
+        icon(Icon::Layout)
+    ));
+    for (key, definition) in &registry.collections {
+        body.push_str(&format!(
+            "<a class='nav-link{}' href='/admin/{}'>{}<span>{}</span>{}</a>",
+            if active == Some(key.as_str()) {
+                " active"
+            } else {
+                ""
+            },
+            escape_html(key),
+            icon(Icon::File),
+            escape_html(&definition.name),
+            icon(Icon::ChevronRight)
+        ));
+    }
+    body.push_str("</nav><div class='sidebar-footer'><div class='workspace-note'><span class='workspace-dot'></span><span>Content workspace</span></div>");
+    body.push_str(&format!(
+        "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button class='sign-out' type='submit'>{}<span>Sign out</span></button></form></div></aside><div class='admin-workspace'><header class='admin-topbar'><a class='mobile-brand' href='/admin/dashboard'>Seder</a><span class='topbar-note'>A quiet place for thoughtful content.</span>{}</header><main class='admin-main'>{}</main></div></div>",
+        escape_html(csrf_token),
+        icon(Icon::LogOut),
+        theme_toggle(),
+        content
+    ));
+    document(title, &body)
+}
+
+pub fn theme_toggle() -> String {
+    format!(
+        "<button class='theme-toggle' type='button' data-theme-toggle aria-label='Toggle colour theme' title='Toggle colour theme'>{}{}</button>",
+        icon(Icon::Sun),
+        icon(Icon::Moon)
+    )
+}
+
+pub fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+}

@@ -53,3 +53,6 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0027 | GraphQL content API with a forms exception | Proposed |
 | 0028 | Group GraphQL list query options | Accepted |
 | 0029 | Slice 1 authentication and lifecycle bootstrap | Accepted |
+| 0030 | Repeatable collection field | Accepted |
+| 0031 | Textarea and select fields | Accepted |
+| 0032 | Publishing scalar fields | Accepted |

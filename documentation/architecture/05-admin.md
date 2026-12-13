@@ -12,15 +12,30 @@ in process memory, mutations require a session CSRF token, and the Secure
 cookie flag defaults on. Administrator setup uses ADMIN_USERNAME and
 ADMIN_PASSWORD; no default account or registration page exists.
 
+The admin uses a shared server-rendered layout with embedded CSS, JavaScript,
+fonts and SVG assets. Its light and dark colour schemes use the
+Guttenbergovitz palette; the theme toggle stores an explicit preference in
+browser local storage and otherwise follows the operating system. DM Serif
+Text, DM Sans and DM Mono are self-hosted under their OFL licences. Icons are
+inline Lucide SVGs, and no runtime CDN or frontend framework is required. The
+[design system](../design-system/README.md) records the visual principles,
+semantic tokens, responsive composition and component rules; clearly labelled
+target rules are not yet implementation claims.
+
 MiniJinja renders the public route from a prefetched record using HTML
 autoescaping. Template files are read from disk on each render, which permits
 manual reloads without a Cargo build. Rich text remains escaped.
 
-The initial forms support the existing text, integer, boolean, set and
-relation field definitions. Forms preserve submitted values after validation
-errors. Singletons, taxonomy editing, field help text, media selection,
-revision history, concurrent edit detection, user roles and audit history are
-not part of this slice.
+The forms support text, textarea, select, integer, boolean, set, relation,
+repeatable collection, slug, date, datetime and number fields. Collection
+entries have add, remove and move controls. A slug with a source receives a
+live suggestion until manually edited, and the server generates it when the
+input is left blank. Date, UTC datetime and number fields use native input
+controls. The editor uses text inputs when a native control would clear a
+submitted value or discard datetime precision. Richer field kinds, singletons,
+taxonomy editing, field help text,
+media selection, revision history, concurrent edit detection, user roles and
+audit history remain future work.
 
 ## Future admin work
 
@@ -31,7 +46,6 @@ not part of this slice.
 - **Local interactive state**: `Alpine.js` for components whose state is
   client-local until submit:
   - block editor (add / remove / reorder blocks, per-block forms),
-  - repeater (add / remove / reorder items),
   - focal point picker (click/drag on the image, writes `focal_point`),
   - locale switcher showing translated vs inherited fields (ADR 0013).
 - **Vanilla JS** for anything smaller. No build step: `htmx` and `Alpine`

@@ -2,6 +2,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 pub mod validate;
+pub mod value;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +33,7 @@ impl Registry {
 pub struct RecordType {
     pub name: String,
     pub singular_name: String,
-    pub fields: IndexMap<String, Field>,
+    pub fields: FieldMap,
     #[serde(default)]
     pub taxonomies: Vec<String>,
     #[serde(default)]
@@ -48,6 +49,53 @@ pub enum Field {
         required: bool,
         #[serde(default)]
         max_length: Option<usize>,
+        #[serde(default)]
+        default: Option<String>,
+    },
+    Textarea {
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        max_length: Option<usize>,
+        #[serde(default)]
+        default: Option<String>,
+    },
+    Slug {
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        max_length: Option<usize>,
+        #[serde(default)]
+        default: Option<String>,
+        #[serde(default)]
+        uses: Option<String>,
+    },
+    Date {
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        default: Option<String>,
+    },
+    Datetime {
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        default: Option<String>,
+    },
+    Number {
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        min: Option<f64>,
+        #[serde(default)]
+        max: Option<f64>,
+        #[serde(default)]
+        default: Option<f64>,
+    },
+    Select {
+        #[serde(default)]
+        required: bool,
+        options: IndexMap<String, String>,
         #[serde(default)]
         default: Option<String>,
     },
@@ -72,6 +120,13 @@ pub enum Field {
         required: bool,
         fields: IndexMap<String, Field>,
     },
+    Collection {
+        #[serde(default)]
+        required: bool,
+        fields: IndexMap<String, Field>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     Relation {
         #[serde(default)]
         required: bool,
@@ -81,13 +136,23 @@ pub enum Field {
     },
 }
 
+pub type FieldMap = IndexMap<String, Field>;
+pub type FieldOptions = IndexMap<String, String>;
+
 impl Field {
     pub fn is_required(&self) -> bool {
         match self {
             Field::Text { required, .. } => *required,
+            Field::Textarea { required, .. } => *required,
+            Field::Slug { required, .. } => *required,
+            Field::Date { required, .. } => *required,
+            Field::Datetime { required, .. } => *required,
+            Field::Number { required, .. } => *required,
+            Field::Select { required, .. } => *required,
             Field::Integer { required, .. } => *required,
             Field::Boolean { required, .. } => *required,
             Field::Set { required, .. } => *required,
+            Field::Collection { required, .. } => *required,
             Field::Relation { required, .. } => *required,
         }
     }

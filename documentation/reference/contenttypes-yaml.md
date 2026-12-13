@@ -39,6 +39,15 @@ collections:
         fields:
           source:
             type: text
+      sections:
+        type: collection
+        limit: 12
+        fields:
+          heading:
+            type: text
+            required: true
+          featured:
+            type: boolean
     taxonomies: []
     versioning: false
 ```
@@ -56,15 +65,48 @@ All field variants accept `required`, defaulting to `false`.
 | `type` | Additional keys | Value validation |
 | --- | --- | --- |
 | `text` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` when present. |
+| `textarea` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` by Unicode scalar value count and renders a multiline editor. |
+| `select` | `options: map<string, string>`, `default: string?` | JSON string matching a declared option key; the map value is the editor label. Empty option maps, empty keys and unknown defaults are rejected. |
+| `slug` | `max_length: integer?`, `default: string?`, `uses: string?` | JSON string of lowercase ASCII letters and digits separated by single hyphens. The length limit applies after normalisation. |
+| `date` | `default: string?` | JSON string containing a calendar date in strict `YYYY-MM-DD` form. |
+| `datetime` | `default: string?` | RFC 3339 JSON string with an explicit offset. Writes and defaults are stored in UTC with a `Z` suffix. The admin edits datetimes in UTC. |
+| `number` | `min: number?`, `max: number?`, `default: number?` | Finite JSON number, including integers and fractions. Bounds are inclusive and use binary floating-point comparisons. |
 | `integer` | `min: integer?`, `max: integer?`, `default: integer?` | JSON signed 64-bit integer and configured bounds. |
 | `boolean` | `default: boolean?` | JSON boolean. |
 | `set` | `fields: map<string, field>` | JSON object; rejects unknown nested keys and validates nested fields. |
+| `collection` | `fields: map<string, field>`, `limit: integer?` | Ordered array of JSON objects; rejects unknown fields in each entry, validates nested values and enforces the configured limit. When omitted, the limit is 100. |
 | `relation` | `to: string`, `multiple: boolean?` | A string ID, or an array of string IDs when `multiple` is true. GraphQL create/update also checks that referenced records exist and match `to`. |
 
-Absent and `null` values pass for optional fields. Defaults are deserialised
-but are not applied by the validator. The field kinds shown in the product
-mandate, such as slug, rich text, image, date and decimal, are not currently
-supported.
+Absent and `null` values pass for optional fields. The application service
+applies defaults to missing publishing scalar values, including those in
+existing set objects and collection entries, before validation. Scalar
+defaults must conform to the declared format and limits. Number bounds and
+defaults must be finite, and the minimum cannot exceed the maximum.
+Collection `limit` must be between 1
+and 100. Collection fields cannot contain another collection, and all
+structured field nesting is limited to four levels. The field kinds shown in
+the product mandate, such as rich text, image and exact decimal, remain on
+the roadmap. The `text` and `textarea` `max_length`
+constraints count Unicode scalar values.
+
+On a write, a supplied slug is transliterated, lowercased and joined with
+hyphens. For example, `Zażółć gęślą jaźń` becomes `zazolc-gesla-jazn`.
+A top-level slug can declare `uses` in place of a default. The source must
+name a top-level `text` or `textarea` field on the same record type. When a
+slug with a source is omitted on creation or explicitly submitted as an
+empty string, the service generates it from the current source value. An
+update that omits an existing slug retains it even if the source changes.
+The admin offers a live suggestion and clearing the input requests
+regeneration with or without JavaScript. Uniqueness and slug-based routing
+are outside this contract. See [ADR 0032](../adr/0032-publishing-scalar-fields.md).
+
+The admin collection editor renders each entry's declared fields and provides
+controls to add, remove and move entries. `set` remains one fixed object;
+`collection` is the repeatable ordered structure. See [ADR
+0030](../adr/0030-repeatable-collection-field.md) and the [Seder
+glossary](../../GLOSSARY.md) for the terminology and design rationale.
+Textarea and select decisions are recorded in [ADR
+0031](../adr/0031-textarea-and-select-fields.md).
 
 ## Validation boundaries
 

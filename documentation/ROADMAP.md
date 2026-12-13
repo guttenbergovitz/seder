@@ -33,6 +33,36 @@ creates and edits a draft, previews it, publishes it, opens its public URL,
 and confirms it remains after restart. GraphQL, admin and public rendering
 share application services and publication rules. SQLite is the default.
 
+## Field-system increment: core editorial fields
+
+**State:** implemented and verified. Beads issues `seder-aze.12` and
+`seder-aze.13` record the work.
+
+Add the repeatable `collection` field, distinct from the fixed-object `set`
+field, then add multiline text and constrained choice fields. These follow
+Bolt's established editorial model while retaining Seder's typed registry and
+validation rules. See [ADR 0030](adr/0030-repeatable-collection-field.md) and
+[ADR 0031](adr/0031-textarea-and-select-fields.md).
+
+## Field-system increment: publishing scalar fields
+
+**State:** implemented and verified. Beads issue `seder-aze.17` records the
+work.
+
+`slug`, `date`, `datetime` and `number` work across registry and nested
+validation, admin forms, shared defaults, GraphQL writes and the editorial
+workflow. Slugs support Unicode-aware generation from a source field with
+manual overrides; datetimes normalise to UTC; numbers accept integer and
+fractional JSON values. Unique slug constraints, automatic routing, temporal
+bounds, scheduling, polymorphic blocks, media and rich text remain separate
+work. See [ADR 0032](adr/0032-publishing-scalar-fields.md).
+
+Verification covered registry and nested value validation, GraphQL writes,
+and draft preview and publication in Chrome with an isolated SQLite
+database. The admin checks included slug generation with JavaScript
+disabled, manual overrides, clearing to regenerate, UTC datetime precision
+and recovery from invalid input.
+
 ## Slice 2: safe schema evolution
 
 Compare validated registry semantics, report incompatible changes, inspect

@@ -33,6 +33,18 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let schema_path = env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
     let schema_yaml = fs::read_to_string(&schema_path)?;
     let registry = Arc::new(Registry::from_yaml(&schema_yaml)?);
+    if let Err(errors) = schema::validate::validate_registry(&registry) {
+        let details = errors
+            .into_iter()
+            .map(|error| format!("{}: {}", error.path, error.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid content schema: {details}"),
+        )
+        .into());
+    }
     check_schema_hash(&repository, &schema_yaml).await?;
 
     let service = Arc::new(ContentService::new(registry.clone(), repository));
