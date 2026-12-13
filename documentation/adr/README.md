@@ -59,3 +59,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0033 | Typed block field | Proposed |
 | 0034 | Development component catalogue | Accepted |
 | 0035 | [Shared admin UI primitives](0035-shared-admin-ui-primitives.md) | Accepted |
+| 0036 | [Validated text and multiple choices](0036-validated-text-and-multiple-choices.md) | Proposed |
