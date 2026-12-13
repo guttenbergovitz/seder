@@ -65,6 +65,10 @@ quality gates, documentation rules and git policy. Read `README.md`,
 `STATUS.md` and the relevant architecture or reference documents before
 changing behaviour.
 
+For admin UI changes, read `documentation/design-system/README.md` and
+follow `documentation/design-system/catalogue.md` to reuse shared
+primitives, update affected examples and check them in both themes.
+
 Use `task --list` to discover commands. Run `bd prime` and `bd ready` before
 choosing work; see `documentation/guides/beads.md` for issue tracking and
 sync policy.

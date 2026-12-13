@@ -56,3 +56,6 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0030 | Repeatable collection field | Accepted |
 | 0031 | Textarea and select fields | Accepted |
 | 0032 | Publishing scalar fields | Accepted |
+| 0033 | Typed block field | Proposed |
+| 0034 | Development component catalogue | Accepted |
+| 0035 | [Shared admin UI primitives](0035-shared-admin-ui-primitives.md) | Accepted |

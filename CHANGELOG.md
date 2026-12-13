@@ -18,6 +18,9 @@ to the product contract.
   Datetimes use UTC, and numbers accept integers and fractions.
 - A responsive admin layout with light and dark themes, self-hosted fonts
   and icons, and a documented design system.
+- An opt-in development component catalogue at `/design-system`. It includes
+  searchable examples, variant controls, light and dark previews, and
+  copyable HTML. The local Compose app enables the route.
 - `task dev:force` to acknowledge an intentional schema change against the
   local development database.
 
@@ -28,6 +31,9 @@ to the product contract.
   when adopting the changed example.
 - Seder checks field configuration at startup and reports invalid
   definitions with their field paths.
+- Admin forms and catalogue examples share field rendering, styles and
+  collection controls. Adding, removing and moving collection items
+  preserves a useful keyboard focus target.
 - The Compose app includes a development login and, along with PostgreSQL,
   publishes its port on the host loopback address.
 

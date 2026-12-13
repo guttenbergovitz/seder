@@ -11,6 +11,10 @@ The Compose app is available at `http://127.0.0.1:3000` and sets
 `admin` as both the username and password for local development. The app
 and PostgreSQL ports are bound to the host loopback address.
 
+Compose enables the [component catalogue](../design-system/catalogue.md)
+at `http://127.0.0.1:3000/design-system`. The catalogue guide covers
+direct server runs and how to verify UI changes.
+
 Common commands:
 
 | Command | Purpose |

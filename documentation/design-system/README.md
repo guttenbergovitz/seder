@@ -7,25 +7,8 @@ and is not yet fully applied in `admin.css`.
 
 ## Purpose
 
-Seder's admin is a quiet working environment for thoughtful content. The design
-system exists to keep it coherent as content types, editing tools and workflows
-grow. It is not a generic component gallery or a separate front-end product.
-
-The system optimises for:
-
-- **Editorial clarity.** Content and primary actions dominate; decoration does
-  not compete with them.
-- **Humanist expression.** Light serif headings give the interface character,
-  while sans-serif controls remain direct and legible.
-- **Calm density.** Information is grouped through spacing and alignment before
-  borders, shadows or additional panels are introduced.
-- **Durable implementation.** Semantic tokens, server-rendered HTML and small
-  browser enhancements are preferred over one-off styles and client-side
-  framework state.
-- **Theme parity.** Light and dark themes are complete versions of the same
-  interface, not a colour inversion or an afterthought.
-- **Accessible progress.** New work must preserve keyboard operation, visible
-  focus, semantic HTML, readable contrast and useful responsive behaviour.
+The design system defines the shared styles and components for Seder's admin.
+Use semantic tokens and server-rendered components across both themes.
 
 ## Documents
 
@@ -35,6 +18,8 @@ The system optimises for:
   shell, breakpoints, themes and accessibility.
 - [Components](components.md): navigation, actions, content collections,
   forms, publishing, feedback and page-level patterns.
+- [Component catalogue](catalogue.md): run the catalogue, inspect variants
+  and update examples when a shared component changes.
 
 ## Source of truth
 
@@ -48,6 +33,9 @@ The specification and implementation must evolve together.
 | Pages and form composition | `crates/api/src/admin.rs` |
 | Self-hosted fonts and licences | `crates/api/src/admin/assets/fonts/` |
 | Lucide licence | `crates/api/src/admin/assets/LUCIDE-LICENSE.txt` |
+| Shared layout, style and interaction primitives | `crates/api/src/admin/assets/components.css` and `components.js` |
+| Catalogue structure and examples | `crates/api/src/admin/catalogue.rs` and `crates/api/src/admin/catalogue/stories.rs` |
+| Catalogue navigation, controls and HTML display | `crates/api/src/admin/assets/catalogue.css` and `catalogue.js` |
 
 The colour direction comes from the
 [Guttenbergovitz theme](https://github.com/guttenbergovitz/guttenbergovitz-theme).

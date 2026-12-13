@@ -4,6 +4,17 @@ This document describes visual and interaction rules for the existing admin
 components. It does not replace their server-rendered markup or form contracts.
 Reuse the shared layout and classes before adding page-specific variants.
 
+The live catalogue uses the shared button, panel heading, field, validation
+alert and collection renderers. In addition to the theme colours and fonts,
+`--radius-control` overrides button and input rounding, `--radius-panel`
+applies to panels, and `--radius-list-item` and `--gap-list` style editable
+lists. A stylesheet loaded after the base styles can override these properties.
+
+For layout, compose `.ui-box`, `.ui-container`, `.ui-stack`,
+`.ui-cluster`, `.ui-grid` and `.ui-sidebar`. Apply `.u-gap-small` or
+`.u-gap-large` where a layout needs a different gap. These classes use
+the shared spacing and surface properties in `components.css`.
+
 ## Brand and navigation
 
 ### Brand

@@ -33,6 +33,12 @@ generated from a source field or overridden, datetimes are stored in UTC,
 and bounded numbers accept integers and fractions. See [ADR
 0032](documentation/adr/0032-publishing-scalar-fields.md).
 
+The development build includes a [component
+catalogue](documentation/design-system/catalogue.md) with 44 examples,
+variant controls and copyable HTML. Compose enables the opt-in route.
+Some admin views still use page-specific markup. The remaining migration
+is tracked in `seder-aze.21`.
+
 ## Verification state
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
@@ -45,7 +51,9 @@ fresh PostgreSQL database remains open in Beads issue `seder-aze.19`.
 
 Chrome verification covered draft save, preview, publication and public
 rendering, invalid form values, mobile light and dark themes, and slug
-generation and regeneration without JavaScript.
+generation and regeneration without JavaScript. The catalogue was checked
+at 390 and 1440 CSS pixels in both themes, including variant controls,
+copying HTML and reordering sample items.
 
 ADR 0024, 0026, 0028-0032 are accepted and implemented to their stated scope.
 ADR 0025 (standalone default deployment) and ADR 0027 (forms API exception)

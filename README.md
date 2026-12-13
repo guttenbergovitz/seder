@@ -40,6 +40,7 @@ task test
 With `task dev`, open `http://127.0.0.1:3000/admin/login`. The
 [development guide](documentation/guides/development.md) covers the local
 Compose credentials and how to acknowledge an intentional schema change.
+Preview the shared admin controls at `http://127.0.0.1:3000/design-system`.
 
 To run outside Compose, use `cargo run --locked -p api` from the project
 root. Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` together to enable the admin
