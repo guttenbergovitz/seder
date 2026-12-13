@@ -198,7 +198,7 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
                 media::MAX_REQUEST_BYTES,
             )),
         )
-        .route("/media/{id}/original", get(media::admin_original))
+        .route("/media/{id}/{file}", get(media::admin_file))
         .route("/{record_type}/options", get(record_options))
         .route("/{record_type}/seo-preview", post(preview_seo))
         .route("/records/{id}/edit", get(edit_record).post(update_record))
@@ -217,7 +217,7 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
         .route("/favicon.ico", get(favicon))
         .route("/admin", get(|| async { Redirect::to("/admin/dashboard") }))
         .route("/{record_type}/{id}", get(public_record))
-        .route("/media/{id}/{file}", get(media::public_original))
+        .route("/media/{id}/{file}", get(media::public_file))
         .route(
             "/graphql",
             get(crate::graphql_playground).post(crate::graphql_handler),
@@ -638,7 +638,12 @@ async fn record_list(
                 .map(|state| schedule::badge(&state.schedule))
                 .unwrap_or("");
             let record_icon = if record.record_type == MEDIA_TYPE {
-                media::thumbnail(&record)
+                media::thumbnail(
+                    &record,
+                    state.service.media_store().is_some_and(|store| {
+                        store.preset_names().iter().any(|name| name == "thumb")
+                    }),
+                )
             } else {
                 icon(Icon::File)
             };
@@ -2663,8 +2668,11 @@ mod tests {
         let repository: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
         let service = Arc::new(
-            application::ContentService::new(registry.clone(), repository)
-                .with_media_store(application::media::MediaStore::new(&root, 1024)),
+            application::ContentService::new(registry.clone(), repository).with_media_store(
+                application::media::MediaStore::new(&root, 1024)
+                    .with_derivatives(application::media::DEFAULT_PRESETS)
+                    .unwrap(),
+            ),
         );
         let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
             .data(registry.clone())
@@ -2754,7 +2762,21 @@ mod tests {
                 .body(Body::from(body))
                 .unwrap()
         };
-        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+        let png = {
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                3,
+                2,
+                image::Rgba([9, 99, 199, 255]),
+            ))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+            bytes
+        };
+        let png = png.as_slice();
 
         let (status, _, _) = send(&router, upload("wrong", "a.png", png)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -2832,6 +2854,35 @@ mod tests {
             .unwrap()
             .starts_with("sandbox"));
 
+        // Derivatives (ADR 0052): format from the extension, validators pass through.
+        let (status, headers, body) = send(&router, public(format!("/media/{id}/card.webp"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
+        assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=3600");
+        assert_eq!(image::load_from_memory(&body).unwrap().width(), 800);
+        let etag = headers[header::ETAG].clone();
+        let conditional = HttpRequest::builder()
+            .uri(format!("/media/{id}/card.webp"))
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&router, conditional).await.0, StatusCode::NOT_MODIFIED);
+        for missing in [
+            format!("/media/{id}/card.gif"),
+            format!("/media/{id}/poster.webp"),
+            format!("/media/{svg_id}/card.webp"),
+        ] {
+            assert_eq!(
+                send(&router, public(missing.clone())).await.0,
+                StatusCode::NOT_FOUND,
+                "{missing}"
+            );
+        }
+        let (_, _, list) = send(&router, get("/admin/media")).await;
+        assert!(String::from_utf8(list)
+            .unwrap()
+            .contains(&format!("/admin/media/{id}/thumb.webp")));
+
         let (_, headers, _) = send(&router, upload(&csrf, "c.pdf", b"%PDF-1.7\n")).await;
         let pdf_id = headers[header::LOCATION]
             .to_str()
@@ -2869,6 +2920,16 @@ mod tests {
                 .0,
             StatusCode::NOT_FOUND
         );
+        assert_eq!(
+            send(&router, public(format!("/media/{id}/card.webp")))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, headers, _) =
+            send(&router, get(&format!("/admin/media/{id}/thumb.webp"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
         let (status, headers, _) = send(&router, get(&format!("/admin/media/{id}/original"))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");

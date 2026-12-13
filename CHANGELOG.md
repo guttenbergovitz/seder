@@ -23,6 +23,12 @@ to the product contract.
 - Images from the media library in rich text, with per-use alternative text
   and captions. Documents store media IDs, references follow the deletion
   rules, and rendering omits unpublished media (ADR 0051).
+- Image variants through embedded Murklet 0.10.0: `/media/{id}/{preset}.{ext}`
+  crops at the media item's focal point in WebP, JPEG or PNG, with the
+  default presets `thumb`, `card` and `large` or a `MEDIA_PRESETS` file.
+  GraphQL and themes receive `variants`, the default theme and rich text use
+  `large`, library thumbnails use `thumb`, and deleting media purges its
+  variants (ADR 0052).
 
 ### Changed
 

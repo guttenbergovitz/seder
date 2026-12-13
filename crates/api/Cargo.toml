@@ -20,4 +20,5 @@ schema = { path = "../schema" }
 storage = { path = "../storage" }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 tower = { version = "0.5.3", features = ["util"] }

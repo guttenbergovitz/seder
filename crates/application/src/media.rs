@@ -124,14 +124,24 @@ pub fn asset_json(
     id: &str,
     data: &serde_json::Value,
     published: bool,
+    presets: &[String],
 ) -> Option<serde_json::Value> {
     let kind = MediaKind::from_mime(data["mime"].as_str()?)?;
+    let base = if published { "/media" } else { "/admin/media" };
     let url = if published {
-        format!("/media/{id}/original.{}", kind.extension)
+        format!("{base}/{id}/original.{}", kind.extension)
     } else {
-        format!("/admin/media/{id}/original")
+        format!("{base}/{id}/original")
     };
     let mut asset = serde_json::json!({"id": id, "url": url, "mime": kind.mime});
+    // WebP variants by preset name for raster images (ADR 0052).
+    if kind.is_raster() && !presets.is_empty() {
+        let variants: serde_json::Map<String, serde_json::Value> = presets
+            .iter()
+            .map(|preset| (preset.clone(), format!("{base}/{id}/{preset}.webp").into()))
+            .collect();
+        asset["variants"] = variants.into();
+    }
     for key in [
         "title", "alt", "filename", "width", "height", "focal_x", "focal_y",
     ] {
@@ -171,11 +181,76 @@ pub fn clean_filename(name: &str) -> String {
     }
 }
 
-/// Originals on the local filesystem under `root/originals/{id}.{ext}`.
-#[derive(Debug, Clone)]
+/// Presets used when `MEDIA_PRESETS` does not name a file (ADR 0052).
+pub const DEFAULT_PRESETS: &str = r#"
+[presets.thumb]
+width = 320
+height = 320
+fit = "cover"
+quality = 80
+
+[presets.card]
+width = 800
+height = 600
+fit = "cover"
+quality = 80
+
+[presets.large]
+width = 1600
+fit = "scale-down"
+quality = 82
+"#;
+
+/// Output formats a derivative URL may request, by file extension.
+const VARIANT_FORMATS: [(&str, &str); 4] = [
+    ("webp", "webp"),
+    ("jpg", "jpeg"),
+    ("jpeg", "jpeg"),
+    ("png", "png"),
+];
+
+/// Originals on the local filesystem under `root/originals/{id}.{ext}`,
+/// with derivatives from an embedded Murklet (ADR 0048, ADR 0052).
+#[derive(Clone)]
 pub struct MediaStore {
     root: PathBuf,
     max_bytes: usize,
+    derivatives: Option<Derivatives>,
+}
+
+#[derive(Clone)]
+struct Derivatives {
+    murklet: murklet::Murklet,
+    presets: Vec<String>,
+}
+
+impl std::fmt::Debug for MediaStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MediaStore")
+            .field("root", &self.root)
+            .field("max_bytes", &self.max_bytes)
+            .field("presets", &self.preset_names())
+            .finish()
+    }
+}
+
+/// Quotes a value as a TOML basic string.
+fn toml_string(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            character if character.is_control() => {
+                quoted.push_str(&format!("\\u{:04X}", u32::from(character)));
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 impl MediaStore {
@@ -183,7 +258,96 @@ impl MediaStore {
         Self {
             root: root.into(),
             max_bytes,
+            derivatives: None,
         }
+    }
+
+    /// Enables image derivatives through an embedded Murklet. `presets` is
+    /// TOML with `[presets.<name>]` tables, validated by Murklet. Variants
+    /// are cached under `root/cache`.
+    pub fn with_derivatives(mut self, presets: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(self.root.join("originals"))
+            .map_err(|error| format!("cannot create the media originals directory: {error}"))?;
+        // ponytail: one hour like originals, so unpublishing takes effect
+        // within that time; versioned URLs would allow immutable caching.
+        let config = format!(
+            "[server]\ncache_control = \"public, max-age=3600\"\nmetrics_enabled = false\n\n[cache]\ndir = {}\n\n[limits]\nmax_input_bytes = {}\n\n[origins.local]\nenabled = true\nroot = {}\n\n{presets}\n",
+            toml_string(&self.root.join("cache").to_string_lossy()),
+            self.max_bytes,
+            toml_string(&self.root.to_string_lossy()),
+        );
+        let config = murklet::policy::MurkletConfig::from_toml_str(&config)
+            .map_err(|error| format!("invalid media presets: {error}"))?;
+        let murklet = murklet::Murklet::from_config(&config)
+            .map_err(|error| format!("cannot start image derivatives: {error}"))?;
+        let presets = murklet.preset_names().map(str::to_string).collect();
+        self.derivatives = Some(Derivatives { murklet, presets });
+        Ok(self)
+    }
+
+    /// Configured preset names; empty when derivatives are off.
+    pub fn preset_names(&self) -> &[String] {
+        self.derivatives
+            .as_ref()
+            .map_or(&[], |derivatives| &derivatives.presets)
+    }
+
+    /// Serves a derivative of a raster original through Murklet. `None`
+    /// means there is no such variant: derivatives are off, the original is
+    /// not a raster image, or the preset or format is unknown.
+    pub async fn variant(
+        &self,
+        id: &str,
+        kind: MediaKind,
+        preset: &str,
+        extension: &str,
+        focal_point: Option<(f64, f64)>,
+        headers: &axum::http::HeaderMap,
+    ) -> Option<axum::response::Response> {
+        let derivatives = self.derivatives.as_ref()?;
+        let format = VARIANT_FORMATS
+            .iter()
+            .find(|(candidate, _)| *candidate == extension)?
+            .1;
+        if !kind.is_raster()
+            || !derivatives.presets.iter().any(|name| name == preset)
+            || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let mut query = format!(
+            "url=originals/{id}.{}&preset={preset}&f={format}",
+            kind.extension
+        );
+        if let Some((x, y)) = focal_point {
+            // Murklet accepts at most three decimal places.
+            query.push_str(&format!(
+                "&gravity=fp:{:.3}:{:.3}",
+                x.clamp(0.0, 1.0),
+                y.clamp(0.0, 1.0)
+            ));
+        }
+        Some(derivatives.murklet.load(&query, headers).await)
+    }
+
+    /// Drops cached variants of an original.
+    pub async fn purge(&self, id: &str, kind: MediaKind) -> Result<(), String> {
+        let Some(derivatives) = &self.derivatives else {
+            return Ok(());
+        };
+        derivatives
+            .murklet
+            .purge(&format!("originals/{id}.{}", kind.extension))
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Starts Murklet's cache eviction sweep when it is configured.
+    pub fn spawn_eviction_sweep(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.derivatives
+            .as_ref()
+            .and_then(|derivatives| derivatives.murklet.spawn_eviction_sweep())
     }
 
     pub fn max_bytes(&self) -> usize {

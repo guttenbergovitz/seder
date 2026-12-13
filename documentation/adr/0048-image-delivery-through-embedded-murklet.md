@@ -1,6 +1,6 @@
 # ADR 0048: Image delivery through embedded Murklet
 
-- **Status:** Accepted
+- **Status:** Accepted; the `presets_only` policy is superseded by ADR 0052
 - **Date:** 2026-12-13
 - **Supersedes:** [ADR 0015](0015-derivative-concurrency.md), and
   [ADR 0012](0012-media.md) for derivative generation and caching

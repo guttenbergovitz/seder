@@ -83,7 +83,9 @@ otherwise. The path serves the file while the record is published.
 Every document also exposes `assets`, the published media it references
 through `file`, `image` or relation fields and rich text image nodes. Each asset has `id`, `url`,
 `mime` and, when known, `title`, `alt`, `filename`, `width`, `height`,
-`focal_x` and `focal_y`. `data` keeps the referenced IDs in their saved
+`focal_x` and `focal_y`. Raster images also have `variants`, WebP URLs
+keyed by preset name, such as `/media/{id}/card.webp`
+([ADR 0052](../adr/0052-media-derivative-urls-and-presets.md)). `data` keeps the referenced IDs in their saved
 order ([ADR 0050](../adr/0050-file-and-image-fields.md)).
 `createDocument(type: "media")` is rejected; upload files through the admin
 ([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)). Updates can

@@ -96,7 +96,8 @@ use the record picker with media thumbnails; image fields list images only
 and lists keep their order ([ADR 0050](../adr/0050-file-and-image-fields.md)). The rich text
 Image tool searches library images and inserts or updates an image with
 its own alternative text and caption
-([ADR 0051](../adr/0051-images-in-rich-text.md)).
+([ADR 0051](../adr/0051-images-in-rich-text.md)). Library thumbnails
+use the `thumb` preset when it is configured.
 
 The Publishing panel follows [ADR 0043](../adr/0043-system-publication-metadata.md).
 It shows the saved publication state alongside a separate unsaved-changes

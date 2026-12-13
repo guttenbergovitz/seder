@@ -9,6 +9,7 @@ use application::{ApplicationError, MediaOriginal};
 use axum::{
     body::Body,
     extract::{Multipart, Path, State},
+    http::HeaderMap,
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
     Extension,
@@ -84,18 +85,53 @@ pub(super) async fn upload(
     }
 }
 
-pub(super) async fn public_original(
+/// `/media/{id}/original.{ext}` or `/media/{id}/{preset}.{ext}` while the
+/// record is published (ADR 0049, ADR 0052).
+pub(super) async fn public_file(
     State(state): State<AppState>,
     Path((id, file)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
-    original_response(&state, &id, Some(&file), true).await
+    file_response(&state, &id, &file, true, &headers).await
 }
 
-pub(super) async fn admin_original(
+/// The same files for editors, including drafts; `original` alone serves
+/// the original in its stored format.
+pub(super) async fn admin_file(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Path((id, file)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
-    original_response(&state, &id, None, false).await
+    let mut response = file_response(&state, &id, &file, false, &headers).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
+async fn file_response(
+    state: &AppState,
+    id: &str,
+    file: &str,
+    published_only: bool,
+    headers: &HeaderMap,
+) -> Response {
+    let (name, extension) = file.split_once('.').unwrap_or((file, ""));
+    if name == "original" {
+        // Editors may omit the extension; public paths must name the stored format.
+        let file = (published_only || !extension.is_empty()).then_some(file);
+        return original_response(state, id, file, published_only).await;
+    }
+    match state
+        .service
+        .media_variant(id, name, extension, published_only, headers)
+        .await
+    {
+        Ok(Some(response)) => response,
+        Ok(None) | Err(ApplicationError::NotFound(_)) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => internal_error(error),
+    }
 }
 
 async fn original_response(
@@ -175,14 +211,20 @@ pub(super) fn public_path(id: &str, data: &Value) -> Option<String> {
     Some(format!("/media/{id}/original.{}", kind.extension))
 }
 
-pub(super) fn thumbnail(record: &Record) -> String {
+/// List thumbnail; uses the `thumb` preset when it exists.
+pub(super) fn thumbnail(record: &Record, has_thumb_preset: bool) -> String {
     let is_image = record.data["mime"]
         .as_str()
         .is_some_and(|mime| mime.starts_with("image/"));
     if is_image {
         format!(
-            "<img class='media-thumb' src='/admin/media/{}/original' alt='' loading='lazy'>",
-            escape_html(&record.id)
+            "<img class='media-thumb' src='/admin/media/{}/{}' alt='' loading='lazy'>",
+            escape_html(&record.id),
+            if has_thumb_preset && record.data["mime"] != "image/svg+xml" {
+                "thumb.webp"
+            } else {
+                "original"
+            }
         )
     } else {
         icon(Icon::File)

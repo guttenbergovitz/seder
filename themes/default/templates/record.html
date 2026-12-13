@@ -9,7 +9,7 @@
 {% endmacro %}
 {% macro image(asset) %}
   {% if asset and asset.mime is startingwith("image/") %}
-    <img src="{{ asset.url }}" alt="{{ asset.alt or '' }}"{% if asset.width %} width="{{ asset.width }}"{% endif %}{% if asset.height %} height="{{ asset.height }}"{% endif %} loading="lazy">
+    <img src="{{ asset.variants.large if asset.variants and asset.variants.large else asset.url }}" alt="{{ asset.alt or '' }}"{% if asset.width %} width="{{ asset.width }}"{% endif %}{% if asset.height %} height="{{ asset.height }}"{% endif %} loading="lazy">
   {% endif %}
 {% endmacro %}
 <html lang="en">

@@ -64,11 +64,18 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Err(_) => 20 * 1024 * 1024,
     };
     let media_path = env::var("MEDIA_PATH").unwrap_or_else(|_| "./data/media".to_string());
-    let service = Arc::new(
-        ContentService::new(registry.clone(), repository).with_media_store(
-            application::media::MediaStore::new(media_path, media_max_bytes),
-        ),
-    );
+    // Image derivatives through embedded Murklet; MEDIA_PRESETS names a
+    // TOML file of [presets.<name>] tables that replaces the defaults (ADR 0052).
+    let presets = match env::var("MEDIA_PRESETS") {
+        Ok(path) => std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read MEDIA_PRESETS file {path}: {error}"))?,
+        Err(_) => application::media::DEFAULT_PRESETS.to_string(),
+    };
+    let media_store = application::media::MediaStore::new(media_path, media_max_bytes)
+        .with_derivatives(&presets)?;
+    let _media_sweep = media_store.spawn_eviction_sweep();
+    let service =
+        Arc::new(ContentService::new(registry.clone(), repository).with_media_store(media_store));
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry.clone())
         .data(service.clone())

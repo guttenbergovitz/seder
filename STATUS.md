@@ -133,7 +133,7 @@ fallback under ADR 0044.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Image derivatives, record-backed choices, embeds, and field help and visibility. |
+| Editorial fields | Record-backed choices, embeds, and field help and visibility. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
@@ -163,8 +163,10 @@ reject non-images in image fields and resolve published assets for GraphQL
 and themes ([ADR 0050](documentation/adr/0050-file-and-image-fields.md)).
 Rich text can include library images with per-use alternative text and
 captions ([ADR 0051](documentation/adr/0051-images-in-rich-text.md)).
-Image derivatives through embedded Murklet wait for Murklet's embedding API
-(`seder-aze.8.2`, [ADR 0048](documentation/adr/0048-image-delivery-through-embedded-murklet.md)).
+Image variants come from an embedded Murklet 0.10.0 at
+`/media/{id}/{preset}.{ext}`, cropped at the focal point
+([ADR 0048](documentation/adr/0048-image-delivery-through-embedded-murklet.md),
+[ADR 0052](documentation/adr/0052-media-derivative-urls-and-presets.md)).
 
 Text-only structured rich text is implemented as the `richtext` field
 (`seder-aze.24.3`, [ADR 0041](documentation/adr/0041-text-only-rich-text.md)).

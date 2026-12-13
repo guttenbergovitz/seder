@@ -405,6 +405,6 @@ test('inserts a library image into rich text with per-use alt text and caption',
   const preview = await page.request.get(page.url().replace('/edit', '/preview'));
   const html = await preview.text();
   expect(html).toContain('alt="Lighthouse &lt;at&gt; dawn"');
-  expect(html).toContain(`/admin/media/${mediaId}/original`);
+  expect(html).toContain(`/admin/media/${mediaId}/large.webp`);
   expect(html).not.toContain('<figcaption>');
 });

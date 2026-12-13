@@ -112,7 +112,7 @@ on the [field comparison](research/field-type-parity.md).
 | Publication metadata | Implemented in `seder-aze.24.14` under [ADR 0043](adr/0043-system-publication-metadata.md). Storage records first and latest publication times; the Publishing panel adapts its actions to the status, publishing saves the form first, and GraphQL shows status and times. Scheduling and expiry are implemented in `seder-aze.24.17`. |
 | Field placement and derived defaults | `seder-aze.24.15` implements [ADR 0044](adr/0044-field-placement-and-derived-defaults.md). Editor tabs and the sidebar share a form. Scalar fallbacks resolve in previews, themes and GraphQL, including list filters and sorts. Labels and help share the field-level `admin` block in `seder-aze.24.10`. |
 | SEO preset | Implemented in `seder-aze.24.16` under [ADR 0045](adr/0045-seo-preset.md). `seo: true` enables the editor tab, read-time defaults and overrides for search and social metadata. Social images follow the media library. |
-| Files, images and galleries | `seder-aze.8.1` provides upload, original delivery, selection and lifecycle under [ADR 0012](adr/0012-media.md). Derivatives come from embedded Murklet under [ADR 0048](adr/0048-image-delivery-through-embedded-murklet.md) once Murklet has an embedding API (`seder-aze.8.2`). `seder-aze.24.4` implements `file` and `image` fields with bounded ordered lists ([ADR 0050](adr/0050-file-and-image-fields.md)). `seder-aze.24.5` adds image nodes to rich text ([ADR 0051](adr/0051-images-in-rich-text.md)). |
+| Files, images and galleries | `seder-aze.8.1` provides upload, original delivery, selection and lifecycle under [ADR 0012](adr/0012-media.md). Derivatives come from embedded Murklet under [ADR 0048](adr/0048-image-delivery-through-embedded-murklet.md) and [ADR 0052](adr/0052-media-derivative-urls-and-presets.md), implemented in `seder-aze.8.2`. `seder-aze.24.4` implements `file` and `image` fields with bounded ordered lists ([ADR 0050](adr/0050-file-and-image-fields.md)). `seder-aze.24.5` adds image nodes to rich text ([ADR 0051](adr/0051-images-in-rich-text.md)). |
 | Record-backed choices | `seder-aze.24.6` builds on relationship editing and integrity in `seder-aze.6`. Store stable record IDs and resolve labels separately. |
 | Public routing and templates | `seder-aze.24.7` covers slug routing, uniqueness and ID-link compatibility. `seder-aze.24.8` covers template selection from a theme allowlist. Both build on themes and routing in `seder-aze.5`. |
 | External embeds and auxiliary values | `seder-aze.24.9` covers provider policy and structured embed values. `seder-aze.24.10` covers editor labels, help and visibility. `seder-aze.24.11` covers integration-managed JSON and configuration-owned constants, with explicit write semantics for each. |
@@ -211,8 +211,8 @@ the resolved host edition's locale as its starting point.
 
 Add local media uploads, metadata, selection and safe deletion, serving
 originals first. Generate image derivatives through embedded Murklet
-([ADR 0048](adr/0048-image-delivery-through-embedded-murklet.md)) after it
-exposes an embedding API. Use
+([ADR 0048](adr/0048-image-delivery-through-embedded-murklet.md),
+[ADR 0052](adr/0052-media-derivative-urls-and-presets.md)). Use
 structured JSON for rich text and derive HTML through an explicit rendering
 policy. See the [field implementation sequence](#implementation-sequence-and-boundaries).
 

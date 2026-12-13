@@ -165,6 +165,43 @@ impl ContentService {
         Ok(record)
     }
 
+    /// A preset derivative of a media record's image, through Murklet
+    /// (ADR 0052). `None` when the record, preset or format does not exist;
+    /// with `published_only`, also while the record is unpublished.
+    pub async fn media_variant(
+        &self,
+        id: &str,
+        preset: &str,
+        extension: &str,
+        published_only: bool,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Option<axum::response::Response>, ApplicationError> {
+        let Some(store) = &self.media else {
+            return Ok(None);
+        };
+        let record = if published_only {
+            self.public_record(id).await?
+        } else {
+            self.preview(id).await?
+        };
+        let Some(record) = record.filter(|record| record.record_type == MEDIA_TYPE) else {
+            return Ok(None);
+        };
+        let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
+            return Ok(None);
+        };
+        let focal_point = match (
+            record.data["focal_x"].as_f64(),
+            record.data["focal_y"].as_f64(),
+        ) {
+            (None, None) => None,
+            (x, y) => Some((x.unwrap_or(0.5), y.unwrap_or(0.5))),
+        };
+        Ok(store
+            .variant(&record.id, kind, preset, extension, focal_point, headers)
+            .await)
+    }
+
     /// The stored original for a media record; with `published_only`, only
     /// while the record is published.
     pub async fn media_original(
@@ -482,6 +519,9 @@ impl ContentService {
             if let Err(error) = store.remove(id, kind).await {
                 eprintln!("failed to remove media original {id}: {error}");
             }
+            if let Err(error) = store.purge(id, kind).await {
+                eprintln!("failed to purge media variants of {id}: {error}");
+            }
         }
         Ok(deleted)
     }
@@ -768,7 +808,13 @@ impl ContentService {
             };
             if let Some(asset) = record
                 .filter(|record| record.record_type == MEDIA_TYPE)
-                .and_then(|record| media::asset_json(&record.id, &record.data, published))
+                .and_then(|record| {
+                    let presets = self
+                        .media
+                        .as_ref()
+                        .map_or(&[][..], MediaStore::preset_names);
+                    media::asset_json(&record.id, &record.data, published, presets)
+                })
             {
                 assets.insert(reference.target_id, asset);
             }
@@ -1312,7 +1358,12 @@ fn render_with_components(
                 let asset = images.get(id)?;
                 asset["mime"].as_str()?.starts_with("image/").then(|| {
                     schema::rich_text::ImageSource {
-                        url: asset["url"].as_str().unwrap_or_default().to_string(),
+                        // The `large` variant when configured, else the original.
+                        url: asset["variants"]["large"]
+                            .as_str()
+                            .or_else(|| asset["url"].as_str())
+                            .unwrap_or_default()
+                            .to_string(),
                         alt: asset["alt"].as_str().map(str::to_string),
                         width: asset["width"].as_u64(),
                         height: asset["height"].as_u64(),
@@ -1494,6 +1545,168 @@ mod tests {
             .join("originals")
             .join(format!("{}.png", media.id))
             .exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn media_variants_crop_at_the_focal_point_and_follow_publication() {
+        use image::{GenericImageView, ImageFormat, Rgba, RgbaImage};
+        let registry =
+            Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let root = std::env::temp_dir().join(format!("seder-variants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = MediaStore::new(&root, 1024 * 1024)
+            .with_derivatives(media::DEFAULT_PRESETS)
+            .unwrap();
+        assert_eq!(store.preset_names(), ["card", "large", "thumb"]);
+        let service = ContentService::new(registry, repository).with_media_store(store);
+
+        // Red on the left half, blue on the right.
+        let picture = RgbaImage::from_fn(400, 200, |x, _| {
+            if x < 200 {
+                Rgba([220, 20, 20, 255])
+            } else {
+                Rgba([20, 20, 220, 255])
+            }
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(picture)
+            .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let media = service.upload_media("split.png", &png).await.unwrap();
+        let headers = axum::http::HeaderMap::new();
+        let centre = |focal_x: f64| {
+            let service = &service;
+            let id = media.id.clone();
+            let headers = headers.clone();
+            async move {
+                service
+                    .update_draft(
+                        &id,
+                        json!({"title": "Split", "focal_x": focal_x, "focal_y": 0.5}),
+                    )
+                    .await
+                    .unwrap();
+                service.publish(&id).await.unwrap();
+                let response = service
+                    .media_variant(&id, "thumb", "png", true, &headers)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.headers()["content-type"], "image/png");
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let variant = image::load_from_memory(&body).unwrap();
+                assert_eq!(variant.dimensions(), (320, 320));
+                variant.get_pixel(160, 160)
+            }
+        };
+        assert!(
+            centre(0.05).await[0] > 150,
+            "a left focal point keeps the red half"
+        );
+        assert!(
+            centre(0.95).await[2] > 150,
+            "a right focal point keeps the blue half"
+        );
+
+        for (preset, extension) in [("missing", "png"), ("thumb", "gif"), ("thumb", "")] {
+            assert!(service
+                .media_variant(&media.id, preset, extension, true, &headers)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        let svg = service
+            .upload_media("logo.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+            .await
+            .unwrap();
+        assert!(service
+            .media_variant(&svg.id, "thumb", "webp", true, &headers)
+            .await
+            .unwrap()
+            .is_none());
+
+        let assets = service
+            .referenced_media(
+                "articles",
+                &json!({"cover_image": media.id}),
+                RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            assets[&media.id]["variants"]["card"],
+            format!("/media/{}/card.webp", media.id)
+        );
+
+        let article = service
+            .create_draft(
+                "articles",
+                json!({"title": "Split", "cover_image": media.id, "body": {"type": "doc", "content": [
+                    {"type": "image", "attrs": {"media": media.id, "alt": "Split"}}
+                ]}}),
+            )
+            .await
+            .unwrap();
+        service.publish(&article.id).await.unwrap();
+        let public = service.public_record(&article.id).await.unwrap().unwrap();
+        let html = service
+            .render_composition(
+                include_str!("../../../themes/default/templates/record.html"),
+                &public,
+                RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert!(
+            html.contains(&format!("/media/{}/large.webp\" alt=\"Split\"", media.id)),
+            "{html}"
+        );
+        assert!(html.contains(&format!("&#x2f;media&#x2f;{}&#x2f;large.webp", media.id)));
+        service.delete_draft(&article.id).await.unwrap();
+
+        service.unpublish(&media.id).await.unwrap();
+        assert!(service
+            .media_variant(&media.id, "thumb", "webp", true, &headers)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(service
+            .media_variant(&media.id, "thumb", "webp", false, &headers)
+            .await
+            .unwrap()
+            .is_some());
+
+        let cached_files = || {
+            fn count(path: &std::path::Path) -> usize {
+                std::fs::read_dir(path).map_or(0, |entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| {
+                            let path = entry.path();
+                            if path.is_dir() {
+                                count(&path)
+                            } else {
+                                1
+                            }
+                        })
+                        .sum()
+                })
+            }
+            count(&root.join("cache"))
+        };
+        assert!(cached_files() > 0);
+        service.delete_draft(&media.id).await.unwrap();
+        service.delete_draft(&svg.id).await.unwrap();
+        assert_eq!(cached_files(), 0, "deleting media purges its variants");
         std::fs::remove_dir_all(root).unwrap();
     }
 
