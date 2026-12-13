@@ -1,6 +1,6 @@
 # 12. Media library
 
-- Status: accepted
+- Status: accepted; derivative generation and caching superseded by ADR 0048
 - Date: 2026-07-22
 - Amended by: ADR 0014 (form uploads bypass the media library), ADR 0015
   (derivative generation is single-flight and pool-bounded)

@@ -35,10 +35,10 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0009 | Versioning model | Accepted |
 | 0010 | Forms and submissions | Accepted |
 | 0011 | Navigation menus | Accepted |
-| 0012 | Media library | Accepted |
+| 0012 | Media library | Superseded in part by 0048 |
 | 0013 | Localisation storage: overlay documents | Accepted |
 | 0014 | Private storage for form uploads | Accepted |
-| 0015 | Derivative generation under concurrency | Accepted |
+| 0015 | Derivative generation under concurrency | Superseded by 0048 |
 | 0016 | Schema evolution and data migration | Accepted |
 | 0017 | Authentication and authorisation | Accepted |
 | 0018 | Webhooks | Accepted |
@@ -71,3 +71,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0045 | [SEO preset](0045-seo-preset.md) | Accepted |
 | 0046 | [Browser tests for editorial workflows](0046-editor-browser-tests.md) | Accepted |
 | 0047 | [Scheduled publication and expiry](0047-scheduled-publication.md) | Accepted |
+| 0048 | [Image delivery through embedded Murklet](0048-image-delivery-through-embedded-murklet.md) | Accepted |

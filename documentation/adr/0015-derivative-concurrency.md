@@ -1,6 +1,6 @@
 # 15. Derivative generation under concurrency
 
-- Status: accepted
+- Status: superseded by ADR 0048
 - Date: 2026-07-22
 - Amends: ADR 0012 (on-request generation)
 
