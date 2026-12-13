@@ -373,6 +373,41 @@ fn validate_field_definition(
             }
             None
         }
+        Field::Table(table) => {
+            let mut message = None;
+            if !table.cells.contains(&crate::TableCellKind::Text) {
+                message = Some("cells must include text".to_string());
+            } else if table
+                .cells
+                .iter()
+                .enumerate()
+                .any(|(index, kind)| table.cells[..index].contains(kind))
+            {
+                message = Some("cells must not repeat a kind".to_string());
+            }
+            for (key, value, max) in [
+                ("max_rows", table.max_rows, crate::rich_text::MAX_TABLE_ROWS),
+                (
+                    "max_columns",
+                    table.max_columns,
+                    crate::rich_text::MAX_TABLE_COLUMNS,
+                ),
+            ] {
+                if value.is_some_and(|value| !(1..=max).contains(&value)) {
+                    errors.push(FieldError {
+                        path: format!("{path}.{key}"),
+                        message: format!("{key} must be between 1 and {max}"),
+                    });
+                }
+            }
+            if let Some(message) = message {
+                errors.push(FieldError {
+                    path: format!("{path}.cells"),
+                    message,
+                });
+            }
+            None
+        }
         Field::Relation { to, .. } => {
             if to.trim().is_empty() || registry.get_type(to).is_none() {
                 errors.push(FieldError {
@@ -825,6 +860,11 @@ pub(crate) fn validate_field(
                 }
             }
             Field::Relation { multiple, .. } => validate_references(path, val, *multiple, errors),
+            Field::Table(table) => {
+                if let Err(error) = crate::rich_text::validate_table(val, path, table.rules()) {
+                    errors.push(error);
+                }
+            }
         },
     }
 }

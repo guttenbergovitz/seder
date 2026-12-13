@@ -455,3 +455,45 @@ test('edits a rich text table and saves the merge-ready cell model', async ({ pa
   const html = await (await page.request.get(page.url().replace('/edit', '/preview'))).text();
   expect(html).toContain('<table><caption>Tides &quot;today&quot;</caption><tbody><tr><th scope="col"><p>Port</p></th><th scope="col"><p>High &lt;tide&gt;</p></th></tr><tr><td><p>Gdańsk</p></td><td><p>06:10 &amp; 18:30</p></td></tr></tbody></table>');
 });
+
+test('edits a table field within its header, size and cell rules', async ({ page }) => {
+  await page.locator('input[name=title]').fill('Ferry prices');
+  const editor = page.locator('[data-rich-editor][data-table-field]');
+  const bar = editor.getByRole('group', { name: 'Table' });
+  await expect(editor.getByRole('button', { name: 'Image from the media library' })).toHaveCount(0);
+  await expect(editor.getByRole('button', { name: 'Link (Ctrl+K)' })).toBeVisible();
+  await expect(editor.locator('th')).toHaveCount(5);
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  await expect(page.locator('textarea[name=prices]')).toHaveValue('');
+
+  await editor.locator('th').nth(2).click();
+  await expect(bar.getByRole('button', { name: 'Header row' })).toHaveCount(0);
+  await expect(bar.getByRole('button', { name: 'Add column' })).toBeDisabled();
+  await bar.getByRole('button', { name: 'Delete column' }).click();
+  await editor.locator('th').first().click();
+  await page.keyboard.type('Route');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('Adult');
+  await editor.locator('tr').nth(1).locator('th').click();
+  await page.keyboard.type('Hel');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('40 zł');
+  await editor.locator('tr').last().locator('td').click();
+  await bar.getByRole('button', { name: 'Delete row' }).click();
+  await bar.getByLabel('Table caption').fill('Summer');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const cell = (type, text) => ({ type, content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });
+  expect(JSON.parse(await page.locator('textarea[name=prices]').inputValue())).toEqual({
+    type: 'table',
+    attrs: { caption: 'Summer' },
+    content: [
+      { type: 'tableRow', content: [cell('tableHeader', 'Route'), cell('tableHeader', 'Adult')] },
+      { type: 'tableRow', content: [cell('tableHeader', 'Hel'), cell('tableCell', '40 zł')] },
+    ],
+  });
+  const html = await (await page.request.get(page.url().replace('/edit', '/preview'))).text();
+  expect(html).toContain('<table><caption>Summer</caption><tbody><tr><th scope="col"><p>Route</p></th><th scope="col"><p>Adult</p></th></tr><tr><th scope="row"><p>Hel</p></th><td><p>40 zł</p></td></tr></tbody></table>');
+});

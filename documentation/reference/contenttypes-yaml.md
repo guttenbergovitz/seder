@@ -191,6 +191,7 @@ All field variants accept `required`, defaulting to `false`.
 | `relation` | `to: string`, `multiple: boolean?` | A record ID, or an ordered array of IDs with `multiple: true`. The target type must be declared in the registry. Writes check that referenced records exist and match `to`. |
 | `file` | `multiple: boolean?`, `limit: integer?` | A media record ID, or an ordered array of IDs with `multiple: true`. Writes check that each item exists. `limit` (1 to 100, default 100) requires `multiple`. |
 | `image` | `multiple: boolean?`, `limit: integer?` | As `file`, and each referenced media item must have an image original. |
+| `table` | `cells: [text, link, image]?`, `header: none\|row\|column\|both?`, `max_rows: integer?`, `max_columns: integer?`, `caption: boolean?` | One rich text `table` node ([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)). `cells` defaults to `[text, link]` and must include `text`; `link` allows the link mark and `image` allows library images in cells. `header` defaults to `row`: the first row (`row`), first column (`column`), both, or no cells (`none`) are `tableHeader`. `max_rows` (1 to 100, default 100) and `max_columns` (1 to 20, default 20) bound the grid; `caption` (default `false`) allows `attrs.caption`. The admin edits it with the table editor; a table without text or images is saved as no value. |
 
 Server-rendered themes can render a validated document with
 `{{ record.data.body | rich_text }}`. The filter escapes text and attributes

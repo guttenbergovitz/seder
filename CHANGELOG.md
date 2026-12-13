@@ -12,6 +12,10 @@ to the product contract.
   image cells, edited from a table bar in the admin and rendered as
   accessible HTML. Cells already carry `colspan` and `rowspan`, limited to 1
   until merged cells are enabled (ADR 0053).
+- A `table` field storing one table on the same model, with `cells`,
+  `header`, `max_rows`, `max_columns` and `caption` options. The admin
+  reuses the table editor, writes enforce the options, and the default
+  theme renders every table field (ADR 0053).
 
 ## [0.12.0] - 2026-12-13
 

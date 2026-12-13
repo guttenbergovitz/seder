@@ -655,3 +655,32 @@ fn publishing_scalar_registry_rejects_invalid_sources_defaults_and_bounds() {
     assert!(errors.iter().any(|error| error.path == "articles.datetime"));
     assert!(errors.iter().any(|error| error.path == "articles.number"));
 }
+
+#[test]
+fn table_field_options_are_checked_in_the_registry() {
+    let yaml = |options: &str| {
+        format!(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      prices: {{type: table{options}}}\n"
+        )
+    };
+    let registry = Registry::from_yaml(&yaml(
+        ", cells: [text, image], header: both, max_rows: 100, max_columns: 20, caption: true",
+    ))
+    .unwrap();
+    assert!(validate_registry(&registry).is_ok());
+    for (options, path) in [
+        (", cells: [link]", "prices.cells"),
+        (", cells: [text, text]", "prices.cells"),
+        (", max_rows: 0", "prices.max_rows"),
+        (", max_columns: 21", "prices.max_columns"),
+    ] {
+        let errors = validate_registry(&Registry::from_yaml(&yaml(options)).unwrap()).unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.path.ends_with(path)),
+            "{options}: {errors:?}"
+        );
+    }
+    for options in [", cells: [file]", ", header: top", ", rows: 3"] {
+        assert!(Registry::from_yaml(&yaml(options)).is_err(), "{options}");
+    }
+}

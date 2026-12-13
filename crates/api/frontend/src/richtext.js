@@ -101,8 +101,30 @@ const SederTable = Table.extend({
     };
   },
 });
-const SederTableCell = TableCell.extend({ content: '(paragraph | image)+' });
-const SederTableHeader = TableHeader.extend({ content: '(paragraph | image)+' });
+// A `table` field edits a document holding exactly one table.
+const TableDocument = TiptapNode.create({ name: 'doc', topNode: true, content: 'table' });
+
+// The starting table of a `table` field, with headers where the field requires them.
+function emptyTable({ header, maxRows, maxColumns }) {
+  const rows = Math.min(3, maxRows);
+  const columns = Math.min(3, maxColumns);
+  return {
+    type: 'table',
+    content: Array.from({ length: rows }, (_, row) => ({
+      type: 'tableRow',
+      content: Array.from({ length: columns }, (_, column) => ({
+        type: ((header === 'row' || header === 'both') && row === 0)
+          || ((header === 'column' || header === 'both') && column === 0) ? 'tableHeader' : 'tableCell',
+        content: [{ type: 'paragraph' }],
+      })),
+    })),
+  };
+}
+
+// A table with no text and no images is no value.
+function blankTable(node) {
+  return !JSON.stringify(node).match(/"type":"(text|image)"/);
+}
 
 // The table holding the selection, with its position.
 function currentTable(state) {
@@ -162,12 +184,21 @@ function mount(root) {
   const textarea = root.querySelector('textarea');
   const surface = root.querySelector('[data-rich-surface]');
   const style = root.querySelector('[data-rich-style]');
+  const field = root.hasAttribute('data-table-field') ? {
+    header: root.dataset.tableHeader,
+    maxRows: Number(root.dataset.tableRows),
+    maxColumns: Number(root.dataset.tableColumns),
+    links: root.hasAttribute('data-table-links'),
+    images: root.hasAttribute('data-table-images'),
+    caption: root.hasAttribute('data-table-caption'),
+  } : null;
   const status = root.querySelector('[data-rich-status]');
   const linkBar = root.querySelector('[data-rich-link]');
   const linkInput = root.querySelector('[data-rich-link-input]');
   const buttons = [...root.querySelectorAll('[data-rich-command]')];
   let content = null;
   try { content = textarea.value.trim() ? JSON.parse(textarea.value) : null; } catch { return; }
+  if (field) content = { type: 'doc', content: [content ?? emptyTable(field)] };
   const label = root.previousElementSibling;
   const id = `seder-rich-${++nextEditor}`;
   label.id = `${id}-label`;
@@ -177,7 +208,9 @@ function mount(root) {
   textarea.setAttribute('aria-labelledby', label.id);
 
   const sync = editor => {
-    textarea.value = JSON.stringify(clean(editor.getJSON()));
+    const doc = clean(editor.getJSON());
+    if (!field) textarea.value = JSON.stringify(doc);
+    else textarea.value = blankTable(doc.content[0]) ? '' : JSON.stringify(doc.content[0]);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
   };
   const refresh = editor => {
@@ -188,7 +221,7 @@ function mount(root) {
       else button.setAttribute('aria-pressed', String(editor.isActive(command)));
     }
     const level = [2, 3, 4].find(level => editor.isActive('heading', { level }));
-    style.value = level ? String(level) : 'paragraph';
+    if (style) style.value = level ? String(level) : 'paragraph';
     refreshTable(editor);
     const words = editor.getText().trim().split(/\s+/).filter(Boolean).length;
     status.textContent = words === 1 ? '1 word' : `${words} words`;
@@ -203,6 +236,8 @@ function mount(root) {
     tableBar.hidden = !table;
     if (!table) return;
     if (document.activeElement !== tableCaption) tableCaption.value = table.node.attrs.caption ?? '';
+    const rows = table.node.childCount;
+    const columns = table.node.firstChild.childCount;
     const firstRow = table.node.firstChild;
     const headerRow = firstRow.childCount > 0 && [...firstRow.children].every(cell => cell.type.name === 'tableHeader');
     const headerColumn = [...table.node.children].every(row => row.firstChild?.type.name === 'tableHeader');
@@ -210,25 +245,40 @@ function mount(root) {
       const command = button.dataset.richTableCommand;
       if (command === 'toggleHeaderRow') button.setAttribute('aria-pressed', String(headerRow));
       else if (command === 'toggleHeaderColumn') button.setAttribute('aria-pressed', String(headerColumn));
-      else button.disabled = !editor.can()[command]();
+      else button.disabled = !editor.can()[command]()
+        || (field && command === 'addRowAfter' && rows >= field.maxRows)
+        || (field && command === 'addColumnAfter' && columns >= field.maxColumns)
+        || (field && command === 'deleteRow' && rows <= 1)
+        || (field && command === 'deleteColumn' && columns <= 1);
     }
   };
+
+  if (field) {
+    // The field fixes headers and keeps its single table.
+    for (const button of tableButtons) {
+      if (['toggleHeaderRow', 'toggleHeaderColumn', 'deleteTable'].includes(button.dataset.richTableCommand)) button.remove();
+    }
+    tableButtons.splice(0, tableButtons.length, ...tableBar.querySelectorAll('[data-rich-table-command]'));
+    if (!field.caption) tableCaption.remove();
+  }
+  const cellContent = !field || field.images ? '(paragraph | image)+' : 'paragraph+';
 
   const editor = new Editor({
     element: surface,
     content,
     extensions: [
       StarterKit.configure({
+        document: !field,
         code: false, codeBlock: false, horizontalRule: false, strike: false, underline: false,
         link: false, heading: { levels: [2, 3, 4] }, trailingNode: false,
       }),
-      MoveBlock,
-      SederImage,
+      ...field ? [TableDocument] : [MoveBlock],
+      ...!field || field.images ? [SederImage] : [],
       SederTable.configure({ resizable: false, allowTableNodeSelection: false }),
       TableRow,
-      SederTableHeader,
-      SederTableCell,
-      SederLink.configure({ openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: href => typeof href === 'string' && validHref(href) }),
+      TableHeader.extend({ content: cellContent }),
+      TableCell.extend({ content: cellContent }),
+      ...!field || field.links ? [SederLink.configure({ openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: href => typeof href === 'string' && validHref(href) })] : [],
     ],
     editorProps: {
       attributes: {
@@ -381,7 +431,7 @@ function mount(root) {
     else if (event.key === 'Escape') { event.preventDefault(); closeLink(); }
   });
 
-  style.addEventListener('change', () => {
+  style?.addEventListener('change', () => {
     const chain = editor.chain().focus();
     if (style.value === 'paragraph') chain.setParagraph().run();
     else chain.setHeading({ level: Number(style.value) }).run();

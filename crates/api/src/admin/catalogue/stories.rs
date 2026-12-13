@@ -104,6 +104,20 @@ fn atoms() -> Vec<Story> {
         story!("rich-text", "Rich text", "Edit structured text with a limited set of formatting.", "Shared renderer",
             field_markup("body", &Field::Richtext { required: false, admin: None }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
             DISABLED, REQUIRED),
+        story!("table", "Table", "Edit one table with the header, size and cell kinds the field allows.", "Shared renderer",
+            field_markup("prices", &Field::Table(schema::TableField {
+                required: false, admin: None,
+                cells: vec![schema::TableCellKind::Text, schema::TableCellKind::Link],
+                header: schema::rich_text::HeaderCells::Row,
+                max_rows: Some(10), max_columns: Some(3), caption: true,
+            }), Some(&json!({"type": "table", "attrs": {"caption": "Fares"}, "content": [
+                {"type": "tableRow", "content": [
+                    {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Route"}]}]},
+                    {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Adult"}]}]}]},
+                {"type": "tableRow", "content": [
+                    {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Hel"}]}]},
+                    {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "40 zł"}]}]}]}]}))),
+            DISABLED, REQUIRED),
         story!("select", "Select", "Choose from a declared set of options.", "Shared renderer",
             field_markup("category", &Field::Select {
                 required: false, admin: None,

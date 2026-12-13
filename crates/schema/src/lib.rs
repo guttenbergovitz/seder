@@ -270,6 +270,59 @@ pub enum Field {
     File(AssetField),
     /// A reference to a media item whose original is an image (ADR 0050).
     Image(AssetField),
+    /// One table on the rich text table model (ADR 0053).
+    Table(TableField),
+}
+
+/// Content a `table` field cell may hold besides plain paragraphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TableCellKind {
+    Text,
+    Link,
+    Image,
+}
+
+/// Options of a `table` field (ADR 0053).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableField {
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<FieldAdmin>,
+    #[serde(default = "TableField::default_cells")]
+    pub cells: Vec<TableCellKind>,
+    #[serde(default = "TableField::default_header")]
+    pub header: rich_text::HeaderCells,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_columns: Option<usize>,
+    #[serde(default)]
+    pub caption: bool,
+}
+
+impl TableField {
+    fn default_cells() -> Vec<TableCellKind> {
+        vec![TableCellKind::Text, TableCellKind::Link]
+    }
+
+    fn default_header() -> rich_text::HeaderCells {
+        rich_text::HeaderCells::Row
+    }
+
+    /// The validator rules these options describe.
+    pub fn rules(&self) -> rich_text::TableRules {
+        rich_text::TableRules {
+            links: self.cells.contains(&TableCellKind::Link),
+            images: self.cells.contains(&TableCellKind::Image),
+            header: Some(self.header),
+            max_rows: self.max_rows.unwrap_or(rich_text::MAX_TABLE_ROWS),
+            max_columns: self.max_columns.unwrap_or(rich_text::MAX_TABLE_COLUMNS),
+            caption: self.caption,
+        }
+    }
 }
 
 /// Options shared by `file` and `image` fields. Values are media record IDs,
@@ -335,6 +388,7 @@ impl Field {
             | Self::Block { admin, .. }
             | Self::Relation { admin, .. } => admin.as_ref(),
             Self::File(asset) | Self::Image(asset) => asset.admin.as_ref(),
+            Self::Table(table) => table.admin.as_ref(),
         }
     }
 
@@ -392,6 +446,7 @@ impl Field {
             Field::Block { required, .. } => *required,
             Field::Relation { required, .. } => *required,
             Field::File(asset) | Field::Image(asset) => asset.required,
+            Field::Table(table) => table.required,
         }
     }
 

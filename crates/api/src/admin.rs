@@ -1935,7 +1935,18 @@ fn render_field_with_fallback(
     }
     let input_name = escape_html(input_name);
     if matches!(field, Field::Richtext { .. }) {
-        render_rich_text_editor(page, &input_name, label, field.is_required(), current);
+        render_rich_text_editor(page, &input_name, label, field.is_required(), current, None);
+        return;
+    }
+    if let Field::Table(table) = field {
+        render_rich_text_editor(
+            page,
+            &input_name,
+            label,
+            table.required,
+            current,
+            Some(table),
+        );
         return;
     }
     if let Field::Select {
@@ -2111,7 +2122,7 @@ const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
     ],
 ];
 
-const RICH_TEXT_ASSET: &str = "<script type='module' src='/admin/assets/richtext.js?v=6'></script>";
+const RICH_TEXT_ASSET: &str = "<script type='module' src='/admin/assets/richtext.js?v=7'></script>";
 
 fn render_rich_text_editor(
     page: &mut String,
@@ -2119,15 +2130,45 @@ fn render_rich_text_editor(
     label: &str,
     required: bool,
     current: Option<&Value>,
+    // A `table` field edits one table with these options (ADR 0053).
+    table: Option<&schema::TableField>,
 ) {
     use std::fmt::Write as _;
     let label_id = format!("{input_name}-label");
-    let invalid = if current
-        .is_some_and(|value| !value.is_null() && schema::rich_text::validate(value, "").is_err())
-    {
+    let valid = |value: &Value| match table {
+        Some(table) => schema::rich_text::validate_table(value, "", table.rules()).is_ok(),
+        None => schema::rich_text::validate(value, "").is_ok(),
+    };
+    let invalid = if current.is_some_and(|value| !value.is_null() && !valid(value)) {
         " data-rich-invalid"
     } else {
         ""
+    };
+    let rules = table.map(schema::TableField::rules);
+    let table_mode = rules.map_or_else(String::new, |rules| {
+        let header = match rules.header {
+            Some(schema::rich_text::HeaderCells::None) => "none",
+            Some(schema::rich_text::HeaderCells::Column) => "column",
+            Some(schema::rich_text::HeaderCells::Both) => "both",
+            _ => "row",
+        };
+        format!(
+            " data-table-field data-table-header='{header}' data-table-rows='{}' data-table-columns='{}'{}{}{}",
+            rules.max_rows,
+            rules.max_columns,
+            if rules.links { " data-table-links" } else { "" },
+            if rules.images { " data-table-images" } else { "" },
+            if rules.caption { " data-table-caption" } else { "" },
+        )
+    });
+    let tool_allowed = |command: &str| match rules {
+        None => true,
+        Some(rules) => match command {
+            "bold" | "italic" | "undo" | "redo" => true,
+            "link" => rules.links,
+            "image" => rules.images,
+            _ => false,
+        },
     };
     let required = if required {
         "<span class='required-mark' aria-label='required'>*</span>"
@@ -2136,14 +2177,27 @@ fn render_rich_text_editor(
     };
     let _ = write!(
         page,
-        "<div class='field'><span class='field-label' id='{label_id}'>{}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'{invalid}><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'><select class='rich-style' data-rich-style aria-label='Text style'><option value='paragraph'>Paragraph</option><option value='2'>Heading 2</option><option value='3'>Heading 3</option><option value='4'>Heading 4</option></select>",
+        "<div class='field'><span class='field-label' id='{label_id}'>{}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'{invalid}{table_mode}><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'>",
         field_label(label)
     );
+    if table.is_none() {
+        page.push_str("<select class='rich-style' data-rich-style aria-label='Text style'><option value='paragraph'>Paragraph</option><option value='2'>Heading 2</option><option value='3'>Heading 3</option><option value='4'>Heading 4</option></select>");
+    }
+    let mut separator = table.is_none();
     for group in RICH_TEXT_TOOLS {
-        page.push_str(
-            "<span class='rich-separator' aria-hidden='true'></span><span class='rich-group'>",
-        );
-        for (command, title, paths) in *group {
+        let group: Vec<_> = group
+            .iter()
+            .filter(|(command, ..)| tool_allowed(command))
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        if separator {
+            page.push_str("<span class='rich-separator' aria-hidden='true'></span>");
+        }
+        separator = true;
+        page.push_str("<span class='rich-group'>");
+        for (command, title, paths) in group {
             let pressed = if matches!(*command, "undo" | "redo" | "moveUp" | "moveDown") {
                 ""
             } else {
@@ -2566,20 +2620,24 @@ fn parse_field_input(
             }
         },
         Field::Boolean { .. } => Some(Value::Bool(value == "true" || value == "on")),
-        Field::Set { .. } | Field::Richtext { .. } | Field::Relation { multiple: true, .. }
+        Field::Set { .. }
+        | Field::Richtext { .. }
+        | Field::Table(_)
+        | Field::Relation { multiple: true, .. }
             if value.is_empty() =>
         {
             None
         }
-        Field::Set { .. } | Field::Richtext { .. } | Field::Relation { multiple: true, .. } => {
-            match serde_json::from_str::<Value>(value) {
-                Ok(value) => Some(value),
-                Err(_) => {
-                    errors.push(format!("{name}: expected valid JSON"));
-                    Some(Value::String(value.to_string()))
-                }
+        Field::Set { .. }
+        | Field::Richtext { .. }
+        | Field::Table(_)
+        | Field::Relation { multiple: true, .. } => match serde_json::from_str::<Value>(value) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                errors.push(format!("{name}: expected valid JSON"));
+                Some(Value::String(value.to_string()))
             }
-        }
+        },
         Field::Relation {
             multiple: false, ..
         } => (!value.trim().is_empty()).then(|| Value::String(value.to_string())),

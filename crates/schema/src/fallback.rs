@@ -132,6 +132,7 @@ fn scalar(field: &Field) -> bool {
     !matches!(
         field,
         Field::Richtext { .. }
+            | Field::Table(_)
             | Field::Set { .. }
             | Field::Collection { .. }
             | Field::Block { .. }

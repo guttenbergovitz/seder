@@ -10,6 +10,7 @@ collections:
       related: {type: relation, to: articles}
       cover: {type: image, admin: {placement: sidebar}}
       gallery: {type: image, multiple: true, limit: 3}
+      prices: {type: table, header: both, max_columns: 3, caption: true}
       body_blocks:
         type: block
         blocks:
