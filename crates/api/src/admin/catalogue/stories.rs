@@ -1,6 +1,7 @@
 use super::{Control, Story};
 use crate::admin::{
     relation_datalist_id, render_block_editor, render_collection_editor, render_field,
+    render_publish_panel,
     ui::{button, icon, json_tree, panel_header, validation_alert, ButtonVariant, Icon},
 };
 use schema::{BlockVariant, BlockVariants, Field, FieldMap, FieldOptions};
@@ -173,6 +174,9 @@ fn molecules() -> Vec<Story> {
 
 fn organisms() -> Vec<Story> {
     vec![
+        story!("publish-panel", "Publishing panel", "Show publication status and the actions that fit it.", "Shared renderer",
+            publish_panel_markup(),
+            Control::new("Status", "variant", &[("draft", "Draft"), ("published", "Published"), ("changed", "Changed")])),
         story!("json-tree", "JSON viewer", "Read an API response with folding and syntax colours.", "Shared renderer",
             json_tree(&json!({"data": {"getDocument": {"id": "8da8f724", "type": "articles", "data": {"title": "Gdańsk harbour", "views": 42, "published": false, "tags": ["news", "guide"]}, "locale": null}}}), 6)),
         story!("collection-editor", "Editable collection", "Add, remove and reorder items with the same controls used in the editor.", "Shared renderer",
@@ -316,4 +320,35 @@ fn relation_markup() -> String {
 
 fn overlay_markup(kind: &str, title: &str, content: &str) -> String {
     format!("<div class='ui-stack'><button class='button button-secondary' type='button' data-open-dialog='{kind}-example'>Open {kind}</button><dialog class='ui-dialog ui-dialog--{kind}' id='{kind}-example' aria-labelledby='{kind}-heading'><div class='ui-dialog__body'><h3 id='{kind}-heading'>{title}</h3><p>{content}</p><button class='button button-secondary' type='button' data-close-dialog>Close</button></div></dialog></div>")
+}
+
+fn publish_panel_markup() -> String {
+    use application::{Publication, PublicationStatus};
+    [
+        ("draft", PublicationStatus::Draft, None),
+        (
+            "published",
+            PublicationStatus::Published,
+            Some("1797183061"),
+        ),
+        ("changed", PublicationStatus::Changed, Some("1797183061")),
+    ]
+    .into_iter()
+    .map(|(key, status, time)| {
+        let time = time.map(str::to_string);
+        let state = Publication {
+            status,
+            first_published_at: time.clone(),
+            last_published_at: time,
+        };
+        format!(
+            "<div data-variant='{key}'{}>{}</div>",
+            if key == "draft" { "" } else { " hidden" },
+            // Catalogue examples never submit, so the confirmation forms become plain groups.
+            render_publish_panel(Some("example"), Some(&state), "csrf")
+                .replace("<form", "<div")
+                .replace("</form>", "</div>")
+        )
+    })
+    .collect()
 }

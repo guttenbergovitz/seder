@@ -167,6 +167,7 @@ function enhanceReference(picker) {
     referenceLabels[option.id] = option.label;
     close();
     showSelection();
+    value.dispatchEvent(new Event('change', { bubbles: true }));
   };
   const taken = () => {
     const group = picker.closest('[data-collection]');
@@ -249,6 +250,7 @@ function enhanceReference(picker) {
   });
   clear.addEventListener('click', () => {
     value.value = '';
+    value.dispatchEvent(new Event('change', { bubbles: true }));
     showSelection();
     search.focus();
   });
@@ -362,3 +364,62 @@ document.addEventListener('click', async event => {
   }
   setTimeout(() => { copy.textContent = label; }, 1500);
 });
+
+// Publishing panel: unsaved-change state, shortcuts and notices (ADR 0043).
+const editorForm = document.querySelector('[data-editor-form]');
+const publishPanel = document.querySelector('[data-publish-panel]');
+if (editorForm && publishPanel) {
+  const statusText = publishPanel.querySelector('[data-status-text]');
+  let dirty = false;
+  let submitting = false;
+  const markDirty = () => {
+    if (dirty) return;
+    dirty = true;
+    publishPanel.dataset.dirty = '';
+    statusText.textContent = 'Unsaved changes';
+    document.querySelectorAll('[data-save-draft]').forEach(button => { button.disabled = false; });
+    const hidden = publishPanel.querySelector('[data-publish-when-dirty]');
+    if (hidden) hidden.hidden = false;
+  };
+  if (publishPanel.dataset.status === 'published') {
+    document.querySelectorAll('[data-save-draft]').forEach(button => { button.disabled = true; });
+  }
+  editorForm.addEventListener('input', markDirty);
+  editorForm.addEventListener('change', markDirty);
+  editorForm.addEventListener('click', event => {
+    if (event.target.closest('[data-collection-action], [data-choice-move]')) markDirty();
+  });
+  editorForm.addEventListener('submit', () => { submitting = true; });
+  window.addEventListener('beforeunload', event => {
+    if (dirty && !submitting) event.preventDefault();
+  });
+  document.addEventListener('keydown', event => {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    const key = event.key.toLowerCase();
+    const submitter = key === 's' ? document.querySelector('[data-save-draft]')
+      : key === 'enter' ? publishPanel.querySelector('[data-publish]') : null;
+    if (!submitter) return;
+    event.preventDefault();
+    if (submitter.disabled || submitter.closest('[hidden]')) return;
+    editorForm.requestSubmit(submitter);
+  });
+}
+
+const notices = {
+  saved: 'Draft saved',
+  published: 'Published',
+  unpublished: 'Unpublished. The draft is kept.',
+  discarded: 'Changes discarded',
+};
+const noticeKey = new URLSearchParams(location.search).get('notice');
+if (notices[noticeKey]) {
+  const notice = document.createElement('div');
+  notice.className = 'admin-notice';
+  notice.setAttribute('role', 'status');
+  notice.textContent = notices[noticeKey];
+  document.body.append(notice);
+  setTimeout(() => notice.remove(), 4000);
+  const url = new URL(location.href);
+  url.searchParams.delete('notice');
+  history.replaceState(null, '', url);
+}

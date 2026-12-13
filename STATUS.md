@@ -116,6 +116,13 @@ republishing it for both public hosts and rejecting deletion while used.
 | Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
 | Administration and distribution | Complete adoption of shared admin primitives, persisted users and roles, durable sessions, audit history, and project initialisation. |
 
+The Publishing panel shows a Draft, Published or Changed status with first
+and latest publication times, publishes unsaved changes together with the
+save, and offers confirmed Discard changes and Unpublish actions. GraphQL
+documents expose `firstPublishedAt` and `lastPublishedAt`
+([ADR 0043](documentation/adr/0043-system-publication-metadata.md)).
+Scheduled publication is planned in `seder-aze.24.17`.
+
 Text-only structured rich text is implemented as the `richtext` field
 (`seder-aze.24.3`, [ADR 0041](documentation/adr/0041-text-only-rich-text.md)).
 The APIs deliver the validated JSON document tree. The optional

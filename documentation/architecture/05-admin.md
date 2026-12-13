@@ -69,6 +69,19 @@ selected record shows its label with Open and Clear controls; multiple
 relations hide records already chosen. Without JavaScript the field is an ID
 input with a datalist of the first 100 drafts.
 
+The Publishing panel follows [ADR 0043](../adr/0043-system-publication-metadata.md).
+It shows Draft, Published or Changed with first and latest publication
+times, and offers Publish now or Publish changes, Save draft, Discard
+changes and Unpublish as the status allows. Publish submits the editor form
+with `__intent=publish`, so unsaved changes are saved and validated before
+publication; if publication then fails, the draft stays saved and the
+editor explains why. Discard changes and Unpublish confirm in a dialog and
+post to `/admin/records/{id}/discard` and `/admin/records/{id}/unpublish`.
+Once the form changes, the panel shows Unsaved changes and the browser
+warns before leaving. Ctrl or Cmd+S saves and Ctrl or Cmd+Enter publishes.
+Redirects carry a `notice` query that the page shows briefly and removes.
+The record list shows each record's status.
+
 The editor's API response dialog shows the saved draft in the shape GraphQL
 `getDocument` returns after publishing, with the query, a foldable
 syntax-coloured tree, expand and collapse controls and a Copy JSON action.

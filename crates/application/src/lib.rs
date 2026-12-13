@@ -15,6 +15,7 @@ use storage::{
     CreateRecord, InboundReference, InvalidReference, Record, RelationReference, Repository,
     UpdateRecord,
 };
+pub use storage::{Publication, PublicationStatus};
 
 #[derive(Debug)]
 pub enum ApplicationError {
@@ -150,6 +151,34 @@ impl ContentService {
         }
         self.repository
             .publish(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// Withdraws the record from the public API and keeps its draft.
+    // ponytail: published hosts that embed an unpublished component omit it;
+    // a guard like ADR 0040's deletion check is the upgrade if that matters.
+    pub async fn unpublish(&self, id: &str) -> Result<bool, ApplicationError> {
+        self.repository
+            .unpublish(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// Restores the draft to the published revision.
+    pub async fn discard_changes(&self, id: &str) -> Result<bool, ApplicationError> {
+        self.repository
+            .discard_draft(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn publication(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, Publication>, ApplicationError> {
+        self.repository
+            .publication(ids)
             .await
             .map_err(ApplicationError::Storage)
     }

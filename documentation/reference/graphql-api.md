@@ -41,6 +41,15 @@ The options fields are all optional:
 
 Omitting `options` preserves those defaults. Reads return published snapshots only. Filtering, sorting, locale and pagination use the shared application service. It validates field names against the registry, reads at most 10,000 published records for an operation, then filters, sorts and paginates them in memory. Locale filtering currently happens after pagination, so a page can contain fewer than `limit` records. This bound is intended for the first editorial slice; a storage-level query plan is future work.
 
+## Publication times
+
+Documents expose `firstPublishedAt` and `lastPublishedAt` as RFC 3339 UTC
+strings, or `null` before first publication
+([ADR 0043](../adr/0043-system-publication-metadata.md)). Unpublishing keeps
+`firstPublishedAt`. Records published before these fields existed take the
+time their published revision was saved. `createdAt` and `updatedAt`
+remain Unix-second strings for now.
+
 ## Content mutations
 
 GraphQL create, update, delete and publish mutations require the configured

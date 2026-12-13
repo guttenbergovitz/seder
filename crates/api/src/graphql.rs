@@ -1,5 +1,5 @@
 use application::ContentService;
-use async_graphql::{Context, InputObject, Object, Result, SimpleObject};
+use async_graphql::{ComplexObject, Context, InputObject, Object, Result, SimpleObject};
 use schema::{validate::validate, Registry};
 use serde_json::Value;
 use std::sync::Arc;
@@ -216,6 +216,7 @@ impl MutationRoot {
 }
 
 #[derive(SimpleObject)]
+#[graphql(complex)]
 pub struct Document {
     pub id: String,
     #[graphql(name = "type")]
@@ -225,6 +226,36 @@ pub struct Document {
     pub updated_at: String,
     pub locale: Option<String>,
     pub base_id: Option<String>,
+}
+
+#[ComplexObject]
+impl Document {
+    /// When the record was first published, in RFC 3339 UTC (ADR 0043).
+    async fn first_published_at(&self, ctx: &Context<'_>) -> Result<Option<String>> {
+        Ok(publication(ctx, &self.id)
+            .await?
+            .and_then(|state| state.first_published_at)
+            .and_then(|time| schema::value::rfc3339_from_unix(&time)))
+    }
+
+    /// When the record was last published, in RFC 3339 UTC.
+    async fn last_published_at(&self, ctx: &Context<'_>) -> Result<Option<String>> {
+        Ok(publication(ctx, &self.id)
+            .await?
+            .and_then(|state| state.last_published_at)
+            .and_then(|time| schema::value::rfc3339_from_unix(&time)))
+    }
+}
+
+// ponytail: one lookup per document and field; batch with a DataLoader if
+// list queries that select these fields become slow.
+async fn publication(ctx: &Context<'_>, id: &str) -> Result<Option<application::Publication>> {
+    let service = ctx.data::<Arc<ContentService>>()?;
+    Ok(service
+        .publication(&[id.to_string()])
+        .await
+        .map_err(|error| error.to_string())?
+        .remove(id))
 }
 
 impl From<Record> for Document {

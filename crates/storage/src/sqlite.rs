@@ -1,10 +1,11 @@
 use crate::{
-    inspect_active_references, CreateRecord, InvalidReference, Record, ReferenceInspector,
-    RelationReference, Repository, SortOptions, UpdateRecord,
+    inspect_active_references, CreateRecord, InvalidReference, Publication, Record,
+    ReferenceInspector, RelationReference, Repository, SortOptions, UpdateRecord,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
@@ -170,6 +171,20 @@ impl SqliteRepository {
                     [],
                 )?;
             }
+
+            ensure_record_column(&conn, "first_published_at", "first_published_at TEXT")?;
+            ensure_record_column(&conn, "last_published_at", "last_published_at TEXT")?;
+            // Records published before these columns existed take the time their
+            // published revision was saved; the exact publication time is unknown.
+            conn.execute(
+                "UPDATE records SET
+                   first_published_at = (SELECT v.created_at FROM record_revisions v
+                     WHERE v.record_id = records.id AND v.revision = records.published_revision),
+                   last_published_at = (SELECT v.created_at FROM record_revisions v
+                     WHERE v.record_id = records.id AND v.revision = records.published_revision)
+                 WHERE published_revision IS NOT NULL AND first_published_at IS NULL",
+                [],
+            )?;
 
             Ok::<_, Box<dyn Error + Send + Sync>>(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -367,16 +382,91 @@ impl Repository for SqliteRepository {
 
     async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
+        let now = Self::now()?;
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let changed = conn.execute(
-                "UPDATE records SET published_revision = revision WHERE id = ?1",
-                params![id],
+                "UPDATE records SET published_revision = revision, last_published_at = ?2,
+                   first_published_at = COALESCE(first_published_at, ?2)
+                 WHERE id = ?1",
+                params![id, now],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await
+        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn discard_draft(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let now = Self::now()?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let published: Option<(String, i64)> = transaction
+                .query_row(
+                    "SELECT v.data, r.revision + 1 FROM records r JOIN record_revisions v
+                       ON v.record_id = r.id AND v.revision = r.published_revision
+                     WHERE r.id = ?1",
+                    params![&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((data, revision)) = published else {
+                return Ok(false);
+            };
+            transaction.execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![&id, revision, &data, &now],
+            )?;
+            transaction.execute(
+                "UPDATE records SET data = ?2, updated_at = ?3, revision = ?4, published_revision = ?4 WHERE id = ?1",
+                params![&id, &data, &now, revision],
+            )?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(true)
+        })
+        .await
+        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn publication(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, Publication>, Box<dyn Error + Send + Sync>> {
+        let ids = ids.to_vec();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(
+                "SELECT revision, published_revision, first_published_at, last_published_at
+                 FROM records WHERE id = ?1",
+            )?;
+            let mut states = HashMap::with_capacity(ids.len());
+            for id in ids {
+                let state = statement
+                    .query_row([&id], |row| {
+                        Ok(Publication::new(
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                        ))
+                    })
+                    .optional()?;
+                if let Some(state) = state {
+                    states.insert(id, state);
+                }
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(states)
         })
         .await
         .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
@@ -777,6 +867,50 @@ mod tests {
         // Original key unchanged
         let result = repo.get_metadata("schema_hash").await.unwrap();
         assert_eq!(result, Some("def456".to_string()));
+    }
+
+    #[tokio::test]
+    async fn publication_lifecycle_tracks_status_and_times() {
+        crate::check_publication_lifecycle(&test_repo().await).await;
+    }
+
+    #[tokio::test]
+    async fn reconnecting_backfills_publication_times_from_the_published_revision() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-publication-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let path = path.to_str().unwrap();
+        let repo = SqliteRepository::connect(path).await.unwrap();
+        let record = repo
+            .create(&CreateRecord {
+                record_type: "pages".into(),
+                data: serde_json::json!({}),
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
+        repo.publish(&record.id).await.unwrap();
+        {
+            let conn = repo.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE records SET first_published_at = NULL, last_published_at = NULL",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE record_revisions SET created_at = '100'", [])
+                .unwrap();
+        }
+        drop(repo);
+        let repo = SqliteRepository::connect(path).await.unwrap();
+        let state = repo
+            .publication(std::slice::from_ref(&record.id))
+            .await
+            .unwrap();
+        assert_eq!(state[&record.id].first_published_at.as_deref(), Some("100"));
+        assert_eq!(state[&record.id].last_published_at.as_deref(), Some("100"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

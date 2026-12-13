@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{error::Error, fmt};
+use std::{collections::HashMap, error::Error, fmt};
 
 pub mod postgres;
 pub mod sqlite;
@@ -24,6 +24,46 @@ pub struct Record {
     pub locale: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_id: Option<String>,
+}
+
+/// Whether the public API serves a record and how its draft relates to it
+/// (ADR 0043).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationStatus {
+    /// Never published, or unpublished.
+    Draft,
+    /// The draft is the published revision.
+    Published,
+    /// Published, with newer draft changes.
+    Changed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Publication {
+    pub status: PublicationStatus,
+    /// Unix seconds, like the other record timestamps.
+    pub first_published_at: Option<String>,
+    pub last_published_at: Option<String>,
+}
+
+impl Publication {
+    fn new(
+        revision: i64,
+        published_revision: Option<i64>,
+        first_published_at: Option<String>,
+        last_published_at: Option<String>,
+    ) -> Self {
+        let status = match published_revision {
+            None => PublicationStatus::Draft,
+            Some(published) if published == revision => PublicationStatus::Published,
+            Some(_) => PublicationStatus::Changed,
+        };
+        Self {
+            status,
+            first_published_at,
+            last_published_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +189,14 @@ pub trait Repository: Send + Sync {
         inspector: Option<ReferenceInspector>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Replaces the draft with a new revision holding the published data.
+    /// Returns `false` when the record is missing or not published.
+    async fn discard_draft(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Publication state for each existing record among `ids`.
+    async fn publication(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, Publication>, Box<dyn Error + Send + Sync>>;
     async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn read_published(
         &self,
@@ -322,4 +370,81 @@ async fn verify_reference_guard_across_connections(
             }
         }
     }
+}
+
+/// Shared lifecycle check for both backends.
+#[cfg(test)]
+pub(crate) async fn check_publication_lifecycle(repo: &dyn Repository) {
+    use serde_json::json;
+    async fn state(repo: &dyn Repository, id: String) -> Publication {
+        let mut states = repo.publication(std::slice::from_ref(&id)).await.unwrap();
+        states.remove(&id).unwrap()
+    }
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "One"}),
+            locale: None,
+            base_id: None,
+        })
+        .await
+        .unwrap();
+    let id = record.id.clone();
+    let draft = state(repo, id.clone()).await;
+    assert_eq!(draft.status, PublicationStatus::Draft);
+    assert_eq!(draft.first_published_at, None);
+
+    assert!(repo.publish(&id).await.unwrap());
+    let published = state(repo, id.clone()).await;
+    assert_eq!(published.status, PublicationStatus::Published);
+    let first = published.first_published_at.clone().unwrap();
+    assert_eq!(published.last_published_at.as_deref(), Some(first.as_str()));
+
+    let update = UpdateRecord {
+        data: json!({"title": "Two"}),
+    };
+    repo.update(&id, &update).await.unwrap();
+    assert_eq!(
+        state(repo, id.clone()).await.status,
+        PublicationStatus::Changed
+    );
+
+    assert!(repo.discard_draft(&id).await.unwrap());
+    assert_eq!(
+        repo.read(&id).await.unwrap().unwrap().data,
+        json!({"title": "One"})
+    );
+    assert_eq!(
+        state(repo, id.clone()).await.status,
+        PublicationStatus::Published
+    );
+
+    assert!(repo.unpublish(&id).await.unwrap());
+    let unpublished = state(repo, id.clone()).await;
+    assert_eq!(unpublished.status, PublicationStatus::Draft);
+    assert_eq!(
+        unpublished.first_published_at.as_deref(),
+        Some(first.as_str())
+    );
+    assert!(!repo.discard_draft(&id).await.unwrap());
+
+    assert!(repo.publish(&id).await.unwrap());
+    let republished = state(repo, id.clone()).await;
+    assert_eq!(
+        republished.first_published_at.as_deref(),
+        Some(first.as_str())
+    );
+    assert!(
+        republished
+            .last_published_at
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >= first.parse().unwrap()
+    );
+    assert!(repo
+        .publication(&["missing".into()])
+        .await
+        .unwrap()
+        .is_empty());
 }

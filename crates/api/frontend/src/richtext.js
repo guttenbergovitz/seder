@@ -96,6 +96,7 @@ function mount(root) {
 
   const sync = editor => {
     textarea.value = editor.isEmpty ? '' : JSON.stringify(clean(editor.getJSON()));
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
   };
   const refresh = editor => {
     for (const button of buttons) {

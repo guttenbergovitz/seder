@@ -10,6 +10,50 @@ const DATETIME_INPUT_MINUTES_FORMAT: &str = "[year]-[month]-[day]T[hour]:[minute
 const DATETIME_INPUT_FRACTION_FORMAT: &str =
     "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond]";
 
+/// Civil UTC date and time for Unix seconds: year, month, day, hour, minute
+/// and second.
+pub fn utc_from_unix(seconds: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    // Howard Hinnant's days-to-civil algorithm.
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    // Every component is bounded by the arithmetic above.
+    let small = |value: i64| u32::try_from(value).unwrap_or_default();
+    (
+        year,
+        small(month),
+        small(day),
+        small(seconds_of_day / 3_600),
+        small(seconds_of_day % 3_600 / 60),
+        small(seconds_of_day % 60),
+    )
+}
+
+/// Formats a stored Unix-seconds timestamp as RFC 3339 in UTC.
+pub fn rfc3339_from_unix(value: &str) -> Option<String> {
+    let (year, month, day, hour, minute, second) = utc_from_unix(value.parse().ok()?);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
 pub fn slugify(input: &str) -> String {
     let transliterated = deunicode::deunicode(input);
     let mut slug = String::with_capacity(transliterated.len());
@@ -155,5 +199,29 @@ mod tests {
             datetime_from_input("2026-12-13T10:15:30.123456789").as_deref(),
             Some("2026-12-13T10:15:30.123456789Z")
         );
+    }
+}
+
+#[cfg(test)]
+mod unix_time_tests {
+    #[test]
+    fn formats_unix_seconds_as_rfc3339() {
+        assert_eq!(
+            super::rfc3339_from_unix("0").as_deref(),
+            Some("1970-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            super::rfc3339_from_unix("951782400").as_deref(),
+            Some("2000-02-29T00:00:00Z")
+        );
+        assert_eq!(
+            super::rfc3339_from_unix("1784793293").as_deref(),
+            Some("2026-07-23T07:54:53Z")
+        );
+        assert_eq!(
+            super::rfc3339_from_unix("-1").as_deref(),
+            Some("1969-12-31T23:59:59Z")
+        );
+        assert_eq!(super::rfc3339_from_unix("soon"), None);
     }
 }
