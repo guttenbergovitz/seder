@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "check": "node build.mjs --check"
+    "check": "node build.mjs --check",
+    "test:browser": "playwright test"
   },
   "dependencies": {
     "@tiptap/core": "3.35.2",
@@ -14,6 +15,7 @@
     "@tiptap/starter-kit": "3.35.2"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.0",
     "esbuild": "0.28.2"
   }
 }

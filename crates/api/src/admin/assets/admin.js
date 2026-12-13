@@ -83,6 +83,7 @@ document.addEventListener('click', event => {
     row.querySelector('[data-collection-label]').textContent = `Item ${index + 1}`;
   });
   nextFocus?.focus();
+  group.dispatchEvent(new Event('change', { bubbles: true }));
 });
 
 document.querySelectorAll('form').forEach(form => form.addEventListener('submit', () => {
@@ -176,12 +177,13 @@ function enhanceReference(picker) {
       .filter(input => input !== value && input.value)
       .map(input => input.value));
   };
-  const render = () => {
+  const render = (message = 'No matching records') => {
     list.replaceChildren();
+    search.removeAttribute('aria-activedescendant');
     if (!options.length) {
       const empty = document.createElement('li');
       empty.className = 'reference-empty';
-      empty.textContent = 'No matching records';
+      empty.textContent = message;
       list.append(empty);
     }
     options.forEach((option, index) => {
@@ -218,13 +220,19 @@ function enhanceReference(picker) {
       options = found;
       render();
     } catch {
-      if (current === request) { options = []; render(); }
+      if (current === request && document.activeElement === search) {
+        options = [];
+        render('Could not load records. Try again.');
+      }
     }
   };
 
   search.addEventListener('focus', () => { search.select(); load(); });
   search.addEventListener('input', () => {
     clearTimeout(timer);
+    request++;
+    options = [];
+    render('Searching…');
     timer = setTimeout(load, 150);
   });
   search.addEventListener('keydown', event => {
@@ -237,6 +245,8 @@ function enhanceReference(picker) {
       if (options[active]) choose(options[active]);
     } else if (event.key === 'Escape' && !list.hidden) {
       event.preventDefault();
+      clearTimeout(timer);
+      request++;
       close();
       showSelection();
     }
@@ -244,7 +254,10 @@ function enhanceReference(picker) {
   search.addEventListener('blur', () => {
     clearTimeout(timer);
     request++;
-    if (search.value.trim() === '') value.value = '';
+    if (search.value.trim() === '' && value.value) {
+      value.value = '';
+      value.dispatchEvent(new Event('change', { bubbles: true }));
+    }
     close();
     showSelection();
   });
@@ -286,6 +299,7 @@ document.addEventListener('click', event => {
     input.name = input.name.replace(/\.\d+$/, `.${index}`);
   });
   button.focus();
+  list.dispatchEvent(new Event('change', { bubbles: true }));
 });
 const slugCharacters = {
   'ß': 'ss',
@@ -365,61 +379,161 @@ document.addEventListener('click', async event => {
   setTimeout(() => { copy.textContent = label; }, 1500);
 });
 
-// Publishing panel: unsaved-change state, shortcuts and notices (ADR 0043).
+// Keep the saved publication state visible while edits are in progress.
 const editorForm = document.querySelector('[data-editor-form]');
 const publishPanel = document.querySelector('[data-publish-panel]');
 if (editorForm && publishPanel) {
-  const statusText = publishPanel.querySelector('[data-status-text]');
+  const preview = document.querySelector('[data-editor-preview]');
+  if (preview && document.getElementById(preview.dataset.openDialog)) preview.hidden = false;
+  const dirtyStatus = publishPanel.querySelector('[data-editor-dirty]');
+  const save = publishPanel.querySelector('[data-save-draft]');
+  const publish = publishPanel.querySelector('[data-publish]');
+  const scheduleTrigger = publishPanel.querySelector('[data-schedule-trigger]');
+  const scheduleHelp = publishPanel.querySelector('[data-schedule-save-first]');
+  const replaceSchedule = document.querySelector('[data-schedule-replace]');
+  const allowCleanPublish = publish.hasAttribute('data-allow-clean-publish');
+  let confirmed = false;
+  replaceSchedule?.querySelector('[data-confirm-immediate]').addEventListener('click', () => {
+    replaceSchedule.close();
+    confirmed = true;
+    editorForm.requestSubmit(publish);
+    confirmed = false;
+  });
+  document.querySelector('[data-reopen-schedule]')?.showModal();
+  const snapshot = () => JSON.stringify([...new FormData(editorForm)]);
+  const savedForm = snapshot();
+  const invalid = editorForm.hasAttribute('data-editor-invalid');
+  const cleanPublished = publishPanel.dataset.status === 'published';
   let dirty = false;
   let submitting = false;
-  const markDirty = () => {
-    if (dirty) return;
-    dirty = true;
-    publishPanel.dataset.dirty = '';
-    statusText.textContent = 'Unsaved changes';
-    document.querySelectorAll('[data-save-draft]').forEach(button => { button.disabled = false; });
-    const hidden = publishPanel.querySelector('[data-publish-when-dirty]');
-    if (hidden) hidden.hidden = false;
+  const refresh = () => {
+    dirty = invalid || snapshot() !== savedForm;
+    const message = dirty ? 'Unsaved changes' : '';
+    if (dirtyStatus.textContent !== message) dirtyStatus.textContent = message;
+    save.disabled = cleanPublished && !dirty;
+    publish.hidden = cleanPublished && !dirty && !allowCleanPublish;
+    if (scheduleTrigger) {
+      scheduleTrigger.disabled = dirty;
+      scheduleHelp.hidden = !dirty;
+    }
+    document.querySelectorAll('[data-dirty-confirmation]').forEach(note => {
+      note.hidden = !dirty;
+    });
   };
-  if (publishPanel.dataset.status === 'published') {
-    document.querySelectorAll('[data-save-draft]').forEach(button => { button.disabled = true; });
-  }
-  editorForm.addEventListener('input', markDirty);
-  editorForm.addEventListener('change', markDirty);
-  editorForm.addEventListener('click', event => {
-    if (event.target.closest('[data-collection-action], [data-choice-move]')) markDirty();
+  refresh();
+  editorForm.addEventListener('input', refresh);
+  editorForm.addEventListener('change', refresh);
+  document.addEventListener('submit', event => {
+    if (event.target !== editorForm && !event.target.matches('[data-publication-action]')) return;
+    if (submitting) {
+      event.preventDefault();
+      return;
+    }
+    if (event.submitter === publish && replaceSchedule && !confirmed) {
+      event.preventDefault();
+      replaceSchedule.showModal();
+      return;
+    }
+    submitting = true;
+    if (event.target === editorForm) {
+      dirtyStatus.textContent = event.submitter === publish ? 'Publishing…' : 'Saving draft…';
+    }
   });
-  editorForm.addEventListener('submit', () => { submitting = true; });
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    submitting = false;
+    refresh();
+  });
   window.addEventListener('beforeunload', event => {
     if (dirty && !submitting) event.preventDefault();
   });
   document.addEventListener('keydown', event => {
-    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || document.querySelector('dialog[open]')) return;
     const key = event.key.toLowerCase();
-    const submitter = key === 's' ? document.querySelector('[data-save-draft]')
-      : key === 'enter' ? publishPanel.querySelector('[data-publish]') : null;
+    const submitter = key === 's' ? save : key === 'enter' ? publish : null;
     if (!submitter) return;
     event.preventDefault();
-    if (submitter.disabled || submitter.closest('[hidden]')) return;
+    if (submitting || submitter.disabled || submitter.hidden) return;
     editorForm.requestSubmit(submitter);
   });
+
+  const notices = {
+    saved: 'Draft saved',
+    published: 'Published',
+    unpublished: 'Unpublished. The draft is still available.',
+    discarded: 'Draft restored to the published version.',
+    scheduled: 'Publication schedule saved.',
+    'schedule-cancelled': 'Publication schedule cancelled.',
+  };
+  const url = new URL(location.href);
+  const notice = notices[url.searchParams.get('notice')];
+  if (typeof notice === 'string') {
+    document.querySelector('[data-editor-notice]').textContent = notice;
+    url.searchParams.delete('notice');
+    history.replaceState(null, '', url);
+  }
 }
 
-const notices = {
-  saved: 'Draft saved',
-  published: 'Published',
-  unpublished: 'Unpublished. The draft is kept.',
-  discarded: 'Changes discarded',
-};
-const noticeKey = new URLSearchParams(location.search).get('notice');
-if (notices[noticeKey]) {
-  const notice = document.createElement('div');
-  notice.className = 'admin-notice';
-  notice.setAttribute('role', 'status');
-  notice.textContent = notices[noticeKey];
-  document.body.append(notice);
-  setTimeout(() => notice.remove(), 4000);
-  const url = new URL(location.href);
-  url.searchParams.delete('notice');
-  history.replaceState(null, '', url);
+const seoEditor = editorForm?.querySelector('[data-seo-editor]');
+if (seoEditor) {
+  const panel = seoEditor.closest('.form-section');
+  const status = seoEditor.querySelector('[data-seo-preview-status]');
+  const fields = [...seoEditor.querySelectorAll('[data-seo-input]')];
+  let pending;
+  let timer;
+
+  const counters = () => {
+    seoEditor.querySelectorAll('[data-seo-counter]').forEach(counter => {
+      const field = fields.find(input => input.dataset.seoInput === counter.dataset.seoCounter);
+      const effective = field.value.trim() || field.placeholder;
+      counter.textContent = `${[...effective].length} / ${counter.dataset.guidance} characters`;
+    });
+  };
+
+  const showPreview = ({ values, overridden_fields: overridden }) => {
+    const empty = { title: 'No title yet', description: 'No description yet', canonical: 'Available after saving' };
+    seoEditor.querySelectorAll('[data-seo-result]').forEach(line => {
+      const key = line.dataset.seoResult;
+      line.textContent = values[key] ?? empty[key];
+    });
+    fields.forEach(field => {
+      const key = field.dataset.seoInput;
+      const hint = seoEditor.querySelector(`[data-seo-inherited="${key}"]`);
+      const inherited = !field.value.trim() && !overridden.includes(key) && values[key] !== undefined;
+      const value = typeof values[key] === 'boolean' ? (values[key] ? 'Yes' : 'No') : values[key];
+      hint.hidden = !inherited;
+      hint.textContent = inherited && field.tagName === 'SELECT' ? `Inherited: ${value}` : 'Inherited';
+      if (field.tagName !== 'SELECT') field.placeholder = inherited ? value : '';
+    });
+    counters();
+  };
+
+  const refreshSeo = () => {
+    clearTimeout(timer);
+    pending?.abort();
+    if (panel.hidden) return;
+    counters();
+    timer = setTimeout(async () => {
+      const controller = new AbortController();
+      pending = controller;
+      try {
+        const response = await fetch(seoEditor.dataset.seoUrl, {
+          method: 'POST',
+          body: new URLSearchParams(new FormData(editorForm)),
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error('Preview request failed');
+        const preview = await response.json();
+        if (controller.signal.aborted) return;
+        showPreview(preview);
+        status.textContent = '';
+      } catch {
+        if (!controller.signal.aborted) status.textContent = 'Could not refresh the preview.';
+      }
+    }, 180);
+  };
+  editorForm.addEventListener('input', refreshSeo);
+  editorForm.addEventListener('change', refreshSeo);
+  new MutationObserver(refreshSeo).observe(panel, { attributes: true, attributeFilter: ['hidden'] });
+  refreshSeo();
 }

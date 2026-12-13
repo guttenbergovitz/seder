@@ -24,8 +24,11 @@ function clean(node) {
 
 // Mirrors schema::rich_text::link_address.
 function validHref(href) {
-  if (href.length > 2048) return false;
+  if (new TextEncoder().encode(href).length > 2048
+      || /[\s\p{White_Space}\p{Cc}\\]/u.test(href)
+      || /%(?![\da-f]{2})/i.test(href)) return false;
   if (href.startsWith('#') || (href.startsWith('/') && !href.startsWith('//'))) return true;
+  if (!/^https?:\/\/[^/?#]/i.test(href)) return false;
   try {
     const url = new URL(href);
     return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname !== '';
@@ -46,8 +49,8 @@ const SederLink = Link.extend({
 // Moves the top-level block holding the selection past its neighbour.
 function moveBlock(editor, direction, dryRun = false) {
   const { state, view } = editor;
-  const { $from, from, to } = state.selection;
-  if ($from.depth < 1) return false;
+  const { $from, $to, from, to } = state.selection;
+  if ($from.depth < 1 || $from.index(0) !== $to.index(0)) return false;
   const index = $from.index(0);
   const target = index + direction;
   if (target < 0 || target >= state.doc.childCount) return false;
@@ -83,7 +86,11 @@ const COMMANDS = {
   redo: editor => editor.chain().focus().redo().run(),
 };
 
+const editors = new WeakMap();
+let nextEditor = 0;
+
 function mount(root) {
+  if (editors.has(root) || root.hasAttribute('data-rich-invalid')) return;
   const textarea = root.querySelector('textarea');
   const surface = root.querySelector('[data-rich-surface]');
   const style = root.querySelector('[data-rich-style]');
@@ -93,9 +100,16 @@ function mount(root) {
   const buttons = [...root.querySelectorAll('[data-rich-command]')];
   let content = null;
   try { content = textarea.value.trim() ? JSON.parse(textarea.value) : null; } catch { return; }
+  const label = root.previousElementSibling;
+  const id = `seder-rich-${++nextEditor}`;
+  label.id = `${id}-label`;
+  surface.id = `${id}-surface`;
+  root.setAttribute('aria-labelledby', label.id);
+  root.querySelector('[role=toolbar]').setAttribute('aria-controls', surface.id);
+  textarea.setAttribute('aria-labelledby', label.id);
 
   const sync = editor => {
-    textarea.value = editor.isEmpty ? '' : JSON.stringify(clean(editor.getJSON()));
+    textarea.value = JSON.stringify(clean(editor.getJSON()));
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
   };
   const refresh = editor => {
@@ -117,10 +131,10 @@ function mount(root) {
     extensions: [
       StarterKit.configure({
         code: false, codeBlock: false, horizontalRule: false, strike: false, underline: false,
-        link: false, heading: { levels: [2, 3, 4] },
+        link: false, heading: { levels: [2, 3, 4] }, trailingNode: false,
       }),
       MoveBlock,
-      SederLink.configure({ openOnClick: false, autolink: false, linkOnPaste: false, protocols: ['http', 'https'] }),
+      SederLink.configure({ openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: href => typeof href === 'string' && validHref(href) }),
     ],
     editorProps: {
       attributes: {
@@ -185,6 +199,24 @@ function mount(root) {
   });
   textarea.hidden = true;
   root.dataset.ready = '';
+  editors.set(root, editor);
 }
 
-for (const root of document.querySelectorAll('[data-rich-editor]:not([data-ready])')) mount(root);
+const selector = '[data-rich-editor]';
+document.querySelectorAll(selector).forEach(mount);
+new MutationObserver(records => {
+  const removed = new Set();
+  for (const record of records) {
+    for (const node of record.addedNodes) {
+      if (node.nodeType !== Node.ELEMENT_NODE || !node.isConnected) continue;
+      if (node.matches(selector)) mount(node);
+      node.querySelectorAll(selector).forEach(mount);
+    }
+    for (const node of record.removedNodes) {
+      if (node.nodeType !== Node.ELEMENT_NODE || node.isConnected) continue;
+      if (node.matches(selector)) removed.add(node);
+      node.querySelectorAll(selector).forEach(root => removed.add(root));
+    }
+  }
+  for (const root of removed) editors.get(root)?.destroy();
+}).observe(document.body, { childList: true, subtree: true });

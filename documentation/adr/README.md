@@ -67,5 +67,7 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0041 | [Text-only rich text](0041-text-only-rich-text.md) | Accepted |
 | 0042 | [Record labels and reference pickers](0042-record-labels-and-reference-pickers.md) | Accepted |
 | 0043 | [System publication metadata](0043-system-publication-metadata.md) | Accepted |
-| 0044 | [Field placement and derived defaults](0044-field-placement-and-derived-defaults.md) | Proposed |
-| 0045 | [SEO preset](0045-seo-preset.md) | Proposed |
+| 0044 | [Field placement and derived defaults](0044-field-placement-and-derived-defaults.md) | Accepted |
+| 0045 | [SEO preset](0045-seo-preset.md) | Accepted |
+| 0046 | [Browser tests for editorial workflows](0046-editor-browser-tests.md) | Accepted |
+| 0047 | [Scheduled publication and expiry](0047-scheduled-publication.md) | Accepted |

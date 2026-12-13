@@ -1,9 +1,8 @@
-use application::ContentService;
+use application::{ContentService, ResolvedRecord};
 use async_graphql::{ComplexObject, Context, InputObject, Object, Result, SimpleObject};
 use schema::{validate::validate, Registry};
 use serde_json::Value;
 use std::sync::Arc;
-use storage::Record;
 
 pub struct QueryRoot;
 
@@ -45,13 +44,38 @@ impl QueryRoot {
         }
     }
 
+    async fn publication_schedule(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+    ) -> Result<Option<PublicationSchedule>> {
+        require_mutation_access(ctx)?;
+        Ok(publication(ctx, &id)
+            .await?
+            .map(|state| PublicationSchedule {
+                publish_at: schedule_timestamp(state.schedule.publish_at),
+                unpublish_at: schedule_timestamp(state.schedule.unpublish_at),
+                revision: state.schedule.revision.map(|revision| revision.to_string()),
+                error: state.schedule.error,
+            }))
+    }
+
     async fn get_document(&self, ctx: &Context<'_>, id: String) -> Result<Option<Document>> {
         let service = ctx.data::<Arc<ContentService>>()?;
-        Ok(service
+        let record = service
             .public_record(&id)
             .await
-            .map_err(|error| error.to_string())?
-            .map(Document::from))
+            .map_err(|error| error.to_string())?;
+        match record {
+            Some(record) => Ok(Some(
+                service
+                    .resolve_record(record)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into(),
+            )),
+            None => Ok(None),
+        }
     }
 
     // ponytail: locale fallback query - finds translation or base
@@ -76,15 +100,22 @@ impl QueryRoot {
             .public_records(&record_type)
             .await
             .map_err(|error| error.to_string())?;
-        for record in records {
-            if record.base_id.as_ref() == Some(&base_id) && record.locale.as_ref() == Some(&locale)
-            {
-                return Ok(Some(Document::from(record)));
-            }
+        let record = records
+            .into_iter()
+            .find(|record| {
+                record.base_id.as_ref() == Some(&base_id) && record.locale.as_ref() == Some(&locale)
+            })
+            .or(base);
+        match record {
+            Some(record) => Ok(Some(
+                service
+                    .resolve_record(record)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into(),
+            )),
+            None => Ok(None),
         }
-
-        // Fallback to base
-        Ok(base.map(Document::from))
     }
 
     async fn list_documents(
@@ -125,7 +156,7 @@ impl QueryRoot {
 
         // Filter by locale if specified
         if let Some(loc) = locale {
-            records.retain(|r| r.locale.as_ref() == Some(&loc));
+            records.retain(|r| r.record.locale.as_ref() == Some(&loc));
         }
 
         Ok(records.into_iter().map(Document::from).collect())
@@ -167,11 +198,15 @@ impl MutationRoot {
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {
             service
-                .publish(&record.id)
+                .publish_snapshot(&record)
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok(Document::from(record))
+        Ok(service
+            .resolve_record(record)
+            .await
+            .map_err(|error| error.to_string())?
+            .into())
     }
 
     async fn update_document(
@@ -189,11 +224,15 @@ impl MutationRoot {
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {
             service
-                .publish(&id)
+                .publish_snapshot(&record)
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok(Document::from(record))
+        Ok(service
+            .resolve_record(record)
+            .await
+            .map_err(|error| error.to_string())?
+            .into())
     }
 
     async fn delete_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
@@ -216,12 +255,26 @@ impl MutationRoot {
 }
 
 #[derive(SimpleObject)]
+struct PublicationSchedule {
+    publish_at: Option<String>,
+    unpublish_at: Option<String>,
+    revision: Option<String>,
+    error: Option<String>,
+}
+
+fn schedule_timestamp(time: Option<i64>) -> Option<String> {
+    time.and_then(|time| schema::value::rfc3339_from_unix(&time.to_string()))
+}
+
+#[derive(SimpleObject)]
 #[graphql(complex)]
 pub struct Document {
     pub id: String,
     #[graphql(name = "type")]
     pub record_type: String,
     pub data: Value,
+    pub derived_fields: Vec<String>,
+    pub seo_overridden_fields: Vec<&'static str>,
     pub created_at: String,
     pub updated_at: String,
     pub locale: Option<String>,
@@ -258,12 +311,20 @@ async fn publication(ctx: &Context<'_>, id: &str) -> Result<Option<application::
         .remove(id))
 }
 
-impl From<Record> for Document {
-    fn from(record: Record) -> Self {
+impl From<ResolvedRecord> for Document {
+    fn from(
+        ResolvedRecord {
+            record,
+            derived_fields,
+            seo_overridden_fields,
+        }: ResolvedRecord,
+    ) -> Self {
         Self {
             id: record.id,
             record_type: record.record_type,
             data: record.data,
+            derived_fields,
+            seo_overridden_fields,
             created_at: record.created_at,
             updated_at: record.updated_at,
             locale: record.locale,

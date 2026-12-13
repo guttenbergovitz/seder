@@ -1,6 +1,6 @@
 # ADR 0044: Field placement and derived defaults
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-13
 
 ## Context

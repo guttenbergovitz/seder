@@ -1,10 +1,11 @@
 use minijinja::Environment;
 use schema::{
+    fallback, seo,
     validate::{validate, FieldError, MAX_COLLECTION_ITEMS},
     value::{is_valid_web_url, normalise_datetime, slugify},
     BlockVariant, Field, FieldMap, Registry,
 };
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
@@ -15,11 +16,14 @@ use storage::{
     CreateRecord, InboundReference, InvalidReference, Record, RelationReference, Repository,
     UpdateRecord,
 };
-pub use storage::{Publication, PublicationStatus};
+pub use storage::{Publication, PublicationStatus, Schedule, ScheduleChange};
 
 #[derive(Debug)]
 pub enum ApplicationError {
     Validation(Vec<FieldError>),
+    PublicationConflict,
+    ScheduleConflict,
+    InvalidSchedule(&'static str),
     InvalidRelation(String),
     RecordReferenced(InboundReference),
     InvalidQuery(String),
@@ -31,6 +35,9 @@ impl fmt::Display for ApplicationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Validation(errors) => write!(formatter, "record validation failed: {errors:?}"),
+            Self::PublicationConflict => formatter.write_str("The draft changed before it could be published. Review the current draft and try again."),
+            Self::ScheduleConflict => formatter.write_str("The draft or its schedule changed. Review the current state and try again."),
+            Self::InvalidSchedule(message) => formatter.write_str(message),
             Self::InvalidRelation(message) => formatter.write_str(message),
             Self::RecordReferenced(reference) => reference.fmt(formatter),
             Self::InvalidQuery(message) => formatter.write_str(message),
@@ -42,9 +49,24 @@ impl fmt::Display for ApplicationError {
 
 impl Error for ApplicationError {}
 
+pub fn publication_clock() -> Result<i64, Box<dyn Error + Send + Sync>> {
+    Ok(i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs(),
+    )?)
+}
+
 pub struct ContentService {
     registry: Arc<Registry>,
     repository: Arc<dyn Repository>,
+}
+
+/// A stored snapshot with effective scalar values and their provenance.
+pub struct ResolvedRecord {
+    pub record: Record,
+    pub derived_fields: Vec<String>,
+    pub seo_overridden_fields: Vec<&'static str>,
 }
 
 /// A record offered to an editor who is choosing a reference.
@@ -137,6 +159,11 @@ impl ContentService {
         else {
             return Ok(false);
         };
+        self.publish_snapshot(&record).await?;
+        Ok(true)
+    }
+
+    pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
         for reference in self.validate_shape(&record.record_type, &record.data)? {
             let target = self
                 .repository
@@ -149,10 +176,16 @@ impl ContentService {
                 ));
             }
         }
-        self.repository
-            .publish(id)
+        if self
+            .repository
+            .publish_revision(&record.id, Some(record.revision))
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(ApplicationError::Storage)?
+        {
+            Ok(())
+        } else {
+            Err(ApplicationError::PublicationConflict)
+        }
     }
 
     /// Withdraws the record from the public API and keeps its draft.
@@ -181,6 +214,119 @@ impl ContentService {
             .publication(ids)
             .await
             .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn change_schedule(
+        &self,
+        id: &str,
+        change: ScheduleChange,
+        now: i64,
+    ) -> Result<(), ApplicationError> {
+        if [change.publish_at, change.unpublish_at]
+            .into_iter()
+            .flatten()
+            .any(|time| time <= now)
+        {
+            return Err(ApplicationError::InvalidSchedule(
+                "Enter a future time in UTC.",
+            ));
+        }
+        if change
+            .publish_at
+            .zip(change.unpublish_at)
+            .is_some_and(|(publish, expire)| expire <= publish)
+        {
+            return Err(ApplicationError::InvalidSchedule(
+                "Expiry must be later than publication.",
+            ));
+        }
+        let current = self
+            .preview(id)
+            .await?
+            .ok_or_else(|| ApplicationError::NotFound(format!("record '{id}' was not found")))?;
+        let publication = self
+            .publication(std::slice::from_ref(&current.id))
+            .await?
+            .remove(id)
+            .ok_or_else(|| ApplicationError::NotFound(format!("record '{id}' was not found")))?;
+        if current.revision != change.revision || publication.schedule.version != change.version {
+            return Err(ApplicationError::ScheduleConflict);
+        }
+        if change.publish_at.is_none()
+            && change.unpublish_at.is_some()
+            && publication.status == PublicationStatus::Draft
+        {
+            return Err(ApplicationError::InvalidSchedule(
+                "Schedule publication before setting an expiry for a draft.",
+            ));
+        }
+        let references = if change.publish_at.is_some() {
+            self.validate_shape(&current.record_type, &current.data)?
+        } else {
+            Vec::new()
+        };
+        if self
+            .repository
+            .change_schedule(id, change, references)
+            .await
+            .map_err(record_write_error)?
+        {
+            Ok(())
+        } else {
+            Err(ApplicationError::ScheduleConflict)
+        }
+    }
+
+    pub async fn apply_due_schedules(&self, now: i64) -> Result<(), ApplicationError> {
+        const BATCH: i64 = 50;
+        loop {
+            let due = self
+                .repository
+                .due_publications(now, BATCH)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            let full = due.len() == BATCH as usize;
+            for action in due {
+                let references = if action.expires {
+                    Ok(Vec::new())
+                } else {
+                    action
+                        .data
+                        .as_ref()
+                        .ok_or(ApplicationError::InvalidSchedule(
+                            "The scheduled revision is unavailable.",
+                        ))
+                        .and_then(|data| self.validate_shape(&action.record_type, data))
+                };
+                let result = match references {
+                    Ok(references) => self
+                        .repository
+                        .apply_due_publication(&action, now, references)
+                        .await
+                        .map_err(record_write_error)
+                        .map(|_| ()),
+                    Err(error) => Err(error),
+                };
+                let message = match result {
+                    Ok(()) => continue,
+                    Err(ApplicationError::Validation(errors)) => errors
+                        .into_iter()
+                        .map(|error| format!("{}: {}", error.path, error.message))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    Err(ApplicationError::InvalidRelation(message)) => message,
+                    Err(ApplicationError::InvalidSchedule(message)) => message.to_string(),
+                    Err(error) => return Err(error),
+                };
+                self.repository
+                    .fail_due_publication(&action, &message)
+                    .await
+                    .map_err(ApplicationError::Storage)?;
+            }
+            if !full {
+                return Ok(());
+            }
+        }
     }
 
     pub async fn delete_draft(&self, id: &str) -> Result<bool, ApplicationError> {
@@ -216,6 +362,91 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    pub async fn resolve_record(&self, record: Record) -> Result<ResolvedRecord, ApplicationError> {
+        let publication = if self.uses_publication_fallback(&record) {
+            self.publication(std::slice::from_ref(&record.id))
+                .await?
+                .remove(&record.id)
+        } else {
+            None
+        };
+        Ok(self.resolve_with_publication(record, publication.as_ref()))
+    }
+
+    pub fn resolve_with_publication(
+        &self,
+        mut record: Record,
+        publication: Option<&Publication>,
+    ) -> ResolvedRecord {
+        let mut derived_fields = Vec::new();
+        let mut seo_overridden_fields = Vec::new();
+        if let Some(definition) = self.registry.get_type(&record.record_type) {
+            let first = publication.and_then(|state| state.first_published_at.as_deref());
+            let derived = fallback::values(definition, &record.data, first);
+            if let Some(data) = record.data.as_object_mut() {
+                for (name, field) in &definition.fields {
+                    if field.fallback().is_some() && data.get(name).is_some_and(fallback::is_blank)
+                    {
+                        data.remove(name);
+                    }
+                }
+                derived_fields.extend(derived.keys().cloned());
+                derived_fields.sort_unstable();
+                data.extend(derived);
+            }
+            if definition.seo_preset().is_some() {
+                let path = seo::public_path(&record.record_type, &record.id);
+                if let Some(resolved) = seo::resolve(definition, &record.data, Some(&path)) {
+                    if let Some(data) = record.data.as_object_mut() {
+                        data.insert("seo".to_string(), Value::Object(resolved.values));
+                        seo_overridden_fields = resolved.overridden_fields;
+                    }
+                }
+            }
+        }
+        ResolvedRecord {
+            record,
+            derived_fields,
+            seo_overridden_fields,
+        }
+    }
+
+    pub async fn preview_seo(
+        &self,
+        record_type: &str,
+        record_id: Option<&str>,
+        mut data: Value,
+    ) -> Result<Option<seo::Resolved>, ApplicationError> {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Ok(None);
+        };
+        if definition.seo_preset().is_none() {
+            return Ok(None);
+        }
+        let publication = match record_id {
+            Some(id) if fallback::uses_first_publication(definition) => {
+                self.publication(&[id.to_string()]).await?.remove(id)
+            }
+            _ => None,
+        };
+        let first = publication
+            .as_ref()
+            .and_then(|state| state.first_published_at.as_deref());
+        self.prepare_record(record_type, &mut data);
+        let derived = fallback::values(definition, &data, first);
+        if let Some(object) = data.as_object_mut() {
+            object.extend(derived);
+        }
+        let path = record_id.map(|id| seo::public_path(record_type, id));
+        Ok(seo::resolve(definition, &data, path.as_deref()))
+    }
+
+    fn uses_publication_fallback(&self, record: &Record) -> bool {
+        self.registry
+            .get_type(&record.record_type)
+            .is_some_and(fallback::uses_first_publication)
+    }
+
     pub async fn render_composition(
         &self,
         template_source: &str,
@@ -248,6 +479,10 @@ impl ContentService {
                                 RenderMode::Draft => self.repository.read(id).await?,
                                 RenderMode::Published => self.repository.read_published(id).await?,
                             };
+                            let target = match target {
+                                Some(target) => Some(self.resolve_record(target).await?.record),
+                                None => None,
+                            };
                             entry.insert(target);
                         }
                         data = cache
@@ -270,6 +505,22 @@ impl ContentService {
                 components.insert(name.as_str(), placements);
             }
         }
+        let resolved;
+        let record = if self
+            .registry
+            .get_type(&record.record_type)
+            .is_some_and(|definition| {
+                definition.seo_preset().is_some()
+                    || definition
+                        .fields
+                        .values()
+                        .any(|field| field.fallback().is_some())
+            }) {
+            resolved = self.resolve_record(record.clone()).await?;
+            &resolved.record
+        } else {
+            record
+        };
         render_with_components(template_source, record, &components, &unresolved)
     }
 
@@ -359,13 +610,17 @@ impl ContentService {
         ascending: bool,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<Record>, ApplicationError> {
+    ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
         let definition = self.registry.get_type(record_type).ok_or_else(|| {
             ApplicationError::Validation(vec![FieldError {
                 path: String::new(),
                 message: format!("unknown type '{record_type}'"),
             }])
         })?;
+        let accepts_field = |field: &str| {
+            definition.fields.contains_key(field)
+                || field == "seo" && definition.seo_preset().is_some()
+        };
         let filter_fields = match filter {
             Some(value) => Some(value.as_object().ok_or_else(|| {
                 ApplicationError::InvalidQuery("filter must be a JSON object".to_string())
@@ -373,47 +628,62 @@ impl ContentService {
             None => None,
         };
         if let Some(fields) = filter_fields {
-            if let Some(unknown) = fields
-                .keys()
-                .find(|field| !definition.fields.contains_key(*field))
-            {
+            if let Some(unknown) = fields.keys().find(|field| !accepts_field(field)) {
                 return Err(ApplicationError::InvalidQuery(format!(
                     "filter field '{unknown}' is not defined on '{record_type}'"
                 )));
             }
         }
         if let Some(field) = sort_by {
-            if !definition.fields.contains_key(field) {
+            if !accepts_field(field) {
                 return Err(ApplicationError::InvalidQuery(format!(
                     "sort field '{field}' is not defined on '{record_type}'"
                 )));
             }
         }
 
-        let mut records = self
+        let records = self
             .repository
             .list_published(record_type, 10_000, 0)
             .await
             .map_err(ApplicationError::Storage)?;
+        let ids: Vec<_> = records
+            .iter()
+            .filter(|record| self.uses_publication_fallback(record))
+            .map(|record| record.id.clone())
+            .collect();
+        let publications = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.publication(&ids).await?
+        };
+        let mut records: Vec<_> = records
+            .into_iter()
+            .map(|record| {
+                let publication = publications.get(&record.id);
+                self.resolve_with_publication(record, publication)
+            })
+            .collect();
         if let Some(fields) = filter_fields {
             records.retain(|record| {
                 fields
                     .iter()
-                    .all(|(field, expected)| record.data.get(field) == Some(expected))
+                    .all(|(field, expected)| record.record.data.get(field) == Some(expected))
             });
         }
         if let Some(field) = sort_by {
             records.sort_by(|left, right| {
-                let ordering = compare_json_values(left.data.get(field), right.data.get(field));
+                let ordering =
+                    compare_json_values(left.record.data.get(field), right.record.data.get(field));
                 let ordering = if ascending {
                     ordering
                 } else {
                     ordering.reverse()
                 };
-                ordering.then_with(|| left.id.cmp(&right.id))
+                ordering.then_with(|| left.record.id.cmp(&right.record.id))
             });
         } else {
-            records.sort_by(|left, right| left.id.cmp(&right.id));
+            records.sort_by(|left, right| left.record.id.cmp(&right.record.id));
         }
         let limit = limit.min(100);
         let start = offset.min(records.len());
@@ -437,6 +707,9 @@ impl ContentService {
             return;
         };
         prepare_fields(&definition.fields, object, true);
+        if definition.seo_preset().is_some() {
+            seo::clean_overrides(object);
+        }
         for (name, field) in &definition.fields {
             let Field::Slug {
                 uses: Some(source), ..
@@ -483,34 +756,27 @@ impl ContentService {
 
 fn field_default(field: &Field, top_level: bool) -> Option<Value> {
     match field {
-        Field::Slug { default, .. }
-        | Field::Date { default, .. }
-        | Field::Datetime { default, .. }
-        | Field::Email { default, .. }
-        | Field::Url { default, .. } => default.clone().map(Value::String),
-        Field::Number { default, .. } => default.and_then(Number::from_f64).map(Value::Number),
-        Field::Select {
-            default, multiple, ..
-        } if top_level || *multiple => default.clone(),
-        // Existing field kinds only apply defaults at the record root.
+        Field::Slug { .. }
+        | Field::Date { .. }
+        | Field::Datetime { .. }
+        | Field::Email { .. }
+        | Field::Url { .. }
+        | Field::Number { .. }
+        | Field::Select { multiple: true, .. } => field.default_value(),
+        // The earlier field kinds only apply defaults at the record root.
         _ if !top_level => None,
-        Field::Text { default, .. } | Field::Textarea { default, .. } => {
-            default.clone().map(Value::String)
-        }
-        Field::Integer { default, .. } => default.map(Value::from),
-        Field::Boolean { default, .. } => default.map(Value::Bool),
         Field::Collection { .. } => Some(Value::Array(Vec::new())),
-        Field::Set { .. }
-        | Field::Block { .. }
-        | Field::Relation { .. }
-        | Field::Richtext { .. }
-        | Field::Select { .. } => None,
+        _ => field.default_value(),
     }
 }
 
 fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level: bool) {
     for (name, field) in fields {
-        if !object.contains_key(name) {
+        if field.fallback().is_some() {
+            if object.get(name).is_some_and(fallback::is_blank) {
+                object.remove(name);
+            }
+        } else if !object.contains_key(name) {
             if let Some(default) = field_default(field, top_level) {
                 object.insert(name.clone(), default);
             }
@@ -737,6 +1003,19 @@ fn render_with_components(
     environment.add_filter("web_url", |value: Option<String>| {
         value.filter(|value| is_valid_web_url(value))
     });
+    environment.add_filter(
+        "rich_text",
+        |document: minijinja::value::ViaDeserialize<Value>| {
+            schema::rich_text::render_html(&document.0, "rich text")
+                .map(minijinja::value::Value::from_safe_string)
+                .map_err(|error| {
+                    minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        format!("{}: {}", error.path, error.message),
+                    )
+                })
+        },
+    );
     environment.add_template("record.html", template_source)?;
     let template = environment.get_template("record.html")?;
     let context = minijinja::context! {
@@ -751,6 +1030,136 @@ fn render_with_components(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn stale_saved_revision_cannot_be_published() {
+        let registry =
+            Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = ContentService::new(registry, repository);
+        let article = service
+            .create_draft(
+                "articles",
+                json!({
+                    "title": "Article",
+                    "body": {"type": "doc", "content": [{"type": "paragraph", "content": [
+                        {"type": "text", "text": "Łódź <tekst>", "marks": [{"type": "bold"}]}
+                    ]}]}
+                }),
+            )
+            .await
+            .unwrap();
+        service.publish_snapshot(&article).await.unwrap();
+        let first = service
+            .update_draft(&article.id, json!({"title":"Editor A"}))
+            .await
+            .unwrap();
+        let latest = service
+            .update_draft(&article.id, json!({"title":"Editor B"}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.publish_snapshot(&first).await,
+            Err(ApplicationError::PublicationConflict)
+        ));
+        let public = service.public_record(&article.id).await.unwrap().unwrap();
+        assert_eq!(public.revision, article.revision);
+        let page = service
+            .render_composition(
+                include_str!("../../../themes/default/templates/record.html"),
+                &public,
+                RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert!(page.contains("<p><strong>Łódź &lt;tekst&gt;</strong></p>"));
+        service.publish_snapshot(&latest).await.unwrap();
+        assert_eq!(
+            service
+                .public_record(&article.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .data["title"],
+            "Editor B"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedules_validate_times_and_record_failed_publications() {
+        let registry =
+            Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = ContentService::new(registry, repository);
+        let target = service
+            .create_draft("articles", json!({"title": "Target"}))
+            .await
+            .unwrap();
+        let host = service
+            .create_draft(
+                "articles",
+                json!({"title": "Host", "related_article": target.id}),
+            )
+            .await
+            .unwrap();
+        async fn current(service: &ContentService, id: &str) -> Publication {
+            let mut states = service.publication(&[id.to_string()]).await.unwrap();
+            states.remove(id).unwrap()
+        }
+        let state = current(&service, &host.id).await;
+        let change = |publish_at, unpublish_at, state: &Publication| ScheduleChange {
+            version: state.schedule.version,
+            revision: state.draft_revision,
+            publish_at,
+            unpublish_at,
+        };
+        for (publish_at, unpublish_at) in
+            [(Some(10), None), (Some(200), Some(150)), (None, Some(200))]
+        {
+            assert!(matches!(
+                service
+                    .change_schedule(&host.id, change(publish_at, unpublish_at, &state), 100)
+                    .await,
+                Err(ApplicationError::InvalidSchedule(_))
+            ));
+        }
+        service
+            .change_schedule(&host.id, change(Some(200), None, &state), 100)
+            .await
+            .unwrap();
+        assert!(matches!(
+            service
+                .change_schedule(&host.id, change(Some(300), None, &state), 100)
+                .await,
+            Err(ApplicationError::ScheduleConflict)
+        ));
+
+        // The draft drops the reference, so the target can be deleted, but the
+        // pinned revision still points at it.
+        service
+            .update_draft(&host.id, json!({"title": "Host"}))
+            .await
+            .unwrap();
+        assert!(service.delete_draft(&target.id).await.unwrap());
+        service.apply_due_schedules(200).await.unwrap();
+        assert!(service.public_record(&host.id).await.unwrap().is_none());
+        let failed = current(&service, &host.id).await;
+        assert!(failed
+            .schedule
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("related_article")));
+        service.apply_due_schedules(300).await.unwrap();
+        assert!(service.public_record(&host.id).await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn two_hosts_resolve_the_same_component_at_publication_without_losing_order() {

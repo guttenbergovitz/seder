@@ -1,6 +1,7 @@
 use crate::{
-    inspect_active_references, CreateRecord, InvalidReference, Publication, Record,
-    ReferenceInspector, RelationReference, Repository, SortOptions, UpdateRecord,
+    inspect_active_references, schedule, CreateRecord, DuePublication, InvalidReference,
+    Publication, Record, ReferenceInspector, RelationReference, Repository, Schedule,
+    ScheduleChange, SortOptions, UpdateRecord,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -201,6 +202,15 @@ impl PostgresRepository {
                 )
                 .await?;
         }
+        for (column, declaration) in schedule::COLUMNS {
+            client
+                .execute(
+                    &format!("ALTER TABLE records ADD COLUMN IF NOT EXISTS {column} {declaration}"),
+                    &[],
+                )
+                .await?;
+        }
+        client.batch_execute(schedule::INDEXES).await?;
         // Records published before these columns existed take the time their
         // published revision was saved; the exact publication time is unknown.
         client
@@ -275,13 +285,14 @@ impl Repository for PostgresRepository {
             updated_at: now,
             locale: record.locale.clone(),
             base_id: record.base_id.clone(),
+            revision: 1,
         })
     }
 
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE id = $1",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE id = $1",
             &[&id],
         ).await?;
 
@@ -295,6 +306,7 @@ impl Repository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
             }))
         } else {
             Ok(None)
@@ -318,14 +330,17 @@ impl Repository for PostgresRepository {
             .await?;
         check_relation_targets(&transaction, references).await?;
         let row = transaction
-            .query_opt(
-                "SELECT type, revision + 1 FROM records WHERE id = $1 FOR UPDATE",
-                &[&id],
-            )
+            .query_opt("SELECT type FROM records WHERE id = $1 FOR UPDATE", &[&id])
             .await?
             .ok_or("Document not found")?;
         let record_type: String = row.get(0);
-        let next_revision: i32 = row.get(1);
+        let next_revision: i32 = transaction
+            .query_one(
+                "SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = $1",
+                &[&id],
+            )
+            .await?
+            .get(0);
 
         transaction
             .execute(
@@ -347,6 +362,7 @@ impl Repository for PostgresRepository {
             data: record.data.clone(),
             created_at: String::new(),
             updated_at: now,
+            revision: i64::from(next_revision),
             locale: None,
             base_id: None,
         })
@@ -386,15 +402,22 @@ impl Repository for PostgresRepository {
         Ok(affected > 0)
     }
 
-    async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn publish_revision(
+        &self,
+        id: &str,
+        expected: Option<i64>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let conn = self.conn.lock().await;
         let changed = conn
             .execute(
-                "UPDATE records SET published_revision = revision, last_published_at = $2,
-                   first_published_at = COALESCE(first_published_at, $2)
-                 WHERE id = $1",
-                &[&id, &now],
+                &format!(
+                    "UPDATE records SET published_revision = revision, last_published_at = $2,
+                   first_published_at = COALESCE(first_published_at, $2), {}
+                 WHERE id = $1 AND ($3::BIGINT IS NULL OR revision = $3)",
+                    schedule::CLEAR
+                ),
+                &[&id, &now, &expected],
             )
             .await?;
         Ok(changed > 0)
@@ -408,33 +431,30 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let Some(row) = transaction
+        // Match restricted deletion's table-before-row lock order.
+        transaction
+            .execute("LOCK TABLE records IN ROW EXCLUSIVE MODE", &[])
+            .await?;
+        let revision = transaction
             .query_opt(
-                "SELECT v.data, r.revision + 1 FROM records r JOIN record_revisions v
-                   ON v.record_id = r.id AND v.revision = r.published_revision
-                 WHERE r.id = $1 FOR UPDATE OF r",
+                "SELECT published_revision FROM records WHERE id = $1 FOR UPDATE",
                 &[&id],
             )
             .await?
-        else {
+            .and_then(|row| row.get::<_, Option<i32>>(0));
+        let Some(revision) = revision else {
             return Ok(false);
         };
-        let data: String = row.get(0);
-        let revision: i32 = row.get(1);
-        transaction
+        let changed = transaction
             .execute(
-                "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, $2, $3, $4)",
-                &[&id, &revision, &data, &now],
-            )
-            .await?;
-        transaction
-            .execute(
-                "UPDATE records SET data = $2, updated_at = $3, revision = $4, published_revision = $4 WHERE id = $1",
-                &[&id, &data, &now, &revision],
+                "UPDATE records r SET data = v.data, updated_at = $2, revision = v.revision
+                 FROM record_revisions v
+                 WHERE r.id = $1 AND v.record_id = r.id AND v.revision = $3",
+                &[&id, &now, &revision],
             )
             .await?;
         transaction.commit().await?;
-        Ok(true)
+        Ok(changed > 0)
     }
 
     async fn publication(
@@ -444,7 +464,8 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let rows = conn
             .query(
-                "SELECT id, revision, published_revision, first_published_at, last_published_at
+                "SELECT id, revision, published_revision, first_published_at, last_published_at,
+                    schedule_version, publish_at, unpublish_at, scheduled_revision, schedule_error
                  FROM records WHERE id = ANY($1)",
                 &[&ids],
             )
@@ -461,6 +482,13 @@ impl Repository for PostgresRepository {
                         published.map(i64::from),
                         row.get(3),
                         row.get(4),
+                        Schedule {
+                            version: row.get(5),
+                            publish_at: row.get(6),
+                            unpublish_at: row.get(7),
+                            revision: row.get::<_, Option<i32>>(8).map(i64::from),
+                            error: row.get(9),
+                        },
                     ),
                 )
             })
@@ -471,11 +499,114 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let changed = conn
             .execute(
-                "UPDATE records SET published_revision = NULL WHERE id = $1",
+                &format!(
+                    "UPDATE records SET published_revision = NULL, {} WHERE id = $1",
+                    schedule::CLEAR
+                ),
                 &[&id],
             )
             .await?;
         Ok(changed > 0)
+    }
+
+    async fn change_schedule(
+        &self,
+        id: &str,
+        change: ScheduleChange,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        if change.publish_at.is_some() {
+            check_relation_targets(&transaction, references).await?;
+        }
+        let changed = transaction
+            .execute(
+                &schedule::CHANGE.replace('?', "$"),
+                &[
+                    &id,
+                    &change.revision,
+                    &change.version,
+                    &change.publish_at,
+                    &change.unpublish_at,
+                ],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(changed > 0)
+    }
+
+    async fn due_publications(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<DuePublication>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn
+            .query(&schedule::DUE.replace('?', "$"), &[&now, &limit])
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let raw: Option<String> = row.get(3);
+                Ok(DuePublication {
+                    id: row.get(0),
+                    version: row.get(1),
+                    record_type: row.get(2),
+                    data: raw.as_deref().map(serde_json::from_str).transpose()?,
+                    expires: row.get(4),
+                })
+            })
+            .collect()
+    }
+
+    async fn apply_due_publication(
+        &self,
+        due: &DuePublication,
+        now: i64,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let changed = if due.expires {
+            transaction
+                .execute(
+                    &schedule::EXPIRE.replace('?', "$"),
+                    &[&due.id, &due.version],
+                )
+                .await?
+        } else {
+            check_relation_targets(&transaction, references).await?;
+            transaction
+                .execute(
+                    &schedule::PUBLISH.replace('?', "$"),
+                    &[&due.id, &due.version, &now.to_string()],
+                )
+                .await?
+        };
+        transaction.commit().await?;
+        Ok(changed > 0)
+    }
+
+    async fn fail_due_publication(
+        &self,
+        due: &DuePublication,
+        error: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            &schedule::FAIL.replace('?', "$"),
+            &[&due.id, &due.version, &error],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn read_published(
@@ -485,7 +616,7 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let row = conn
             .query_opt(
-                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
              WHERE r.id = $1",
@@ -502,6 +633,7 @@ impl Repository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
             })
         })
         .transpose()
@@ -516,7 +648,7 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let rows = conn
             .query(
-                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
              WHERE r.type = $1 ORDER BY r.id LIMIT $2 OFFSET $3",
@@ -534,6 +666,7 @@ impl Repository for PostgresRepository {
                     updated_at: row.get(4),
                     locale: row.get(5),
                     base_id: row.get(6),
+                    revision: i64::from(row.get::<_, i32>(7)),
                 })
             })
             .collect()
@@ -547,7 +680,7 @@ impl Repository for PostgresRepository {
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1 ORDER BY id LIMIT $2 OFFSET $3",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE type = $1 ORDER BY id LIMIT $2 OFFSET $3",
             &[&record_type, &(limit as i64), &(offset as i64)],
         ).await?;
 
@@ -562,6 +695,7 @@ impl Repository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
             });
         }
 
@@ -646,7 +780,7 @@ impl Repository for PostgresRepository {
         };
 
         let sql = format!(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
             where_clause,
             order_clause,
             filter_values.len() / 2 + 2,
@@ -677,6 +811,7 @@ impl Repository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
             });
         }
 
@@ -716,6 +851,12 @@ mod tests {
         let writer = test_repo().await;
         let deleter = test_repo().await;
         crate::verify_reference_guard_across_connections(&writer, &deleter).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn schedules_publish_pinned_revisions_and_expire_once() {
+        crate::check_schedule_lifecycle(&test_repo().await).await;
     }
 
     #[tokio::test]

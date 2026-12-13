@@ -68,6 +68,22 @@ admin preview; it is not publicly visible. Restarting the process preserves
 content and publication state, but clears in-memory admin sessions. Set
 COOKIE_SECURE back to its default (enabled) behind HTTPS.
 
+## Browser regression tests
+
+With Node.js 24 and the workspace Rust toolchain installed, run from
+`crates/api/frontend`:
+
+```sh
+npm ci
+npm exec -- playwright install chromium
+npm run test:browser
+```
+
+The runner starts an isolated API on loopback port 39334 and uses a fixture
+schema and an in-memory SQLite database. Use `npm run test:browser -- --headed`
+to watch the scenarios. CI runs the same suite after checking the committed
+admin bundle. See [ADR 0046](../adr/0046-editor-browser-tests.md).
+
 ## Change workflow
 
 1. Check the current branch and working tree. Preserve unrelated changes.

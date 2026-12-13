@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "api"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "application",
  "argon2",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "application"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "minijinja",
  "schema",
@@ -1615,7 +1615,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "schema"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deunicode",
  "indexmap",
@@ -1809,7 +1809,7 @@ checksum = "d7beae5182595e9a8b683fa98c4317f956c9a2dec3b9716990d20023cc60c766"
 
 [[package]]
 name = "storage"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",

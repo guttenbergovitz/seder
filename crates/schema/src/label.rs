@@ -3,7 +3,7 @@
 use crate::{validate::FieldError, Field, RecordType};
 use serde_json::Value;
 
-enum Part<'a> {
+pub(crate) enum Part<'a> {
     Text(&'a str),
     Field(&'a str),
 }
@@ -11,7 +11,7 @@ enum Part<'a> {
 /// Splits a label setting into literal text and `{field}` placeholders. A
 /// setting without braces names a single field.
 // ponytail: no escape for literal braces; add `{{` if a project needs them.
-fn parts(label: &str) -> Result<Vec<Part<'_>>, &'static str> {
+pub(crate) fn parts(label: &str) -> Result<Vec<Part<'_>>, &'static str> {
     if !label.contains(['{', '}']) {
         return Ok(vec![Part::Field(label.trim())]);
     }
@@ -89,6 +89,13 @@ pub(crate) fn validate(path: &str, record_type: &RecordType, errors: &mut Vec<Fi
 /// Returns the configured label, or the `title` or `name` value, for a
 /// record's data. `None` means the caller should fall back to the record ID.
 pub fn record_label(record_type: &RecordType, data: &Value) -> Option<String> {
+    label_with(record_type, |name| data.get(name))
+}
+
+pub(crate) fn label_with<'a>(
+    record_type: &RecordType,
+    value: impl Fn(&str) -> Option<&'a Value>,
+) -> Option<String> {
     let label = match &record_type.label {
         Some(label) => {
             let mut text = String::new();
@@ -96,7 +103,7 @@ pub fn record_label(record_type: &RecordType, data: &Value) -> Option<String> {
                 match part {
                     Part::Text(literal) => text.push_str(literal),
                     Part::Field(name) => {
-                        push_value(&mut text, record_type.fields.get(name), data.get(name))
+                        push_value(&mut text, record_type.fields.get(name), value(name))
                     }
                 }
             }
@@ -104,7 +111,7 @@ pub fn record_label(record_type: &RecordType, data: &Value) -> Option<String> {
         }
         None => ["title", "name"]
             .into_iter()
-            .find_map(|key| data.get(key).and_then(Value::as_str))
+            .find_map(|key| value(key).and_then(Value::as_str))
             .unwrap_or_default()
             .to_string(),
     };
@@ -112,7 +119,7 @@ pub fn record_label(record_type: &RecordType, data: &Value) -> Option<String> {
     (!label.is_empty()).then(|| label.to_string())
 }
 
-fn push_value(text: &mut String, field: Option<&Field>, value: Option<&Value>) {
+pub(crate) fn push_value(text: &mut String, field: Option<&Field>, value: Option<&Value>) {
     match (field, value) {
         (Some(Field::Select { options, .. }), Some(Value::String(key))) => {
             text.push_str(options.get(key).map_or(key.as_str(), String::as_str))

@@ -3,7 +3,7 @@
 **Last assessed:** 2026-12-13
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.10.0
+**Release:** 0.11.0
 
 ## Verified implementation
 
@@ -76,11 +76,15 @@ is tracked in `seder-aze.21`.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 12 API unit tests, 24 GraphQL tests, 4 application tests,
-31 schema tests and 9 SQLite tests. The default run skips the seven
+includes 12 API unit tests, 27 GraphQL tests, 6 application tests,
+36 schema tests and 10 SQLite tests. The default run skips the eight
 PostgreSQL tests.
-All seven passed separately against a PostgreSQL 16 test database with
-`--test-threads=1`, including the shared publication lifecycle check. Concurrent initialisation of a
+All eight passed separately against a PostgreSQL 16 test database with
+`--test-threads=1`, including the shared publication and schedule lifecycle
+checks. The eight Playwright tests in `crates/api/frontend` (ADR 0046)
+passed in Chromium, covering rich text, reference search, tabs and the
+sidebar with and without JavaScript, derived values, the SEO preview and
+the scheduling workflow. Concurrent initialisation of a
 fresh PostgreSQL database remains open in Beads issue `seder-aze.19`.
 
 Chrome verification covered draft save, preview, publication and public
@@ -114,6 +118,17 @@ through publish now, unsaved changes, Cmd+S, discard, Cmd+Enter, unpublish
 and the leave warning. Light and dark themes were checked for the editor,
 pickers, dialog and record list; the panel's dark theme was not captured.
 
+The browser suite covers editing nested rich text, previewing a draft,
+publishing it, and replacing obsolete reference suggestions. CI runs it
+against a fresh in-memory SQLite database. See the
+[development guide](documentation/guides/development.md#browser-regression-tests).
+
+Top-level fields support named editor tabs and sidebar placement.
+The editor submits all fields in one form and reveals a tab with a validation
+error. Scalar fallback values are resolved at read time in GraphQL and themes.
+The editor shows inherited values, and clearing an override restores its
+fallback under ADR 0044.
+
 ## Remaining work
 
 | Area | Remaining scope |
@@ -124,16 +139,24 @@ pickers, dialog and record list; the panel's dark theme was not captured.
 | Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
 | Administration and distribution | Complete adoption of shared admin primitives, persisted users and roles, durable sessions, audit history, and project initialisation. |
 
-The Publishing panel shows a Draft, Published or Changed status with first
-and latest publication times, publishes unsaved changes together with the
-save, and offers confirmed Discard changes and Unpublish actions. GraphQL
-documents expose `firstPublishedAt` and `lastPublishedAt`
-([ADR 0043](documentation/adr/0043-system-publication-metadata.md)).
-Scheduled publication is planned in `seder-aze.24.17`.
+The Publishing panel keeps the saved state visible while edits are in
+progress. Publishing includes validated form changes. Discard changes and
+Unpublish are confirmed from Manage publication. Preview opens the
+formatted API response and provides access to the themed draft page.
+GraphQL exposes `firstPublishedAt` and `lastPublishedAt` under
+[ADR 0043](documentation/adr/0043-system-publication-metadata.md).
+The SEO preset is available for opted-in types. The editor previews search
+metadata using unsaved form values. GraphQL and the default theme receive
+resolved values from the requested snapshot.
+Editors can schedule publication and expiry of a saved revision in UTC. The
+API process applies due actions at startup and every five seconds, keeps
+failed publications visible for review, and exposes the schedule to
+authorised GraphQL clients
+([ADR 0047](documentation/adr/0047-scheduled-publication.md)).
 
 Text-only structured rich text is implemented as the `richtext` field
 (`seder-aze.24.3`, [ADR 0041](documentation/adr/0041-text-only-rich-text.md)).
-The APIs deliver the validated JSON document tree. The optional
-`schema::rich_text::render_html` helper produces escaped HTML for
-server-rendered themes and has no consumer yet. Media nodes follow the asset work. See the
+The APIs deliver the validated JSON document tree. The default theme and
+its draft preview use the `rich_text` template filter to render formatted
+HTML. Media nodes follow the asset work. See the
 [roadmap](documentation/ROADMAP.md) and [ADR index](documentation/adr/README.md).
