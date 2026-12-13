@@ -4,6 +4,61 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
+## [0.10.0] - 2026-12-13
+
+### Added
+
+- `richtext` fields that store a validated ProseMirror JSON document with
+  paragraphs, headings, lists, quotations, line breaks and bold, italic or
+  link marks. The admin offers a toolbar editor with keyboard shortcuts and
+  block moves, and the APIs return the JSON tree (ADR 0041).
+- Record labels: a record type's `label` names a field or a `{field}`
+  pattern, used wherever editors choose a record (ADR 0042).
+- Reference search: relation fields and component block references find
+  drafts by label instead of by ID, and show the chosen record's label.
+- An API response dialog in the editor that shows the saved draft as
+  GraphQL `getDocument` returns it, as a foldable, copyable JSON tree.
+- A Generate button beside slugs with a source field.
+- A status-aware Publishing panel: Publish now or Publish changes, Save
+  draft, Discard changes and Unpublish, publication times, an unsaved
+  changes indicator and leave warning, Ctrl or Cmd+S and Ctrl or Cmd+Enter,
+  and confirmation notices. The record list shows each record's status
+  (ADR 0043).
+- GraphQL `firstPublishedAt` and `lastPublishedAt` in RFC 3339.
+- Catalogue examples for rich text, the JSON viewer and the Publishing
+  panel.
+
+### Changed
+
+- Publishing from the editor saves the form first, so unsaved changes are
+  never discarded by publishing.
+- The example article type adds a rich text `body`, the example CTA has a
+  label pattern, and the example `published` boolean is removed in favour
+  of the system publication state.
+- Collection, multiple-select and block fieldsets use the field spacing.
+- Admin asset URLs are versioned so browsers load updated scripts and
+  styles.
+
+### Fixed
+
+- Clicking inside a rich text field no longer activates a toolbar button.
+
+### Upgrade notes
+
+- Storage adds publication time columns on start. Published records get the
+  save time of their published revision, which approximates the original
+  publication time.
+- Acknowledge the changed example schema with `task dev:force`.
+- Rebuild the rich text bundle with `task admin-assets` only when changing
+  `crates/api/frontend/`; ordinary builds use the committed bundle.
+
+### Known limitations
+
+- Reference search scans at most 10,000 drafts per request in memory.
+- `createdAt` and `updatedAt` remain Unix-second strings.
+- Field placement, derived defaults and the SEO preset are proposed in
+  ADRs 0044 and 0045; scheduling is planned in `seder-aze.24.17`.
+
 ## [0.9.0] - 2026-12-13
 
 ### Added
@@ -106,5 +161,6 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.10.0]: https://github.com/guttenbergovitz/seder/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/guttenbergovitz/seder/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/guttenbergovitz/seder/compare/v0.7.0...v0.8.0

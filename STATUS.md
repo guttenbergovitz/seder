@@ -3,7 +3,7 @@
 **Last assessed:** 2026-12-13
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.9.0
+**Release:** 0.10.0
 
 ## Verified implementation
 
@@ -67,7 +67,7 @@ internationalised domains. See [ADR
 0036](documentation/adr/0036-validated-text-and-multiple-choices.md).
 
 The development build includes a [component
-catalogue](documentation/design-system/catalogue.md) with 47 examples,
+catalogue](documentation/design-system/catalogue.md) with 50 examples,
 variant controls and copyable HTML. Compose enables the opt-in route.
 Some admin views still use page-specific markup. The remaining migration
 is tracked in `seder-aze.21`.
@@ -76,11 +76,11 @@ is tracked in `seder-aze.21`.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 9 admin tests, a schema acknowledgement test, 23 GraphQL tests,
-4 application tests, 24 schema tests and 7 SQLite tests. The default run
-skips the six PostgreSQL tests.
-All six passed separately against a fresh PostgreSQL 16 database with
-`RUST_TEST_THREADS=1 task test-postgres`. Concurrent initialisation of a
+includes 12 API unit tests, 24 GraphQL tests, 4 application tests,
+31 schema tests and 9 SQLite tests. The default run skips the seven
+PostgreSQL tests.
+All seven passed separately against a PostgreSQL 16 test database with
+`--test-threads=1`, including the shared publication lifecycle check. Concurrent initialisation of a
 fresh PostgreSQL database remains open in Beads issue `seder-aze.19`.
 
 Chrome verification covered draft save, preview, publication and public
@@ -105,6 +105,14 @@ and the catalogue example.
 The same Chrome layouts covered creating a CTA in the component editor,
 placing it at different positions in two hosts, previewing a draft change,
 republishing it for both public hosts and rejecting deletion while used.
+
+For 0.10.0, headless Chrome at 1100 to 1200 CSS pixels covered the rich
+text toolbar, block moves, links, saving and reloading; reference search
+for single, multiple and component references with labels after reload;
+the API response dialog with folding and copying; and the Publishing panel
+through publish now, unsaved changes, Cmd+S, discard, Cmd+Enter, unpublish
+and the leave warning. Light and dark themes were checked for the editor,
+pickers, dialog and record list; the panel's dark theme was not captured.
 
 ## Remaining work
 
