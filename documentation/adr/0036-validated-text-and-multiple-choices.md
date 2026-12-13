@@ -1,6 +1,6 @@
 # ADR 0036: Validated text and multiple choices
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-13
 
 ## Context
@@ -28,12 +28,20 @@ Existing `select` fields store one string key.
 ## Decision
 
 Add dedicated `email` and `url` field declarations with string values.
-Validate an email as one address without a display name or list syntax.
-Preserve the address spelling and document the supported international
-address forms before implementation. Accept absolute HTTP and HTTPS URLs for
-the initial `url` field. URL validation checks syntax and scheme without
-retrieving the destination. Apply the same rules to defaults and to values
-submitted through the admin and GraphQL.
+Accept one email address with an ASCII dot-atom local part and a DNS-style
+domain, including internationalised domain names. Accept absolute HTTP and
+HTTPS URLs with a host, including internationalised domains and Unicode
+paths. Reject whitespace and control characters in both fields, and
+backslashes and malformed percent escapes in URLs. Store the original
+spelling. URL validation performs syntax checks only.
+
+Apply the same rules to defaults and stored values on admin and GraphQL
+writes. Fill an omitted field from its default if one is declared,
+including within existing set or collection items. An explicit JSON
+`null` is allowed for optional fields, and an empty JSON string is invalid.
+A blank admin control omits the field.
+
+### Multiple choices
 
 Use an opt-in `multiple: true` option on `select` for an ordered JSON array
 of declared option keys. The default is an array when `multiple` is true
@@ -41,6 +49,9 @@ and a string for an existing single select. Reject duplicate keys, unknown
 keys and arrays over the configured `limit`. Default the limit to 100 and
 accept limits from 1 through 100. A required multiple select must contain
 at least one choice. An optional multiple select may hold an empty array.
+Omitted multiple selects use their configured default, including in an
+existing set or collection entry. An explicit empty array clears the value
+of an optional field, even when it has a default.
 
 ```yaml
 topics:
@@ -60,8 +71,10 @@ by records use the separate relationship contract.
 ## Consequences
 
 - Existing single selects keep their YAML and JSON contracts.
-- Changing select cardinality is a schema change requiring an explicit
-  migration or a compatibility check before it is applied to stored data.
+- On acknowledged schema drift, check select value shapes in current
+  documents and published snapshots before accepting the new hash.
+  Changing the cardinality of a populated field requires an explicit data
+  migration when its stored shape is incompatible.
 - Admin controls guide input. Shared server validation enforces the value
   contract and reports paths to invalid values.
 - A declared localised field can use the same value shape in the default

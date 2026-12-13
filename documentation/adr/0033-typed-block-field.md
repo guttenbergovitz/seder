@@ -1,6 +1,6 @@
 # ADR 0033: Typed block field
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-13
 
 ## Context
@@ -10,6 +10,10 @@ order chosen by its editor. A Seder `set` holds one fixed object, and each
 entry in a Seder `collection` uses the same field definitions. Bolt 5.2
 supports mixed entries through its Collection editor, and Payload has a
 dedicated Blocks field. See the [field comparison](../research/field-type-parity.md).
+
+This decision specifies inline entries. The extension for sharing a component
+such as a CTA across pages is described in [proposed ADR
+0038](0038-reusable-content-components.md).
 
 ## Options considered
 
@@ -30,7 +34,8 @@ dedicated Blocks field. See the [field comparison](../research/field-type-parity
 
 Add a record-level `block` field with a non-empty `blocks` map. Each key
 identifies a variant with its own `fields` map. The declaration order sets
-the order of options in the admin.
+the order of options in the admin. Variant keys must be non-empty and
+remain stable after records use them.
 
 ```yaml
 body:
