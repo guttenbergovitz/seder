@@ -24,11 +24,12 @@ Field type union (`src/fields/config/types.ts:1798-1816`):
 
 Notes:
 
-- `blocks` entries carry a `slug` discriminator — the storage shape we
-  specified (`type` in our grammar; rename considered in synthesis).
-- `collapsible`, `row`, `tabs`, `ui` are **presentational** field types —
-  admin layout declared in schema. Convenient but mixes concerns; we keep
-  presentation out of the data grammar (consistent with the Grav finding).
+- A block definition has a `slug`. A stored `blocks` entry carries it in
+  `blockType`. [Blocks field](https://payloadcms.com/docs/fields/blocks)
+- `collapsible`, `row`, `ui` and unnamed tabs organise the admin without
+  storing an object of their own. A named tab nests data under its name.
+  Seder keeps form organisation separate from field types. [Fields
+  overview](https://payloadcms.com/docs/fields/overview)
 - `relationship` supports polymorphic targets (multiple collections) and
   `join` exposes the reverse side of a relation — both worth noting for our
   relation field's future.

@@ -16,21 +16,22 @@ Scope: Bolt 5 (Symfony, Doctrine ORM), verified against the source in
 
 ## Fields
 
-Complete field type list, one Doctrine entity class per type
-(`src/Entity/Field/*.php`):
+Field classes in [Bolt Core 5.2.0](https://github.com/bolt/core/tree/17d1ee1eba52d39b88010bbd728c1c4b8c910782/src/Entity/Field):
 
 `text`, `textarea`, `slug`, `number`, `select`, `checkbox`, `date`, `email`,
 `embed`, `file`, `filelist`, `image`, `imagelist`, `markdown`, `html`,
-`hidden`, `data`, `templateselect`, plus the structural three: `set`,
-`collection` (the repeater), `block`.
+`hidden`, `data`, `templateselect`, `set`, `collection` and `block`.
 
-Structural fields:
+Structural editing:
 
 - `set` — fixed group of fields, stored as one JSON object.
-- `collection` — ordered list of one field group (our `repeater`).
-- `block` — ordered list of named blocks (`src/Entity/Field/BlockField.php`,
-  type constant `block`). The value is stored as JSON; each entry carries its
-  block name. Nesting blocks inside blocks is not supported in the admin.
+- `collection` — ordered sequence of individually insertable named
+  fields, which can include grouped sets. [Collection
+  documentation](https://docs.boltcms.io/5.2/fields/collection)
+- Bolt 5.2.0 declares a [`BlockField` class](https://github.com/bolt/core/blob/17d1ee1eba52d39b88010bbd728c1c4b8c910782/src/Entity/Field/BlockField.php#L14-L17).
+  The inspected editor implements mixed entries through [Collection](https://github.com/bolt/core/blob/17d1ee1eba52d39b88010bbd728c1c4b8c910782/templates/_partials/fields/collection.html.twig#L14-L34).
+  A standalone `block` editing workflow was not verified. See the [field
+  comparison](field-type-parity.md).
 
 ## Relations
 

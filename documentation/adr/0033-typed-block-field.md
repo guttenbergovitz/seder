@@ -6,10 +6,10 @@
 ## Context
 
 A page can contain a text section, a quotation and a call to action in an
-order chosen by its editor. A `set` holds one fixed object, and each entry in
-a `collection` uses the same field definitions. Both are useful for
-homogeneous content. The [Bolt research](../research/bolt.md#fields) describes
-an ordered list of named variants for mixed content.
+order chosen by its editor. A Seder `set` holds one fixed object, and each
+entry in a Seder `collection` uses the same field definitions. Bolt 5.2
+supports mixed entries through its Collection editor, and Payload has a
+dedicated Blocks field. See the [field comparison](../research/field-type-parity.md).
 
 ## Options considered
 

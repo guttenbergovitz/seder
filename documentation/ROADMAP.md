@@ -94,6 +94,57 @@ without changing their values. Admin and GraphQL writes should share
 validation and preserve the sequence through preview and publication.
 See [proposed ADR 0033](adr/0033-typed-block-field.md).
 
+## Field-system increment: field capability gaps
+
+**State:** planned. Beads epic `seder-aze.24` tracks implementation, based
+on the [field comparison](research/field-type-parity.md).
+
+### Implementation sequence and boundaries
+
+| Increment | Scope and dependencies |
+| --- | --- |
+| Email, URL and fixed options | `seder-aze.24.1` adds validated address strings. `seder-aze.24.2` adds ordered multiple selections with stable option keys and preserves the single-select representation. See [proposed ADR 0036](adr/0036-validated-text-and-multiple-choices.md). |
+| Typed blocks | `seder-aze.20` adds ordered variants with a distinct field definition per variant. Reuse shared editor components from `seder-aze.21` and preserve the uniform shape of existing collections. See [proposed ADR 0033](adr/0033-typed-block-field.md). |
+| Structured rich text | `seder-aze.24.3` implements a text-first subset of [ADR 0022](adr/0022-richtext.md). Store a validated Tiptap/ProseMirror JSON tree with paragraphs, headings, lists, quotations, links and inline formatting. The editor restores the tree and public rendering generates HTML from validated nodes. Reject unsupported nodes, attributes and raw HTML on writes. |
+| Files, images and galleries | `seder-aze.8.1` provides upload, delivery, selection and lifecycle under [ADR 0012](adr/0012-media.md). `seder-aze.24.4` adds single references and bounded ordered lists. `seder-aze.24.5` adds image nodes to rich text after the text editor and asset fields are available. |
+| Record-backed choices | `seder-aze.24.6` builds on relationship editing and integrity in `seder-aze.6`. Store stable record IDs and resolve labels separately. |
+| Public routing and templates | `seder-aze.24.7` covers slug routing, uniqueness and ID-link compatibility. `seder-aze.24.8` covers template selection from a theme allowlist. Both build on themes and routing in `seder-aze.5`. |
+| External embeds and auxiliary values | `seder-aze.24.9` covers provider policy and structured embed values. `seder-aze.24.10` covers editor labels, help and visibility. `seder-aze.24.11` covers integration-managed JSON and configuration-owned constants, with explicit write semantics for each. |
+
+Markdown is a separate evaluation in `seder-aze.24.12`. Exact decimal, time
+and geographic types remain research candidates pending a concrete use case.
+
+For each persisted field, specify its YAML keys, JSON shape, defaults, limits,
+compatibility with stored data and indexed error paths where applicable.
+Verify registry validation, admin round-trips, GraphQL writes and reads, and
+draft preview and publication. For rendered content, verify that outputs
+come from validated values and that user text and attributes are escaped.
+
+### Localisation constraints for new fields
+
+[ADR 0008](adr/0008-localisation.md) defines one logical record with shared
+fields and localisable values. [ADR 0013](adr/0013-localisation-storage.md)
+stores translations in overlays at the same declared field paths. Keep the
+same value representation in the default document and in an overlay.
+Multiple selections, sets, collections, blocks and rich-text documents
+replace one whole field value during fallback. Array indices may identify
+validation errors; they do not identify translation units.
+
+Keep schema keys, option keys, variant names, template keys and record and
+asset IDs stable across languages. Use human-readable labels independently
+of stored identifiers. Preserve Unicode text and keep language policy out
+of general value validation unless a field's contract requires it.
+Direct relationship and media reference fields are shared in the initial
+localisation model. Define the treatment of embedded asset references and
+per-use alt text or captions before localising media inside rich text.
+
+Capture cases for the localisation slice in `seder-aze.7`: a missing locale
+value inherits through the fallback chain, saving unrelated fields preserves
+inheritance, and an explicit empty string, array or document overrides
+fallback when valid for the field. Reordering blocks in one locale preserves
+the other locale's value. New field increments preserve these semantics
+without requiring the full localisation UI or overlay storage in advance.
+
 ## Slice 2: safe schema evolution
 
 Compare validated registry semantics, report incompatible changes, inspect
@@ -118,8 +169,9 @@ completeness, locale-aware publication and routing.
 
 ## Slice 6: media and rich content
 
-Add local media uploads, metadata, selection and safe deletion. Add rich text
-with an explicit sanitisation and rendering policy.
+Add local media uploads, metadata, selection and safe deletion. Use
+structured JSON for rich text and derive HTML through an explicit rendering
+policy. See the [field implementation sequence](#implementation-sequence-and-boundaries).
 
 ## Slice 7: editorial maturity
 
