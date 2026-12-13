@@ -88,8 +88,7 @@ const SederImage = TiptapNode.create({
 });
 
 // Tables follow the prosemirror-tables model (ADR 0053). Cells hold
-// paragraphs and images only; spans are kept so merged cells can be enabled
-// later, but no merge command is offered while the server accepts span 1.
+// paragraphs and images only and may span rows and columns.
 const SederTable = Table.extend({
   addAttributes() {
     return {

@@ -166,8 +166,9 @@ tables with header rows or columns and captions
 ([ADR 0053](documentation/adr/0053-tables-in-rich-text-and-the-table-field.md)).
 `table` fields store one such table with configurable cell kinds, header
 placement, size limits and caption (`seder-aze.24.19`). Collections of single-value fields can be edited as a
-grid with `admin: {display: table}` (`seder-aze.24.20`). Merged cells are
-planned in `seder-aze.24.21`.
+grid with `admin: {display: table}` (`seder-aze.24.20`). Table cells can be
+merged, and GraphQL `tableGrid` expands merged tables into a rectangular grid
+(`seder-aze.24.21`).
 Image variants come from an embedded Murklet 0.10.0 at
 `/media/{id}/{preset}.{ext}`, cropped at the focal point
 ([ADR 0048](documentation/adr/0048-image-delivery-through-embedded-murklet.md),

@@ -539,3 +539,40 @@ test('edits a collection as a grid and keeps the collection value', async ({ pag
   await context.close();
   expect(JSON.parse(await read())[0].port).toBe('Gdynia Główna');
 });
+
+test('merges and splits rich text table cells', async ({ page }) => {
+  await page.locator('input[name=title]').fill('Merged timetable');
+  const editor = page.locator('[data-rich-editor]').first();
+  const bar = editor.getByRole('group', { name: 'Table' });
+  await editor.locator('.rich-content').click();
+  await editor.getByRole('button', { name: 'Table', exact: true }).click();
+  const merge = bar.getByRole('button', { name: 'Merge cells' });
+  const split = bar.getByRole('button', { name: 'Split cell' });
+  await expect(merge).toBeDisabled();
+  await page.keyboard.type('Summer');
+
+  // Drag across the first two header cells to select them.
+  const [from, to] = [await editor.locator('th').nth(0).boundingBox(), await editor.locator('th').nth(1).boundingBox()];
+  await page.mouse.move(from.x + 10, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await expect(merge).toBeEnabled();
+  await merge.click();
+  await expect(editor.locator('th[colspan="2"]')).toHaveCount(1);
+  await expect(split).toBeEnabled();
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const saved = JSON.parse(await page.locator('textarea[name=body]').inputValue());
+  const table = saved.content.find(node => node.type === 'table');
+  expect(table.content[0].content[0]).toMatchObject({ type: 'tableHeader', attrs: { colspan: 2 } });
+  expect(table.content[0].content).toHaveLength(2);
+  const html = await (await page.request.get(page.url().replace('/edit', '/preview'))).text();
+  expect(html).toContain('<th scope="col" colspan="2"><p>Summer</p></th>');
+
+  await editor.locator('th[colspan="2"]').click();
+  await split.click();
+  await expect(editor.locator('th[colspan]')).toHaveCount(0);
+  await expect(editor.locator('tr').first().locator('th')).toHaveCount(3);
+});

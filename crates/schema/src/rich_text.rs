@@ -7,9 +7,6 @@ const MAX_TEXT_LENGTH: usize = 100_000;
 const MAX_LINK_LENGTH: usize = 2_048;
 const MAX_ALT_LENGTH: usize = 1_000;
 const MAX_CAPTION_LENGTH: usize = 500;
-/// Largest `colspan` or `rowspan` accepted. Merged cells are prepared for
-/// but not enabled yet (ADR 0053); raising this limit is the whole change.
-const MAX_SPAN: u64 = 1;
 pub const MAX_TABLE_ROWS: usize = 100;
 pub const MAX_TABLE_COLUMNS: usize = 20;
 
@@ -70,6 +67,58 @@ pub fn render_table_with(
     };
     writer.node(table, path, Kind::TableRoot, 0)?;
     Ok(writer.html.unwrap_or_default())
+}
+
+/// One position of a table expanded into a rectangular grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridSlot {
+    /// Index of the source row in `table.content`.
+    pub row: usize,
+    /// Index of the source cell in that row's `content`.
+    pub cell: usize,
+    /// Whether this is the cell's top-left position.
+    pub origin: bool,
+    pub header: bool,
+}
+
+/// Expands a valid table so every row has one slot per column, repeating
+/// merged cells in each position they cover (ADR 0053).
+pub fn table_grid(table: &Value, path: &str) -> Result<Vec<Vec<GridSlot>>, FieldError> {
+    validate_table(table, path, TableRules::RICH_TEXT)?;
+    let rows = table["content"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut grid: Vec<Vec<Option<GridSlot>>> = vec![Vec::new(); rows.len()];
+    for (row, source) in rows.iter().enumerate() {
+        let cells = source["content"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut column = 0;
+        for (cell, node) in cells.iter().enumerate() {
+            while grid[row].get(column).is_some_and(Option::is_some) {
+                column += 1;
+            }
+            // Validation bounded both spans by the table size.
+            let span = |key| node["attrs"][key].as_u64().map_or(1, |span| span as usize);
+            let (colspan, rowspan) = (span("colspan"), span("rowspan"));
+            let header = node["type"] == "tableHeader";
+            for (offset, slots) in grid[row..row + rowspan].iter_mut().enumerate() {
+                if slots.len() < column + colspan {
+                    slots.resize(column + colspan, None);
+                }
+                for (index, slot) in slots[column..column + colspan].iter_mut().enumerate() {
+                    *slot = Some(GridSlot {
+                        row,
+                        cell,
+                        origin: offset == 0 && index == 0,
+                        header,
+                    });
+                }
+            }
+            column += colspan;
+        }
+    }
+    // Validation guarantees every position is filled.
+    Ok(grid
+        .into_iter()
+        .map(|slots| slots.into_iter().flatten().collect())
+        .collect())
 }
 
 /// How an image node's media reference is delivered (ADR 0051).
@@ -184,9 +233,6 @@ struct DocumentWriter<'r> {
     root_table: TableRules,
     /// Rules of the table being written, if any.
     table: Option<TableRules>,
-    /// Largest accepted span; `None` means [`MAX_SPAN`]. Tests raise it to
-    /// check merged-cell occupancy before merging is enabled.
-    max_span: Option<u64>,
 }
 
 impl Default for TableRules {
@@ -498,8 +544,7 @@ impl DocumentWriter<'_> {
                     _ => return Err(error(&format!("{cell_path}.type"), "expected a table cell")),
                 };
                 check_keys(cell, &cell_path, &["type", "attrs", "content"])?;
-                let (colspan, rowspan) =
-                    cell_spans(cell, &cell_path, self.max_span.unwrap_or(MAX_SPAN))?;
+                let (colspan, rowspan) = cell_spans(cell, &cell_path)?;
                 while covered.get(column).is_some_and(|rows| *rows > 0) {
                     column += 1;
                 }
@@ -684,35 +729,31 @@ impl DocumentWriter<'_> {
     }
 }
 
-/// `colspan` and `rowspan`, defaulting to 1 and limited to `max_span`.
-fn cell_spans(
-    cell: &Map<String, Value>,
-    path: &str,
-    max_span: u64,
-) -> Result<(u64, u64), FieldError> {
+/// `colspan` and `rowspan`, defaulting to 1. Occupancy checks the table's
+/// own bounds; these limits only keep the numbers sane.
+fn cell_spans(cell: &Map<String, Value>, path: &str) -> Result<(u64, u64), FieldError> {
     let attrs_path = format!("{path}.attrs");
     let Some(attrs) = cell.get("attrs") else {
         return Ok((1, 1));
     };
     let attrs = object(attrs, &attrs_path)?;
     check_keys(attrs, &attrs_path, &["colspan", "rowspan"])?;
-    let span = |key: &str| -> Result<u64, FieldError> {
+    let span = |key: &str, max: usize| -> Result<u64, FieldError> {
         match attrs.get(key) {
             None => Ok(1),
             Some(value) => match value.as_u64() {
-                Some(span) if (1..=max_span).contains(&span) => Ok(span),
-                Some(span) if span > max_span && span <= MAX_TABLE_COLUMNS as u64 => Err(error(
-                    &format!("{attrs_path}.{key}"),
-                    "merged cells are not enabled yet",
-                )),
+                Some(span) if (1..=max as u64).contains(&span) => Ok(span),
                 _ => Err(error(
                     &format!("{attrs_path}.{key}"),
-                    "expected a positive span",
+                    format!("expected a span from 1 to {max}"),
                 )),
             },
         }
     };
-    Ok((span("colspan")?, span("rowspan")?))
+    Ok((
+        span("colspan", MAX_TABLE_COLUMNS)?,
+        span("rowspan", MAX_TABLE_ROWS)?,
+    ))
 }
 
 fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, FieldError> {
@@ -986,12 +1027,19 @@ mod tests {
                 "covers",
             ),
             (
-                table(vec![vec![cell(false, "a", Some((2, 1)))]]),
-                "merged cells are not enabled",
+                table(vec![
+                    vec![cell(false, "a", None), cell(false, "Tall", Some((1, 2)))],
+                    vec![cell(false, "Wide", Some((2, 1)))],
+                ]),
+                "overlap",
+            ),
+            (
+                table(vec![vec![cell(false, "a", Some((21, 1)))]]),
+                "span from 1 to 20",
             ),
             (
                 table(vec![vec![cell(false, "a", Some((0, 1)))]]),
-                "positive span",
+                "span from 1 to 20",
             ),
             (json!({"type": "table", "content": []}), "table rows"),
             (
@@ -1026,14 +1074,8 @@ mod tests {
     }
 
     #[test]
-    fn table_occupancy_is_ready_for_merged_cells() {
-        let check = |value: &Value| {
-            let mut writer = DocumentWriter {
-                max_span: Some(3),
-                ..DocumentWriter::default()
-            };
-            writer.node(value, "t", Kind::TableRoot, 0)
-        };
+    fn merged_cells_validate_render_and_expand_into_a_grid() {
+        let check = |value: &Value| validate_table(value, "t", TableRules::RICH_TEXT);
         // A 3-column grid: a header across all columns, then a cell two rows tall.
         let merged = table(vec![
             vec![cell(true, "All", Some((3, 1)))],
@@ -1045,6 +1087,38 @@ mod tests {
             vec![cell(false, "d", None), cell(false, "e", None)],
         ]);
         assert!(check(&merged).is_ok());
+        assert_eq!(
+            render_html(&doc(json!([merged.clone()])), "body").unwrap(),
+            "<table><tbody><tr><th scope=\"col\" colspan=\"3\"><p>All</p></th></tr><tr><td rowspan=\"2\"><p>Tall</p></td><td><p>b</p></td><td><p>c</p></td></tr><tr><td><p>d</p></td><td><p>e</p></td></tr></tbody></table>"
+        );
+        let slot = |row, cell, origin, header| GridSlot {
+            row,
+            cell,
+            origin,
+            header,
+        };
+        assert_eq!(
+            table_grid(&merged, "t").unwrap(),
+            [
+                vec![
+                    slot(0, 0, true, true),
+                    slot(0, 0, false, true),
+                    slot(0, 0, false, true)
+                ],
+                vec![
+                    slot(1, 0, true, false),
+                    slot(1, 1, true, false),
+                    slot(1, 2, true, false)
+                ],
+                vec![
+                    slot(1, 0, false, false),
+                    slot(2, 0, true, false),
+                    slot(2, 1, true, false)
+                ],
+            ]
+        );
+        // Tables stored before merging stay valid: explicit spans of 1.
+        assert!(check(&table(vec![vec![cell(false, "a", Some((1, 1)))]])).is_ok());
         let uneven = table(vec![
             vec![cell(false, "Tall", Some((1, 2))), cell(false, "b", None)],
             vec![cell(false, "c", None), cell(false, "d", None)],

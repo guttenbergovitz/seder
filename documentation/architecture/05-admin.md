@@ -128,8 +128,10 @@ Rich text fields use a Tiptap editor limited to the node and mark set in
 style list, bold, italic, links, lists, quotations, library images, tables, moving the current block
 up or down (also Alt+Up and Alt+Down) and undo. Inside a table a bar adds
 and deletes rows and columns, toggles the header row and column, edits the
-caption and deletes the table; Tab moves between cells. Merging cells and
-column resizing are not offered ([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)).
+caption, merges selected cells, splits a merged cell and deletes the table.
+Cells are selected by dragging or with Shift and the arrow keys; Tab moves
+between cells. Column resizing is not offered
+([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)).
 `table` fields use the same editor on a single table: the toolbar keeps
 only the formatting the field's `cells` allow, header cells follow the
 field's `header` option, adding rows and columns stops at the field's

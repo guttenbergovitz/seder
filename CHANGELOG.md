@@ -10,8 +10,10 @@ to the product contract.
 
 - Tables in rich text: header rows and columns, captions, and text, link and
   image cells, edited from a table bar in the admin and rendered as
-  accessible HTML. Cells already carry `colspan` and `rowspan`, limited to 1
-  until merged cells are enabled (ADR 0053).
+  accessible HTML. Cells can be merged across rows and columns with the
+  editor's Merge cells and Split cell commands (ADR 0053).
+- GraphQL `tableGrid` expands a table into a rectangular grid of source
+  cell positions.
 - A `table` field storing one table on the same model, with `cells`,
   `header`, `max_rows`, `max_columns` and `caption` options. The admin
   reuses the table editor, writes enforce the options, and the default

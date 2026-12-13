@@ -1135,6 +1135,63 @@ async fn table_fields_keep_their_cells_and_enforce_the_field_rules_through_graph
 }
 
 #[tokio::test]
+async fn table_grid_expands_merged_cells_and_rejects_overlaps() {
+    let schema = create_test_schema().await;
+    let cell = |text: &str, attrs: &str| {
+        format!(
+            r#"{{type: "tableCell", {attrs} content: [{{type: "paragraph", content: [{{type: "text", text: "{text}"}}]}}]}}"#
+        )
+    };
+    let table = format!(
+        r#"{{type: "table", content: [{{type: "tableRow", content: [{}, {}]}}, {{type: "tableRow", content: [{}]}}]}}"#,
+        cell("Tall", r#"attrs: {rowspan: 2},"#),
+        cell("b", ""),
+        cell("c", ""),
+    );
+    let response = schema
+        .execute(format!(
+            "{{ tableGrid(table: {table}) {{ row cell origin header }} }}"
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.into_json().unwrap()["tableGrid"],
+        serde_json::json!([
+            [{"row": 0, "cell": 0, "origin": true, "header": false}, {"row": 0, "cell": 1, "origin": true, "header": false}],
+            [{"row": 0, "cell": 0, "origin": false, "header": false}, {"row": 1, "cell": 0, "origin": true, "header": false}]
+        ])
+    );
+    let overlap = format!(
+        r#"{{type: "table", content: [{{type: "tableRow", content: [{}, {}]}}, {{type: "tableRow", content: [{}]}}]}}"#,
+        cell("a", ""),
+        cell("Tall", r#"attrs: {rowspan: 2},"#),
+        cell("Wide", r#"attrs: {colspan: 2},"#),
+    );
+    let response = schema
+        .execute(format!("{{ tableGrid(table: {overlap}) {{ row }} }}"))
+        .await;
+    assert!(
+        response.errors[0].message.contains("overlap"),
+        "{:?}",
+        response.errors
+    );
+
+    // Stored documents keep merged cells through a write.
+    let response = schema
+        .execute(format!(
+            r#"mutation {{ createDocument(type: "articles", data: {{title: "Merged", body: {{type: "doc", content: [{table}]}}}}) {{ data }} }}"#
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let data = response.data.into_json().unwrap();
+    assert_eq!(
+        data["createDocument"]["data"]["body"]["content"][0]["content"][0]["content"][0]["attrs"]
+            ["rowspan"],
+        2
+    );
+}
+
+#[tokio::test]
 async fn read_time_fallbacks_keep_overrides_out_of_storage_until_supplied() {
     use serde_json::json;
 

@@ -44,6 +44,28 @@ impl QueryRoot {
         }
     }
 
+    /// Expands a table node into rows of equal length; a merged cell
+    /// appears in every position it covers (ADR 0053).
+    async fn table_grid(&self, table: Value) -> Result<Vec<Vec<TableSlot>>> {
+        let grid = schema::rich_text::table_grid(&table, "table").map_err(|error| {
+            async_graphql::Error::new(format!("{}: {}", error.path, error.message))
+        })?;
+        Ok(grid
+            .into_iter()
+            .map(|slots| {
+                slots
+                    .into_iter()
+                    .map(|slot| TableSlot {
+                        row: slot.row,
+                        cell: slot.cell,
+                        origin: slot.origin,
+                        header: slot.header,
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+
     async fn publication_schedule(
         &self,
         ctx: &Context<'_>,
@@ -252,6 +274,16 @@ impl MutationRoot {
             .await
             .map_err(|error| error.to_string().into())
     }
+}
+
+/// A grid position: the source cell at `table.content[row].content[cell]`.
+#[derive(SimpleObject)]
+struct TableSlot {
+    row: usize,
+    cell: usize,
+    /// Whether this is the cell's top-left position.
+    origin: bool,
+    header: bool,
 }
 
 #[derive(SimpleObject)]
