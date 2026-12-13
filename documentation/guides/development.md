@@ -61,6 +61,12 @@ mutations. Disable Secure cookies only when testing over local plain HTTP:
     export COOKIE_SECURE=0
     cargo run --locked -p api
 
+Uploaded media are stored under `MEDIA_PATH` (default `./data/media`).
+`MEDIA_MAX_BYTES` limits one file (default 20 MiB, at most 100 MiB).
+Image variants are cached under `MEDIA_PATH/cache`. Set `MEDIA_PRESETS` to a
+TOML file of `[presets.<name>]` tables to replace the default `thumb`,
+`card` and `large` presets ([ADR 0052](../adr/0052-media-derivative-urls-and-presets.md)).
+
 Open /admin/login, create an article, save the draft, preview it, then use
 Publish to expose it at /articles/<record-id>. Public GraphQL queries return
 only published snapshots. A draft can be requested through an authorised

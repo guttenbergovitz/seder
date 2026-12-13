@@ -1,9 +1,12 @@
+pub mod media;
+
+use media::{MediaKind, MediaStore};
 use minijinja::Environment;
 use schema::{
     fallback, seo,
     validate::{validate, FieldError, MAX_COLLECTION_ITEMS},
     value::{is_valid_web_url, normalise_datetime, slugify},
-    BlockVariant, Field, FieldMap, Registry,
+    BlockVariant, Field, FieldMap, Registry, MEDIA_FILE_FIELDS, MEDIA_TYPE,
 };
 use serde_json::{Map, Value};
 use std::{
@@ -60,6 +63,14 @@ pub fn publication_clock() -> Result<i64, Box<dyn Error + Send + Sync>> {
 pub struct ContentService {
     registry: Arc<Registry>,
     repository: Arc<dyn Repository>,
+    media: Option<MediaStore>,
+}
+
+/// A media original ready for delivery.
+pub struct MediaOriginal {
+    pub bytes: Vec<u8>,
+    pub kind: MediaKind,
+    pub filename: String,
 }
 
 /// A stored snapshot with effective scalar values and their provenance.
@@ -74,6 +85,8 @@ pub struct ResolvedRecord {
 pub struct RecordOption {
     pub id: String,
     pub label: String,
+    /// The original's MIME type, for media records.
+    pub mime: Option<String>,
 }
 
 const MAX_OPTION_SCAN: usize = 10_000;
@@ -89,6 +102,138 @@ impl ContentService {
         Self {
             registry,
             repository,
+            media: None,
+        }
+    }
+
+    /// Enables uploads and original delivery from local storage.
+    pub fn with_media_store(mut self, store: MediaStore) -> Self {
+        self.media = Some(store);
+        self
+    }
+
+    pub fn media_store(&self) -> Option<&MediaStore> {
+        self.media.as_ref()
+    }
+
+    /// Stores an uploaded original and publishes its media record (ADR 0049).
+    pub async fn upload_media(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<Record, ApplicationError> {
+        let store = self.media.as_ref().ok_or_else(|| {
+            upload_error("Media uploads are not configured on this server.".to_string())
+        })?;
+        if bytes.is_empty() {
+            return Err(upload_error("Choose a file to upload.".to_string()));
+        }
+        if bytes.len() > store.max_bytes() {
+            return Err(upload_error(format!(
+                "The file is larger than the {} MiB limit.",
+                store.max_bytes() / (1024 * 1024)
+            )));
+        }
+        let kind = MediaKind::sniff(bytes).ok_or_else(|| {
+            upload_error("Upload a JPEG, PNG, GIF, WebP, AVIF, SVG or PDF file.".to_string())
+        })?;
+        let filename = media::clean_filename(filename);
+        let title = filename
+            .rsplit_once('.')
+            .map_or(filename.as_str(), |(stem, _)| stem)
+            .trim();
+        let mut data = serde_json::json!({
+            "title": if title.is_empty() { filename.as_str() } else { title },
+            "filename": filename,
+            "mime": kind.mime,
+            "bytes": bytes.len(),
+        });
+        if let Some((width, height)) = media::dimensions(kind, bytes) {
+            data["width"] = width.into();
+            data["height"] = height.into();
+        }
+        let record = self.insert_draft(MEDIA_TYPE, data, None, None).await?;
+        if let Err(error) = store.write(&record.id, kind, bytes).await {
+            // Without its original the record is useless; remove it again.
+            let _ = self.repository.delete(&record.id).await;
+            return Err(ApplicationError::Storage(Box::new(error)));
+        }
+        self.repository
+            .publish(&record.id)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        Ok(record)
+    }
+
+    /// A preset derivative of a media record's image, through Murklet
+    /// (ADR 0052). `None` when the record, preset or format does not exist;
+    /// with `published_only`, also while the record is unpublished.
+    pub async fn media_variant(
+        &self,
+        id: &str,
+        preset: &str,
+        extension: &str,
+        published_only: bool,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Option<axum::response::Response>, ApplicationError> {
+        let Some(store) = &self.media else {
+            return Ok(None);
+        };
+        let record = if published_only {
+            self.public_record(id).await?
+        } else {
+            self.preview(id).await?
+        };
+        let Some(record) = record.filter(|record| record.record_type == MEDIA_TYPE) else {
+            return Ok(None);
+        };
+        let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
+            return Ok(None);
+        };
+        let focal_point = match (
+            record.data["focal_x"].as_f64(),
+            record.data["focal_y"].as_f64(),
+        ) {
+            (None, None) => None,
+            (x, y) => Some((x.unwrap_or(0.5), y.unwrap_or(0.5))),
+        };
+        Ok(store
+            .variant(&record.id, kind, preset, extension, focal_point, headers)
+            .await)
+    }
+
+    /// The stored original for a media record; with `published_only`, only
+    /// while the record is published.
+    pub async fn media_original(
+        &self,
+        id: &str,
+        published_only: bool,
+    ) -> Result<Option<MediaOriginal>, ApplicationError> {
+        let Some(store) = &self.media else {
+            return Ok(None);
+        };
+        let record = if published_only {
+            self.public_record(id).await?
+        } else {
+            self.preview(id).await?
+        };
+        let Some(record) = record.filter(|record| record.record_type == MEDIA_TYPE) else {
+            return Ok(None);
+        };
+        let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
+            return Ok(None);
+        };
+        match store.read(&record.id, kind).await {
+            Ok(bytes) => Ok(Some(MediaOriginal {
+                bytes,
+                kind,
+                filename: record.data["filename"]
+                    .as_str()
+                    .unwrap_or("upload")
+                    .to_string(),
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ApplicationError::Storage(Box::new(error))),
         }
     }
 
@@ -104,7 +249,7 @@ impl ContentService {
     pub async fn create_draft_localized(
         &self,
         record_type: &str,
-        mut data: Value,
+        data: Value,
         locale: Option<String>,
         base_id: Option<String>,
     ) -> Result<Record, ApplicationError> {
@@ -117,8 +262,24 @@ impl ContentService {
                     .to_string(),
             }]));
         }
+        if record_type == MEDIA_TYPE {
+            return Err(upload_error(
+                "Create media by uploading a file.".to_string(),
+            ));
+        }
+        self.insert_draft(record_type, data, locale, base_id).await
+    }
+
+    async fn insert_draft(
+        &self,
+        record_type: &str,
+        mut data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+    ) -> Result<Record, ApplicationError> {
         self.prepare_record(record_type, &mut data);
         let references = self.validate_shape(record_type, &data)?;
+        self.check_image_references(record_type, &data).await?;
         self.repository
             .create_with_references(
                 &CreateRecord {
@@ -141,9 +302,22 @@ impl ContentService {
             .map_err(ApplicationError::Storage)?
             .ok_or_else(|| ApplicationError::NotFound(format!("record '{id}' was not found")))?;
         let mut data = data;
+        if current.record_type == MEDIA_TYPE {
+            // Only an upload sets the file facts; edits keep the stored ones.
+            if let Some(object) = data.as_object_mut() {
+                for field in MEDIA_FILE_FIELDS {
+                    match current.data.get(field) {
+                        Some(value) => object.insert(field.to_string(), value.clone()),
+                        None => object.remove(field),
+                    };
+                }
+            }
+        }
         self.preserve_existing_slugs(&current.record_type, &current.data, &mut data);
         self.prepare_record(&current.record_type, &mut data);
         let references = self.validate_shape(&current.record_type, &data)?;
+        self.check_image_references(&current.record_type, &data)
+            .await?;
         self.repository
             .update_with_references(id, &UpdateRecord { data }, references)
             .await
@@ -330,6 +504,29 @@ impl ContentService {
     }
 
     pub async fn delete_draft(&self, id: &str) -> Result<bool, ApplicationError> {
+        let media_kind = match &self.media {
+            Some(_) => self
+                .preview(id)
+                .await?
+                .filter(|record| record.record_type == MEDIA_TYPE)
+                .and_then(|record| record.data["mime"].as_str().and_then(MediaKind::from_mime)),
+            None => None,
+        };
+        let deleted = self.delete_record(id).await?;
+        if let (true, Some(store), Some(kind)) = (deleted, &self.media, media_kind) {
+            // ponytail: a failed removal leaves an orphaned file, never a
+            // dangling reference; a storage sweep can reclaim it later.
+            if let Err(error) = store.remove(id, kind).await {
+                eprintln!("failed to remove media original {id}: {error}");
+            }
+            if let Err(error) = store.purge(id, kind).await {
+                eprintln!("failed to purge media variants of {id}: {error}");
+            }
+        }
+        Ok(deleted)
+    }
+
+    async fn delete_record(&self, id: &str) -> Result<bool, ApplicationError> {
         let target_id = id.to_string();
         let registry = Arc::clone(&self.registry);
         self.repository
@@ -521,7 +718,10 @@ impl ContentService {
         } else {
             record
         };
-        render_with_components(template_source, record, &components, &unresolved)
+        let assets = self
+            .referenced_media(&record.record_type, &record.data, mode)
+            .await?;
+        render_with_components(template_source, record, &components, &unresolved, &assets)
     }
 
     pub async fn public_records(&self, record_type: &str) -> Result<Vec<Record>, ApplicationError> {
@@ -573,6 +773,9 @@ impl ContentService {
             .map(|record| RecordOption {
                 label: self.record_label(record),
                 id: record.id.clone(),
+                mime: (record.record_type == MEDIA_TYPE)
+                    .then(|| record.data["mime"].as_str().map(str::to_string))
+                    .flatten(),
             })
             .filter(|option| {
                 query.is_empty()
@@ -581,6 +784,42 @@ impl ContentService {
             })
             .take(limit)
             .collect())
+    }
+
+    /// Media referenced anywhere in `data`, described by
+    /// [`media::asset_json`] and keyed by record ID. Published mode only
+    /// resolves published media; unavailable items are omitted.
+    pub async fn referenced_media(
+        &self,
+        record_type: &str,
+        data: &Value,
+        mode: RenderMode,
+    ) -> Result<BTreeMap<String, Value>, ApplicationError> {
+        let mut assets = BTreeMap::new();
+        for reference in record_references(&self.registry, record_type, data) {
+            if reference.target_type != MEDIA_TYPE || assets.contains_key(&reference.target_id) {
+                continue;
+            }
+            let published = mode == RenderMode::Published;
+            let record = if published {
+                self.public_record(&reference.target_id).await?
+            } else {
+                self.preview(&reference.target_id).await?
+            };
+            if let Some(asset) = record
+                .filter(|record| record.record_type == MEDIA_TYPE)
+                .and_then(|record| {
+                    let presets = self
+                        .media
+                        .as_ref()
+                        .map_or(&[][..], MediaStore::preset_names);
+                    media::asset_json(&record.id, &record.data, published, presets)
+                })
+            {
+                assets.insert(reference.target_id, asset);
+            }
+        }
+        Ok(assets)
     }
 
     /// Labels for the records that `data` references, keyed by record ID.
@@ -688,6 +927,36 @@ impl ContentService {
         let limit = limit.min(100);
         let start = offset.min(records.len());
         Ok(records.into_iter().skip(start).take(limit).collect())
+    }
+
+    /// Rejects `image` field values that point at media without an image
+    /// original. A media item's type is fixed at upload, so this holds once
+    /// checked; missing records are reported by the storage reference check.
+    async fn check_image_references(
+        &self,
+        record_type: &str,
+        data: &Value,
+    ) -> Result<(), ApplicationError> {
+        let mut errors = Vec::new();
+        for reference in image_references(&self.registry, record_type, data) {
+            if let Some(target) = self.preview(&reference.target_id).await? {
+                let is_image = target.record_type == MEDIA_TYPE
+                    && target.data["mime"]
+                        .as_str()
+                        .is_some_and(|mime| mime.starts_with("image/"));
+                if !is_image {
+                    errors.push(FieldError {
+                        path: reference.path,
+                        message: "expected an image from the media library".to_string(),
+                    });
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ApplicationError::Validation(errors))
+        }
     }
 
     fn validate_shape(
@@ -835,9 +1104,18 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
             | Field::Select { .. }
             | Field::Integer { .. }
             | Field::Boolean { .. }
-            | Field::Relation { .. } => {}
+            | Field::Relation { .. }
+            | Field::File(_)
+            | Field::Image(_) => {}
         }
     }
+}
+
+fn upload_error(message: String) -> ApplicationError {
+    ApplicationError::Validation(vec![FieldError {
+        path: "file".to_string(),
+        message,
+    }])
 }
 
 fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
@@ -866,15 +1144,36 @@ fn record_references(
     references
 }
 
+/// References held by `image` fields in `data`.
+fn image_references(
+    registry: &Registry,
+    record_type: &str,
+    data: &Value,
+) -> Vec<RelationReference> {
+    let mut images = Vec::new();
+    if let Some(definition) = registry.get_type(record_type) {
+        for (name, field) in &definition.fields {
+            if let Some(value) = data.get(name) {
+                collect_references(name, field, value, &mut |reference, image| {
+                    if image {
+                        images.push(reference);
+                    }
+                });
+            }
+        }
+    }
+    images
+}
+
 fn collect_object_relation_references(
     path: &str,
     fields: &FieldMap,
     value: &Value,
-    references: &mut Vec<RelationReference>,
+    references: &mut dyn FnMut(RelationReference, bool),
 ) {
     for (name, field) in fields {
         if let Some(value) = value.get(name) {
-            collect_relation_references(&format!("{path}.{name}"), field, value, references);
+            collect_references(&format!("{path}.{name}"), field, value, references);
         }
     }
 }
@@ -885,26 +1184,64 @@ fn collect_relation_references(
     value: &Value,
     references: &mut Vec<RelationReference>,
 ) {
+    collect_references(field_path, field, value, &mut |reference, _| {
+        references.push(reference)
+    });
+}
+
+/// Visits every reference in `value`; the flag marks `image` fields.
+fn collect_references(
+    field_path: &str,
+    field: &Field,
+    value: &Value,
+    references: &mut dyn FnMut(RelationReference, bool),
+) {
+    let (target, multiple, image) = match field {
+        Field::Relation { to, multiple, .. } => (to.as_str(), *multiple, false),
+        Field::File(asset) => (MEDIA_TYPE, asset.multiple, false),
+        Field::Image(asset) => (MEDIA_TYPE, asset.multiple, true),
+        _ => ("", false, false),
+    };
     match field {
-        Field::Relation { to, multiple, .. } => {
-            if *multiple {
-                if let Some(values) = value.as_array() {
-                    for (index, value) in values.iter().enumerate() {
-                        if let Some(id) = value.as_str() {
-                            references.push(RelationReference {
-                                path: format!("{field_path}[{index}]"),
-                                target_type: to.clone(),
-                                target_id: id.to_string(),
-                            });
-                        }
-                    }
-                }
-            } else if let Some(id) = value.as_str() {
-                references.push(RelationReference {
-                    path: field_path.to_string(),
-                    target_type: to.clone(),
-                    target_id: id.to_string(),
-                });
+        Field::Richtext { .. } => {
+            for (path, id) in schema::rich_text::media_references(value, field_path) {
+                references(
+                    RelationReference {
+                        path,
+                        target_type: MEDIA_TYPE.to_string(),
+                        target_id: id,
+                    },
+                    true,
+                );
+            }
+        }
+        Field::Relation { .. } | Field::File(_) | Field::Image(_) => {
+            let ids: Vec<(String, &str)> = if multiple {
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(index, value)| {
+                        Some((format!("{field_path}[{index}]"), value.as_str()?))
+                    })
+                    .collect()
+            } else {
+                value
+                    .as_str()
+                    .map(|id| (field_path.to_string(), id))
+                    .into_iter()
+                    .collect()
+            };
+            for (path, id) in ids {
+                references(
+                    RelationReference {
+                        path,
+                        target_type: target.to_string(),
+                        target_id: id.to_string(),
+                    },
+                    image,
+                );
             }
         }
         Field::Set { fields, .. } => {
@@ -942,11 +1279,14 @@ fn collect_relation_references(
                         }
                         Some(BlockVariant::Reference { component }) => {
                             if let Some(id) = item.get("ref").and_then(Value::as_str) {
-                                references.push(RelationReference {
-                                    path: format!("{field_path}[{index}].ref"),
-                                    target_type: component.clone(),
-                                    target_id: id.to_string(),
-                                });
+                                references(
+                                    RelationReference {
+                                        path: format!("{field_path}[{index}].ref"),
+                                        target_type: component.clone(),
+                                        target_id: id.to_string(),
+                                    },
+                                    false,
+                                );
                             }
                         }
                         None => {}
@@ -956,7 +1296,6 @@ fn collect_relation_references(
         }
         Field::Text { .. }
         | Field::Textarea { .. }
-        | Field::Richtext { .. }
         | Field::Slug { .. }
         | Field::Date { .. }
         | Field::Datetime { .. }
@@ -990,7 +1329,13 @@ pub fn render_record(
     template_source: &str,
     record: &Record,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
-    render_with_components(template_source, record, &BTreeMap::new(), &[])
+    render_with_components(
+        template_source,
+        record,
+        &BTreeMap::new(),
+        &[],
+        &BTreeMap::new(),
+    )
 }
 
 fn render_with_components(
@@ -998,22 +1343,40 @@ fn render_with_components(
     record: &Record,
     block_components: &BTreeMap<&str, Vec<Option<Value>>>,
     unresolved_components: &[String],
+    assets: &BTreeMap<String, Value>,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
     let mut environment = Environment::new();
     environment.add_filter("web_url", |value: Option<String>| {
         value.filter(|value| is_valid_web_url(value))
     });
+    // Filters must own their data; the asset map is small per page.
+    let images = Arc::new(assets.clone());
     environment.add_filter(
         "rich_text",
-        |document: minijinja::value::ViaDeserialize<Value>| {
-            schema::rich_text::render_html(&document.0, "rich text")
-                .map(minijinja::value::Value::from_safe_string)
-                .map_err(|error| {
-                    minijinja::Error::new(
-                        minijinja::ErrorKind::InvalidOperation,
-                        format!("{}: {}", error.path, error.message),
-                    )
+        move |document: minijinja::value::ViaDeserialize<Value>| {
+            schema::rich_text::render_html_with(&document.0, "rich text", &|id| {
+                let asset = images.get(id)?;
+                asset["mime"].as_str()?.starts_with("image/").then(|| {
+                    schema::rich_text::ImageSource {
+                        // The `large` variant when configured, else the original.
+                        url: asset["variants"]["large"]
+                            .as_str()
+                            .or_else(|| asset["url"].as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        alt: asset["alt"].as_str().map(str::to_string),
+                        width: asset["width"].as_u64(),
+                        height: asset["height"].as_u64(),
+                    }
                 })
+            })
+            .map(minijinja::value::Value::from_safe_string)
+            .map_err(|error| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    format!("{}: {}", error.path, error.message),
+                )
+            })
         },
     );
     environment.add_template("record.html", template_source)?;
@@ -1022,6 +1385,7 @@ fn render_with_components(
         record => minijinja::value::Value::from_serialize(record),
         block_components => minijinja::value::Value::from_serialize(block_components),
         unresolved_components => minijinja::value::Value::from_serialize(unresolved_components),
+        assets => minijinja::value::Value::from_serialize(assets),
     };
     Ok(template.render(context)?)
 }
@@ -1087,6 +1451,460 @@ mod tests {
                 .data["title"],
             "Editor B"
         );
+    }
+
+    #[tokio::test]
+    async fn media_uploads_protect_file_facts_and_follow_reference_rules() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      image: {type: relation, to: media}\n",
+            )
+            .unwrap(),
+        );
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let root = std::env::temp_dir().join(format!("seder-media-service-{}", std::process::id()));
+        let service =
+            ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 64));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+
+        for (name, bytes, message) in [
+            ("empty.png", &b""[..], "Choose a file"),
+            ("big.png", &[0_u8; 65][..], "larger than"),
+            ("page.html", b"<html>", "Upload a JPEG"),
+        ] {
+            let Err(ApplicationError::Validation(errors)) = service.upload_media(name, bytes).await
+            else {
+                panic!("{name} was accepted");
+            };
+            assert_eq!(errors[0].path, "file");
+            assert!(errors[0].message.contains(message), "{}", errors[0].message);
+        }
+        assert!(matches!(
+            service
+                .create_draft(MEDIA_TYPE, json!({"title": "x"}))
+                .await,
+            Err(ApplicationError::Validation(_))
+        ));
+
+        let media = service
+            .upload_media("../Mapa Łodzi.png", png)
+            .await
+            .unwrap();
+        assert_eq!(media.data["title"], "Mapa Łodzi");
+        assert_eq!(media.data["filename"], "Mapa Łodzi.png");
+        assert_eq!(media.data["mime"], "image/png");
+        assert_eq!(media.data["width"], 3);
+        let original = service
+            .media_original(&media.id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.bytes, png);
+
+        let edited = service
+            .update_draft(
+                &media.id,
+                json!({"title": "Map", "alt": "A map", "focal_x": 0.25, "mime": "text/html", "bytes": 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.data["mime"], "image/png");
+        assert_eq!(edited.data["bytes"], png.len());
+        assert_eq!(edited.data["alt"], "A map");
+
+        let page = service
+            .create_draft("pages", json!({"title": "Home", "image": media.id}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.delete_draft(&media.id).await,
+            Err(ApplicationError::RecordReferenced(_))
+        ));
+        service
+            .update_draft(&page.id, json!({"title": "Home"}))
+            .await
+            .unwrap();
+
+        service.unpublish(&media.id).await.unwrap();
+        assert!(service
+            .media_original(&media.id, true)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(service
+            .media_original(&media.id, false)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(service.delete_draft(&media.id).await.unwrap());
+        assert!(!root
+            .join("originals")
+            .join(format!("{}.png", media.id))
+            .exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn media_variants_crop_at_the_focal_point_and_follow_publication() {
+        use image::{GenericImageView, ImageFormat, Rgba, RgbaImage};
+        let registry =
+            Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let root = std::env::temp_dir().join(format!("seder-variants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = MediaStore::new(&root, 1024 * 1024)
+            .with_derivatives(media::DEFAULT_PRESETS)
+            .unwrap();
+        assert_eq!(store.preset_names(), ["card", "large", "thumb"]);
+        let service = ContentService::new(registry, repository).with_media_store(store);
+
+        // Red on the left half, blue on the right.
+        let picture = RgbaImage::from_fn(400, 200, |x, _| {
+            if x < 200 {
+                Rgba([220, 20, 20, 255])
+            } else {
+                Rgba([20, 20, 220, 255])
+            }
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(picture)
+            .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let media = service.upload_media("split.png", &png).await.unwrap();
+        let headers = axum::http::HeaderMap::new();
+        let centre = |focal_x: f64| {
+            let service = &service;
+            let id = media.id.clone();
+            let headers = headers.clone();
+            async move {
+                service
+                    .update_draft(
+                        &id,
+                        json!({"title": "Split", "focal_x": focal_x, "focal_y": 0.5}),
+                    )
+                    .await
+                    .unwrap();
+                service.publish(&id).await.unwrap();
+                let response = service
+                    .media_variant(&id, "thumb", "png", true, &headers)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.headers()["content-type"], "image/png");
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let variant = image::load_from_memory(&body).unwrap();
+                assert_eq!(variant.dimensions(), (320, 320));
+                variant.get_pixel(160, 160)
+            }
+        };
+        assert!(
+            centre(0.05).await[0] > 150,
+            "a left focal point keeps the red half"
+        );
+        assert!(
+            centre(0.95).await[2] > 150,
+            "a right focal point keeps the blue half"
+        );
+
+        for (preset, extension) in [("missing", "png"), ("thumb", "gif"), ("thumb", "")] {
+            assert!(service
+                .media_variant(&media.id, preset, extension, true, &headers)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        let svg = service
+            .upload_media("logo.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+            .await
+            .unwrap();
+        assert!(service
+            .media_variant(&svg.id, "thumb", "webp", true, &headers)
+            .await
+            .unwrap()
+            .is_none());
+
+        let assets = service
+            .referenced_media(
+                "articles",
+                &json!({"cover_image": media.id}),
+                RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            assets[&media.id]["variants"]["card"],
+            format!("/media/{}/card.webp", media.id)
+        );
+
+        let article = service
+            .create_draft(
+                "articles",
+                json!({"title": "Split", "cover_image": media.id, "body": {"type": "doc", "content": [
+                    {"type": "image", "attrs": {"media": media.id, "alt": "Split"}}
+                ]}}),
+            )
+            .await
+            .unwrap();
+        service.publish(&article.id).await.unwrap();
+        let public = service.public_record(&article.id).await.unwrap().unwrap();
+        let html = service
+            .render_composition(
+                include_str!("../../../themes/default/templates/record.html"),
+                &public,
+                RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert!(
+            html.contains(&format!("/media/{}/large.webp\" alt=\"Split\"", media.id)),
+            "{html}"
+        );
+        assert!(html.contains(&format!("&#x2f;media&#x2f;{}&#x2f;large.webp", media.id)));
+        service.delete_draft(&article.id).await.unwrap();
+
+        service.unpublish(&media.id).await.unwrap();
+        assert!(service
+            .media_variant(&media.id, "thumb", "webp", true, &headers)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(service
+            .media_variant(&media.id, "thumb", "webp", false, &headers)
+            .await
+            .unwrap()
+            .is_some());
+
+        let cached_files = || {
+            fn count(path: &std::path::Path) -> usize {
+                std::fs::read_dir(path).map_or(0, |entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| {
+                            let path = entry.path();
+                            if path.is_dir() {
+                                count(&path)
+                            } else {
+                                1
+                            }
+                        })
+                        .sum()
+                })
+            }
+            count(&root.join("cache"))
+        };
+        assert!(cached_files() > 0);
+        service.delete_draft(&media.id).await.unwrap();
+        service.delete_draft(&svg.id).await.unwrap();
+        assert_eq!(cached_files(), 0, "deleting media purges its variants");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rich_text_images_reference_media_and_render_per_use_text() {
+        let registry =
+            Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let root = std::env::temp_dir().join(format!("seder-rich-images-{}", std::process::id()));
+        let service = ContentService::new(registry, repository)
+            .with_media_store(MediaStore::new(&root, 1024));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+        let image = service.upload_media("pier.png", png).await.unwrap();
+        let pdf = service
+            .upload_media("notes.pdf", b"%PDF-1.7\n")
+            .await
+            .unwrap();
+        let body = |media: &str| {
+            json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "Before"}]},
+                {"type": "image", "attrs": {"media": media, "alt": "Pier <north>", "caption": "Gdańsk & Sopot"}}
+            ]})
+        };
+        let Err(ApplicationError::Validation(errors)) = service
+            .create_draft("articles", json!({"title": "x", "body": body(&pdf.id)}))
+            .await
+        else {
+            panic!("a PDF was accepted as a rich text image");
+        };
+        assert_eq!(errors[0].path, "body.content[1].attrs.media");
+        assert!(matches!(
+            service
+                .create_draft("articles", json!({"title": "x", "body": body("missing")}))
+                .await,
+            Err(ApplicationError::InvalidRelation(_))
+        ));
+
+        let article = service
+            .create_draft(
+                "articles",
+                json!({"title": "Harbour", "body": body(&image.id)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            article.data["body"]["content"][1]["attrs"]["media"],
+            image.id
+        );
+        service.publish(&article.id).await.unwrap();
+        assert!(matches!(
+            service.delete_draft(&image.id).await,
+            Err(ApplicationError::RecordReferenced(_))
+        ));
+        let public = service.public_record(&article.id).await.unwrap().unwrap();
+        let template = include_str!("../../../themes/default/templates/record.html");
+        let html = service
+            .render_composition(template, &public, RenderMode::Published)
+            .await
+            .unwrap();
+        assert!(html.contains(&format!(
+            "<figure><img src=\"/media/{}/original.png\" alt=\"Pier &lt;north&gt;\" width=\"3\" height=\"2\" loading=\"lazy\"><figcaption>Gdańsk &amp; Sopot</figcaption></figure>",
+            image.id
+        )), "{html}");
+
+        service.unpublish(&image.id).await.unwrap();
+        let html = service
+            .render_composition(template, &public, RenderMode::Published)
+            .await
+            .unwrap();
+        assert!(
+            !html.contains("<figure><img"),
+            "unpublished media stay out of public pages"
+        );
+        let preview = service
+            .render_composition(template, &public, RenderMode::Draft)
+            .await
+            .unwrap();
+        assert!(preview.contains(&format!("/admin/media/{}/original", image.id)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn asset_fields_check_kinds_limits_and_resolve_published_media() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      cover_image: {type: image}\n      download: {type: file}\n      gallery: {type: image, multiple: true, limit: 2}\n",
+            )
+            .unwrap(),
+        );
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let root = std::env::temp_dir().join(format!("seder-asset-fields-{}", std::process::id()));
+        let service = ContentService::new(registry, repository)
+            .with_media_store(MediaStore::new(&root, 1024));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+        let first = service.upload_media("first.png", png).await.unwrap();
+        let second = service.upload_media("second.png", png).await.unwrap();
+        let pdf = service
+            .upload_media("report.pdf", b"%PDF-1.7\n")
+            .await
+            .unwrap();
+        service
+            .update_draft(
+                &first.id,
+                json!({"title": "First", "alt": "A \"quoted\" <harbour>"}),
+            )
+            .await
+            .unwrap();
+        service.publish(&first.id).await.unwrap();
+
+        let Err(ApplicationError::Validation(errors)) = service
+            .create_draft(
+                "pages",
+                json!({"title": "x", "cover_image": pdf.id, "gallery": [first.id, pdf.id]}),
+            )
+            .await
+        else {
+            panic!("a PDF was accepted in an image field");
+        };
+        let paths: Vec<_> = errors.iter().map(|error| error.path.as_str()).collect();
+        assert_eq!(paths, ["cover_image", "gallery[1]"]);
+        assert!(matches!(
+            service
+                .create_draft(
+                    "pages",
+                    json!({"title": "x", "gallery": [first.id, second.id, first.id]})
+                )
+                .await,
+            Err(ApplicationError::Validation(_))
+        ));
+        assert!(matches!(
+            service
+                .create_draft("pages", json!({"title": "x", "download": "missing"}))
+                .await,
+            Err(ApplicationError::InvalidRelation(_))
+        ));
+
+        let page = service
+            .create_draft(
+                "pages",
+                json!({"title": "Harbour", "cover_image": first.id, "download": pdf.id, "gallery": [second.id, first.id]}),
+            )
+            .await
+            .unwrap();
+        service.publish(&page.id).await.unwrap();
+        let public = service.public_record(&page.id).await.unwrap().unwrap();
+        assert_eq!(public.data["gallery"], json!([second.id, first.id]));
+
+        service.unpublish(&second.id).await.unwrap();
+        let assets = service
+            .referenced_media("pages", &public.data, RenderMode::Published)
+            .await
+            .unwrap();
+        assert_eq!(assets.len(), 2, "unpublished media are left out");
+        assert_eq!(
+            assets[&first.id]["url"],
+            format!("/media/{}/original.png", first.id)
+        );
+        assert_eq!(assets[&pdf.id]["mime"], "application/pdf");
+        let drafts = service
+            .referenced_media("pages", &public.data, RenderMode::Draft)
+            .await
+            .unwrap();
+        assert_eq!(
+            drafts[&second.id]["url"],
+            format!("/admin/media/{}/original", second.id)
+        );
+
+        let html = service
+            .render_composition(
+                include_str!("../../../themes/default/templates/record.html"),
+                &public,
+                RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert!(html.contains(&format!(
+            // MiniJinja escapes `/` in attributes; browsers decode it.
+            "<img src=\"&#x2f;media&#x2f;{}&#x2f;original.png\" alt=\"A &quot;quoted&quot; &lt;harbour&gt;\" width=\"3\" height=\"2\"",
+            first.id
+        )));
+        assert_eq!(
+            html.matches("<img").count(),
+            2,
+            "cover and the published gallery image"
+        );
+        assert!(matches!(
+            service.delete_draft(&first.id).await,
+            Err(ApplicationError::RecordReferenced(_))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

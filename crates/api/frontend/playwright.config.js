@@ -1,4 +1,7 @@
 import { fileURLToPath } from 'node:url';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { defineConfig } from '@playwright/test';
 
 const host = '127.0.0.1';
@@ -23,6 +26,7 @@ export default defineConfig({
       HOST: host,
       PORT: port,
       DATABASE_URL: ':memory:',
+      MEDIA_PATH: mkdtempSync(join(tmpdir(), 'seder-media-')),
       SCHEMA_PATH: fileURLToPath(new URL('./tests/contenttypes.yaml', import.meta.url)),
       TEMPLATE_PATH: fileURLToPath(new URL('../../../themes/default/templates/record.html', import.meta.url)),
       ADMIN_USERNAME: 'editor',

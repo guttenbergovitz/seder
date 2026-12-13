@@ -34,6 +34,13 @@ collections:
       views:
         type: integer
         min: 0
+      cover_image:
+        type: image
+        admin: {placement: sidebar}
+      gallery:
+        type: image
+        multiple: true
+        limit: 12
       related_article:
         type: relation
         to: articles

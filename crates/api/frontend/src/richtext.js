@@ -1,16 +1,18 @@
-import { Editor, Extension } from '@tiptap/core';
+import { Editor, Extension, Node as TiptapNode } from '@tiptap/core';
 import { TextSelection } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 import Link from '@tiptap/extension-link';
 
 // Keep only the attributes the server accepts (ADR 0041).
-const ALLOWED = { heading: ['level'], orderedList: ['start'] };
+const ALLOWED = { heading: ['level'], orderedList: ['start'], image: ['media', 'alt', 'caption'] };
 
 function clean(node) {
   const out = { type: node.type };
   const keep = ALLOWED[node.type];
   if (keep && node.attrs) {
-    const attrs = Object.fromEntries(keep.filter(key => node.attrs[key] != null).map(key => [key, node.attrs[key]]));
+    const attrs = Object.fromEntries(keep
+      .filter(key => node.attrs[key] != null && node.attrs[key] !== '')
+      .map(key => [key, node.attrs[key]]));
     if (node.type !== 'orderedList' || (attrs.start ?? 1) !== 1) out.attrs = attrs;
   }
   if (node.text !== undefined) out.text = node.text;
@@ -43,6 +45,38 @@ const SederLink = Link.extend({
   },
   addKeyboardShortcuts() {
     return { 'Mod-k': () => { this.editor.emit('seder-link'); return true; } };
+  },
+});
+
+// A block image from the media library (ADR 0051). It stores the media ID
+// and per-use alt and caption; the editor shows the authenticated original.
+const SederImage = TiptapNode.create({
+  name: 'image',
+  group: 'block',
+  atom: true,
+  selectable: true,
+  draggable: true,
+  addAttributes() {
+    return { media: { default: null }, alt: { default: null }, caption: { default: null } };
+  },
+  parseHTML() {
+    return [{
+      tag: 'figure[data-media]',
+      getAttrs: element => ({
+        media: element.dataset.media,
+        alt: element.querySelector('img')?.getAttribute('alt') || null,
+        caption: element.querySelector('figcaption')?.textContent || null,
+      }),
+    }];
+  },
+  renderHTML({ node }) {
+    const image = ['img', {
+      src: `/admin/media/${encodeURIComponent(node.attrs.media)}/original`,
+      alt: node.attrs.alt ?? '',
+    }];
+    return node.attrs.caption
+      ? ['figure', { 'data-media': node.attrs.media, class: 'rich-figure' }, image, ['figcaption', {}, node.attrs.caption]]
+      : ['figure', { 'data-media': node.attrs.media, class: 'rich-figure' }, image];
   },
 });
 
@@ -134,6 +168,7 @@ function mount(root) {
         link: false, heading: { levels: [2, 3, 4] }, trailingNode: false,
       }),
       MoveBlock,
+      SederImage,
       SederLink.configure({ openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: href => typeof href === 'string' && validHref(href) }),
     ],
     editorProps: {
@@ -170,6 +205,98 @@ function mount(root) {
     }
     linkBar.hidden = true;
   };
+  // Image panel: choose a library image and set this use's alt and caption.
+  const imageBar = root.querySelector('[data-rich-image]');
+  const imageSearch = imageBar.querySelector('[data-rich-image-search]');
+  const imageResults = imageBar.querySelector('[data-rich-image-results]');
+  const imageAlt = imageBar.querySelector('[data-rich-image-alt]');
+  const imageCaption = imageBar.querySelector('[data-rich-image-caption]');
+  const imageApply = imageBar.querySelector('[data-rich-image-apply]');
+  const imageRemove = imageBar.querySelector('[data-rich-image-remove]');
+  let chosenMedia = null;
+  let imageRequest = 0;
+  const choose = id => {
+    chosenMedia = id;
+    imageApply.disabled = !id;
+    imageResults.querySelectorAll('button').forEach(button => {
+      button.setAttribute('aria-pressed', String(button.dataset.media === id));
+    });
+  };
+  const searchImages = async () => {
+    const current = ++imageRequest;
+    let options = [];
+    try {
+      const response = await fetch(`/admin/media:image/options?q=${encodeURIComponent(imageSearch.value)}`,
+        { headers: { Accept: 'application/json' } });
+      if (response.ok) options = await response.json();
+    } catch {}
+    if (current !== imageRequest) return;
+    imageResults.replaceChildren(...options.map(option => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'rich-image__option';
+      button.dataset.media = option.id;
+      button.setAttribute('aria-label', option.label);
+      button.title = option.label;
+      const thumb = document.createElement('img');
+      thumb.src = option.thumbnail;
+      thumb.alt = '';
+      thumb.loading = 'lazy';
+      button.append(thumb);
+      button.addEventListener('click', () => choose(option.id));
+      return button;
+    }));
+    if (!options.length) {
+      const empty = document.createElement('p');
+      empty.className = 'field-note';
+      empty.textContent = 'No matching images. Upload images in the media library.';
+      imageResults.append(empty);
+    }
+    choose(chosenMedia);
+  };
+  let imageTimer;
+  imageSearch.addEventListener('input', () => {
+    clearTimeout(imageTimer);
+    imageTimer = setTimeout(searchImages, 150);
+  });
+  const openImage = () => {
+    const editing = editor.isActive('image');
+    const attrs = editing ? editor.getAttributes('image') : {};
+    imageAlt.value = attrs.alt ?? '';
+    imageCaption.value = attrs.caption ?? '';
+    imageSearch.value = '';
+    imageRemove.hidden = !editing;
+    imageApply.textContent = editing ? 'Update image' : 'Insert image';
+    chosenMedia = attrs.media ?? null;
+    imageBar.hidden = false;
+    searchImages();
+    imageSearch.focus();
+  };
+  const closeImage = () => {
+    imageBar.hidden = true;
+    editor.commands.focus();
+  };
+  imageApply.addEventListener('click', () => {
+    if (!chosenMedia) return;
+    const attrs = {
+      media: chosenMedia,
+      alt: imageAlt.value.trim() || null,
+      caption: imageCaption.value.trim() || null,
+    };
+    const chain = editor.chain().focus();
+    if (editor.isActive('image')) chain.updateAttributes('image', attrs).run();
+    else chain.insertContent({ type: 'image', attrs }).run();
+    imageBar.hidden = true;
+  });
+  imageRemove.addEventListener('click', () => {
+    editor.chain().focus().deleteSelection().run();
+    imageBar.hidden = true;
+  });
+  imageBar.querySelector('[data-rich-image-cancel]').addEventListener('click', closeImage);
+  imageBar.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); closeImage(); }
+  });
+
   editor.on('seder-link', openLink);
   root.querySelector('[data-rich-link-apply]').addEventListener('click', applyLink);
   root.querySelector('[data-rich-link-remove]').addEventListener('click', () => {
@@ -191,6 +318,7 @@ function mount(root) {
     button.addEventListener('mousedown', event => event.preventDefault());
     button.addEventListener('click', () => {
       if (button.dataset.richCommand === 'link') openLink();
+      else if (button.dataset.richCommand === 'image') openImage();
       else COMMANDS[button.dataset.richCommand](editor);
     });
   }

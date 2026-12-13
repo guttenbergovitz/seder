@@ -35,10 +35,10 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0009 | Versioning model | Accepted |
 | 0010 | Forms and submissions | Accepted |
 | 0011 | Navigation menus | Accepted |
-| 0012 | Media library | Accepted |
+| 0012 | Media library | Superseded in part by 0048 |
 | 0013 | Localisation storage: overlay documents | Accepted |
 | 0014 | Private storage for form uploads | Accepted |
-| 0015 | Derivative generation under concurrency | Accepted |
+| 0015 | Derivative generation under concurrency | Superseded by 0048 |
 | 0016 | Schema evolution and data migration | Accepted |
 | 0017 | Authentication and authorisation | Accepted |
 | 0018 | Webhooks | Accepted |
@@ -71,3 +71,8 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0045 | [SEO preset](0045-seo-preset.md) | Accepted |
 | 0046 | [Browser tests for editorial workflows](0046-editor-browser-tests.md) | Accepted |
 | 0047 | [Scheduled publication and expiry](0047-scheduled-publication.md) | Accepted |
+| 0048 | [Image delivery through embedded Murklet](0048-image-delivery-through-embedded-murklet.md) | Superseded in part by 0052 |
+| 0049 | [Media uploads and original delivery](0049-media-uploads-and-original-delivery.md) | Accepted |
+| 0050 | [File and image fields](0050-file-and-image-fields.md) | Accepted |
+| 0051 | [Images in rich text](0051-images-in-rich-text.md) | Accepted |
+| 0052 | [Media derivative URLs and presets](0052-media-derivative-urls-and-presets.md) | Accepted |

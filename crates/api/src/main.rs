@@ -54,7 +54,28 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     )
     .await?;
 
-    let service = Arc::new(ContentService::new(registry.clone(), repository));
+    // Uploads are stored under MEDIA_PATH; MEDIA_MAX_BYTES caps one file (ADR 0049).
+    let media_max_bytes = match env::var("MEDIA_MAX_BYTES") {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|bytes| (1..=100 * 1024 * 1024).contains(bytes))
+            .ok_or("MEDIA_MAX_BYTES must be a byte count between 1 and 104857600")?,
+        Err(_) => 20 * 1024 * 1024,
+    };
+    let media_path = env::var("MEDIA_PATH").unwrap_or_else(|_| "./data/media".to_string());
+    // Image derivatives through embedded Murklet; MEDIA_PRESETS names a
+    // TOML file of [presets.<name>] tables that replaces the defaults (ADR 0052).
+    let presets = match env::var("MEDIA_PRESETS") {
+        Ok(path) => std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read MEDIA_PRESETS file {path}: {error}"))?,
+        Err(_) => application::media::DEFAULT_PRESETS.to_string(),
+    };
+    let media_store = application::media::MediaStore::new(media_path, media_max_bytes)
+        .with_derivatives(&presets)?;
+    let _media_sweep = media_store.spawn_eviction_sweep();
+    let service =
+        Arc::new(ContentService::new(registry.clone(), repository).with_media_store(media_store));
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry.clone())
         .data(service.clone())

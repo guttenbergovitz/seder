@@ -175,7 +175,7 @@ All field variants accept `required`, defaulting to `false`.
 | --- | --- | --- |
 | `text` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` when present. |
 | `textarea` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` by Unicode scalar value count and renders a multiline editor. |
-| `richtext` | none | ProseMirror JSON document ([ADR 0041](../adr/0041-text-only-rich-text.md)): paragraphs, headings 2 to 4, bulleted and numbered lists, quotations, line breaks and text with bold, italic or link marks. Rejects other nodes, marks, attributes and link targets. Limits: depth 16, 2,048 nodes, 100,000 Unicode scalar values of text. The admin offers a Tiptap editor and falls back to a JSON textarea without scripts. |
+| `richtext` | none | ProseMirror JSON document ([ADR 0041](../adr/0041-text-only-rich-text.md)): paragraphs, headings 2 to 4, bulleted and numbered lists, quotations, images from the media library ([ADR 0051](../adr/0051-images-in-rich-text.md)), line breaks and text with bold, italic or link marks. Rejects other nodes, marks, attributes and link targets. Limits: depth 16, 2,048 nodes, 100,000 Unicode scalar values of text. The admin offers a Tiptap editor and falls back to a JSON textarea without scripts. |
 | `select` | `options: map<string, string>`, `multiple: boolean?`, `limit: integer?`, `default: string or array?` | A declared option key as a JSON string or, with `multiple: true`, an ordered array of unique declared keys. The map values supply editor labels. |
 | `slug` | `max_length: integer?`, `default: string?`, `uses: string?` | JSON string of lowercase ASCII letters and digits separated by single hyphens. The length limit applies after normalisation. |
 | `date` | `default: string?` | JSON string containing a calendar date in strict `YYYY-MM-DD` form. |
@@ -189,6 +189,8 @@ All field variants accept `required`, defaulting to `false`.
 | `collection` | `fields: map<string, field>`, `limit: integer?` | Ordered array of JSON objects; rejects unknown fields in each entry, validates nested values and enforces the configured limit. When omitted, the limit is 100. |
 | `block` | `blocks: map<string, variant>`, `limit: integer?` | Ordered array of entries with a declared `type` key. Inline entries carry `data` and reusable entries carry a record ID in `ref`. |
 | `relation` | `to: string`, `multiple: boolean?` | A record ID, or an ordered array of IDs with `multiple: true`. The target type must be declared in the registry. Writes check that referenced records exist and match `to`. |
+| `file` | `multiple: boolean?`, `limit: integer?` | A media record ID, or an ordered array of IDs with `multiple: true`. Writes check that each item exists. `limit` (1 to 100, default 100) requires `multiple`. |
+| `image` | `multiple: boolean?`, `limit: integer?` | As `file`, and each referenced media item must have an image original. |
 
 Server-rendered themes can render a validated document with
 `{{ record.data.body | rich_text }}`. The filter escapes text and attributes
@@ -352,11 +354,12 @@ See [ADR 0038](../adr/0038-reusable-content-components.md).
 
 ### Relation fields
 
-`to` names a collection, singleton or taxonomy declared in the same file.
+`to` names a collection, singleton or taxonomy declared in the same file,
+or the built-in `media` type.
 References may target the source type itself. In the authenticated editor,
-relation fields suggest up to 100 records of the target type using their
-title or name, with the ID as a fallback. Editors can also enter an ID
-directly. The options can include drafts.
+relation fields search drafts of the target type by their record label
+([ADR 0042](../adr/0042-record-labels-and-reference-pickers.md)). Without
+JavaScript, editors enter an ID with suggestions for up to 100 records.
 
 With `multiple: true`, the editor provides a row for each referenced record
 and saves IDs in the row order. Remove all rows to save an empty array.
@@ -364,6 +367,18 @@ Existing duplicates and optional values keep their representation. The same
 control is available inside collection entries and block payloads. Sets are
 edited as JSON.
 See [ADR 0039](../adr/0039-declared-relation-targets.md).
+
+### Media
+
+Every registry includes the built-in `media` collection
+([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)); a schema
+that declares a `media` type fails to load. Reference uploaded files with
+`type: file` or `type: image`
+([ADR 0050](../adr/0050-file-and-image-fields.md)), or with
+`type: relation, to: media`. Media records have editable `title`, `alt`,
+`focal_x` and `focal_y` (0 to 1) and upload-only `filename`, `mime`,
+`bytes`, `width` and `height`. Writes cannot create media or change the
+upload-only fields.
 
 ## Validation boundaries
 

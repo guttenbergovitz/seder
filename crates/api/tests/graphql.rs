@@ -1344,3 +1344,128 @@ async fn publication_schedule_requires_write_access_and_reports_utc_times() {
         serde_json::Value::Null
     );
 }
+
+#[tokio::test]
+async fn media_records_are_created_by_upload_and_expose_their_url() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let root = std::env::temp_dir().join(format!("seder-graphql-media-{}", std::process::id()));
+    let service = Arc::new(
+        ContentService::new(registry.clone(), repo)
+            .with_media_store(application::media::MediaStore::new(&root, 1024)),
+    );
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service.clone())
+        .data(MutationAccess(true))
+        .finish();
+
+    let created = schema
+        .execute(r#"mutation { createDocument(type: "media", data: {title: "x", filename: "x.png", mime: "image/png", bytes: 1}) { id } }"#)
+        .await;
+    assert!(
+        created.errors[0].message.contains("uploading a file"),
+        "{:?}",
+        created.errors
+    );
+
+    let pdf = b"%PDF-1.7\n%test\n";
+    let media = service.upload_media("Report.pdf", pdf).await.unwrap();
+    let response = schema
+        .execute(format!(
+            r#"{{ getDocument(id: "{}") {{ mediaUrl data }} }}"#,
+            media.id
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let document = &response.data.into_json().unwrap()["getDocument"];
+    assert_eq!(
+        document["mediaUrl"],
+        format!("/media/{}/original.pdf", media.id)
+    );
+    assert_eq!(document["data"]["mime"], "application/pdf");
+    assert_eq!(document["data"]["bytes"], pdf.len());
+
+    let update = schema
+        .execute(format!(
+            r#"mutation {{ updateDocument(id: "{}", data: {{title: "Annual report", mime: "text/html", bytes: 1}}) {{ data }} }}"#,
+            media.id
+        ))
+        .await;
+    assert!(update.errors.is_empty(), "{:?}", update.errors);
+    let data = &update.data.into_json().unwrap()["updateDocument"]["data"];
+    assert_eq!(data["title"], "Annual report");
+    assert_eq!(data["mime"], "application/pdf");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn asset_fields_keep_ids_in_data_and_resolve_published_assets() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      gallery: {type: image, multiple: true}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let root = std::env::temp_dir().join(format!("seder-graphql-assets-{}", std::process::id()));
+    let service = Arc::new(
+        ContentService::new(registry.clone(), repo)
+            .with_media_store(application::media::MediaStore::new(&root, 1024)),
+    );
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service.clone())
+        .data(MutationAccess(true))
+        .finish();
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let a = service.upload_media("a.png", png).await.unwrap();
+    let b = service.upload_media("b.png", png).await.unwrap();
+    let pdf = service.upload_media("c.pdf", b"%PDF-1.7\n").await.unwrap();
+
+    let rejected = schema
+        .execute(format!(
+            r#"mutation {{ createDocument(type: "pages", data: {{title: "x", gallery: ["{}"]}}) {{ id }} }}"#,
+            pdf.id
+        ))
+        .await;
+    assert!(
+        rejected.errors[0].message.contains("expected an image"),
+        "{:?}",
+        rejected.errors
+    );
+
+    let created = schema
+        .execute(format!(
+            r#"mutation {{ createDocument(type: "pages", data: {{title: "x", gallery: ["{}", "{}"]}}) {{ id }} }}"#,
+            b.id, a.id
+        ))
+        .await;
+    assert!(created.errors.is_empty(), "{:?}", created.errors);
+    let id = created.data.into_json().unwrap()["createDocument"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = schema
+        .execute(format!(
+            r#"{{ getDocument(id: "{id}") {{ data assets }} }}"#
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let document = &response.data.into_json().unwrap()["getDocument"];
+    assert_eq!(document["data"]["gallery"], serde_json::json!([b.id, a.id]));
+    let urls: Vec<_> = document["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|asset| asset["url"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(urls.len(), 2);
+    assert!(urls.contains(&format!("/media/{}/original.png", a.id)));
+    std::fs::remove_dir_all(root).unwrap();
+}

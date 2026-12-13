@@ -6,6 +6,52 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-13
+
+### Added
+
+- A media library: upload JPEG, PNG, GIF, WebP, AVIF, SVG or PDF files in
+  the admin, describe them with a title, alt text and a focal point, and
+  reference them with `type: relation, to: media`. Published originals are
+  served at `/media/{id}/original.{ext}` and GraphQL exposes `mediaUrl`
+  (ADR 0049).
+- `MEDIA_PATH` and `MEDIA_MAX_BYTES` configure media storage.
+- `file` and `image` fields for single media items or ordered, bounded
+  lists. Image fields accept only images and search images only, pickers
+  show thumbnails, GraphQL documents expose resolved `assets`, and the
+  default theme renders the cover image and gallery with alternative text
+  (ADR 0050).
+- Images from the media library in rich text, with per-use alternative text
+  and captions. Documents store media IDs, references follow the deletion
+  rules, and rendering omits unpublished media (ADR 0051).
+- Image variants through embedded Murklet 0.10.0: `/media/{id}/{preset}.{ext}`
+  crops at the media item's focal point in WebP, JPEG or PNG, with the
+  default presets `thumb`, `card` and `large` or a `MEDIA_PRESETS` file.
+  GraphQL and themes receive `variants`, the default theme and rich text use
+  `large`, library thumbnails use `thumb`, and deleting media purges its
+  variants (ADR 0052).
+
+### Changed
+
+- The record type key `media` is reserved for the built-in media library.
+- The example article type has a `cover_image` image and a `gallery`.
+
+### Upgrade notes
+
+- A project schema that declares a `media` type no longer loads; rename it.
+- Uploads and image variants live under `MEDIA_PATH` (default
+  `./data/media`); back it up with the database.
+- Acknowledge the changed example schema with `task dev:force`.
+- Seder now builds Murklet's image stack; the first build takes longer.
+
+### Known limitations
+
+- Media are stored on the local filesystem; replacing an uploaded file is
+  not supported.
+- Public originals and variants are cached for an hour, so unpublishing can
+  take that long to reach clients.
+- Image-only picker search filters after a 50-record scan.
+
 ## [0.11.0] - 2026-12-13
 
 ### Added
@@ -213,6 +259,7 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.12.0]: https://github.com/guttenbergovitz/seder/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/guttenbergovitz/seder/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/guttenbergovitz/seder/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/guttenbergovitz/seder/compare/v0.8.0...v0.9.0

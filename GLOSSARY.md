@@ -29,6 +29,11 @@ relation field. A record type's `label` names a field or a `{field}`
 pattern; without it the label is the `title` or `name` value, then the
 record ID. See ADR 0042.
 
+## Media item
+
+A record of the built-in `media` type: an uploaded original with its title,
+alt text, focal point and file facts. See ADR 0049.
+
 ## Publication status
 
 Whether the public API serves a record. A **draft** has no published

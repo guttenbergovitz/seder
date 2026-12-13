@@ -86,6 +86,19 @@ default theme, draft API preview and public API resolve SEO through the
 same schema rules. The canonical fallback uses the public route rather
 than the request host.
 
+The Library section lists the built-in Media type with thumbnails. Choosing
+a file in Upload file posts it to `/admin/media/upload`; rejected files
+return to the list with the reason. The media editor shows the file, its
+facts and public URL above the form, and a click on an image sets
+`focal_x` and `focal_y`. Upload-only fields are not editable
+([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)). `file` and `image` fields
+use the record picker with media thumbnails; image fields list images only
+and lists keep their order ([ADR 0050](../adr/0050-file-and-image-fields.md)). The rich text
+Image tool searches library images and inserts or updates an image with
+its own alternative text and caption
+([ADR 0051](../adr/0051-images-in-rich-text.md)). Library thumbnails
+use the `thumb` preset when it is configured.
+
 The Publishing panel follows [ADR 0043](../adr/0043-system-publication-metadata.md).
 It shows the saved publication state alongside a separate unsaved-changes
 indicator. Publication times appear beneath the write actions. Publish uses

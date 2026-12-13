@@ -9,6 +9,7 @@ use std::collections::HashSet;
 pub const MAX_COLLECTION_ITEMS: usize = 100;
 pub const MAX_SELECT_ITEMS: usize = 100;
 pub const MAX_NESTED_FIELD_DEPTH: usize = 4;
+pub const MAX_ASSET_ITEMS: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldError {
@@ -353,6 +354,22 @@ fn validate_field_definition(
                         }
                     }
                 }
+            }
+            None
+        }
+        Field::File(asset) | Field::Image(asset) => {
+            match (asset.multiple, asset.limit) {
+                (false, Some(_)) => errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "limit requires multiple: true".to_string(),
+                }),
+                (true, Some(limit)) if !(1..=MAX_ASSET_ITEMS).contains(&limit) => {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: format!("limit must be between 1 and {MAX_ASSET_ITEMS}"),
+                    })
+                }
+                _ => {}
             }
             None
         }
@@ -797,35 +814,46 @@ pub(crate) fn validate_field(
                     errors,
                 );
             }
-            Field::Relation { multiple, .. } => {
-                if *multiple {
-                    // Array of reference IDs
-                    if let Some(arr) = val.as_array() {
-                        for (i, item) in arr.iter().enumerate() {
-                            if !item.is_string() {
-                                errors.push(FieldError {
-                                    path: format!("{}[{}]", path, i),
-                                    message: "expected string (reference ID)".to_string(),
-                                });
-                            }
-                        }
-                    } else {
-                        errors.push(FieldError {
-                            path: path.to_string(),
-                            message: "expected array of references".to_string(),
-                        });
-                    }
-                } else {
-                    // Single reference ID
-                    if !val.is_string() {
-                        errors.push(FieldError {
-                            path: path.to_string(),
-                            message: "expected string (reference ID)".to_string(),
-                        });
-                    }
+            Field::File(asset) | Field::Image(asset) => {
+                validate_references(path, val, asset.multiple, errors);
+                let limit = asset.limit.unwrap_or(MAX_ASSET_ITEMS);
+                if let Some(items) = val.as_array().filter(|items| items.len() > limit) {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: format!("expected at most {limit} items, found {}", items.len()),
+                    });
                 }
             }
+            Field::Relation { multiple, .. } => validate_references(path, val, *multiple, errors),
         },
+    }
+}
+
+/// Shape of reference values: an ID string, or an array of them when multiple.
+fn validate_references(path: &str, val: &Value, multiple: bool, errors: &mut Vec<FieldError>) {
+    if !multiple {
+        if !val.is_string() {
+            errors.push(FieldError {
+                path: path.to_string(),
+                message: "expected string (reference ID)".to_string(),
+            });
+        }
+        return;
+    }
+    let Some(items) = val.as_array() else {
+        errors.push(FieldError {
+            path: path.to_string(),
+            message: "expected array of references".to_string(),
+        });
+        return;
+    };
+    for (index, item) in items.iter().enumerate() {
+        if !item.is_string() {
+            errors.push(FieldError {
+                path: format!("{path}[{index}]"),
+                message: "expected string (reference ID)".to_string(),
+            });
+        }
     }
 }
 
@@ -930,6 +958,43 @@ collections:
     }
 
     #[test]
+    fn asset_fields_validate_limits_and_reference_shapes() {
+        let config = |field: &str| {
+            crate::Registry::from_yaml(&format!(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      media: {{{field}}}\n"
+            ))
+        };
+        // The field is named like the built-in type on purpose: field names are not type keys.
+        for invalid in [
+            "type: image, limit: 3",
+            "type: file, multiple: true, limit: 0",
+            "type: image, multiple: true, limit: 101",
+        ] {
+            assert!(
+                super::validate_registry(&config(invalid).unwrap()).is_err(),
+                "{invalid}"
+            );
+        }
+        let registry = config("type: image, multiple: true, limit: 2").unwrap();
+        assert!(super::validate_registry(&registry).is_ok());
+        let errors = |value: serde_json::Value| {
+            super::validate("pages", &serde_json::json!({"media": value}), &registry)
+                .err()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|error| error.path)
+                .collect::<Vec<_>>()
+        };
+        assert!(errors(serde_json::json!(["a", "b"])).is_empty());
+        assert_eq!(errors(serde_json::json!(["a", 1])), ["media[1]"]);
+        assert_eq!(errors(serde_json::json!(["a", "b", "c"])), ["media"]);
+        assert_eq!(errors(serde_json::json!("a")), ["media"]);
+        let single = config("type: file, required: true").unwrap();
+        assert!(super::validate("pages", &serde_json::json!({}), &single).is_err());
+        assert!(super::validate("pages", &serde_json::json!({"media": "a"}), &single).is_ok());
+    }
+
+    #[test]
     fn validates_editor_field_placement() {
         let config = r#"
 collections:
@@ -950,7 +1015,9 @@ collections:
 "#;
         let registry = crate::Registry::from_yaml(config).unwrap();
         assert!(super::validate_registry(&registry).is_ok());
-        let serialized = serde_yaml::to_string(&registry).unwrap();
+        let mut project = registry.clone();
+        project.collections.shift_remove(crate::MEDIA_TYPE);
+        let serialized = serde_yaml::to_string(&project).unwrap();
         assert!(
             super::validate_registry(&crate::Registry::from_yaml(&serialized).unwrap()).is_ok()
         );

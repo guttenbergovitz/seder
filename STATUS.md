@@ -3,7 +3,7 @@
 **Last assessed:** 2026-12-13
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.11.0
+**Release:** 0.12.0
 
 ## Verified implementation
 
@@ -76,15 +76,14 @@ is tracked in `seder-aze.21`.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 12 API unit tests, 27 GraphQL tests, 6 application tests,
-36 schema tests and 10 SQLite tests. The default run skips the eight
-PostgreSQL tests.
-All eight passed separately against a PostgreSQL 16 test database with
-`--test-threads=1`, including the shared publication and schedule lifecycle
-checks. The eight Playwright tests in `crates/api/frontend` (ADR 0046)
-passed in Chromium, covering rich text, reference search, tabs and the
-sidebar with and without JavaScript, derived values, the SEO preview and
-the scheduling workflow. Concurrent initialisation of a
+includes 13 API unit tests, 29 GraphQL tests, 13 application tests,
+38 schema tests and 10 SQLite tests. The default run skips the eight
+PostgreSQL tests. They passed for 0.11.0 against PostgreSQL 16; 0.12.0
+does not change storage and they were not rerun. The ten Playwright tests
+in `crates/api/frontend` (ADR 0046) passed in Chromium, covering rich text
+with library images, reference search, tabs and the sidebar with and
+without JavaScript, derived values, the SEO preview, scheduling, media
+upload with the focal point, and cover and gallery picking. Concurrent initialisation of a
 fresh PostgreSQL database remains open in Beads issue `seder-aze.19`.
 
 Chrome verification covered draft save, preview, publication and public
@@ -133,7 +132,7 @@ fallback under ADR 0044.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Managed files and images, record-backed choices, embeds, and field help and visibility. |
+| Editorial fields | Record-backed choices, embeds, and field help and visibility. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
@@ -153,6 +152,20 @@ API process applies due actions at startup and every five seconds, keeps
 failed publications visible for review, and exposes the schedule to
 authorised GraphQL clients
 ([ADR 0047](documentation/adr/0047-scheduled-publication.md)).
+
+The built-in media library accepts uploads of common image formats and PDF,
+protects upload-only file facts, serves published originals and works with
+relation fields and deletion checks
+([ADR 0049](documentation/adr/0049-media-uploads-and-original-delivery.md)).
+`file` and `image` fields reference media singly or in ordered lists,
+reject non-images in image fields and resolve published assets for GraphQL
+and themes ([ADR 0050](documentation/adr/0050-file-and-image-fields.md)).
+Rich text can include library images with per-use alternative text and
+captions ([ADR 0051](documentation/adr/0051-images-in-rich-text.md)).
+Image variants come from an embedded Murklet 0.10.0 at
+`/media/{id}/{preset}.{ext}`, cropped at the focal point
+([ADR 0048](documentation/adr/0048-image-delivery-through-embedded-murklet.md),
+[ADR 0052](documentation/adr/0052-media-derivative-urls-and-presets.md)).
 
 Text-only structured rich text is implemented as the `richtext` field
 (`seder-aze.24.3`, [ADR 0041](documentation/adr/0041-text-only-rich-text.md)).
