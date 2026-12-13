@@ -114,6 +114,11 @@ through publish now, unsaved changes, Cmd+S, discard, Cmd+Enter, unpublish
 and the leave warning. Light and dark themes were checked for the editor,
 pickers, dialog and record list; the panel's dark theme was not captured.
 
+The browser suite covers editing nested rich text, previewing a draft,
+publishing it, and replacing obsolete reference suggestions. CI runs it
+against a fresh in-memory SQLite database. See the
+[development guide](documentation/guides/development.md#browser-regression-tests).
+
 ## Remaining work
 
 | Area | Remaining scope |

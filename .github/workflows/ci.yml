@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   rust:
-    name: Format, lint, test and documentation
+    name: Rust checks and editorial browser tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,3 +31,20 @@ jobs:
         run: cargo doc --workspace --no-deps --document-private-items --locked
         env:
           RUSTDOCFLAGS: "-D warnings"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: crates/api/frontend/package-lock.json
+      - name: Install admin test dependencies
+        working-directory: crates/api/frontend
+        run: npm ci
+      - name: Check committed admin bundle
+        working-directory: crates/api/frontend
+        run: npm run check
+      - name: Install Chromium
+        working-directory: crates/api/frontend
+        run: npm exec -- playwright install --with-deps chromium
+      - name: Test editorial workflows in Chromium
+        working-directory: crates/api/frontend
+        run: npm run test:browser

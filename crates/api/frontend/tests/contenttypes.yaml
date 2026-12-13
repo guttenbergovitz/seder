@@ -1,0 +1,15 @@
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      body: {type: richtext}
+      related: {type: relation, to: articles}
+      body_blocks:
+        type: block
+        blocks:
+          text:
+            fields:
+              content: {type: text}
+              notes: {type: richtext}
