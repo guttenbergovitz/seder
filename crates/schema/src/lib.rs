@@ -348,6 +348,16 @@ pub struct FieldAdmin {
     pub placement: Option<FieldPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
+    /// How a `collection` is edited; the stored value is the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<FieldDisplay>,
+}
+
+/// `table` edits a collection of single-value fields as a grid (ADR 0053).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldDisplay {
+    Table,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

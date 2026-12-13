@@ -198,6 +198,9 @@ fn organisms() -> Vec<Story> {
         story!("collection-editor", "Editable collection", "Add, remove and reorder items with the same controls used in the editor.", "Shared renderer",
             collection_markup(),
             Control::new("Initial items", "list", &[("filled", "Two items"), ("empty", "Empty")])),
+        story!("collection-table", "Collection grid", "Edit a collection of single-value fields as rows with `admin: {display: table}`.", "Shared renderer",
+            collection_markup_grid(),
+            Control::new("Initial items", "list", &[("filled", "Two items"), ("empty", "Empty")])),
         story!("block-editor", "Typed blocks", "Mix inline entries and reusable components in one ordered list.", "Shared renderer",
             block_markup(), Control::new("Initial blocks", "list", &[("filled", "Two blocks"), ("empty", "Empty")])),
         story!("relation-editor", "Ordered references", "Add and reorder related records by label or ID.", "Shared renderer",
@@ -275,7 +278,28 @@ fn collection_markup() -> String {
     let fields = FieldMap::from([("heading".into(), text_field())]);
     let entries = json!([{"heading":"Introduction"},{"heading":"Reading notes"}]);
     let mut markup = String::new();
-    render_collection_editor(&mut markup, "sections", &fields, 3, Some(&entries));
+    render_collection_editor(&mut markup, "sections", &fields, 3, Some(&entries), false);
+    markup
+}
+
+fn collection_markup_grid() -> String {
+    let fields = FieldMap::from([
+        ("port".into(), text_field()),
+        (
+            "minutes".into(),
+            Field::Integer {
+                required: false,
+                admin: None,
+                fallback: None,
+                min: Some(0),
+                max: None,
+                default: None,
+            },
+        ),
+    ]);
+    let entries = json!([{"port": "Hel", "minutes": 0}, {"port": "Jastarnia", "minutes": 25}]);
+    let mut markup = String::new();
+    render_collection_editor(&mut markup, "stops", &fields, 5, Some(&entries), true);
     markup
 }
 

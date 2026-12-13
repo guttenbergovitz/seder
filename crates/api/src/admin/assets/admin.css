@@ -2302,3 +2302,88 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   content: '';
   pointer-events: none;
 }
+
+/* Collections with `admin: {display: table}`: the same items as grid rows. */
+.collection-table {
+  container-type: inline-size;
+}
+
+.collection-table-head,
+.collection-table .collection-item {
+  display: grid;
+  grid-template-columns: repeat(var(--grid-columns), minmax(0, 1fr)) 108px;
+  gap: 8px;
+  align-items: start;
+}
+
+.collection-table-head {
+  padding: 0 9px 6px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.collection-table .collection-list {
+  gap: 6px;
+}
+
+.collection-table .collection-item {
+  padding: 8px 9px;
+}
+
+.collection-table .collection-item-header {
+  order: 1;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.collection-table .collection-item-header strong,
+.collection-table .collection-item > .field > .field-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+.collection-table .collection-item > .field {
+  margin: 0;
+}
+
+.collection-table .collection-item textarea {
+  min-height: 38px;
+}
+
+@container (max-width: 560px) {
+  .collection-table-head {
+    display: none;
+  }
+
+  .collection-table .collection-item {
+    display: block;
+    padding: 19px;
+  }
+
+  .collection-table .collection-item-header {
+    margin-bottom: 18px;
+    padding-bottom: 13px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .collection-table .collection-item-header strong,
+  .collection-table .collection-item > .field > .field-label {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+  }
+
+  .collection-table .collection-item > .field {
+    margin-bottom: 21px;
+  }
+}

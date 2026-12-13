@@ -17,6 +17,31 @@ pub struct FieldError {
     pub message: String,
 }
 
+/// Fields a collection grid can show in one cell.
+fn grid_cell(field: &Field) -> bool {
+    matches!(
+        field,
+        Field::Text { .. }
+            | Field::Textarea { .. }
+            | Field::Slug { .. }
+            | Field::Date { .. }
+            | Field::Datetime { .. }
+            | Field::Email { .. }
+            | Field::Url { .. }
+            | Field::Number { .. }
+            | Field::Integer { .. }
+            | Field::Boolean { .. }
+            | Field::Select {
+                multiple: false,
+                ..
+            }
+            | Field::Relation {
+                multiple: false,
+                ..
+            }
+    )
+}
+
 pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
     let mut errors = Vec::new();
     for (key, component) in &registry.components {
@@ -138,6 +163,24 @@ fn validate_field_definition(
                     message: message.to_string(),
                 });
             }
+        }
+    }
+
+    if field.admin().and_then(|admin| admin.display).is_some() {
+        let message = match field {
+            Field::Collection { fields, .. } => fields
+                .iter()
+                .find(|(_, field)| !grid_cell(field))
+                .map(|(name, _)| {
+                    format!("display: table needs single-value fields; '{name}' is not one")
+                }),
+            _ => Some("only collections have a display".to_string()),
+        };
+        if let Some(message) = message {
+            errors.push(FieldError {
+                path: format!("{path}.admin.display"),
+                message,
+            });
         }
     }
 

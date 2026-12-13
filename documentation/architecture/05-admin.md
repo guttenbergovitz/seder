@@ -133,7 +133,13 @@ column resizing are not offered ([ADR 0053](../adr/0053-tables-in-rich-text-and-
 `table` fields use the same editor on a single table: the toolbar keeps
 only the formatting the field's `cells` allow, header cells follow the
 field's `header` option, adding rows and columns stops at the field's
-limits, and the caption input appears only with `caption: true`. The editor writes the JSON
+limits, and the caption input appears only with `caption: true`.
+
+Collections with `admin: {display: table}` render the same items and form
+names as grid rows under a visual header. Each cell keeps its label for
+assistive technology, and below 560 pixels of editor width the rows return
+to the card layout. Without JavaScript existing rows stay editable, as in
+the card editor. The editor writes the JSON
 document to a hidden textarea, which remains the editable fallback without
 JavaScript. The bundle `crates/api/src/admin/assets/richtext.js` is
 committed. Rebuild it with `task admin-assets` after changing

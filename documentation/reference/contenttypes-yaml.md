@@ -98,6 +98,24 @@ fields:
 Placement is presentation metadata. The fields retain their existing paths in
 stored records and the API.
 
+A `collection` can set `admin: {display: table}` to edit its items as grid
+rows, one column per field, with the same add, remove and move controls.
+Every nested field must hold a single value: `text`, `textarea`, `slug`,
+`date`, `datetime`, `email`, `url`, `number`, `integer`, `boolean`, a
+single `select` or a single `relation`. The stored value and the API are
+unchanged, and narrow editors fall back to the card layout
+([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)).
+
+```yaml
+fields:
+  stops:
+    type: collection
+    admin: {display: table}
+    fields:
+      port: {type: text, required: true}
+      minutes: {type: integer, min: 0}
+```
+
 ## Read-time field fallbacks
 
 A top-level scalar field can declare `fallback` alongside `type`. A named

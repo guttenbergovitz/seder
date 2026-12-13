@@ -11,6 +11,15 @@ collections:
       cover: {type: image, admin: {placement: sidebar}}
       gallery: {type: image, multiple: true, limit: 3}
       prices: {type: table, header: both, max_columns: 3, caption: true}
+      stops:
+        type: collection
+        admin: {display: table}
+        limit: 5
+        fields:
+          port: {type: text, required: true}
+          minutes: {type: integer, min: 0}
+          kind: {type: select, options: {ferry: Ferry, bus: Bus}}
+          night: {type: boolean}
       body_blocks:
         type: block
         blocks:

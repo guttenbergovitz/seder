@@ -1395,12 +1395,18 @@ fn render_editor_field(
     derived: Option<&Value>,
 ) {
     match field {
-        Field::Collection { fields, limit, .. } => render_collection_editor(
+        Field::Collection {
+            fields,
+            limit,
+            admin,
+            ..
+        } => render_collection_editor(
             page,
             name,
             fields,
             limit.unwrap_or(MAX_COLLECTION_ITEMS),
             current,
+            admin.as_ref().and_then(|admin| admin.display).is_some(),
         ),
         Field::Block { blocks, limit, .. } => render_block_editor(
             page,
@@ -1678,10 +1684,27 @@ fn render_collection_editor(
     fields: &FieldMap,
     limit: usize,
     current: Option<&Value>,
+    // `display: table` lays the same items out as grid rows.
+    grid: bool,
 ) {
     let items = current.and_then(Value::as_array);
     let count = items.map_or(0, Vec::len);
-    begin_ordered_editor(page, name, name, Some(limit), count);
+    let grid_class = if grid {
+        format!(" collection-table' style='--grid-columns: {}", fields.len())
+    } else {
+        String::new()
+    };
+    begin_ordered_editor(page, name, name, Some(limit), count, &grid_class);
+    if grid {
+        // Each cell keeps its own label for assistive technology; the
+        // header row is visual only.
+        page.push_str("<div class='collection-table-head' aria-hidden='true'>");
+        for name in fields.keys() {
+            page.push_str(&format!("<span>{}</span>", field_label(name)));
+        }
+        page.push_str("<span></span></div>");
+    }
+    page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
             render_collection_item(page, name, fields, &index.to_string(), Some(item));
@@ -1702,7 +1725,8 @@ fn render_block_editor(
 ) {
     let items = current.and_then(Value::as_array);
     let count = items.map_or(0, Vec::len);
-    begin_ordered_editor(page, name, name, Some(limit), count);
+    begin_ordered_editor(page, name, name, Some(limit), count, "");
+    page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
             let key = item.get("type").and_then(Value::as_str).unwrap_or_default();
@@ -1745,7 +1769,8 @@ fn render_relation_editor(
     current: Option<&Value>,
 ) {
     let items = current.and_then(Value::as_array);
-    begin_ordered_editor(page, name, label, None, items.map_or(0, Vec::len));
+    begin_ordered_editor(page, name, label, None, items.map_or(0, Vec::len), "");
+    page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
             render_relation_item(
@@ -1801,11 +1826,13 @@ fn begin_ordered_editor(
     label: &str,
     limit: Option<usize>,
     count: usize,
+    // Appended inside the class attribute; only trusted literals.
+    class: &str,
 ) {
     let input_name = escape_html(name);
     let limit = limit.map_or_else(String::new, |limit| format!(" data-limit='{limit}'"));
     page.push_str(&format!(
-        "<fieldset class='collection-field' data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'><legend><span class='field-label'>{}</span></legend><ol class='collection-list' data-collection-items>",
+        "<fieldset class='collection-field{class}' data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'><legend><span class='field-label'>{}</span></legend>",
         field_label(label)
     ));
 }

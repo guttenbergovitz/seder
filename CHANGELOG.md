@@ -16,6 +16,9 @@ to the product contract.
   `header`, `max_rows`, `max_columns` and `caption` options. The admin
   reuses the table editor, writes enforce the options, and the default
   theme renders every table field (ADR 0053).
+- `admin: {display: table}` edits a collection of single-value fields as
+  grid rows with the same controls and stored value, falling back to cards
+  in narrow editors.
 
 ## [0.12.0] - 2026-12-13
 

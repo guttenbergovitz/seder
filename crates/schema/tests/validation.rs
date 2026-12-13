@@ -684,3 +684,29 @@ fn table_field_options_are_checked_in_the_registry() {
         assert!(Registry::from_yaml(&yaml(options)).is_err(), "{options}");
     }
 }
+
+#[test]
+fn table_display_needs_a_collection_of_single_value_fields() {
+    let yaml = |field: &str| {
+        format!(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      stops: {field}\n"
+        )
+    };
+    let grid = "{type: collection, admin: {display: table}, fields: {port: {type: text}, minutes: {type: integer}, kind: {type: select, options: {a: A}}, next: {type: relation, to: pages}}}";
+    assert!(validate_registry(&Registry::from_yaml(&yaml(grid)).unwrap()).is_ok());
+    for field in [
+        "{type: collection, admin: {display: table}, fields: {body: {type: richtext}}}",
+        "{type: collection, admin: {display: table}, fields: {tags: {type: select, multiple: true, options: {a: A}}}}",
+        "{type: text, admin: {display: table}}",
+    ] {
+        let errors = validate_registry(&Registry::from_yaml(&yaml(field)).unwrap()).unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.path == "pages.stops.admin.display"),
+            "{field}: {errors:?}"
+        );
+    }
+    assert!(Registry::from_yaml(&yaml(
+        "{type: collection, admin: {display: cards}, fields: {port: {type: text}}}"
+    ))
+    .is_err());
+}

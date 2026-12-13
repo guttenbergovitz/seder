@@ -497,3 +497,45 @@ test('edits a table field within its header, size and cell rules', async ({ page
   const html = await (await page.request.get(page.url().replace('/edit', '/preview'))).text();
   expect(html).toContain('<table><caption>Summer</caption><tbody><tr><th scope="col"><p>Route</p></th><th scope="col"><p>Adult</p></th></tr><tr><th scope="row"><p>Hel</p></th><td><p>40 zł</p></td></tr></tbody></table>');
 });
+
+test('edits a collection as a grid and keeps the collection value', async ({ page, browser }) => {
+  await page.locator('input[name=title]').fill('Ferry stops');
+  const grid = page.locator('[data-field-name=stops]');
+  const add = grid.getByRole('button', { name: /Add item/ });
+  for (const [port, minutes] of [['Hel', '0'], ['Jastarnia', '25'], ['Gdynia', '60']]) {
+    await add.click();
+    await grid.getByLabel('Port').last().fill(port);
+    await grid.getByLabel('Minutes').last().fill(minutes);
+  }
+  await grid.getByLabel('Kind').nth(1).selectOption('bus');
+  await grid.getByLabel('Night').last().check();
+  await grid.getByRole('button', { name: 'Move item up' }).last().click();
+  await grid.getByRole('button', { name: 'Remove item' }).first().click();
+  const head = grid.locator('.collection-table-head span');
+  await expect(head.first()).toHaveText('Port');
+  const [label, cell] = [await head.first().boundingBox(), await grid.getByLabel('Port').first().boundingBox()];
+  expect(Math.abs(label.x - cell.x)).toBeLessThan(12);
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  // The preview dialog embeds the GraphQL response for the saved draft.
+  const read = async () => {
+    const html = await (await page.request.get(page.url())).text();
+    const source = html.match(/<script type='application\/json' data-json-source>(.*?)<\/script>/s)[1];
+    return JSON.stringify(JSON.parse(source)).match(/"stops":(\[.*?\])/)[1];
+  };
+  expect(JSON.parse(await read())).toEqual([
+    { port: 'Gdynia', minutes: 60, night: true },
+    { port: 'Jastarnia', minutes: 25, kind: 'bus', night: false },
+  ]);
+
+  // Without scripts the same rows stay editable and save the same value.
+  const context = await browser.newContext({ javaScriptEnabled: false, storageState: await page.context().storageState() });
+  const plain = await context.newPage();
+  await plain.goto(page.url());
+  await plain.locator('[data-field-name=stops]').getByLabel('Port').first().fill('Gdynia Główna');
+  await plain.getByRole('button', { name: 'Save draft' }).click();
+  await expect(plain).toHaveURL(/\?notice=saved$/);
+  await context.close();
+  expect(JSON.parse(await read())[0].port).toBe('Gdynia Główna');
+});
