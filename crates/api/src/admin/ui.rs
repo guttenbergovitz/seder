@@ -45,8 +45,12 @@ pub fn icon(icon: Icon) -> String {
 }
 
 pub fn document(title: &str, body: &str) -> String {
+    styled_document(title, body, "", "seder-theme")
+}
+
+pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css'><script>try{{document.documentElement.dataset.theme=localStorage.getItem('seder-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script></head><body>{body}<script src='/admin/assets/admin.js' defer></script></body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js' defer></script><script src='/admin/assets/components.js' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -94,6 +98,53 @@ pub fn theme_toggle() -> String {
         "<button class='theme-toggle' type='button' data-theme-toggle aria-label='Toggle colour theme' title='Toggle colour theme'>{}{}</button>",
         icon(Icon::Sun),
         icon(Icon::Moon)
+    )
+}
+
+pub enum ButtonVariant {
+    Primary,
+    Secondary,
+}
+
+pub fn button(
+    variant: ButtonVariant,
+    label: &str,
+    symbol: Option<Icon>,
+    submit: bool,
+    disabled: bool,
+) -> String {
+    let variant = match variant {
+        ButtonVariant::Primary => "primary",
+        ButtonVariant::Secondary => "secondary",
+    };
+    let kind = if submit { "submit" } else { "button" };
+    let disabled = if disabled { " disabled" } else { "" };
+    let symbol = symbol.map(icon).unwrap_or_default();
+    let label = escape_html(label);
+    format!(
+        "<button class='button button-{variant}' type='{kind}'{disabled}>{symbol}<span>{label}</span></button>"
+    )
+}
+
+pub fn panel_header(id: &str, title: &str, metadata: Option<&str>) -> String {
+    let metadata = metadata
+        .map(|value| format!("<span>{}</span>", escape_html(value)))
+        .unwrap_or_default();
+    format!(
+        "<div class='panel-header'><h2 id='{}'>{}</h2>{metadata}</div>",
+        escape_html(id),
+        escape_html(title)
+    )
+}
+
+pub fn validation_alert(errors: &[&str]) -> String {
+    let items = errors
+        .iter()
+        .map(|error| format!("<li>{}</li>", escape_html(error)))
+        .collect::<String>();
+    format!(
+        "<div class='alert' role='alert'>{}<div><h2>Please correct these errors</h2><ul>{items}</ul></div></div>",
+        icon(Icon::Alert)
     )
 }
 

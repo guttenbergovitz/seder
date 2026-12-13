@@ -22,6 +22,13 @@ inline Lucide SVGs, and no runtime CDN or frontend framework is required. The
 semantic tokens, responsive composition and component rules; clearly labelled
 target rules are not yet implementation claims.
 
+The standalone development catalogue at `/design-system` uses the same
+renderers, styles and browser behaviour for its examples. It has no admin
+session or record dependency. Seder registers its route only when
+`ENABLE_COMPONENT_CATALOGUE=1`. See [ADR
+0034](../adr/0034-development-component-catalogue.md) for availability and
+[ADR 0035](../adr/0035-shared-admin-ui-primitives.md) for the shared UI boundary.
+
 MiniJinja renders the public route from a prefetched record using HTML
 autoescaping. Template files are read from disk on each render, which permits
 manual reloads without a Cargo build. Rich text remains escaped.

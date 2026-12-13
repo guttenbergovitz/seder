@@ -3,7 +3,7 @@ const systemTheme = matchMedia('(prefers-color-scheme: dark)');
 
 function savedTheme() {
   try {
-    return localStorage.getItem('seder-theme');
+    return localStorage.getItem(root.dataset.themeKey);
   } catch {
     return null;
   }
@@ -11,7 +11,7 @@ function savedTheme() {
 
 function saveTheme(theme) {
   try {
-    localStorage.setItem('seder-theme', theme);
+    localStorage.setItem(root.dataset.themeKey, theme);
   } catch {}
 }
 
@@ -33,6 +33,8 @@ document.addEventListener('click', event => {
   const group = button.closest('[data-collection]');
   const items = group.querySelector('[data-collection-items]');
   const action = button.dataset.collectionAction;
+  const add = group.querySelector('[data-collection-action="add"]');
+  let nextFocus = button;
   if (action === 'add' && items.children.length < Number(group.dataset.limit)) {
     const index = group.dataset.nextIndex++;
     const fragment = group.querySelector('template').content.cloneNode(true);
@@ -40,9 +42,14 @@ document.addEventListener('click', event => {
     fragment.querySelectorAll('[name]').forEach(input => {
       input.name = input.name.replaceAll('__INDEX__', index);
     });
+    const firstField = fragment.querySelector('input:not([type="hidden"]), textarea, select');
     items.append(fragment);
+    nextFocus = firstField ?? items.lastElementChild.querySelector('button');
   } else if (action === 'remove') {
-    button.closest('[data-collection-item]').remove();
+    const row = button.closest('[data-collection-item]');
+    const neighbour = row.nextElementSibling ?? row.previousElementSibling;
+    nextFocus = neighbour?.querySelector('[data-collection-action="remove"]') ?? add;
+    row.remove();
   } else if (action === 'up') {
     const row = button.closest('[data-collection-item]');
     if (row.previousElementSibling) items.insertBefore(row, row.previousElementSibling);
@@ -50,8 +57,11 @@ document.addEventListener('click', event => {
     const row = button.closest('[data-collection-item]');
     if (row.nextElementSibling) items.insertBefore(row.nextElementSibling, row);
   }
-  group.querySelector('[data-collection-action="add"]').disabled =
-    items.children.length >= Number(group.dataset.limit);
+  add.disabled = items.children.length >= Number(group.dataset.limit);
+  Array.from(items.children).forEach((row, index) => {
+    row.querySelector('[data-collection-label]').textContent = `Item ${index + 1}`;
+  });
+  nextFocus?.focus();
 });
 
 document.querySelectorAll('form').forEach(form => form.addEventListener('submit', () => {

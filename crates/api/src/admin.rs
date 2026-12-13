@@ -1,3 +1,4 @@
+mod catalogue;
 mod ui;
 
 use crate::AppSchema;
@@ -24,7 +25,10 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use ui::{admin_page, document, escape_html, icon, theme_toggle, Icon};
+use ui::{
+    admin_page, button, document, escape_html, icon, panel_header, theme_toggle, validation_alert,
+    ButtonVariant, Icon,
+};
 
 #[derive(Clone)]
 struct AdminSession {
@@ -91,7 +95,7 @@ struct MutationForm {
     fields: HashMap<String, String>,
 }
 
-pub fn auth_router(state: AppState) -> Router {
+pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
     let login = Router::new()
         .route("/login", get(login_page).post(login))
         .route("/assets/{*path}", get(admin_asset));
@@ -108,7 +112,7 @@ pub fn auth_router(state: AppState) -> Router {
             require_authentication,
         ));
 
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health))
         .route("/favicon.ico", get(favicon))
         .route("/admin", get(|| async { Redirect::to("/admin/dashboard") }))
@@ -117,8 +121,13 @@ pub fn auth_router(state: AppState) -> Router {
             "/graphql",
             get(crate::graphql_playground).post(crate::graphql_handler),
         )
-        .nest("/admin", login.merge(protected))
-        .with_state(state)
+        .nest("/admin", login.merge(protected));
+    let router = if catalogue_enabled {
+        router.route("/design-system", get(catalogue::page))
+    } else {
+        router
+    };
+    router.with_state(state)
 }
 
 async fn health() -> impl IntoResponse {
@@ -140,6 +149,22 @@ async fn admin_asset(Path(path): Path<String>) -> Response {
         ),
         "admin.js" => static_asset(
             include_str!("admin/assets/admin.js").as_bytes(),
+            "text/javascript; charset=utf-8",
+        ),
+        "catalogue.css" => static_asset(
+            include_str!("admin/assets/catalogue.css").as_bytes(),
+            "text/css; charset=utf-8",
+        ),
+        "components.css" => static_asset(
+            include_str!("admin/assets/components.css").as_bytes(),
+            "text/css; charset=utf-8",
+        ),
+        "components.js" => static_asset(
+            include_str!("admin/assets/components.js").as_bytes(),
+            "text/javascript; charset=utf-8",
+        ),
+        "catalogue.js" => static_asset(
+            include_str!("admin/assets/catalogue.js").as_bytes(),
             "text/javascript; charset=utf-8",
         ),
         "favicon.svg" => static_asset(
@@ -347,9 +372,13 @@ async fn record_list(
     let record_type_html = escape_html(&record_type);
     let record_count = records.len();
     let mut content = format!(
-        "<div class='page-header'><div class='page-heading'><p class='eyebrow'>Content collection</p><h1>{name}</h1><p>Write, review and publish {name_lower} from one quiet workspace.</p></div><div class='page-actions'><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div></div><section class='panel'><div class='panel-header'><h2>All {name}</h2><span>{record_count} {}</span></div>",
+        "<div class='page-header'><div class='page-heading'><p class='eyebrow'>Content collection</p><h1>{name}</h1><p>Write, review and publish {name_lower} from one quiet workspace.</p></div><div class='page-actions'><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div></div><section class='panel' aria-labelledby='records-title'>{}",
         icon(Icon::Plus),
-        if record_count == 1 { "entry" } else { "entries" }
+        panel_header(
+            "records-title",
+            &format!("All {}", definition.name),
+            Some(&format!("{record_count} {}", if record_count == 1 { "entry" } else { "entries" }))
+        )
     );
     if records.is_empty() {
         content.push_str(&format!(
@@ -637,14 +666,8 @@ fn render_editor(
         if record_id.is_some() { "Edit record" } else { "Create record" }
     );
     if !errors.is_empty() {
-        content.push_str(&format!(
-            "<div class='alert' role='alert'>{}<div><h2>Please correct these errors</h2><ul>",
-            icon(Icon::Alert)
-        ));
-        for error in errors {
-            content.push_str(&format!("<li>{}</li>", escape_html(error)));
-        }
-        content.push_str("</ul></div></div>");
+        let messages: Vec<_> = errors.iter().map(String::as_str).collect();
+        content.push_str(&validation_alert(&messages));
     }
     let form_action = record_id.map_or_else(
         || format!("/admin/{record_type}"),
@@ -658,7 +681,6 @@ fn render_editor(
     content.push_str("'>");
     for (name, field) in &definition.fields {
         let current = data.and_then(|data| data.get(name));
-        let input_name = escape_html(name);
         if let Field::Collection { fields, limit, .. } = field {
             render_collection_editor(
                 &mut content,
@@ -669,101 +691,19 @@ fn render_editor(
             );
             continue;
         }
-        let required = if field.is_required() {
-            "<span class='required-mark' aria-label='required'>*</span>"
-        } else {
-            ""
-        };
-        content.push_str(&format!(
-            "<label class='field{}'><span class='field-label'>{}{}{}</span>",
-            if matches!(field, Field::Boolean { .. }) {
-                " field-boolean"
-            } else {
-                ""
-            },
-            field_label(name),
-            required,
-            if matches!(field, Field::Datetime { .. }) {
-                " <small class='field-note'>(UTC)</small>"
-            } else {
-                ""
-            }
-        ));
-        match field {
-            Field::Textarea {
-                default,
-                max_length,
-                ..
-            } => {
-                let text = current
-                    .and_then(Value::as_str)
-                    .or(default.as_deref())
-                    .unwrap_or_default();
-                let max_length = max_length
-                    .map(|max| format!(" maxlength='{max}'"))
-                    .unwrap_or_default();
-                content.push_str(&format!(
-                    "<textarea name='{}'{}>{}</textarea>",
-                    input_name,
-                    max_length,
-                    escape_html(text)
-                ));
-            }
-            Field::Select {
-                options,
-                default,
-                required,
-            } => {
-                render_select_input(
-                    &mut content,
-                    &input_name,
-                    current,
-                    options,
-                    default.as_deref(),
-                    *required,
-                );
-            }
-            Field::Boolean { .. } => {
-                let checked = current
-                    .and_then(Value::as_bool)
-                    .or(match field {
-                        Field::Boolean { default, .. } => *default,
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                content.push_str(&format!(
-                    "<input type='hidden' name='{}_present' value='true'>",
-                    input_name
-                ));
-                content.push_str(&format!(
-                    " <input type='checkbox' name='{}' value='true'{}>",
-                    input_name,
-                    if checked { " checked" } else { "" }
-                ));
-            }
-            Field::Set { .. } | Field::Relation { multiple: true, .. } => {
-                let text = current.map(Value::to_string).unwrap_or_default();
-                content.push_str(&format!(
-                    "<textarea class='code-input' name='{}'>{}</textarea>",
-                    input_name,
-                    escape_html(&text)
-                ));
-            }
-            _ => render_scalar_input(&mut content, &input_name, field, current),
-        }
-        content.push_str("</label>");
+        render_field(&mut content, name, name, field, current);
     }
     content.push_str(&format!(
-        "</div><div class='form-actions'><button class='button button-primary' type='submit'>{} Save draft</button></div></section></form><aside class='publish-card'><h2>Publishing</h2><p>Save your changes as a draft or make the current version public.</p><div class='status-box'><span class='status-dot'></span>Draft changes</div>",
-        icon(Icon::Save)
+        "</div><div class='form-actions'>{}</div></section></form><aside class='publish-card'><h2>Publishing</h2><p>Save your changes as a draft or make the current version public.</p><div class='status-box'><span class='status-dot'></span>Draft changes</div>",
+        button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), true, false)
     ));
     if let Some(id) = record_id {
         let id = escape_html(id);
         content.push_str(&format!(
-            "<a class='button button-secondary' href='/admin/records/{id}/preview'>{} Preview draft</a><form method='post' action='/admin/records/{id}/publish'><input type='hidden' name='csrf_token' value='{}'><button class='button button-primary' type='submit'>{} Publish</button></form>",
+            "<a class='button button-secondary' href='/admin/records/{id}/preview'>{} Preview draft</a><form method='post' action='/admin/records/{id}/publish'><input type='hidden' name='csrf_token' value='{}'>{}</form>",
             icon(Icon::Eye),
             escape_html(csrf_token),
-            icon(Icon::Check)
+            button(ButtonVariant::Primary, "Publish", Some(Icon::Check), true, false)
         ));
     }
     content.push_str("</aside></div>");
@@ -946,19 +886,19 @@ fn render_collection_item(
         .map(|index| format!("Item {}", index + 1))
         .unwrap_or_else(|_| "New item".to_string());
     page.push_str(&format!(
-        "<li class='collection-item' data-collection-item data-collection-index='{index}'><div class='collection-item-header'><strong>{item_label}</strong><div class='collection-controls'><button class='icon-button' type='button' data-collection-action='up' aria-label='Move item up' title='Move up'>{}</button><button class='icon-button' type='button' data-collection-action='down' aria-label='Move item down' title='Move down'>{}</button><button class='icon-button collection-remove' type='button' data-collection-action='remove' aria-label='Remove item' title='Remove item'>{}</button></div></div><input type='hidden' name='{escaped_prefix}.__present' value='true'>",
+        "<li class='collection-item' data-collection-item data-collection-index='{index}'><div class='collection-item-header'><strong data-collection-label>{item_label}</strong><div class='collection-controls'><button class='icon-button' type='button' data-collection-action='up' aria-label='Move item up' title='Move up'>{}</button><button class='icon-button' type='button' data-collection-action='down' aria-label='Move item down' title='Move down'>{}</button><button class='icon-button collection-remove' type='button' data-collection-action='remove' aria-label='Remove item' title='Remove item'>{}</button></div></div><input type='hidden' name='{escaped_prefix}.__present' value='true'>",
         icon(Icon::ArrowUp),
         icon(Icon::ArrowDown),
         icon(Icon::Trash)
     ));
     for (name, field) in fields {
         let value = object.and_then(|object| object.get(name));
-        render_nested_field(page, &format!("{prefix}.{name}"), name, field, value);
+        render_field(page, &format!("{prefix}.{name}"), name, field, value);
     }
     page.push_str("</li>");
 }
 
-fn render_nested_field(
+fn render_field(
     page: &mut String,
     input_name: &str,
     label: &str,
@@ -972,7 +912,12 @@ fn render_nested_field(
         ""
     };
     page.push_str(&format!(
-        "<label class='field'><span class='field-label'>{}{}{}</span>",
+        "<label class='field{}'><span class='field-label'>{}{}{}</span>",
+        if matches!(field, Field::Boolean { .. }) {
+            " field-boolean"
+        } else {
+            ""
+        },
         field_label(label),
         required,
         if matches!(field, Field::Datetime { .. }) {
@@ -1026,7 +971,7 @@ fn render_nested_field(
         Field::Set { .. } | Field::Relation { multiple: true, .. } => {
             let text = current.map(Value::to_string).unwrap_or_default();
             page.push_str(&format!(
-                "<textarea name='{input_name}'>{}</textarea>",
+                "<textarea class='code-input' name='{input_name}'>{}</textarea>",
                 escape_html(&text)
             ));
         }
@@ -1447,7 +1392,7 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        let router = auth_router(AppState::new(
+        let state = AppState::new(
             service,
             registry.clone(),
             graphql_schema,
@@ -1459,7 +1404,30 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../themes/default/templates/record.html"),
             false,
-        ));
+        );
+        for (enabled, status) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
+            let catalogue = auth_router(state.clone(), enabled)
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/design-system")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(catalogue.status(), status);
+            if enabled {
+                let page = to_bytes(catalogue.into_body(), usize::MAX).await.unwrap();
+                let page = std::str::from_utf8(&page).unwrap();
+                assert!(page.contains("Component catalogue"));
+                assert!(page.contains("data-story-link"));
+                assert!(page.contains("Copy HTML"));
+                assert!(page.contains("Layout primitives"));
+                assert!(page.contains("data-collection-action='up'"));
+                assert!(!page.contains("<form"));
+            }
+        }
+        let router = auth_router(state, false);
 
         let unauthenticated = router
             .clone()

@@ -78,6 +78,10 @@
   --font-ui: 'DM Sans', sans-serif;
   --font-display: 'DM Serif Text', Georgia, serif;
   --font-mono: 'DM Mono', monospace;
+  --radius-control: 9px;
+  --radius-panel: 14px;
+  --radius-list-item: 11px;
+  --gap-list: 14px;
 }
 
 :root[data-theme='dark'] {
@@ -501,7 +505,7 @@ h3 {
   min-height: 42px;
   padding: 10px 15px;
   border: 1px solid transparent;
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   font-size: 13px;
   font-weight: 650;
   line-height: 1.2;
@@ -662,7 +666,7 @@ h3 {
 .panel {
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius-panel);
   background: var(--surface);
   box-shadow: var(--shadow);
 }
@@ -861,13 +865,15 @@ h3 {
 input[type='text'],
 input[type='number'],
 input[type='password'],
+input[type='date'],
+input[type='datetime-local'],
 textarea,
 select {
   width: 100%;
   min-height: 45px;
   padding: 11px 13px;
   border: 1px solid var(--border-strong);
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   outline: none;
   background: var(--surface-raised);
   color: var(--text-strong);
@@ -883,6 +889,8 @@ textarea::placeholder {
 input[type='text']:focus,
 input[type='number']:focus,
 input[type='password']:focus,
+input[type='date']:focus,
+input[type='datetime-local']:focus,
 textarea:focus,
 select:focus {
   border-color: var(--accent);
@@ -1013,8 +1021,8 @@ input[type='checkbox'] {
 
 .collection-list {
   display: grid;
-  gap: 14px;
-  margin: 0 0 14px;
+  gap: var(--gap-list);
+  margin: 0 0 var(--gap-list);
   padding: 0;
   list-style: none;
 }
@@ -1022,7 +1030,7 @@ input[type='checkbox'] {
 .collection-item {
   padding: 19px;
   border: 1px solid var(--border);
-  border-radius: 11px;
+  border-radius: var(--radius-list-item);
   background: var(--surface-raised);
 }
 

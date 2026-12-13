@@ -98,7 +98,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
     println!("Seder listening on http://{host}:{port}");
-    axum::serve(listener, admin::auth_router(app_state)).await?;
+    let catalogue_enabled = env::var("ENABLE_COMPONENT_CATALOGUE").as_deref() == Ok("1");
+    axum::serve(listener, admin::auth_router(app_state, catalogue_enabled)).await?;
     Ok(())
 }
 
