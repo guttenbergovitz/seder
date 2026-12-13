@@ -77,6 +77,11 @@ function updateControl(story, control) {
     case 'label':
       target.querySelector('span').textContent = control.value || control.defaultValue;
       break;
+    case 'variant':
+      specimen.querySelectorAll(':scope > [data-variant]').forEach(variant => {
+        variant.hidden = variant.dataset.variant !== control.value;
+      });
+      break;
     case 'list':
       specimen.innerHTML = defaults.get(story);
       if (control.value === 'empty') {

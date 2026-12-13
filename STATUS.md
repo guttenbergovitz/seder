@@ -3,7 +3,7 @@
 **Last assessed:** 2026-12-13
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.9.0
+**Release:** 0.10.0
 
 ## Verified implementation
 
@@ -43,10 +43,12 @@ locale-specific policies planned under ADR 0037. See
 [ADR 0038](documentation/adr/0038-reusable-content-components.md).
 
 The registry validates relation targets across record kinds and nested fields.
-Relation inputs suggest records by title or name, and multiple references
-can be reordered in the editor. The editor and GraphQL save stable IDs and
-use the same write-time target checks. See
-[ADR 0039](documentation/adr/0039-declared-relation-targets.md).
+Relation fields and component block references use a combobox that searches
+drafts by a record label, set per type as a field or `{field}` pattern, and
+multiple references can be reordered in the editor. The editor and GraphQL
+save stable IDs and use the same write-time target checks. See
+[ADR 0039](documentation/adr/0039-declared-relation-targets.md) and
+[ADR 0042](documentation/adr/0042-record-labels-and-reference-pickers.md).
 
 GraphQL deletion reports the referring record and field when a current
 document or published snapshot still targets it. SQLite and PostgreSQL
@@ -65,7 +67,7 @@ internationalised domains. See [ADR
 0036](documentation/adr/0036-validated-text-and-multiple-choices.md).
 
 The development build includes a [component
-catalogue](documentation/design-system/catalogue.md) with 47 examples,
+catalogue](documentation/design-system/catalogue.md) with 50 examples,
 variant controls and copyable HTML. Compose enables the opt-in route.
 Some admin views still use page-specific markup. The remaining migration
 is tracked in `seder-aze.21`.
@@ -74,11 +76,11 @@ is tracked in `seder-aze.21`.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 9 admin tests, a schema acknowledgement test, 23 GraphQL tests,
-4 application tests, 24 schema tests and 7 SQLite tests. The default run
-skips the six PostgreSQL tests.
-All six passed separately against a fresh PostgreSQL 16 database with
-`RUST_TEST_THREADS=1 task test-postgres`. Concurrent initialisation of a
+includes 12 API unit tests, 24 GraphQL tests, 4 application tests,
+31 schema tests and 9 SQLite tests. The default run skips the seven
+PostgreSQL tests.
+All seven passed separately against a PostgreSQL 16 test database with
+`--test-threads=1`, including the shared publication lifecycle check. Concurrent initialisation of a
 fresh PostgreSQL database remains open in Beads issue `seder-aze.19`.
 
 Chrome verification covered draft save, preview, publication and public
@@ -104,16 +106,34 @@ The same Chrome layouts covered creating a CTA in the component editor,
 placing it at different positions in two hosts, previewing a draft change,
 republishing it for both public hosts and rejecting deletion while used.
 
+For 0.10.0, headless Chrome at 1100 to 1200 CSS pixels covered the rich
+text toolbar, block moves, links, saving and reloading; reference search
+for single, multiple and component references with labels after reload;
+the API response dialog with folding and copying; and the Publishing panel
+through publish now, unsaved changes, Cmd+S, discard, Cmd+Enter, unpublish
+and the leave warning. Light and dark themes were checked for the editor,
+pickers, dialog and record list; the panel's dark theme was not captured.
+
 ## Remaining work
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Structured rich text, managed files and images, record-backed choices, embeds, and field help and visibility. |
+| Editorial fields | Managed files and images, record-backed choices, embeds, and field help and visibility. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
 | Administration and distribution | Complete adoption of shared admin primitives, persisted users and roles, durable sessions, audit history, and project initialisation. |
 
-Structured rich text starts with text-only ProseMirror documents
-(`seder-aze.24.3`). Media nodes follow the asset work. See the
+The Publishing panel shows a Draft, Published or Changed status with first
+and latest publication times, publishes unsaved changes together with the
+save, and offers confirmed Discard changes and Unpublish actions. GraphQL
+documents expose `firstPublishedAt` and `lastPublishedAt`
+([ADR 0043](documentation/adr/0043-system-publication-metadata.md)).
+Scheduled publication is planned in `seder-aze.24.17`.
+
+Text-only structured rich text is implemented as the `richtext` field
+(`seder-aze.24.3`, [ADR 0041](documentation/adr/0041-text-only-rich-text.md)).
+The APIs deliver the validated JSON document tree. The optional
+`schema::rich_text::render_html` helper produces escaped HTML for
+server-rendered themes and has no consumer yet. Media nodes follow the asset work. See the
 [roadmap](documentation/ROADMAP.md) and [ADR index](documentation/adr/README.md).

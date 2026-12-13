@@ -155,7 +155,7 @@ pub(super) async fn page() -> Html<String> {
     Html(styled_document(
         "Component catalogue",
         &body,
-        "<link rel='stylesheet' href='/admin/assets/catalogue.css'><script src='/admin/assets/catalogue.js' defer></script>",
+        "<link rel='stylesheet' href='/admin/assets/catalogue.css'><script src='/admin/assets/catalogue.js?v=2' defer></script>",
         "seder-catalogue-theme",
     ))
 }

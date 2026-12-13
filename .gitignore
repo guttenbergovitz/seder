@@ -14,6 +14,7 @@ custody/
 
 # Rust
 target/
+crates/api/frontend/node_modules/
 *.db
 *.db-shm
 *.db-wal

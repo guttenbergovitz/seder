@@ -50,6 +50,7 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
         .chain(registry.taxonomies.iter())
         .chain(registry.components.iter())
     {
+        crate::label::validate(record_type, definition, &mut errors);
         for (field_name, field) in &definition.fields {
             validate_field_definition(
                 registry,
@@ -529,6 +530,11 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
             }
         }
         Some(val) => match field {
+            Field::Richtext { .. } => {
+                if let Err(error) = crate::rich_text::validate(val, path) {
+                    errors.push(error);
+                }
+            }
             Field::Text { max_length, .. } | Field::Textarea { max_length, .. } => {
                 if let Some(s) = val.as_str() {
                     if let Some(max) = max_length {

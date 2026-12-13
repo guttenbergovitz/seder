@@ -60,6 +60,15 @@ collections:
 
 `name`, `singular_name` and `fields` are required for each record type.
 `taxonomies` defaults to an empty list and `versioning` to `false`.
+
+`label` is optional and names records in admin reference pickers
+([ADR 0042](../adr/0042-record-labels-and-reference-pickers.md)). Give a
+field name, such as `label: title`, or a pattern, such as
+`label: "{title} – {label}"`. Placeholders must name top-level text,
+textarea, slug, date, datetime, email, URL, number, integer or
+single-select fields; selects show their option labels. Literal braces are
+not supported. Without `label`, a `title` or `name` value is used, then the
+record ID.
 Collection, singleton and taxonomy entries currently use the same
 `RecordType`. Component entries use the same structure and require a key
 that is unique across all four maps.
@@ -72,6 +81,7 @@ All field variants accept `required`, defaulting to `false`.
 | --- | --- | --- |
 | `text` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` when present. |
 | `textarea` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` by Unicode scalar value count and renders a multiline editor. |
+| `richtext` | none | ProseMirror JSON document ([ADR 0041](../adr/0041-text-only-rich-text.md)): paragraphs, headings 2 to 4, bulleted and numbered lists, quotations, line breaks and text with bold, italic or link marks. Rejects other nodes, marks, attributes and link targets. Limits: depth 16, 2,048 nodes, 100,000 Unicode scalar values of text. The admin offers a Tiptap editor and falls back to a JSON textarea without scripts. |
 | `select` | `options: map<string, string>`, `multiple: boolean?`, `limit: integer?`, `default: string or array?` | A declared option key as a JSON string or, with `multiple: true`, an ordered array of unique declared keys. The map values supply editor labels. |
 | `slug` | `max_length: integer?`, `default: string?`, `uses: string?` | JSON string of lowercase ASCII letters and digits separated by single hyphens. The length limit applies after normalisation. |
 | `date` | `default: string?` | JSON string containing a calendar date in strict `YYYY-MM-DD` form. |
@@ -95,7 +105,7 @@ defaults must be finite, and the minimum cannot exceed the maximum.
 Collection `limit` must be between 1
 and 100. Collection fields cannot contain another collection, and all
 structured field nesting is limited to four levels. The field kinds shown in
-the product mandate, such as rich text, image and exact decimal, remain on
+the product mandate, such as image and exact decimal, remain on
 the roadmap. The `text` and `textarea` `max_length`
 constraints count Unicode scalar values.
 

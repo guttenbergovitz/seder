@@ -1,9 +1,10 @@
 use crate::{
-    inspect_active_references, CreateRecord, InvalidReference, Record, ReferenceInspector,
-    RelationReference, Repository, SortOptions, UpdateRecord,
+    inspect_active_references, CreateRecord, InvalidReference, Publication, Record,
+    ReferenceInspector, RelationReference, Repository, SortOptions, UpdateRecord,
 };
 use async_trait::async_trait;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -192,6 +193,26 @@ impl PostgresRepository {
                 .await?;
         }
 
+        for column in ["first_published_at", "last_published_at"] {
+            client
+                .execute(
+                    &format!("ALTER TABLE records ADD COLUMN IF NOT EXISTS {column} TEXT"),
+                    &[],
+                )
+                .await?;
+        }
+        // Records published before these columns existed take the time their
+        // published revision was saved; the exact publication time is unknown.
+        client
+            .execute(
+                "UPDATE records r SET first_published_at = v.created_at, last_published_at = v.created_at
+                 FROM record_revisions v
+                 WHERE v.record_id = r.id AND v.revision = r.published_revision
+                   AND r.first_published_at IS NULL",
+                &[],
+            )
+            .await?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(client)),
         })
@@ -366,14 +387,84 @@ impl Repository for PostgresRepository {
     }
 
     async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let now = Self::now()?;
         let conn = self.conn.lock().await;
         let changed = conn
             .execute(
-                "UPDATE records SET published_revision = revision WHERE id = $1",
-                &[&id],
+                "UPDATE records SET published_revision = revision, last_published_at = $2,
+                   first_published_at = COALESCE(first_published_at, $2)
+                 WHERE id = $1",
+                &[&id, &now],
             )
             .await?;
         Ok(changed > 0)
+    }
+
+    async fn discard_draft(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let now = Self::now()?;
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let Some(row) = transaction
+            .query_opt(
+                "SELECT v.data, r.revision + 1 FROM records r JOIN record_revisions v
+                   ON v.record_id = r.id AND v.revision = r.published_revision
+                 WHERE r.id = $1 FOR UPDATE OF r",
+                &[&id],
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let data: String = row.get(0);
+        let revision: i32 = row.get(1);
+        transaction
+            .execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, $2, $3, $4)",
+                &[&id, &revision, &data, &now],
+            )
+            .await?;
+        transaction
+            .execute(
+                "UPDATE records SET data = $2, updated_at = $3, revision = $4, published_revision = $4 WHERE id = $1",
+                &[&id, &data, &now, &revision],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    async fn publication(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, Publication>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn
+            .query(
+                "SELECT id, revision, published_revision, first_published_at, last_published_at
+                 FROM records WHERE id = ANY($1)",
+                &[&ids],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let revision: i32 = row.get(1);
+                let published: Option<i32> = row.get(2);
+                (
+                    row.get(0),
+                    Publication::new(
+                        revision.into(),
+                        published.map(i64::from),
+                        row.get(3),
+                        row.get(4),
+                    ),
+                )
+            })
+            .collect())
     }
 
     async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
@@ -625,6 +716,12 @@ mod tests {
         let writer = test_repo().await;
         let deleter = test_repo().await;
         crate::verify_reference_guard_across_connections(&writer, &deleter).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn publication_lifecycle_tracks_status_and_times() {
+        crate::check_publication_lifecycle(&test_repo().await).await;
     }
 
     #[tokio::test]

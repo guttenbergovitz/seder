@@ -1,6 +1,8 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+pub mod label;
+pub mod rich_text;
 pub mod validate;
 pub mod value;
 
@@ -41,6 +43,9 @@ pub struct RecordType {
     pub taxonomies: Vec<String>,
     #[serde(default)]
     pub versioning: bool,
+    /// A field name or `{field}` pattern for record pickers (ADR 0042).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -62,6 +67,10 @@ pub enum Field {
         max_length: Option<usize>,
         #[serde(default)]
         default: Option<String>,
+    },
+    Richtext {
+        #[serde(default)]
+        required: bool,
     },
     Slug {
         #[serde(default)]
@@ -178,6 +187,7 @@ impl Field {
         match self {
             Field::Text { required, .. } => *required,
             Field::Textarea { required, .. } => *required,
+            Field::Richtext { required } => *required,
             Field::Slug { required, .. } => *required,
             Field::Date { required, .. } => *required,
             Field::Datetime { required, .. } => *required,

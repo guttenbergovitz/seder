@@ -64,3 +64,8 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0038 | [Reusable content components](0038-reusable-content-components.md) | Accepted |
 | 0039 | [Declared relation targets](0039-declared-relation-targets.md) | Accepted |
 | 0040 | [Restrict deletion of referenced records](0040-restrict-deletion-of-referenced-records.md) | Accepted |
+| 0041 | [Text-only rich text](0041-text-only-rich-text.md) | Accepted |
+| 0042 | [Record labels and reference pickers](0042-record-labels-and-reference-pickers.md) | Accepted |
+| 0043 | [System publication metadata](0043-system-publication-metadata.md) | Accepted |
+| 0044 | [Field placement and derived defaults](0044-field-placement-and-derived-defaults.md) | Proposed |
+| 0045 | [SEO preset](0045-seo-preset.md) | Proposed |

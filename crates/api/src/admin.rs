@@ -2,13 +2,13 @@ mod catalogue;
 mod ui;
 
 use crate::AppSchema;
-use application::{ApplicationError, RenderMode};
+use application::{ApplicationError, Publication, PublicationStatus, RenderMode};
 use axum::{
     body::Body,
-    extract::{Form, Path, Request, State},
+    extract::{Form, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
     Extension, Router,
 };
@@ -26,8 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 use ui::{
-    admin_page, button, document, escape_html, icon, panel_header, theme_toggle, validation_alert,
-    ButtonVariant, Icon,
+    admin_page, document, escape_html, icon, panel_header, theme_toggle, validation_alert, Icon,
 };
 
 #[derive(Clone)]
@@ -91,6 +90,9 @@ struct LoginForm {
 #[derive(Deserialize)]
 struct MutationForm {
     csrf_token: String,
+    /// `publish` when the editor's publish button submitted the form.
+    #[serde(rename = "__intent", default)]
+    intent: String,
     #[serde(flatten)]
     fields: HashMap<String, String>,
 }
@@ -104,9 +106,12 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
         .route("/logout", post(logout))
         .route("/{record_type}", get(record_list).post(create_record))
         .route("/{record_type}/new", get(new_record))
+        .route("/{record_type}/options", get(record_options))
         .route("/records/{id}/edit", get(edit_record).post(update_record))
         .route("/records/{id}/preview", get(preview_record))
         .route("/records/{id}/publish", post(publish_record))
+        .route("/records/{id}/unpublish", post(unpublish_record))
+        .route("/records/{id}/discard", post(discard_record))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_authentication,
@@ -158,6 +163,10 @@ async fn admin_asset(Path(path): Path<String>) -> Response {
         "components.css" => static_asset(
             include_str!("admin/assets/components.css").as_bytes(),
             "text/css; charset=utf-8",
+        ),
+        "richtext.js" => static_asset(
+            include_str!("admin/assets/richtext.js").as_bytes(),
+            "text/javascript; charset=utf-8",
         ),
         "components.js" => static_asset(
             include_str!("admin/assets/components.js").as_bytes(),
@@ -352,6 +361,39 @@ async fn dashboard(
     ))
 }
 
+#[derive(Deserialize)]
+struct OptionsQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+const MAX_OPTION_QUERY_CHARS: usize = 200;
+
+async fn record_options(
+    State(state): State<AppState>,
+    Path(record_type): Path<String>,
+    Query(query): Query<OptionsQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let search: String = query.q.chars().take(MAX_OPTION_QUERY_CHARS).collect();
+    match state
+        .service
+        .record_options(&record_type, &search, limit)
+        .await
+    {
+        Ok(options) => {
+            let options: Vec<Value> = options
+                .into_iter()
+                .map(|option| serde_json::json!({"id": option.id, "label": option.label}))
+                .collect();
+            ([(header::CACHE_CONTROL, "no-store")], Json(options)).into_response()
+        }
+        Err(ApplicationError::NotFound(_)) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => internal_error(error),
+    }
+}
+
 fn editable_type<'a>(registry: &'a Registry, key: &str) -> Option<&'a RecordType> {
     registry
         .collections
@@ -397,17 +439,23 @@ async fn record_list(
             icon(Icon::Plus)
         ));
     } else {
-        content.push_str("<table class='record-table'><thead><tr><th>Title</th><th>Last modified</th><th><span class='sr-only'>Actions</span></th></tr></thead><tbody>");
+        let ids: Vec<String> = records.iter().map(|record| record.id.clone()).collect();
+        let states = match state.service.publication(&ids).await {
+            Ok(states) => states,
+            Err(error) => return internal_error(error),
+        };
+        content.push_str("<table class='record-table'><thead><tr><th>Title</th><th>Status</th><th>Last modified</th><th><span class='sr-only'>Actions</span></th></tr></thead><tbody>");
         for record in records {
-            let label = record
-                .data
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(&record.id);
+            let label = state.service.record_label(&record);
             let id = escape_html(&record.id);
-            let label_html = escape_html(label);
+            let label_html = escape_html(&label);
+            let (tone, status) = match states.get(&record.id).map(|state| state.status) {
+                Some(PublicationStatus::Published) => ("badge--success", "Published"),
+                Some(PublicationStatus::Changed) => ("badge--accent", "Changed"),
+                _ => ("", "Draft"),
+            };
             content.push_str(&format!(
-                "<tr><td><a class='record-title' href='/admin/records/{id}/edit'><span class='record-icon'>{}</span><span><strong>{label_html}</strong><small>{id}</small></span></a></td><td><span class='record-date'>{}</span></td><td><div class='record-actions'><a class='icon-button' href='/admin/records/{id}/preview' aria-label='Preview {label_html}' title='Preview draft'>{}</a><a class='icon-button' href='/admin/records/{id}/edit' aria-label='Edit {label_html}' title='Edit record'>{}</a></div></td></tr>",
+                "<tr><td><a class='record-title' href='/admin/records/{id}/edit'><span class='record-icon'>{}</span><span><strong>{label_html}</strong><small>{id}</small></span></a></td><td><span class='badge {tone}'>{status}</span></td><td><span class='record-date'>{}</span></td><td><div class='record-actions'><a class='icon-button' href='/admin/records/{id}/preview' aria-label='Preview {label_html}' title='Preview draft'>{}</a><a class='icon-button' href='/admin/records/{id}/edit' aria-label='Edit {label_html}' title='Edit record'>{}</a></div></td></tr>",
                 icon(Icon::File),
                 escape_html(&display_timestamp(&record.updated_at)),
                 icon(Icon::Eye),
@@ -460,7 +508,7 @@ async fn create_record(
         .await;
     }
     match state.service.create_draft(&record_type, data).await {
-        Ok(record) => Redirect::to(&format!("/admin/records/{}/edit", record.id)).into_response(),
+        Ok(record) => finish_write(&state, &session, &record.id, &form.intent).await,
         Err(error) => {
             render_write_error(
                 &state,
@@ -523,7 +571,7 @@ async fn update_record(
         .await;
     }
     match state.service.update_draft(&id, data).await {
-        Ok(_) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
+        Ok(_) => finish_write(&state, &session, &id, &form.intent).await,
         Err(error) => {
             render_write_error(
                 &state,
@@ -582,6 +630,86 @@ async fn preview_record(State(state): State<AppState>, Path(id): Path<String>) -
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// Publishes a just-saved draft when the form asked for it, then returns to
+/// the editor with a notice for the completed action.
+async fn finish_write(
+    state: &AppState,
+    session: &AuthenticatedSession,
+    id: &str,
+    intent: &str,
+) -> Response {
+    if intent != "publish" {
+        return Redirect::to(&format!("/admin/records/{id}/edit?notice=saved")).into_response();
+    }
+    match state.service.publish(id).await {
+        Ok(_) => {
+            Redirect::to(&format!("/admin/records/{id}/edit?notice=published")).into_response()
+        }
+        Err(error) => {
+            let Some(messages) = editor_error_messages(&error) else {
+                return internal_error(error);
+            };
+            let messages: Vec<String> = std::iter::once(
+                "Your changes were saved as a draft but not published.".to_string(),
+            )
+            .chain(messages)
+            .collect();
+            match state.service.preview(id).await {
+                Ok(Some(record)) => {
+                    editor_response(
+                        state,
+                        &record.record_type,
+                        Some(&record.data),
+                        Some(id),
+                        &session.csrf_token,
+                        &messages,
+                    )
+                    .await
+                }
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(error) => internal_error(error),
+            }
+        }
+    }
+}
+
+async fn unpublish_record(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(id): Path<String>,
+    Form(form): Form<MutationForm>,
+) -> Response {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.service.unpublish(&id).await {
+        Ok(true) => {
+            Redirect::to(&format!("/admin/records/{id}/edit?notice=unpublished")).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => internal_error(error),
+    }
+}
+
+async fn discard_record(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(id): Path<String>,
+    Form(form): Form<MutationForm>,
+) -> Response {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.service.discard_changes(&id).await {
+        Ok(true) => {
+            Redirect::to(&format!("/admin/records/{id}/edit?notice=discarded")).into_response()
+        }
+        // Not published: nothing to return to.
+        Ok(false) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
+        Err(error) => internal_error(error),
+    }
 }
 
 async fn publish_record(
@@ -688,10 +816,37 @@ async fn editor_response(
     csrf_token: &str,
     errors: &[String],
 ) -> Response {
-    let datalists = match relation_datalists(state, record_type).await {
+    let mut datalists = match relation_datalists(state, record_type).await {
         Ok(datalists) => datalists,
         Err(error) => return internal_error(error),
     };
+    if let Some(data) = data {
+        match state.service.reference_labels(record_type, data).await {
+            Ok(labels) if !labels.is_empty() => {
+                // Escape `<` so record text cannot close the script element.
+                let json = serde_json::to_string(&labels)
+                    .unwrap_or_default()
+                    .replace('<', "\\u003c");
+                datalists.push_str(&format!(
+                    "<script type='application/json' data-reference-labels>{json}</script>"
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => return internal_error(error),
+        }
+    }
+    let mut publication = None;
+    if let Some(id) = record_id {
+        match state.service.publication(&[id.to_string()]).await {
+            Ok(mut states) => publication = states.remove(id),
+            Err(error) => return internal_error(error),
+        }
+        match state.service.preview(id).await {
+            Ok(Some(record)) => datalists.push_str(&api_preview_dialog(&record)),
+            Ok(None) => {}
+            Err(error) => return internal_error(error),
+        }
+    }
     let status = if errors.is_empty() {
         StatusCode::OK
     } else {
@@ -704,13 +859,38 @@ async fn editor_response(
             &state.registry,
             record_type,
             data,
-            record_id,
+            record_id.map(|id| (id, publication.as_ref())),
             csrf_token,
             errors,
             &datalists,
         )),
     )
         .into_response()
+}
+
+/// The saved draft as GraphQL `getDocument` returns it once published.
+fn api_preview_dialog(record: &storage::Record) -> String {
+    // Mirrors `graphql::Document`, whose fields async-graphql names in camelCase.
+    let response = serde_json::json!({"data": {"getDocument": {
+        "id": record.id,
+        "type": record.record_type,
+        "data": record.data,
+        "createdAt": record.created_at,
+        "updatedAt": record.updated_at,
+        "locale": record.locale,
+        "baseId": record.base_id,
+    }}});
+    let query = format!(
+        "query {{\n  getDocument(id: {}) {{\n    id type data createdAt updatedAt locale baseId\n  }}\n}}",
+        Value::from(record.id.as_str())
+    );
+    format!(
+        "<dialog class='ui-dialog json-dialog' id='api-preview' aria-labelledby='api-preview-heading'><div class='json-dialog__header'><div><h2 id='api-preview-heading'>API response</h2><p class='field-note'>The saved draft as <code>getDocument</code> returns it after publishing. Unsaved changes are not included.</p></div><div class='json-dialog__actions'><button class='button button-secondary button-small' type='button' data-json-fold='close'>Collapse all</button><button class='button button-secondary button-small' type='button' data-json-fold='open'>Expand all</button><button class='button button-secondary button-small' type='button' data-json-copy>Copy JSON</button><button class='icon-button' type='button' data-close-dialog aria-label='Close'>{}</button></div></div><details class='json-query'><summary>GraphQL query</summary><pre>{}</pre></details>{}<script type='application/json' data-json-source>{}</script></dialog>",
+        icon(Icon::Close),
+        escape_html(&query),
+        ui::json_tree(&response, 6),
+        response.to_string().replace('<', "\\u003c")
+    )
 }
 
 fn collect_relation_targets<'a>(fields: &'a FieldMap, targets: &mut BTreeSet<&'a str>) {
@@ -788,11 +968,13 @@ fn render_editor(
     registry: &Registry,
     record_type: &str,
     data: Option<&Value>,
-    record_id: Option<&str>,
+    record: Option<(&str, Option<&Publication>)>,
     csrf_token: &str,
     errors: &[String],
     relation_datalists: &str,
 ) -> String {
+    let record_id = record.map(|(id, _)| id);
+    let publication = record.and_then(|(_, publication)| publication);
     let Some(definition) = editable_type(registry, record_type) else {
         return document(
             "Unknown collection",
@@ -821,7 +1003,7 @@ fn render_editor(
         |id| format!("/admin/records/{id}/edit"),
     );
     content.push_str(&format!(
-        "<div class='editor-grid'><form method='post' action='{}' class='editor-form'><section class='form-card'><div class='form-section'><h2 class='form-section-title'>Content</h2><input type='hidden' name='csrf_token' value='",
+        "<div class='editor-grid'><form method='post' action='{}' class='editor-form' id='editor-form' data-editor-form><section class='form-card'><div class='form-section'><h2 class='form-section-title'>Content</h2><input type='hidden' name='csrf_token' value='",
         escape_html(&form_action)
     ));
     content.push_str(&escape_html(csrf_token));
@@ -848,20 +1030,111 @@ fn render_editor(
     }
     content.push_str(relation_datalists);
     content.push_str(&format!(
-        "</div><div class='form-actions'>{}</div></section></form><aside class='publish-card'><h2>Publishing</h2><p>Save your changes as a draft or make the current version public.</p><div class='status-box'><span class='status-dot'></span>Draft changes</div>",
-        button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), true, false)
+        "</div><div class='form-actions'>{}</div></section></form>",
+        save_button(false)
     ));
-    if let Some(id) = record_id {
-        let id = escape_html(id);
-        content.push_str(&format!(
-            "<a class='button button-secondary' href='/admin/records/{id}/preview'>{} Preview draft</a><form method='post' action='/admin/records/{id}/publish'><input type='hidden' name='csrf_token' value='{}'>{}</form>",
-            icon(Icon::Eye),
-            escape_html(csrf_token),
-            button(ButtonVariant::Primary, "Publish", Some(Icon::Check), true, false)
-        ));
-    }
-    content.push_str("</aside></div>");
+    content.push_str(&render_publish_panel(record_id, publication, csrf_token));
+
     admin_page(registry, Some(record_type), &title, &content, csrf_token)
+}
+
+fn save_button(disabled: bool) -> String {
+    format!(
+        "<button class='button button-secondary' type='submit' form='editor-form' name='__intent' value='save' data-save-draft{}>{}<span>Save draft</span></button>",
+        if disabled { " disabled" } else { "" },
+        icon(Icon::Save)
+    )
+}
+
+/// The Publishing panel's status and state-dependent actions (ADR 0043).
+fn render_publish_panel(
+    record_id: Option<&str>,
+    publication: Option<&Publication>,
+    csrf_token: &str,
+) -> String {
+    let status = publication.map(|state| state.status);
+    let (key, label, publish) = match status {
+        None if record_id.is_none() => ("new", "Not saved yet", "Publish now"),
+        None | Some(PublicationStatus::Draft) => ("draft", "Draft", "Publish now"),
+        Some(PublicationStatus::Published) => ("published", "Published", "Publish changes"),
+        Some(PublicationStatus::Changed) => (
+            "changed",
+            "Published · changes not yet live",
+            "Publish changes",
+        ),
+    };
+    let mut html = format!(
+        "<aside class='publish-card' data-publish-panel data-status='{key}'><h2>Publishing</h2><div class='status-box status-box--{key}' role='status'><span class='status-dot'></span><span data-status-text data-saved-text='{label}'>{label}</span></div>"
+    );
+    if let Some(state) = publication {
+        let times: Vec<_> = [
+            ("First published", &state.first_published_at),
+            ("Last published", &state.last_published_at),
+        ]
+        .into_iter()
+        .filter_map(|(term, time)| time.as_deref().map(|time| (term, time)))
+        .collect();
+        if !times.is_empty() {
+            html.push_str("<dl class='publish-meta'>");
+            for (term, time) in times {
+                html.push_str(&format!(
+                    "<dt>{term}</dt><dd><time datetime='{}'>{}</time></dd>",
+                    schema::value::rfc3339_from_unix(time).unwrap_or_default(),
+                    display_timestamp(time)
+                ));
+            }
+            html.push_str("</dl>");
+        }
+    }
+    let publish_button = format!(
+        "<button class='button button-primary' type='submit' form='editor-form' name='__intent' value='publish' data-publish>{}<span>{publish}</span></button>",
+        icon(Icon::Check)
+    );
+    if status == Some(PublicationStatus::Published) {
+        // Nothing new to publish until the form changes; the script swaps the buttons then.
+        html.push_str(&format!(
+            "{}<span data-publish-when-dirty hidden>{publish_button}</span>",
+            save_button(true)
+        ));
+    } else {
+        html.push_str(&publish_button);
+        html.push_str(&save_button(false));
+    }
+    let Some(id) = record_id else {
+        html.push_str("</aside>");
+        return html;
+    };
+    let id = escape_html(id);
+    html.push_str(&format!(
+        "<div class='publish-links'><a class='button button-secondary' href='/admin/records/{id}/preview'>{} Preview draft</a><button class='button button-secondary' type='button' data-open-dialog='api-preview'>{} API response</button></div>",
+        icon(Icon::Eye),
+        icon(Icon::Code)
+    ));
+    let csrf = escape_html(csrf_token);
+    let mut confirm = |action: &str, label: &str, message: &str| {
+        html.push_str(&format!(
+            "<button class='publish-danger' type='button' data-open-dialog='confirm-{action}'>{label}</button><dialog class='ui-dialog' id='confirm-{action}' aria-labelledby='confirm-{action}-heading'><form class='ui-dialog__body' method='post' action='/admin/records/{id}/{action}'><input type='hidden' name='csrf_token' value='{csrf}'><h3 id='confirm-{action}-heading'>{label}?</h3><p>{message}</p><div class='dialog-actions'><button class='button button-secondary' type='button' data-close-dialog>Cancel</button><button class='button button-danger' type='submit'>{label}</button></div></form></dialog>"
+        ));
+    };
+    if status == Some(PublicationStatus::Changed) {
+        confirm(
+            "discard",
+            "Discard changes",
+            "The draft returns to the published version. Unsaved and saved draft changes are lost; earlier revisions stay in history.",
+        );
+    }
+    if matches!(
+        status,
+        Some(PublicationStatus::Published | PublicationStatus::Changed)
+    ) {
+        confirm(
+            "unpublish",
+            "Unpublish",
+            "The record leaves the public API and site. Its draft stays and can be published again.",
+        );
+    }
+    html.push_str("</aside>");
+    html
 }
 
 fn format_field_error(error: &schema::validate::FieldError) -> String {
@@ -961,10 +1234,22 @@ fn render_scalar_input(
         Field::Url { .. } => attributes.push_str(" inputmode='url' autocomplete='url'"),
         _ => {}
     }
-    page.push_str(&format!(
+    let input = format!(
         "<input type='{input_type}' name='{input_name}' value='{}'{attributes}>",
         escape_html(text)
-    ));
+    );
+    if let Field::Slug {
+        uses: Some(source), ..
+    } = field
+    {
+        // The script reveals the button once it has found the source field.
+        page.push_str(&format!(
+            "<span class='slug-input'>{input}<button class='button button-secondary' type='button' data-slug-generate hidden>Generate from {}</button></span>",
+            field_label(source).to_lowercase()
+        ));
+    } else {
+        page.push_str(&input);
+    }
 }
 
 fn field_label(name: &str) -> String {
@@ -980,30 +1265,12 @@ fn display_timestamp(value: &str) -> String {
     let Ok(seconds) = value.parse::<i64>() else {
         return value.to_string();
     };
-    let days = seconds.div_euclid(86_400);
-    let seconds_of_day = seconds.rem_euclid(86_400);
-    let shifted = days + 719_468;
-    let era = if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146_096
-    } / 146_097;
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
+    let (year, month, day, hour, minute, _) = schema::value::utc_from_unix(seconds);
     let month = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ][(month - 1) as usize];
-    let hour = seconds_of_day / 3_600;
-    let minute = (seconds_of_day % 3_600) / 60;
+    ]
+    .get(month.saturating_sub(1) as usize)
+    .unwrap_or(&"");
     format!("{day:02} {month} {year} · {hour:02}:{minute:02} UTC")
 }
 
@@ -1110,35 +1377,23 @@ fn render_relation_editor(
 fn render_relation_item(page: &mut String, name: &str, index: &str, target: &str, id: &str) {
     let prefix = format!("{name}.{index}");
     begin_ordered_item(page, &prefix, index, "");
-    page.push_str("<label class='field'><span class='field-label'>Record ID</span>");
+    page.push_str("<label class='field'><span class='field-label'>Record</span>");
     render_reference_input(
         page,
         &escape_html(&format!("{prefix}.__record")),
         target,
         id,
-        true,
     );
-    page.push_str(
-        "</label><span class='field-note' data-relation-label aria-live='polite'></span></li>",
-    );
+    page.push_str("</label></li>");
 }
 
-fn render_reference_input(
-    page: &mut String,
-    escaped_name: &str,
-    target: &str,
-    id: &str,
-    show_label: bool,
-) {
-    let list = relation_datalist_id(target);
-    let id = escape_html(id);
-    let label_hook = if show_label {
-        " data-relation-input"
-    } else {
-        ""
-    };
+fn render_reference_input(page: &mut String, escaped_name: &str, target: &str, id: &str) {
+    // Without the script this stays an ID input backed by the datalist.
     page.push_str(&format!(
-        "<input type='text' name='{escaped_name}' value='{id}' list='{list}' autocomplete='off'{label_hook}>"
+        "<span class='reference-picker' data-reference-picker data-reference-type='{}'><input type='text' name='{escaped_name}' value='{}' list='{}' autocomplete='off' data-reference-value></span>",
+        escape_html(target),
+        escape_html(id),
+        relation_datalist_id(target)
     ));
 }
 
@@ -1208,19 +1463,9 @@ fn render_block_item(
                 .and_then(|item| item.get("ref"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            page.push_str(
-                "<label class='field'><span class='field-label'>Component record ID</span>",
-            );
-            render_reference_input(
-                page,
-                &escape_html(&format!("{prefix}.ref")),
-                component,
-                id,
-                true,
-            );
-            page.push_str(
-                "</label><span class='field-note' data-relation-label aria-live='polite'></span>",
-            );
+            page.push_str("<label class='field'><span class='field-label'>Component</span>");
+            render_reference_input(page, &escape_html(&format!("{prefix}.ref")), component, id);
+            page.push_str("</label>");
         }
         None => {}
     }
@@ -1270,6 +1515,10 @@ fn render_field(
         return;
     }
     let input_name = escape_html(input_name);
+    if matches!(field, Field::Richtext { .. }) {
+        render_rich_text_editor(page, &input_name, label, field.is_required(), current);
+        return;
+    }
     if let Field::Select {
         multiple: true,
         options,
@@ -1367,7 +1616,7 @@ fn render_field(
         }
         Field::Relation { to, .. } => {
             let id = current.and_then(Value::as_str).unwrap_or_default();
-            render_reference_input(page, &input_name, to, id, false);
+            render_reference_input(page, &input_name, to, id);
         }
         Field::Collection { .. } | Field::Block { .. } => {
             page.push_str("Nested repeatable fields are not supported.")
@@ -1375,6 +1624,71 @@ fn render_field(
         _ => render_scalar_input(page, &input_name, field, current),
     }
     page.push_str("</label>");
+}
+
+const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
+    &[
+        ("bold", "Bold (Ctrl+B)", "<path d='M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8'/>"),
+        ("italic", "Italic (Ctrl+I)", "<path d='M19 4h-9M14 20H5M15 4 9 20'/>"),
+        ("link", "Link (Ctrl+K)", "<path d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71'/><path d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'/>"),
+    ],
+    &[
+        ("bulletList", "Bulleted list", "<path d='M3 6h.01M3 12h.01M3 18h.01M8 6h13M8 12h13M8 18h13'/>"),
+        ("orderedList", "Numbered list", "<path d='M10 6h11M10 12h11M10 18h11M4 6h1v4M4 10h2M6 18H4c0-1 2-2 2-3s-1-1.5-2-1'/>"),
+        ("blockquote", "Quotation", "<path d='M17 6H3M21 12H8M21 18H8M3 12v6'/>"),
+    ],
+    &[
+        ("moveUp", "Move block up (Alt+Up)", "<path d='m5 12 7-7 7 7M12 19V5'/>"),
+        ("moveDown", "Move block down (Alt+Down)", "<path d='M12 5v14M19 12l-7 7-7-7'/>"),
+    ],
+    &[
+        ("undo", "Undo (Ctrl+Z)", "<path d='M3 7v6h6'/><path d='M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13'/>"),
+        ("redo", "Redo (Ctrl+Shift+Z)", "<path d='M21 7v6h-6'/><path d='M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7'/>"),
+    ],
+];
+
+fn render_rich_text_editor(
+    page: &mut String,
+    input_name: &str,
+    label: &str,
+    required: bool,
+    current: Option<&Value>,
+) {
+    use std::fmt::Write as _;
+    let label_id = format!("{input_name}-label");
+    let required = if required {
+        "<span class='required-mark' aria-label='required'>*</span>"
+    } else {
+        ""
+    };
+    let _ = write!(
+        page,
+        "<div class='field'><span class='field-label' id='{label_id}'>{}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'><select class='rich-style' data-rich-style aria-label='Text style'><option value='paragraph'>Paragraph</option><option value='2'>Heading 2</option><option value='3'>Heading 3</option><option value='4'>Heading 4</option></select>",
+        field_label(label)
+    );
+    for group in RICH_TEXT_TOOLS {
+        page.push_str(
+            "<span class='rich-separator' aria-hidden='true'></span><span class='rich-group'>",
+        );
+        for (command, title, paths) in *group {
+            let pressed = if matches!(*command, "undo" | "redo" | "moveUp" | "moveDown") {
+                ""
+            } else {
+                " aria-pressed='false'"
+            };
+            let _ = write!(
+                page,
+                "<button class='rich-button' type='button' data-rich-command='{command}' title='{title}' aria-label='{title}'{pressed}><svg class='icon' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>{paths}</svg></button>"
+            );
+        }
+        page.push_str("</span>");
+    }
+    // The textarea is the no-script JSON fallback; the module hides it once mounted.
+    let _ = write!(
+        page,
+        "</div><div class='rich-link' data-rich-link hidden><input type='text' inputmode='url' placeholder='https://example.com, /path or #section' aria-label='Link address' data-rich-link-input><button class='button button-primary button-small' type='button' data-rich-link-apply>Apply</button><button class='button button-secondary button-small' type='button' data-rich-link-remove>Remove</button></div><div class='rich-surface' id='{input_name}-surface' data-rich-surface></div><div class='rich-status' data-rich-status aria-live='polite'></div><textarea class='code-input' name='{input_name}' aria-labelledby='{label_id}'>{}</textarea></div></div><script type='module' src='/admin/assets/richtext.js?v=3'></script>",
+        escape_html(&current.map(Value::to_string).unwrap_or_default())
+    );
 }
 
 fn render_multiple_select(
@@ -1765,8 +2079,12 @@ fn parse_field_input(
             }
         },
         Field::Boolean { .. } => Some(Value::Bool(value == "true" || value == "on")),
-        Field::Set { .. } | Field::Relation { multiple: true, .. } if value.is_empty() => None,
-        Field::Set { .. } | Field::Relation { multiple: true, .. } => {
+        Field::Set { .. } | Field::Richtext { .. } | Field::Relation { multiple: true, .. }
+            if value.is_empty() =>
+        {
+            None
+        }
+        Field::Set { .. } | Field::Richtext { .. } | Field::Relation { multiple: true, .. } => {
             match serde_json::from_str::<Value>(value) {
                 Ok(value) => Some(value),
                 Err(_) => {
@@ -1847,6 +2165,36 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
+    fn rich_text_editor_is_not_wrapped_in_a_label() {
+        // A wrapping label forwards clicks in the editor to the first toolbar button.
+        let mut page = String::new();
+        let value = serde_json::json!({"type": "doc", "content": [{"type": "paragraph"}]});
+        render_field(
+            &mut page,
+            "body",
+            "body",
+            &Field::Richtext { required: false },
+            Some(&value),
+        );
+        assert!(!page.contains("<label"));
+        assert!(page.contains("aria-labelledby='body-label'"));
+        assert!(page.contains("&quot;paragraph&quot;"));
+    }
+
+    #[test]
+    fn json_tree_escapes_values_and_folds_deep_containers() {
+        let tree = ui::json_tree(
+            &serde_json::json!({"a<b": "</script>", "list": [1, true, null], "deep": {"x": {}}}),
+            1,
+        );
+        assert!(tree.contains("&quot;a&lt;b&quot;"));
+        assert!(tree.contains("&quot;&lt;/script&gt;&quot;"));
+        assert!(tree.contains("3 items"));
+        assert_eq!(tree.matches("<details class='json-node' open>").count(), 1);
+        assert!(tree.contains("{}"));
+    }
+
+    #[test]
     fn escape_html_encodes_markup_and_quotes() {
         assert_eq!(
             escape_html("<img src='x'>&"),
@@ -1916,6 +2264,7 @@ mod tests {
 
         let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
         assert!(page.contains("data-slug-source='title'"));
+        assert!(page.contains("data-slug-generate hidden>Generate from title<"));
         assert!(page.contains("maxlength='80'"));
         assert!(page.contains("type='date' name='publication_date'"));
         assert!(page.contains("type='datetime-local' name='published_at'"));
@@ -2322,7 +2671,7 @@ collections:
             author.id
         )));
         assert!(!page.contains("Unrelated draft"));
-        assert!(page.contains("<form method='post' action='/admin/articles' class='editor-form'>"));
+        assert!(page.contains("<form method='post' action='/admin/articles' class='editor-form' id='editor-form' data-editor-form>"));
         let marker = "name='csrf_token' value='";
         let csrf_token = page
             .split_once(marker)
@@ -2464,7 +2813,7 @@ collections:
             .unwrap();
         let record_id = location
             .strip_prefix("/admin/records/")
-            .and_then(|path| path.strip_suffix("/edit"))
+            .and_then(|path| path.strip_suffix("/edit?notice=saved"))
             .unwrap();
 
         let hidden_record_query = serde_json::json!({
@@ -2632,6 +2981,39 @@ collections:
         assert!(edit_page.contains(&format!(
             "name='sections.0.contributors.0.__record' value='{author_id}' list='{author_list}'"
         )));
+        assert!(edit_page.contains(&format!(
+            "<script type='application/json' data-reference-labels>{{\"{author_id}\":\"Ada & \\u003cfriends>\"}}</script>"
+        )));
+        assert!(edit_page.contains("data-open-dialog='api-preview'"));
+        assert!(edit_page.contains("<span class='json-key'>&quot;getDocument&quot;</span>"));
+        assert!(edit_page.contains(&format!("&quot;{author_id}&quot;")));
+        for (uri, authenticated, status) in [
+            ("/admin/authors/options?q=ADA%20%26", true, StatusCode::OK),
+            ("/admin/authors/options?q=nobody", true, StatusCode::OK),
+            ("/admin/unknown/options", true, StatusCode::NOT_FOUND),
+            ("/admin/authors/options", false, StatusCode::SEE_OTHER),
+        ] {
+            let mut request = HttpRequest::builder().uri(uri);
+            if authenticated {
+                request = request.header(header::COOKIE, &cookie);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{uri}");
+            if status == StatusCode::OK {
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let options: Value = serde_json::from_slice(&body).unwrap();
+                let expected = if uri.contains("ADA") {
+                    serde_json::json!([{"id": author_id, "label": "Ada & <friends>"}])
+                } else {
+                    serde_json::json!([])
+                };
+                assert_eq!(options, expected, "{uri}");
+            }
+        }
         let edit_csrf = edit_page
             .split_once(marker)
             .and_then(|(_, tail)| tail.split_once('\''))
@@ -2670,6 +3052,125 @@ collections:
         assert!(public_after_edit_html.contains("&lt;script&gt;hello"));
         assert!(public_after_edit_html.contains("<blockquote>Keep going</blockquote>"));
         assert!(!public_after_edit_html.contains("New draft"));
+
+        // Publishing panel and actions (ADR 0043).
+        async fn send(router: &Router, request: HttpRequest<Body>) -> (StatusCode, String, String) {
+            let response = router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .map(|value| value.to_str().unwrap().to_string())
+                .unwrap_or_default();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, location, String::from_utf8(body.to_vec()).unwrap())
+        }
+        let get = |uri: String| {
+            HttpRequest::builder()
+                .uri(uri)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let post = |uri: String, body: String| {
+            HttpRequest::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let graphql = |id: &str| {
+            let query = serde_json::json!({"query": format!(
+                "query {{ getDocument(id: \"{id}\") {{ data firstPublishedAt lastPublishedAt }} }}"
+            )});
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/graphql")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(query.to_string()))
+                .unwrap()
+        };
+
+        let (_, _, changed_page) =
+            send(&router, get(format!("/admin/records/{record_id}/edit"))).await;
+        assert!(changed_page.contains("data-status='changed'"));
+        assert!(changed_page.contains("<span>Publish changes</span>"));
+        assert!(changed_page.contains("data-open-dialog='confirm-discard'"));
+        assert!(changed_page.contains("data-open-dialog='confirm-unpublish'"));
+        assert!(changed_page.contains("<dt>First published</dt>"));
+        let (_, _, published) = send(&router, graphql(record_id)).await;
+        let published: Value = serde_json::from_str(&published).unwrap();
+        let first = published["data"]["getDocument"]["firstPublishedAt"]
+            .as_str()
+            .unwrap();
+        assert!(first.len() == 20 && first.ends_with('Z'), "{first}");
+
+        let (status, location, _) = send(
+            &router,
+            post(
+                format!("/admin/records/{record_id}/discard"),
+                format!("csrf_token={edit_csrf}"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            location,
+            format!("/admin/records/{record_id}/edit?notice=discarded")
+        );
+        let (_, _, discarded_page) =
+            send(&router, get(format!("/admin/records/{record_id}/edit"))).await;
+        assert!(discarded_page.contains("data-status='published'"));
+        assert!(!discarded_page.contains("New draft"));
+
+        let (status, location, _) = send(
+            &router,
+            post(
+                "/admin/authors".to_string(),
+                format!("csrf_token={edit_csrf}&__intent=publish&name=Grace"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let grace = location
+            .strip_prefix("/admin/records/")
+            .and_then(|path| path.strip_suffix("/edit?notice=published"))
+            .unwrap()
+            .to_string();
+        let (_, _, visible) = send(&router, graphql(&grace)).await;
+        assert!(visible.contains("\"name\":\"Grace\""), "{visible}");
+
+        let (status, _, _) = send(
+            &router,
+            post(
+                format!("/admin/records/{grace}/unpublish"),
+                "csrf_token=wrong".to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, location, _) = send(
+            &router,
+            post(
+                format!("/admin/records/{grace}/unpublish"),
+                format!("csrf_token={edit_csrf}"),
+            ),
+        )
+        .await;
+        assert_eq!(
+            location,
+            format!("/admin/records/{grace}/edit?notice=unpublished"),
+            "{status}"
+        );
+        let (_, _, hidden) = send(&router, graphql(&grace)).await;
+        assert!(hidden.contains("\"getDocument\":null"), "{hidden}");
+        let (_, _, grace_page) = send(&router, get(format!("/admin/records/{grace}/edit"))).await;
+        assert!(grace_page.contains("data-status='draft'"));
+        assert!(grace_page.contains("<span>Publish now</span>"));
+        assert!(grace_page.contains("<dt>First published</dt>"));
+        assert!(!grace_page.contains("confirm-unpublish"));
 
         drop(router);
         drop(registry);

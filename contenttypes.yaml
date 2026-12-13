@@ -10,6 +10,8 @@ collections:
       summary:
         type: textarea
         max_length: 500
+      body:
+        type: richtext
       slug:
         type: slug
         uses: title
@@ -28,9 +30,6 @@ collections:
           news: News
           guide: Guide
         default: news
-      published:
-        type: boolean
-        default: false
       views:
         type: integer
         min: 0
@@ -79,6 +78,7 @@ components:
   calls_to_action:
     name: Calls to action
     singular_name: Call to action
+    label: "{title} – {label}"
     fields:
       title:
         type: text

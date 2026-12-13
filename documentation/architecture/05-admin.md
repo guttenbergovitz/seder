@@ -33,11 +33,12 @@ MiniJinja renders the public route from a prefetched record using HTML
 autoescaping. Template files are read from disk on each render, which permits
 manual reloads without a Cargo build. Rich text remains escaped.
 
-The forms support text, textarea, select, integer, boolean, set, relation,
+The forms support text, textarea, rich text, select, integer, boolean, set, relation,
 repeatable collection, typed block, slug, date, datetime, number, email and URL fields. Collection
 entries have add, remove and move controls. A slug with a source receives a
 live suggestion until manually edited, and the server generates it when the
-input is left blank. Date, UTC datetime and number fields use native input
+input is left blank. Its Generate button replaces an edited slug with one
+derived from the current source value. Date, UTC datetime and number fields use native input
 controls. The editor uses text inputs when a native control would clear a
 submitted value or discard datetime precision. Email and URL inputs use
 keyboard hints and keep the submitted text on a server validation error.
@@ -59,6 +60,44 @@ Richer field kinds, singletons,
 taxonomy editing, field help text,
 media selection, revision history, concurrent edit detection, user roles and
 audit history remain future work.
+
+Relation fields and component block references use a combobox that
+searches drafts of the target type by label through
+`GET /admin/{type}/options`
+([ADR 0042](../adr/0042-record-labels-and-reference-pickers.md)). The
+selected record shows its label with Open and Clear controls; multiple
+relations hide records already chosen. Without JavaScript the field is an ID
+input with a datalist of the first 100 drafts.
+
+The Publishing panel follows [ADR 0043](../adr/0043-system-publication-metadata.md).
+It shows Draft, Published or Changed with first and latest publication
+times, and offers Publish now or Publish changes, Save draft, Discard
+changes and Unpublish as the status allows. Publish submits the editor form
+with `__intent=publish`, so unsaved changes are saved and validated before
+publication; if publication then fails, the draft stays saved and the
+editor explains why. Discard changes and Unpublish confirm in a dialog and
+post to `/admin/records/{id}/discard` and `/admin/records/{id}/unpublish`.
+Once the form changes, the panel shows Unsaved changes and the browser
+warns before leaving. Ctrl or Cmd+S saves and Ctrl or Cmd+Enter publishes.
+Redirects carry a `notice` query that the page shows briefly and removes.
+The record list shows each record's status.
+
+The editor's API response dialog shows the saved draft in the shape GraphQL
+`getDocument` returns after publishing, with the query, a foldable
+syntax-coloured tree, expand and collapse controls and a Copy JSON action.
+The tree is server-rendered `<details>` markup, so folding works without
+JavaScript. Unsaved form changes are not included.
+
+Rich text fields use a Tiptap editor limited to the node and mark set in
+[ADR 0041](../adr/0041-text-only-rich-text.md). The toolbar offers a text
+style list, bold, italic, links, lists, quotations, moving the current block
+up or down (also Alt+Up and Alt+Down) and undo. The editor writes the JSON
+document to a hidden textarea, which remains the editable fallback without
+JavaScript. The bundle `crates/api/src/admin/assets/richtext.js` is
+committed. Rebuild it with `task admin-assets` after changing
+`crates/api/frontend/`; `npm run check` there reports a stale bundle. Bump
+the `?v=` query on the asset URL when a shipped asset changes, because admin
+assets are cached for an hour.
 
 ## Future admin work
 

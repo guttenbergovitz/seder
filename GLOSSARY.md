@@ -22,6 +22,19 @@ A record field with `type: block`. It holds an ordered list of entries.
 Each entry identifies its variant and stores values for that variant's
 declared fields.
 
+## Record label
+
+The name editors see for a record when choosing it, for example in a
+relation field. A record type's `label` names a field or a `{field}`
+pattern; without it the label is the `title` or `name` value, then the
+record ID. See ADR 0042.
+
+## Publication status
+
+Whether the public API serves a record. A **draft** has no published
+revision. A **published** record's draft is its published revision. A
+**changed** record is published and has newer draft changes. See ADR 0043.
+
 ## Slug
 
 A short identifier made up of lowercase ASCII letters and digits separated
