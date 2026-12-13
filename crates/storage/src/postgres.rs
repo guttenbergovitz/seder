@@ -275,13 +275,14 @@ impl Repository for PostgresRepository {
             updated_at: now,
             locale: record.locale.clone(),
             base_id: record.base_id.clone(),
+            revision: 1,
         })
     }
 
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE id = $1",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE id = $1",
             &[&id],
         ).await?;
 
@@ -295,6 +296,7 @@ impl Repository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
             }))
         } else {
             Ok(None)
@@ -318,14 +320,17 @@ impl Repository for PostgresRepository {
             .await?;
         check_relation_targets(&transaction, references).await?;
         let row = transaction
-            .query_opt(
-                "SELECT type, revision + 1 FROM records WHERE id = $1 FOR UPDATE",
-                &[&id],
-            )
+            .query_opt("SELECT type FROM records WHERE id = $1 FOR UPDATE", &[&id])
             .await?
             .ok_or("Document not found")?;
         let record_type: String = row.get(0);
-        let next_revision: i32 = row.get(1);
+        let next_revision: i32 = transaction
+            .query_one(
+                "SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = $1",
+                &[&id],
+            )
+            .await?
+            .get(0);
 
         transaction
             .execute(
@@ -347,6 +352,7 @@ impl Repository for PostgresRepository {
             data: record.data.clone(),
             created_at: String::new(),
             updated_at: now,
+            revision: i64::from(next_revision),
             locale: None,
             base_id: None,
         })
@@ -386,15 +392,19 @@ impl Repository for PostgresRepository {
         Ok(affected > 0)
     }
 
-    async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn publish_revision(
+        &self,
+        id: &str,
+        expected: Option<i64>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let conn = self.conn.lock().await;
         let changed = conn
             .execute(
                 "UPDATE records SET published_revision = revision, last_published_at = $2,
                    first_published_at = COALESCE(first_published_at, $2)
-                 WHERE id = $1",
-                &[&id, &now],
+                 WHERE id = $1 AND ($3::BIGINT IS NULL OR revision = $3)",
+                &[&id, &now, &expected],
             )
             .await?;
         Ok(changed > 0)
@@ -408,33 +418,30 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let Some(row) = transaction
+        // Match restricted deletion's table-before-row lock order.
+        transaction
+            .execute("LOCK TABLE records IN ROW EXCLUSIVE MODE", &[])
+            .await?;
+        let revision = transaction
             .query_opt(
-                "SELECT v.data, r.revision + 1 FROM records r JOIN record_revisions v
-                   ON v.record_id = r.id AND v.revision = r.published_revision
-                 WHERE r.id = $1 FOR UPDATE OF r",
+                "SELECT published_revision FROM records WHERE id = $1 FOR UPDATE",
                 &[&id],
             )
             .await?
-        else {
+            .and_then(|row| row.get::<_, Option<i32>>(0));
+        let Some(revision) = revision else {
             return Ok(false);
         };
-        let data: String = row.get(0);
-        let revision: i32 = row.get(1);
-        transaction
+        let changed = transaction
             .execute(
-                "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, $2, $3, $4)",
-                &[&id, &revision, &data, &now],
-            )
-            .await?;
-        transaction
-            .execute(
-                "UPDATE records SET data = $2, updated_at = $3, revision = $4, published_revision = $4 WHERE id = $1",
-                &[&id, &data, &now, &revision],
+                "UPDATE records r SET data = v.data, updated_at = $2, revision = v.revision
+                 FROM record_revisions v
+                 WHERE r.id = $1 AND v.record_id = r.id AND v.revision = $3",
+                &[&id, &now, &revision],
             )
             .await?;
         transaction.commit().await?;
-        Ok(true)
+        Ok(changed > 0)
     }
 
     async fn publication(
@@ -485,7 +492,7 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let row = conn
             .query_opt(
-                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
              WHERE r.id = $1",
@@ -502,6 +509,7 @@ impl Repository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
             })
         })
         .transpose()
@@ -516,7 +524,7 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let rows = conn
             .query(
-                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
              WHERE r.type = $1 ORDER BY r.id LIMIT $2 OFFSET $3",
@@ -534,6 +542,7 @@ impl Repository for PostgresRepository {
                     updated_at: row.get(4),
                     locale: row.get(5),
                     base_id: row.get(6),
+                    revision: i64::from(row.get::<_, i32>(7)),
                 })
             })
             .collect()
@@ -547,7 +556,7 @@ impl Repository for PostgresRepository {
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1 ORDER BY id LIMIT $2 OFFSET $3",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE type = $1 ORDER BY id LIMIT $2 OFFSET $3",
             &[&record_type, &(limit as i64), &(offset as i64)],
         ).await?;
 
@@ -562,6 +571,7 @@ impl Repository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
             });
         }
 
@@ -646,7 +656,7 @@ impl Repository for PostgresRepository {
         };
 
         let sql = format!(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
             where_clause,
             order_clause,
             filter_values.len() / 2 + 2,
@@ -677,6 +687,7 @@ impl Repository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
             });
         }
 

@@ -96,6 +96,10 @@ All field variants accept `required`, defaulting to `false`.
 | `block` | `blocks: map<string, variant>`, `limit: integer?` | Ordered array of entries with a declared `type` key. Inline entries carry `data` and reusable entries carry a record ID in `ref`. |
 | `relation` | `to: string`, `multiple: boolean?` | A record ID, or an ordered array of IDs with `multiple: true`. The target type must be declared in the registry. Writes check that referenced records exist and match `to`. |
 
+Server-rendered themes can render a validated document with
+`{{ record.data.body | rich_text }}`. The filter escapes text and attributes
+and reports invalid documents as template errors. APIs return the JSON document.
+
 Absent and `null` values pass for optional fields. The application service
 applies defaults to missing publishing scalar, email, URL and multiple-select
 values, including those in existing sets, collection entries and block

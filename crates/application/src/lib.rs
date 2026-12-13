@@ -20,6 +20,7 @@ pub use storage::{Publication, PublicationStatus};
 #[derive(Debug)]
 pub enum ApplicationError {
     Validation(Vec<FieldError>),
+    PublicationConflict,
     InvalidRelation(String),
     RecordReferenced(InboundReference),
     InvalidQuery(String),
@@ -31,6 +32,7 @@ impl fmt::Display for ApplicationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Validation(errors) => write!(formatter, "record validation failed: {errors:?}"),
+            Self::PublicationConflict => formatter.write_str("The draft changed before it could be published. Review the current draft and try again."),
             Self::InvalidRelation(message) => formatter.write_str(message),
             Self::RecordReferenced(reference) => reference.fmt(formatter),
             Self::InvalidQuery(message) => formatter.write_str(message),
@@ -137,6 +139,11 @@ impl ContentService {
         else {
             return Ok(false);
         };
+        self.publish_snapshot(&record).await?;
+        Ok(true)
+    }
+
+    pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
         for reference in self.validate_shape(&record.record_type, &record.data)? {
             let target = self
                 .repository
@@ -149,10 +156,16 @@ impl ContentService {
                 ));
             }
         }
-        self.repository
-            .publish(id)
+        if self
+            .repository
+            .publish_revision(&record.id, Some(record.revision))
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(ApplicationError::Storage)?
+        {
+            Ok(())
+        } else {
+            Err(ApplicationError::PublicationConflict)
+        }
     }
 
     /// Withdraws the record from the public API and keeps its draft.
@@ -737,6 +750,19 @@ fn render_with_components(
     environment.add_filter("web_url", |value: Option<String>| {
         value.filter(|value| is_valid_web_url(value))
     });
+    environment.add_filter(
+        "rich_text",
+        |document: minijinja::value::ViaDeserialize<Value>| {
+            schema::rich_text::render_html(&document.0, "rich text")
+                .map(minijinja::value::Value::from_safe_string)
+                .map_err(|error| {
+                    minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        format!("{}: {}", error.path, error.message),
+                    )
+                })
+        },
+    );
     environment.add_template("record.html", template_source)?;
     let template = environment.get_template("record.html")?;
     let context = minijinja::context! {
@@ -751,6 +777,64 @@ fn render_with_components(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn stale_saved_revision_cannot_be_published() {
+        let registry =
+            Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = ContentService::new(registry, repository);
+        let article = service
+            .create_draft(
+                "articles",
+                json!({
+                    "title": "Article",
+                    "body": {"type": "doc", "content": [{"type": "paragraph", "content": [
+                        {"type": "text", "text": "Łódź <tekst>", "marks": [{"type": "bold"}]}
+                    ]}]}
+                }),
+            )
+            .await
+            .unwrap();
+        service.publish_snapshot(&article).await.unwrap();
+        let first = service
+            .update_draft(&article.id, json!({"title":"Editor A"}))
+            .await
+            .unwrap();
+        let latest = service
+            .update_draft(&article.id, json!({"title":"Editor B"}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.publish_snapshot(&first).await,
+            Err(ApplicationError::PublicationConflict)
+        ));
+        let public = service.public_record(&article.id).await.unwrap().unwrap();
+        assert_eq!(public.revision, article.revision);
+        let page = service
+            .render_composition(
+                include_str!("../../../themes/default/templates/record.html"),
+                &public,
+                RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert!(page.contains("<p><strong>Łódź &lt;tekst&gt;</strong></p>"));
+        service.publish_snapshot(&latest).await.unwrap();
+        assert_eq!(
+            service
+                .public_record(&article.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .data["title"],
+            "Editor B"
+        );
+    }
 
     #[tokio::test]
     async fn two_hosts_resolve_the_same_component_at_publication_without_losing_order() {

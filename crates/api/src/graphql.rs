@@ -167,7 +167,7 @@ impl MutationRoot {
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {
             service
-                .publish(&record.id)
+                .publish_snapshot(&record)
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -189,7 +189,7 @@ impl MutationRoot {
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {
             service
-                .publish(&id)
+                .publish_snapshot(&record)
                 .await
                 .map_err(|error| error.to_string())?;
         }

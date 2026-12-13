@@ -20,6 +20,8 @@ pub struct Record {
     pub data: Value,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(skip)]
+    pub revision: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,7 +190,14 @@ pub trait Repository: Send + Sync {
         id: &str,
         inspector: Option<ReferenceInspector>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
-    async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        self.publish_revision(id, None).await
+    }
+    async fn publish_revision(
+        &self,
+        id: &str,
+        expected: Option<i64>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Replaces the draft with a new revision holding the published data.
     /// Returns `false` when the record is missing or not published.
     async fn discard_draft(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
@@ -395,6 +404,7 @@ pub(crate) async fn check_publication_lifecycle(repo: &dyn Repository) {
     assert_eq!(draft.first_published_at, None);
 
     assert!(repo.publish(&id).await.unwrap());
+    let published_revision = repo.read_published(&id).await.unwrap().unwrap();
     let published = state(repo, id.clone()).await;
     assert_eq!(published.status, PublicationStatus::Published);
     let first = published.first_published_at.clone().unwrap();
@@ -403,13 +413,25 @@ pub(crate) async fn check_publication_lifecycle(repo: &dyn Repository) {
     let update = UpdateRecord {
         data: json!({"title": "Two"}),
     };
-    repo.update(&id, &update).await.unwrap();
+    let previous_draft = repo.update(&id, &update).await.unwrap();
+    let latest_draft = repo.update(&id, &update).await.unwrap();
+    assert!(!repo
+        .publish_revision(&id, Some(previous_draft.revision))
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.read_published(&id).await.unwrap().unwrap().revision,
+        published_revision.revision
+    );
     assert_eq!(
         state(repo, id.clone()).await.status,
         PublicationStatus::Changed
     );
 
     assert!(repo.discard_draft(&id).await.unwrap());
+    let after_discard = repo.read_published(&id).await.unwrap().unwrap();
+    assert_eq!(after_discard.revision, published_revision.revision);
+    assert_eq!(after_discard.updated_at, published_revision.updated_at);
     assert_eq!(
         repo.read(&id).await.unwrap().unwrap().data,
         json!({"title": "One"})
@@ -418,6 +440,12 @@ pub(crate) async fn check_publication_lifecycle(repo: &dyn Repository) {
         state(repo, id.clone()).await.status,
         PublicationStatus::Published
     );
+    let fresh_draft = repo.update(&id, &update).await.unwrap();
+    assert!(fresh_draft.revision > latest_draft.revision);
+    assert!(repo
+        .publish_revision(&id, Some(fresh_draft.revision))
+        .await
+        .unwrap());
 
     assert!(repo.unpublish(&id).await.unwrap());
     let unpublished = state(repo, id.clone()).await;
