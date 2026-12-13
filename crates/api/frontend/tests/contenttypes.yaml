@@ -1,9 +1,11 @@
 collections:
   articles:
+    seo: true
     name: Articles
     singular_name: Article
     fields:
       title: {type: text, required: true}
+      summary: {type: textarea}
       body: {type: richtext}
       related: {type: relation, to: articles}
       body_blocks:
@@ -13,3 +15,16 @@ collections:
             fields:
               content: {type: text}
               notes: {type: richtext}
+  guides:
+    name: Guides
+    singular_name: Guide
+    fields:
+      title: {type: text, required: true}
+      summary: {type: textarea, admin: {tab: Metadata}}
+      priority: {type: integer, required: true, min: 1, admin: {tab: Metadata}}
+      category: {type: text, admin: {placement: sidebar}}
+      internal_note: {type: text, admin: {tab: Review}}
+      display_heading: {type: text, fallback: "{title} guide", admin: {tab: Metadata}}
+      edition_date: {type: date, fallback: first_published_at, admin: {placement: sidebar}}
+      featured_default: {type: boolean, default: true, admin: {tab: Review}}
+      featured: {type: boolean, fallback: featured_default, admin: {tab: Metadata}}

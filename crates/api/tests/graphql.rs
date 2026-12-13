@@ -1041,3 +1041,306 @@ async fn rich_text_keeps_its_structure_and_rejects_malformed_documents_through_g
             .starts_with("body"));
     }
 }
+
+#[tokio::test]
+async fn read_time_fallbacks_keep_overrides_out_of_storage_until_supplied() {
+    use serde_json::json;
+
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  guides:
+    name: Guides
+    singular_name: Guide
+    fields:
+      title: {type: text, required: true}
+      heading: {type: text, fallback: "{title} guide"}
+      rank: {type: integer, fallback: views}
+      views: {type: integer}
+      publication_date: {type: date, fallback: first_published_at}
+      slug: {type: slug, uses: title}
+"#,
+        )
+        .unwrap(),
+    );
+    assert!(schema::validate::validate_registry(&registry).is_ok());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service.clone())
+        .data(MutationAccess(true))
+        .finish();
+    let execute = |query: String| async {
+        let response = schema.execute(query).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        response.data.into_json().unwrap()
+    };
+
+    let draft = execute(
+        r#"mutation { createDocument(type: "guides", publish: false,
+        data: {title: "Harbour", heading: " ", views: 10, publication_date: null}) {
+        id data derivedFields
+    } }"#
+            .to_string(),
+    )
+    .await;
+    let id = draft["createDocument"]["id"].as_str().unwrap();
+    assert_eq!(draft["createDocument"]["data"]["heading"], "Harbour guide");
+    assert_eq!(
+        draft["createDocument"]["derivedFields"],
+        json!(["heading", "rank"])
+    );
+    let stored = repository.read(id).await.unwrap().unwrap();
+    for field in ["heading", "publication_date", "rank"] {
+        assert!(stored.data.get(field).is_none());
+    }
+    assert!(service.publish(id).await.unwrap());
+    let result = execute(format!(
+        r#"{{ getDocument(id: "{id}") {{ data derivedFields firstPublishedAt }} }}"#
+    ))
+    .await;
+    let doc = &result["getDocument"];
+    let timestamp = doc["firstPublishedAt"].as_str().unwrap();
+    assert_eq!(doc["data"]["publication_date"], &timestamp[..10]);
+    assert_eq!(
+        doc["derivedFields"],
+        json!(["heading", "publication_date", "rank"])
+    );
+
+    execute(
+        r#"mutation { createDocument(type: "guides", data: {title: "Map", views: 2}) { id } }"#
+            .to_string(),
+    )
+    .await;
+    let response = execute(
+        r#"{ listDocuments(type: "guides", options: {sortBy: "rank"}) { data } }"#.to_string(),
+    )
+    .await;
+    assert_eq!(response["listDocuments"][0]["data"]["title"], "Map");
+    assert_eq!(response["listDocuments"][1]["data"]["title"], "Harbour");
+    let response = execute(
+        r#"{ listDocuments(type: "guides", options: {filter: "{\"rank\":10}"}) { id } }"#
+            .to_string(),
+    )
+    .await;
+    assert_eq!(response["listDocuments"], json!([{"id":id}]));
+
+    let changed = execute(format!(
+        r#"mutation {{ updateDocument(id: "{id}", publish: false,
+        data: {{title: "New shore", heading: "Manual", views: 5}}) {{ data derivedFields }} }}"#
+    ))
+    .await;
+    assert_eq!(changed["updateDocument"]["data"]["heading"], "Manual");
+    assert_eq!(
+        changed["updateDocument"]["derivedFields"],
+        json!(["publication_date", "rank"])
+    );
+    assert_eq!(
+        repository.read(id).await.unwrap().unwrap().data["heading"],
+        "Manual"
+    );
+    assert!(repository
+        .read_published(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .data
+        .get("heading")
+        .is_none());
+
+    let cleared = execute(format!(
+        r#"mutation {{ updateDocument(id: "{id}",
+        data: {{title: "New shore", heading: "", views: 5}}) {{ data derivedFields }} }}"#
+    ))
+    .await;
+    assert_eq!(
+        cleared["updateDocument"]["data"]["heading"],
+        "New shore guide"
+    );
+    assert_eq!(cleared["updateDocument"]["data"]["slug"], "harbour");
+    let published = repository.read_published(id).await.unwrap().unwrap();
+    assert!(published.data.get("heading").is_none());
+    let html = service
+        .render_composition(
+            "{{ record.data.heading }}",
+            &published,
+            application::RenderMode::Published,
+        )
+        .await
+        .unwrap();
+    assert_eq!(html, "New shore guide");
+}
+
+#[tokio::test]
+async fn seo_resolves_from_the_snapshot_and_persists_only_overrides() {
+    use serde_json::json;
+
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  guides:
+    name: Guides
+    singular_name: Guide
+    seo: true
+    fields:
+      title: {type: text, required: true}
+      summary: {type: textarea}
+"#,
+        )
+        .unwrap(),
+    );
+    assert!(schema::validate::validate_registry(&registry).is_ok());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let graphql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service.clone())
+        .data(MutationAccess(true))
+        .finish();
+    let execute = |query: String| async {
+        let response = graphql.execute(query).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        response.data.into_json().unwrap()
+    };
+
+    let published = execute(
+        r#"mutation { createDocument(type: "guides", data: {
+        title: "Harbour", summary: "A short editorial summary.",
+        seo: {title: "Read about <Gdańsk>", noindex: false, description: " "}
+    }) { id data seoOverriddenFields } }"#
+            .to_string(),
+    )
+    .await;
+    let document = &published["createDocument"];
+    let id = document["id"].as_str().unwrap();
+    assert_eq!(document["seoOverriddenFields"], json!(["title", "noindex"]));
+    assert_eq!(
+        document["data"]["seo"]["description"],
+        "A short editorial summary."
+    );
+    assert_eq!(document["data"]["seo"]["og_title"], "Read about <Gdańsk>");
+    assert_eq!(
+        document["data"]["seo"]["canonical"],
+        format!("/guides/{id}")
+    );
+    let stored = repository.read_published(id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.data["seo"],
+        json!({"title":"Read about <Gdańsk>","noindex":false})
+    );
+    let theme = include_str!("../../../themes/default/templates/record.html");
+    let page = service
+        .render_composition(theme, &stored, application::RenderMode::Published)
+        .await
+        .unwrap();
+    assert!(page.contains("<title>Read about &lt;Gdańsk&gt;</title>"));
+    assert!(
+        page.contains(&format!(
+            "rel=\"canonical\" href=\"&#x2f;guides&#x2f;{id}\""
+        )),
+        "{page}"
+    );
+
+    execute(format!(
+        r#"mutation {{ updateDocument(id: "{id}", publish:false, data:
+        {{title:"New harbour", summary:"Draft", seo:{{title:"", noindex:null}}}}) {{ id }} }}"#
+    ))
+    .await;
+    assert!(repository
+        .read(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .data
+        .get("seo")
+        .is_none());
+    let before = execute(format!(
+        r#"{{ getDocument(id: "{id}") {{ data seoOverriddenFields }} }}"#
+    ))
+    .await;
+    assert_eq!(
+        before["getDocument"]["data"]["seo"]["title"],
+        "Read about <Gdańsk>"
+    );
+    assert!(service.publish(id).await.unwrap());
+    let after = execute(format!(
+        r#"{{ getDocument(id: "{id}") {{ data seoOverriddenFields }} }}"#
+    ))
+    .await;
+    assert_eq!(after["getDocument"]["data"]["seo"]["title"], "New harbour");
+    assert_eq!(after["getDocument"]["seoOverriddenFields"], json!([]));
+}
+
+#[tokio::test]
+async fn publication_schedule_requires_write_access_and_reports_utc_times() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repo));
+    let record = service
+        .create_draft("pages", serde_json::json!({"title": "Soon"}))
+        .await
+        .unwrap();
+    let state = service
+        .publication(std::slice::from_ref(&record.id))
+        .await
+        .unwrap()
+        .remove(&record.id)
+        .unwrap();
+    service
+        .change_schedule(
+            &record.id,
+            application::ScheduleChange {
+                version: state.schedule.version,
+                revision: state.draft_revision,
+                publish_at: Some(4_102_444_800),
+                unpublish_at: Some(4_102_448_400),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let query = format!(
+        r#"{{ publicationSchedule(id: "{}") {{ publishAt unpublishAt revision error }} }}"#,
+        record.id
+    );
+    let schema = |access| {
+        Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .data(MutationAccess(access))
+            .finish()
+    };
+
+    let denied = schema(false).execute(query.as_str()).await;
+    assert!(denied.errors[0].message.contains("write access"));
+
+    let response = schema(true).execute(query.as_str()).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.into_json().unwrap()["publicationSchedule"],
+        serde_json::json!({
+            "publishAt": "2100-01-01T00:00:00Z",
+            "unpublishAt": "2100-01-01T01:00:00Z",
+            "revision": state.draft_revision.to_string(),
+            "error": null
+        })
+    );
+    // A scheduled draft is not public yet.
+    let public = schema(true)
+        .execute(format!(r#"{{ getDocument(id: "{}") {{ id }} }}"#, record.id).as_str())
+        .await;
+    assert_eq!(
+        public.data.into_json().unwrap()["getDocument"],
+        serde_json::Value::Null
+    );
+}

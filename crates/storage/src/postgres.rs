@@ -1,6 +1,7 @@
 use crate::{
-    inspect_active_references, CreateRecord, InvalidReference, Publication, Record,
-    ReferenceInspector, RelationReference, Repository, SortOptions, UpdateRecord,
+    inspect_active_references, schedule, CreateRecord, DuePublication, InvalidReference,
+    Publication, Record, ReferenceInspector, RelationReference, Repository, Schedule,
+    ScheduleChange, SortOptions, UpdateRecord,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -201,6 +202,15 @@ impl PostgresRepository {
                 )
                 .await?;
         }
+        for (column, declaration) in schedule::COLUMNS {
+            client
+                .execute(
+                    &format!("ALTER TABLE records ADD COLUMN IF NOT EXISTS {column} {declaration}"),
+                    &[],
+                )
+                .await?;
+        }
+        client.batch_execute(schedule::INDEXES).await?;
         // Records published before these columns existed take the time their
         // published revision was saved; the exact publication time is unknown.
         client
@@ -401,9 +411,12 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let changed = conn
             .execute(
-                "UPDATE records SET published_revision = revision, last_published_at = $2,
-                   first_published_at = COALESCE(first_published_at, $2)
+                &format!(
+                    "UPDATE records SET published_revision = revision, last_published_at = $2,
+                   first_published_at = COALESCE(first_published_at, $2), {}
                  WHERE id = $1 AND ($3::BIGINT IS NULL OR revision = $3)",
+                    schedule::CLEAR
+                ),
                 &[&id, &now, &expected],
             )
             .await?;
@@ -451,7 +464,8 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let rows = conn
             .query(
-                "SELECT id, revision, published_revision, first_published_at, last_published_at
+                "SELECT id, revision, published_revision, first_published_at, last_published_at,
+                    schedule_version, publish_at, unpublish_at, scheduled_revision, schedule_error
                  FROM records WHERE id = ANY($1)",
                 &[&ids],
             )
@@ -468,6 +482,13 @@ impl Repository for PostgresRepository {
                         published.map(i64::from),
                         row.get(3),
                         row.get(4),
+                        Schedule {
+                            version: row.get(5),
+                            publish_at: row.get(6),
+                            unpublish_at: row.get(7),
+                            revision: row.get::<_, Option<i32>>(8).map(i64::from),
+                            error: row.get(9),
+                        },
                     ),
                 )
             })
@@ -478,11 +499,114 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let changed = conn
             .execute(
-                "UPDATE records SET published_revision = NULL WHERE id = $1",
+                &format!(
+                    "UPDATE records SET published_revision = NULL, {} WHERE id = $1",
+                    schedule::CLEAR
+                ),
                 &[&id],
             )
             .await?;
         Ok(changed > 0)
+    }
+
+    async fn change_schedule(
+        &self,
+        id: &str,
+        change: ScheduleChange,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        if change.publish_at.is_some() {
+            check_relation_targets(&transaction, references).await?;
+        }
+        let changed = transaction
+            .execute(
+                &schedule::CHANGE.replace('?', "$"),
+                &[
+                    &id,
+                    &change.revision,
+                    &change.version,
+                    &change.publish_at,
+                    &change.unpublish_at,
+                ],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(changed > 0)
+    }
+
+    async fn due_publications(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<DuePublication>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn
+            .query(&schedule::DUE.replace('?', "$"), &[&now, &limit])
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let raw: Option<String> = row.get(3);
+                Ok(DuePublication {
+                    id: row.get(0),
+                    version: row.get(1),
+                    record_type: row.get(2),
+                    data: raw.as_deref().map(serde_json::from_str).transpose()?,
+                    expires: row.get(4),
+                })
+            })
+            .collect()
+    }
+
+    async fn apply_due_publication(
+        &self,
+        due: &DuePublication,
+        now: i64,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let changed = if due.expires {
+            transaction
+                .execute(
+                    &schedule::EXPIRE.replace('?', "$"),
+                    &[&due.id, &due.version],
+                )
+                .await?
+        } else {
+            check_relation_targets(&transaction, references).await?;
+            transaction
+                .execute(
+                    &schedule::PUBLISH.replace('?', "$"),
+                    &[&due.id, &due.version, &now.to_string()],
+                )
+                .await?
+        };
+        transaction.commit().await?;
+        Ok(changed > 0)
+    }
+
+    async fn fail_due_publication(
+        &self,
+        due: &DuePublication,
+        error: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            &schedule::FAIL.replace('?', "$"),
+            &[&due.id, &due.version, &error],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn read_published(
@@ -727,6 +851,12 @@ mod tests {
         let writer = test_repo().await;
         let deleter = test_repo().await;
         crate::verify_reference_guard_across_connections(&writer, &deleter).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn schedules_publish_pinned_revisions_and_expire_once() {
+        crate::check_schedule_lifecycle(&test_repo().await).await;
     }
 
     #[tokio::test]

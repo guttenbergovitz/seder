@@ -7,6 +7,30 @@ function selectTab(tab) {
   }
 }
 
+document.querySelectorAll('[data-editor-tabs]').forEach(group => {
+  const tablist = group.querySelector('[role=tablist]');
+  const tabs = [...tablist.querySelectorAll('[role=tab]')];
+  for (const tab of tabs) {
+    const panel = document.getElementById(tab.getAttribute('aria-controls'));
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', tab.id);
+  }
+  group.dataset.tabsReady = '';
+  tablist.hidden = false;
+  selectTab(tabs.find(tab => tab.getAttribute('aria-selected') === 'true'));
+
+  const form = group.closest('form');
+  form.addEventListener('invalid', event => {
+    // Native validation checks every tab. Reveal the first invalid control
+    // before the browser tries to focus it.
+    const first = Array.from(form.elements).find(control => control.willValidate && !control.validity.valid);
+    if (event.target !== first) return;
+    const panel = first.closest('[role=tabpanel]');
+    const tab = tabs.find(item => item.getAttribute('aria-controls') === panel?.id);
+    if (tab) selectTab(tab);
+  }, true);
+});
+
 document.addEventListener('keydown', event => {
   const tab = event.target.closest('[role=tab]');
   if (!tab || !['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;

@@ -4,7 +4,9 @@ use serde_json::Value;
 use std::{collections::HashMap, error::Error, fmt};
 
 pub mod postgres;
+mod schedule;
 pub mod sqlite;
+pub use schedule::{DuePublication, Schedule, ScheduleChange};
 
 #[derive(Debug, Clone)]
 pub struct SortOptions {
@@ -43,6 +45,8 @@ pub enum PublicationStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publication {
     pub status: PublicationStatus,
+    pub draft_revision: i64,
+    pub schedule: Schedule,
     /// Unix seconds, like the other record timestamps.
     pub first_published_at: Option<String>,
     pub last_published_at: Option<String>,
@@ -54,6 +58,7 @@ impl Publication {
         published_revision: Option<i64>,
         first_published_at: Option<String>,
         last_published_at: Option<String>,
+        schedule: Schedule,
     ) -> Self {
         let status = match published_revision {
             None => PublicationStatus::Draft,
@@ -62,6 +67,8 @@ impl Publication {
         };
         Self {
             status,
+            draft_revision: revision,
+            schedule,
             first_published_at,
             last_published_at,
         }
@@ -207,6 +214,28 @@ pub trait Repository: Send + Sync {
         ids: &[String],
     ) -> Result<HashMap<String, Publication>, Box<dyn Error + Send + Sync>>;
     async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn change_schedule(
+        &self,
+        id: &str,
+        change: ScheduleChange,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn due_publications(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<DuePublication>, Box<dyn Error + Send + Sync>>;
+    async fn apply_due_publication(
+        &self,
+        due: &DuePublication,
+        now: i64,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn fail_due_publication(
+        &self,
+        due: &DuePublication,
+        error: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn read_published(
         &self,
         id: &str,
@@ -475,4 +504,133 @@ pub(crate) async fn check_publication_lifecycle(repo: &dyn Repository) {
         .await
         .unwrap()
         .is_empty());
+}
+
+/// Shared scheduling check for both backends (ADR 0047).
+#[cfg(test)]
+pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
+    use serde_json::json;
+    async fn state(repo: &dyn Repository, id: &str) -> Publication {
+        let mut states = repo.publication(&[id.to_string()]).await.unwrap();
+        states.remove(id).unwrap()
+    }
+    async fn create(repo: &dyn Repository, title: &str) -> Record {
+        repo.create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": title}),
+            locale: None,
+            base_id: None,
+        })
+        .await
+        .unwrap()
+    }
+    let change = |state: &Publication, publish_at, unpublish_at| ScheduleChange {
+        version: state.schedule.version,
+        revision: state.draft_revision,
+        publish_at,
+        unpublish_at,
+    };
+
+    // Scheduling pins the saved draft; a later edit is not what goes live.
+    let record = create(repo, "Pinned").await;
+    let id = record.id.as_str();
+    let before = state(repo, id).await;
+    assert!(repo
+        .change_schedule(id, change(&before, Some(100), Some(200)), Vec::new())
+        .await
+        .unwrap());
+    let scheduled = state(repo, id).await;
+    assert!(scheduled.schedule.is_active());
+    assert_eq!(scheduled.schedule.revision, Some(before.draft_revision));
+    // A stale schedule version is rejected.
+    assert!(!repo
+        .change_schedule(id, change(&before, Some(150), None), Vec::new())
+        .await
+        .unwrap());
+    repo.update(
+        id,
+        &UpdateRecord {
+            data: json!({"title": "Later edit"}),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(repo.due_publications(99, 10).await.unwrap().is_empty());
+
+    let due = repo.due_publications(100, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert!(!due[0].expires);
+    assert_eq!(due[0].data, Some(json!({"title": "Pinned"})));
+    assert!(repo
+        .apply_due_publication(&due[0], 100, Vec::new())
+        .await
+        .unwrap());
+    // Applying the same action twice does nothing.
+    assert!(!repo
+        .apply_due_publication(&due[0], 100, Vec::new())
+        .await
+        .unwrap());
+    let published = repo.read_published(id).await.unwrap().unwrap();
+    assert_eq!(published.data, json!({"title": "Pinned"}));
+    let live = state(repo, id).await;
+    assert_eq!(live.status, PublicationStatus::Changed);
+    assert_eq!(live.first_published_at.as_deref(), Some("100"));
+    assert_eq!(live.schedule.publish_at, None);
+    assert_eq!(live.schedule.unpublish_at, Some(200));
+
+    let due = repo.due_publications(200, 10).await.unwrap();
+    assert!(due[0].expires);
+    assert!(repo
+        .apply_due_publication(&due[0], 200, Vec::new())
+        .await
+        .unwrap());
+    assert!(repo.read_published(id).await.unwrap().is_none());
+    assert!(!state(repo, id).await.schedule.is_active());
+
+    // When both deadlines passed during downtime, expiry wins and nothing goes live.
+    let late = create(repo, "Late").await;
+    let initial = state(repo, &late.id).await;
+    repo.change_schedule(&late.id, change(&initial, Some(300), Some(400)), Vec::new())
+        .await
+        .unwrap();
+    let due = repo.due_publications(500, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert!(due[0].expires);
+    repo.apply_due_publication(&due[0], 500, Vec::new())
+        .await
+        .unwrap();
+    let after = state(repo, &late.id).await;
+    assert_eq!(after.status, PublicationStatus::Draft);
+    assert_eq!(after.first_published_at, None);
+
+    // A failed action is kept for the editor and no longer retried.
+    let failing = create(repo, "Failing").await;
+    let initial = state(repo, &failing.id).await;
+    repo.change_schedule(&failing.id, change(&initial, Some(600), None), Vec::new())
+        .await
+        .unwrap();
+    let due = repo.due_publications(600, 10).await.unwrap();
+    repo.fail_due_publication(&due[0], "title: required")
+        .await
+        .unwrap();
+    assert_eq!(
+        state(repo, &failing.id).await.schedule.error.as_deref(),
+        Some("title: required")
+    );
+    assert!(repo.due_publications(700, 10).await.unwrap().is_empty());
+
+    // Publish now cancels the schedule; an expiry alone needs a published record.
+    let current = state(repo, &failing.id).await;
+    assert!(!repo
+        .change_schedule(&failing.id, change(&current, None, Some(900)), Vec::new())
+        .await
+        .unwrap());
+    repo.publish(&failing.id).await.unwrap();
+    let current = state(repo, &failing.id).await;
+    assert!(!current.schedule.is_active());
+    assert_eq!(current.schedule.error, None);
+    assert!(repo
+        .change_schedule(&failing.id, change(&current, None, Some(900)), Vec::new())
+        .await
+        .unwrap());
 }

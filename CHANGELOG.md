@@ -6,6 +6,24 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- Define named editor tabs and sidebar fields in the content type schema.
+  All groups save together, and validation selects the tab containing the
+  first error.
+- Resolve scalar field fallbacks at read time. The editor shows inherited
+  values, and GraphQL reports which values were derived and applies filters
+  and sorting to them.
+- Enable the SEO preset per record type. The editor previews titles,
+  descriptions and canonical links while typing. The default theme and
+  GraphQL use resolved search and social metadata.
+- Schedule publication and expiry from the Publishing panel. A schedule pins
+  the saved revision, so later drafts do not go live with it. The server
+  applies due actions at startup and every five seconds, records failed
+  publications for the editor, and the record list marks scheduled and
+  failed records. Authorised GraphQL clients can read
+  `publicationSchedule` (ADR 0047).
+
 ### Changed
 
 - Open the formatted API response and the rendered draft page from one

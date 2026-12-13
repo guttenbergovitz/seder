@@ -21,7 +21,8 @@ PostgreSQL adapter and separate integration tests. GraphQL supports public
 reads and authenticated writes.
 
 The development build includes a catalogue with 50 component examples.
-Managed media, field placement and SEO defaults, locale editions and fallback, and
+The example Articles collection includes the SEO preset and its search preview.
+Managed media, locale editions and fallback, and
 installable themes remain on the [roadmap](documentation/ROADMAP.md).
 See [STATUS.md](STATUS.md) for the verified release scope and remaining work.
 

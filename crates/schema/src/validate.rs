@@ -51,6 +51,8 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
         .chain(registry.components.iter())
     {
         crate::label::validate(record_type, definition, &mut errors);
+        crate::fallback::validate(record_type, definition, &mut errors);
+        crate::seo::validate_preset(record_type, definition, &mut errors);
         for (field_name, field) in &definition.fields {
             validate_field_definition(
                 registry,
@@ -99,6 +101,43 @@ fn validate_field_definition(
             message: format!("nested field depth exceeds {MAX_NESTED_FIELD_DEPTH}"),
         });
         return;
+    }
+
+    if depth != 0 && field.fallback().is_some() {
+        errors.push(FieldError {
+            path: format!("{path}.fallback"),
+            message: "only top-level fields can derive fallback values".to_string(),
+        });
+    }
+
+    if let Some(admin) = field.admin() {
+        let nested = depth != 0 && (admin.placement.is_some() || admin.tab.is_some());
+        if nested {
+            errors.push(FieldError {
+                path: format!("{path}.admin"),
+                message: "only top-level fields can change placement".to_string(),
+            });
+        }
+        if let Some(tab) = &admin.tab {
+            let message = if admin.placement == Some(crate::FieldPlacement::Sidebar) {
+                Some("sidebar fields cannot belong to a tab")
+            } else if tab.trim().is_empty()
+                || tab.trim() != tab
+                || tab.chars().any(char::is_control)
+            {
+                Some(
+                    "tab must be a non-empty name without surrounding spaces or control characters",
+                )
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                errors.push(FieldError {
+                    path: format!("{path}.admin.tab"),
+                    message: message.to_string(),
+                });
+            }
+        }
     }
 
     let nested_fields = match field {
@@ -213,6 +252,7 @@ fn validate_field_definition(
             multiple,
             required,
             limit,
+            ..
         } => {
             if options.is_empty() {
                 errors.push(FieldError {
@@ -362,12 +402,18 @@ pub fn validate(type_key: &str, data: &Value, registry: &Registry) -> Result<(),
 
     // Check for unknown fields
     for key in obj.keys() {
-        if !record_type.fields.contains_key(key) {
+        if !record_type.fields.contains_key(key)
+            && !(key == "seo" && record_type.seo_preset().is_some())
+        {
             errors.push(FieldError {
                 path: key.clone(),
                 message: "unknown field".to_string(),
             });
         }
+    }
+
+    if record_type.seo_preset().is_some() {
+        crate::seo::validate_override(obj.get("seo"), &mut errors);
     }
 
     // Validate each defined field
@@ -519,10 +565,17 @@ fn validate_blocks(
     }
 }
 
-fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut Vec<FieldError>) {
+pub(crate) fn validate_field(
+    path: &str,
+    field: &Field,
+    value: Option<&Value>,
+    errors: &mut Vec<FieldError>,
+) {
+    let value =
+        value.filter(|value| field.fallback().is_none() || !crate::fallback::is_blank(value));
     match value {
         None | Some(Value::Null) => {
-            if field.is_required() {
+            if field.is_required() && field.fallback().is_none() {
                 errors.push(FieldError {
                     path: path.to_string(),
                     message: "required field missing".to_string(),
@@ -874,5 +927,55 @@ collections:
         let errors = result.unwrap_err();
         assert_eq!(errors[0].path, "unknown");
         assert_eq!(errors[0].message, "unknown field");
+    }
+
+    #[test]
+    fn validates_editor_field_placement() {
+        let config = r#"
+collections:
+  guides:
+    name: Guides
+    singular_name: Guide
+    fields:
+      title: {type: text}
+      summary: {type: textarea, admin: {tab: Metadata}}
+      category: {type: text, admin: {placement: sidebar}}
+      section:
+        type: block
+        admin: {tab: Content}
+        blocks:
+          text:
+            fields:
+              body: {type: text}
+"#;
+        let registry = crate::Registry::from_yaml(config).unwrap();
+        assert!(super::validate_registry(&registry).is_ok());
+        let serialized = serde_yaml::to_string(&registry).unwrap();
+        assert!(
+            super::validate_registry(&crate::Registry::from_yaml(&serialized).unwrap()).is_ok()
+        );
+
+        let invalid = config
+            .replace("tab: Metadata", "tab: ' '")
+            .replace("placement: sidebar", "placement: sidebar, tab: Details")
+            .replace(
+                "body: {type: text}",
+                "body: {type: text, admin: {tab: Content}}",
+            );
+        let errors =
+            super::validate_registry(&crate::Registry::from_yaml(&invalid).unwrap()).unwrap_err();
+        let paths: Vec<_> = errors.iter().map(|error| error.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "guides.summary.admin.tab",
+                "guides.category.admin.tab",
+                "guides.section.blocks.text.body.admin",
+            ]
+        );
+        assert!(crate::Registry::from_yaml(
+            &config.replace("placement: sidebar", "placement: other")
+        )
+        .is_err());
     }
 }

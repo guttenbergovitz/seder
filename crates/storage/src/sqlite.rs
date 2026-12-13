@@ -1,6 +1,7 @@
 use crate::{
-    inspect_active_references, CreateRecord, InvalidReference, Publication, Record,
-    ReferenceInspector, RelationReference, Repository, SortOptions, UpdateRecord,
+    inspect_active_references, schedule, CreateRecord, DuePublication, InvalidReference,
+    Publication, Record, ReferenceInspector, RelationReference, Repository, Schedule,
+    ScheduleChange, SortOptions, UpdateRecord,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -175,6 +176,10 @@ impl SqliteRepository {
 
             ensure_record_column(&conn, "first_published_at", "first_published_at TEXT")?;
             ensure_record_column(&conn, "last_published_at", "last_published_at TEXT")?;
+            for (column, declaration) in schedule::COLUMNS {
+                ensure_record_column(&conn, column, &format!("{column} {declaration}"))?;
+            }
+            conn.execute_batch(schedule::INDEXES)?;
             // Records published before these columns existed take the time their
             // published revision was saved; the exact publication time is unknown.
             conn.execute(
@@ -398,9 +403,12 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let changed = conn.execute(
-                "UPDATE records SET published_revision = revision, last_published_at = ?2,
-                   first_published_at = COALESCE(first_published_at, ?2)
+                &format!(
+                    "UPDATE records SET published_revision = revision, last_published_at = ?2,
+                   first_published_at = COALESCE(first_published_at, ?2), {}
                  WHERE id = ?1 AND (?3 IS NULL OR revision = ?3)",
+                    schedule::CLEAR
+                ),
                 params![id, now, expected],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
@@ -452,7 +460,8 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut statement = conn.prepare(
-                "SELECT revision, published_revision, first_published_at, last_published_at
+                "SELECT revision, published_revision, first_published_at, last_published_at,
+                    schedule_version, publish_at, unpublish_at, scheduled_revision, schedule_error
                  FROM records WHERE id = ?1",
             )?;
             let mut states = HashMap::with_capacity(ids.len());
@@ -464,6 +473,13 @@ impl Repository for SqliteRepository {
                             row.get(1)?,
                             row.get(2)?,
                             row.get(3)?,
+                            Schedule {
+                                version: row.get(4)?,
+                                publish_at: row.get(5)?,
+                                unpublish_at: row.get(6)?,
+                                revision: row.get(7)?,
+                                error: row.get(8)?,
+                            },
                         ))
                     })
                     .optional()?;
@@ -485,13 +501,118 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let changed = conn.execute(
-                "UPDATE records SET published_revision = NULL WHERE id = ?1",
+                &format!(
+                    "UPDATE records SET published_revision = NULL, {} WHERE id = ?1",
+                    schedule::CLEAR
+                ),
                 params![id],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
         .await
         .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn change_schedule(
+        &self,
+        id: &str,
+        change: ScheduleChange,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let id = id.to_owned();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if change.publish_at.is_some() {
+                check_relation_targets(&transaction, references)?;
+            }
+            let changed = transaction.execute(
+                schedule::CHANGE,
+                params![
+                    id,
+                    change.revision,
+                    change.version,
+                    change.publish_at,
+                    change.unpublish_at
+                ],
+            )?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await?
+    }
+
+    async fn due_publications(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<DuePublication>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(schedule::DUE)?;
+            let mut rows = statement.query(params![now, limit])?;
+            let mut due = Vec::new();
+            while let Some(row) = rows.next()? {
+                let raw: Option<String> = row.get(3)?;
+                due.push(DuePublication {
+                    id: row.get(0)?,
+                    version: row.get(1)?,
+                    record_type: row.get(2)?,
+                    data: raw.as_deref().map(serde_json::from_str).transpose()?,
+                    expires: row.get(4)?,
+                });
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(due)
+        })
+        .await?
+    }
+
+    async fn apply_due_publication(
+        &self,
+        due: &DuePublication,
+        now: i64,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let (id, version, expires) = (due.id.clone(), due.version, due.expires);
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = if expires {
+                transaction.execute(schedule::EXPIRE, params![id, version])?
+            } else {
+                check_relation_targets(&transaction, references)?;
+                transaction.execute(schedule::PUBLISH, params![id, version, now.to_string()])?
+            };
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await?
+    }
+
+    async fn fail_due_publication(
+        &self,
+        due: &DuePublication,
+        error: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (id, version, error) = (due.id.clone(), due.version, error.to_owned());
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(schedule::FAIL, params![id, version, error])?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await?
     }
 
     async fn read_published(
@@ -847,6 +968,11 @@ mod tests {
         // Original key unchanged
         let result = repo.get_metadata("schema_hash").await.unwrap();
         assert_eq!(result, Some("def456".to_string()));
+    }
+
+    #[tokio::test]
+    async fn schedules_publish_pinned_revisions_and_expire_once() {
+        crate::check_schedule_lifecycle(&test_repo().await).await;
     }
 
     #[tokio::test]

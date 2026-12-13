@@ -842,6 +842,12 @@ h3 {
   margin-bottom: 0;
 }
 
+.fallback-hint {
+  display: block;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+
 .field-label {
   display: block;
   margin-bottom: 8px;
@@ -921,15 +927,41 @@ input[type='checkbox'] {
   vertical-align: middle;
 }
 
-.ui-box.publish-card {
+.editor-rail {
+  min-width: 0;
+}
+
+.editor-rail:not(:has(.editor-sidebar)) {
   position: sticky;
   top: var(--space-medium);
+}
+
+.ui-box.publish-card {
   padding: var(--space-medium);
 }
 
-.publish-card h2 {
+.publish-card h2,
+.editor-sidebar h2 {
   margin: 0;
   font-size: 22px;
+}
+
+.editor-sidebar h2 {
+  margin-bottom: var(--space-medium);
+}
+
+.editor-grid [role=tablist][hidden] {
+  display: none;
+}
+
+[data-editor-tabs][data-tabs-ready] .form-section {
+  margin-top: 0;
+  padding-top: var(--space-medium);
+  border-top: 0;
+}
+
+[data-tabs-ready] .form-section-title {
+  display: none;
 }
 
 .publish-actions .button {
@@ -1219,8 +1251,11 @@ html:not([data-choice-ordering]) [data-choice-controls] {
     grid-template-columns: 1fr;
   }
 
-  .ui-box.publish-card {
+  .editor-rail:not(:has(.editor-sidebar)) {
     position: static;
+  }
+
+  .publish-card {
     scroll-margin-top: var(--space-medium);
   }
 
@@ -1879,4 +1914,80 @@ html:not([data-choice-ordering]) [data-choice-controls] {
 
 .button-danger:hover {
   background: var(--danger-soft);
+}
+
+.seo-search h3,
+.seo-search p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.seo-search h3 {
+  font-size: 20px;
+}
+
+.seo-search-title {
+  color: var(--info);
+  font-size: 19px;
+  font-weight: 650;
+}
+
+.seo-search-address,
+.seo-search-description {
+  color: var(--muted);
+}
+
+.seo-search-address {
+  font-size: 13px;
+}
+
+.seo-search [data-seo-preview-status]:empty {
+  display: none;
+}
+
+.seo-editor > .field-note {
+  margin: 0;
+}
+
+.seo-details > summary {
+  font-weight: 650;
+}
+
+.seo-details > div {
+  padding-block: var(--space-medium) var(--space-small);
+}
+
+.seo-editor .field {
+  margin-bottom: 0;
+}
+
+.seo-field-meta {
+  margin-top: 6px;
+  justify-content: space-between;
+}
+
+.seo-counter {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.seo-inherited[hidden] {
+  display: none;
+}
+
+
+.publish-schedule {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-small);
+}
+
+.publish-schedule p,
+.schedule-dialog h3,
+.schedule-dialog p {
+  margin-bottom: 0;
+}
+
+.schedule-dialog .dialog-actions {
+  flex-wrap: wrap;
+  margin-top: 0;
 }

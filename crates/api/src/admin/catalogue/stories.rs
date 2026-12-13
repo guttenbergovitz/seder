@@ -99,14 +99,15 @@ fn atoms() -> Vec<Story> {
             Control::new("Type", "type", &[("text", "Text"), ("email", "Email"), ("search", "Search"), ("url", "URL"), ("tel", "Telephone"), ("password", "Password"), ("number", "Number"), ("date", "Date"), ("datetime-local", "Datetime"), ("time", "Time"), ("file", "File"), ("color", "Colour")]),
             DISABLED, REQUIRED),
         story!("textarea", "Textarea", "Edit longer text in a multiline control.", "Shared renderer",
-            field_markup("notes", &Field::Textarea { required: false, max_length: Some(500), default: None }, Some(&Value::from("Notes from the workshop."))),
+            field_markup("notes", &Field::Textarea { required: false, admin: None, fallback: None, max_length: Some(500), default: None }, Some(&Value::from("Notes from the workshop."))),
             DISABLED, REQUIRED),
         story!("rich-text", "Rich text", "Edit structured text with a limited set of formatting.", "Shared renderer",
-            field_markup("body", &Field::Richtext { required: false }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
+            field_markup("body", &Field::Richtext { required: false, admin: None }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
             DISABLED, REQUIRED),
         story!("select", "Select", "Choose from a declared set of options.", "Shared renderer",
             field_markup("category", &Field::Select {
-                required: false,
+                required: false, admin: None,
+                fallback: None,
                 options: FieldOptions::from([("news".into(), "News".into()), ("guide".into(), "Guide".into())]),
                 default: Some("guide".into()),
                 multiple: false,
@@ -114,7 +115,8 @@ fn atoms() -> Vec<Story> {
             }, None), DISABLED, REQUIRED),
         story!("multiple-select", "Multiple select", "Choose and reorder values from a declared set of options.", "Shared renderer",
             field_markup("topics", &Field::Select {
-                required: false,
+                required: false, admin: None,
+                fallback: None,
                 options: FieldOptions::from([("news".into(), "News".into()), ("guide".into(), "Guide".into()), ("notes".into(), "Notes".into())]),
                 default: Some(json!(["guide", "news"])),
                 multiple: true,
@@ -242,6 +244,8 @@ fn pages() -> Vec<Story> {
 fn text_field() -> Field {
     Field::Text {
         required: true,
+        admin: None,
+        fallback: None,
         max_length: Some(100),
         default: None,
     }
@@ -264,6 +268,8 @@ fn collection_markup() -> String {
 fn block_markup() -> String {
     let content = || Field::Textarea {
         required: true,
+        admin: None,
+        fallback: None,
         max_length: None,
         default: None,
     };
@@ -306,6 +312,7 @@ fn relation_markup() -> String {
     let target = "catalogue_articles";
     let field = Field::Relation {
         required: false,
+        admin: None,
         to: target.into(),
         multiple: true,
     };
@@ -338,16 +345,27 @@ fn publish_panel_markup() -> String {
         let time = time.map(str::to_string);
         let state = Publication {
             status,
+            draft_revision: 1,
+            schedule: Default::default(),
             first_published_at: time.clone(),
             last_published_at: time,
         };
+        let (panel, dialogs) = render_publish_panel(Some(key), Some(&state), "csrf", None);
+        // Confirmation examples open but do not submit.
+        let dialogs = dialogs
+            .replace("<form", "<div")
+            .replace("</form>", "</div>")
+            .replace("confirm-", &format!("{key}-confirm-"));
+        let panel = panel
+            .replace(
+                "data-open-dialog='confirm-",
+                &format!("data-open-dialog='{key}-confirm-"),
+            )
+            .replace("id='publishing'", &format!("id='{key}-publishing'"))
+            .replace("publishing-title", &format!("{key}-publishing-title"));
         format!(
-            "<div data-variant='{key}'{}>{}</div>",
+            "<div data-variant='{key}'{}>{panel}{dialogs}</div>",
             if key == "draft" { "" } else { " hidden" },
-            // Catalogue examples never submit, so the confirmation forms become plain groups.
-            render_publish_panel(Some("example"), Some(&state), "csrf")
-                .replace("<form", "<div")
-                .replace("</form>", "</div>")
         )
     })
     .collect()

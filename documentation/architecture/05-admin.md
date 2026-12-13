@@ -69,6 +69,23 @@ selected record shows its label with Open and Clear controls; multiple
 relations hide records already chosen. Without JavaScript the field is an ID
 input with a datalist of the first 100 drafts.
 
+Top-level field placement follows
+[ADR 0044](../adr/0044-field-placement-and-derived-defaults.md). A single form
+submits fields in all tabs and the Details section beneath Publishing.
+The editor reveals the tab containing the first invalid field. Without
+JavaScript it displays each group under its heading. Lifecycle confirmations
+submit separate forms outside the record editor. For fields with a read-time
+fallback, the form keeps the stored override as its editable value. Empty
+text controls show the effective value as a placeholder. Other controls use
+a hint, and a cleared override restores inheritance on the next save.
+
+The SEO preset uses the same editor form and opens the SEO tab on a
+validation error. Its search preview updates through an authenticated
+read-only calculation over the form values, including unsaved edits. The
+default theme, draft API preview and public API resolve SEO through the
+same schema rules. The canonical fallback uses the public route rather
+than the request host.
+
 The Publishing panel follows [ADR 0043](../adr/0043-system-publication-metadata.md).
 It shows the saved publication state alongside a separate unsaved-changes
 indicator. Publication times appear beneath the write actions. Publish uses
@@ -80,6 +97,13 @@ confirmed actions whose routes are `/admin/records/{id}/discard` and
 `/admin/records/{id}/unpublish`. The browser warns before leaving with
 unsaved edits. Ctrl or Cmd+S saves and Ctrl or Cmd+Enter publishes.
 Redirects carry a `notice` query which the editor turns into inline feedback.
+
+Schedule publication opens a dialog for UTC publish and expiry times and
+posts to `/admin/records/{id}/schedule` with the draft revision and schedule
+version shown, so a stale form is rejected. The schedule pins that saved
+revision; later drafts leave it unchanged. Publish now asks before
+cancelling an active schedule. The panel and record list show Scheduled or
+Schedule failed, with the failure message in the panel.
 
 Preview opens one dialog for the last saved draft. It shows a foldable,
 syntax-coloured GraphQL response with the matching query and a Copy JSON

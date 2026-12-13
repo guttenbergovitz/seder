@@ -1,4 +1,4 @@
-use application::ContentService;
+use application::{publication_clock, ContentService};
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
     Argon2,
@@ -85,6 +85,22 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             )
         }
     };
+
+    service.apply_due_schedules(publication_clock()?).await?;
+    let scheduler = service.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let result = async {
+                scheduler.apply_due_schedules(publication_clock()?).await?;
+                Ok::<_, Box<dyn Error + Send + Sync>>(())
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!("Publication scheduler: {error}");
+            }
+        }
+    });
 
     let app_state = AppState::new(
         service,

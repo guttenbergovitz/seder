@@ -73,6 +73,100 @@ Collection, singleton and taxonomy entries currently use the same
 `RecordType`. Component entries use the same structure and require a key
 that is unique across all four maps.
 
+## Editor placement
+
+Top-level fields can set `admin.placement` to `main` or `sidebar`.
+Main fields can also set `admin.tab`. Fields without a tab appear in Content.
+Tabs appear in the order each first occurs in the field definitions.
+Sidebar fields appear under Publishing. Nested fields stay with their parent.
+
+```yaml
+fields:
+  title:
+    type: text
+    required: true
+  summary:
+    type: textarea
+    admin:
+      tab: Metadata
+  publication_date:
+    type: date
+    admin:
+      placement: sidebar
+```
+
+Placement is presentation metadata. The fields retain their existing paths in
+stored records and the API.
+
+## Read-time field fallbacks
+
+A top-level scalar field can declare `fallback` alongside `type`. A named
+source copies its value, while a pattern uses the same `{field}` syntax as
+record labels. A pattern needs each of its sources to resolve. Fallbacks
+can depend on other fallback fields. The registry rejects cycles, unknown
+sources, nested fallbacks and fallbacks on multi-selects. Slugs keep
+`uses` for write-time generation.
+
+```yaml
+fields:
+  title: {type: text, required: true}
+  summary: {type: textarea}
+  share_title: {type: text, fallback: "{title} | Field notes"}
+  share_description: {type: textarea, fallback: summary}
+  heading: {type: text, fallback: label}
+  display_date: {type: date, fallback: first_published_at}
+```
+
+`label` uses the resolved record label. `first_published_at` is available
+after first publication. It returns UTC as an RFC 3339 timestamp, or just
+the date for a date field. A fallback must satisfy its destination's type,
+bounds and format. If the source cannot supply a valid value, the
+configured static `default` is used when available.
+
+An absent, null or whitespace-only override is omitted on save. A field
+declared with a fallback can be left blank even if its source is unavailable
+in a draft. Explicit values are validated as usual. The editor shows
+inherited values without filling the override input.
+
+## SEO preset
+
+Set `seo: true` on a record type to enable its SEO tab. The preset reserves
+the top-level `seo` field and exposes the resolved object in the API and
+default theme. A type that declares its own field named `seo` must keep the
+preset disabled.
+
+```yaml
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    seo: true
+    fields:
+      title: {type: text, required: true}
+      summary: {type: textarea}
+      body: {type: richtext}
+```
+
+A map enables the preset and names alternative sources. For example,
+`seo: {title: "{title} | Field notes", description: intro, noindex: private}`
+uses the corresponding declared fields. Textual settings support the
+record-label pattern syntax. A description can also name a rich-text field.
+`noindex` and `nofollow` sources must name boolean fields.
+
+The preset derives the title from the record label, the description from
+`summary` or the first non-empty rich-text paragraph, and the canonical
+address from the public record path. The default search description is
+shortened to 160 characters at a word boundary when possible. Social title
+and description follow the effective SEO title and description. The
+indexing defaults are both false.
+
+Override any value in the editor or in the `seo` object on a GraphQL write.
+Text overrides are trimmed. A blank field or the **Use default** indexing
+option restores inheritance.
+Explicit canonical overrides accept an absolute HTTP or HTTPS URL or a
+root-relative path without a fragment. A record without an ID has no
+automatic canonical path. Social images follow the media library.
+
 ## Supported field variants
 
 All field variants accept `required`, defaulting to `false`.

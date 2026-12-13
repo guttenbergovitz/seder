@@ -388,6 +388,18 @@ if (editorForm && publishPanel) {
   const dirtyStatus = publishPanel.querySelector('[data-editor-dirty]');
   const save = publishPanel.querySelector('[data-save-draft]');
   const publish = publishPanel.querySelector('[data-publish]');
+  const scheduleTrigger = publishPanel.querySelector('[data-schedule-trigger]');
+  const scheduleHelp = publishPanel.querySelector('[data-schedule-save-first]');
+  const replaceSchedule = document.querySelector('[data-schedule-replace]');
+  const allowCleanPublish = publish.hasAttribute('data-allow-clean-publish');
+  let confirmed = false;
+  replaceSchedule?.querySelector('[data-confirm-immediate]').addEventListener('click', () => {
+    replaceSchedule.close();
+    confirmed = true;
+    editorForm.requestSubmit(publish);
+    confirmed = false;
+  });
+  document.querySelector('[data-reopen-schedule]')?.showModal();
   const snapshot = () => JSON.stringify([...new FormData(editorForm)]);
   const savedForm = snapshot();
   const invalid = editorForm.hasAttribute('data-editor-invalid');
@@ -399,8 +411,12 @@ if (editorForm && publishPanel) {
     const message = dirty ? 'Unsaved changes' : '';
     if (dirtyStatus.textContent !== message) dirtyStatus.textContent = message;
     save.disabled = cleanPublished && !dirty;
-    publish.hidden = cleanPublished && !dirty;
-    publishPanel.querySelectorAll('[data-dirty-confirmation]').forEach(note => {
+    publish.hidden = cleanPublished && !dirty && !allowCleanPublish;
+    if (scheduleTrigger) {
+      scheduleTrigger.disabled = dirty;
+      scheduleHelp.hidden = !dirty;
+    }
+    document.querySelectorAll('[data-dirty-confirmation]').forEach(note => {
       note.hidden = !dirty;
     });
   };
@@ -411,6 +427,11 @@ if (editorForm && publishPanel) {
     if (event.target !== editorForm && !event.target.matches('[data-publication-action]')) return;
     if (submitting) {
       event.preventDefault();
+      return;
+    }
+    if (event.submitter === publish && replaceSchedule && !confirmed) {
+      event.preventDefault();
+      replaceSchedule.showModal();
       return;
     }
     submitting = true;
@@ -441,6 +462,8 @@ if (editorForm && publishPanel) {
     published: 'Published',
     unpublished: 'Unpublished. The draft is still available.',
     discarded: 'Draft restored to the published version.',
+    scheduled: 'Publication schedule saved.',
+    'schedule-cancelled': 'Publication schedule cancelled.',
   };
   const url = new URL(location.href);
   const notice = notices[url.searchParams.get('notice')];
@@ -449,4 +472,68 @@ if (editorForm && publishPanel) {
     url.searchParams.delete('notice');
     history.replaceState(null, '', url);
   }
+}
+
+const seoEditor = editorForm?.querySelector('[data-seo-editor]');
+if (seoEditor) {
+  const panel = seoEditor.closest('.form-section');
+  const status = seoEditor.querySelector('[data-seo-preview-status]');
+  const fields = [...seoEditor.querySelectorAll('[data-seo-input]')];
+  let pending;
+  let timer;
+
+  const counters = () => {
+    seoEditor.querySelectorAll('[data-seo-counter]').forEach(counter => {
+      const field = fields.find(input => input.dataset.seoInput === counter.dataset.seoCounter);
+      const effective = field.value.trim() || field.placeholder;
+      counter.textContent = `${[...effective].length} / ${counter.dataset.guidance} characters`;
+    });
+  };
+
+  const showPreview = ({ values, overridden_fields: overridden }) => {
+    const empty = { title: 'No title yet', description: 'No description yet', canonical: 'Available after saving' };
+    seoEditor.querySelectorAll('[data-seo-result]').forEach(line => {
+      const key = line.dataset.seoResult;
+      line.textContent = values[key] ?? empty[key];
+    });
+    fields.forEach(field => {
+      const key = field.dataset.seoInput;
+      const hint = seoEditor.querySelector(`[data-seo-inherited="${key}"]`);
+      const inherited = !field.value.trim() && !overridden.includes(key) && values[key] !== undefined;
+      const value = typeof values[key] === 'boolean' ? (values[key] ? 'Yes' : 'No') : values[key];
+      hint.hidden = !inherited;
+      hint.textContent = inherited && field.tagName === 'SELECT' ? `Inherited: ${value}` : 'Inherited';
+      if (field.tagName !== 'SELECT') field.placeholder = inherited ? value : '';
+    });
+    counters();
+  };
+
+  const refreshSeo = () => {
+    clearTimeout(timer);
+    pending?.abort();
+    if (panel.hidden) return;
+    counters();
+    timer = setTimeout(async () => {
+      const controller = new AbortController();
+      pending = controller;
+      try {
+        const response = await fetch(seoEditor.dataset.seoUrl, {
+          method: 'POST',
+          body: new URLSearchParams(new FormData(editorForm)),
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error('Preview request failed');
+        const preview = await response.json();
+        if (controller.signal.aborted) return;
+        showPreview(preview);
+        status.textContent = '';
+      } catch {
+        if (!controller.signal.aborted) status.textContent = 'Could not refresh the preview.';
+      }
+    }, 180);
+  };
+  editorForm.addEventListener('input', refreshSeo);
+  editorForm.addEventListener('change', refreshSeo);
+  new MutationObserver(refreshSeo).observe(panel, { attributes: true, attributeFilter: ['hidden'] });
+  refreshSeo();
 }

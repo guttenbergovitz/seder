@@ -46,9 +46,11 @@ by 34px before the main content.
 ### Editor composition
 
 The record editor uses a flexible content column and a **275px publishing
-column**, separated by 22px. The publishing card is sticky 24px from the top on
-wide screens. This keeps lifecycle state available without competing with the
-fields.
+column**, separated by 22px. The publishing card is sticky on wide screens
+when it is the only item in the rail. Fields configured for the sidebar are
+shown in a Details section below it, and the rail then scrolls with the page.
+Use the shared tabs component for named groups in the main column. Keep one
+record form across the main column and the rail.
 
 Form sections use vertical spacing and a divider. Fields use full-width controls
 and a clear label-to-input relationship. Do not split simple text fields into

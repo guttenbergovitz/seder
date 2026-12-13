@@ -1,5 +1,6 @@
 collections:
   articles:
+    seo: true
     name: Articles
     singular_name: Article
     fields:

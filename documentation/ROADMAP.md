@@ -109,9 +109,9 @@ on the [field comparison](research/field-type-parity.md).
 | Typed blocks | Implemented in `seder-aze.20`. Ordered variants have distinct field definitions and use the shared ordered-list editor. See [ADR 0033](adr/0033-typed-block-field.md). |
 | Reusable content components | Implemented in `seder-aze.24.13` for shared values. Multiple hosts can place the same separately published component in their block lists. Locale-specific editions and fallback remain in the localisation slice. See [ADR 0038](adr/0038-reusable-content-components.md). |
 | Structured rich text | Implemented in `seder-aze.24.3` as a text-first subset of [ADR 0022](adr/0022-richtext.md), specified in [ADR 0041](adr/0041-text-only-rich-text.md). The APIs deliver the validated ProseMirror JSON tree; an optional helper renders escaped HTML for server-rendered themes. |
-| Publication metadata | Implemented in `seder-aze.24.14` under [ADR 0043](adr/0043-system-publication-metadata.md). Storage records first and latest publication times; the Publishing panel adapts its actions to the status, publishing saves the form first, and GraphQL shows status and times. Scheduling and expiry follow in `seder-aze.24.17`. |
-| Field placement and derived defaults | Proposed in [ADR 0044](adr/0044-field-placement-and-derived-defaults.md) for `seder-aze.24.15`, after `seder-aze.24.14`. Fields can sit in tabs or the sidebar, and blank values can derive from other fields at read time. Shares the `admin` block with `seder-aze.24.10`. |
-| SEO preset | Proposed in [ADR 0045](adr/0045-seo-preset.md) for `seder-aze.24.16`, after `seder-aze.24.15`. `seo: true` adds overridable title, description, canonical, robots and social values with derived defaults. |
+| Publication metadata | Implemented in `seder-aze.24.14` under [ADR 0043](adr/0043-system-publication-metadata.md). Storage records first and latest publication times; the Publishing panel adapts its actions to the status, publishing saves the form first, and GraphQL shows status and times. Scheduling and expiry are implemented in `seder-aze.24.17`. |
+| Field placement and derived defaults | `seder-aze.24.15` implements [ADR 0044](adr/0044-field-placement-and-derived-defaults.md). Editor tabs and the sidebar share a form. Scalar fallbacks resolve in previews, themes and GraphQL, including list filters and sorts. Labels and help share the field-level `admin` block in `seder-aze.24.10`. |
+| SEO preset | Implemented in `seder-aze.24.16` under [ADR 0045](adr/0045-seo-preset.md). `seo: true` enables the editor tab, read-time defaults and overrides for search and social metadata. Social images follow the media library. |
 | Files, images and galleries | `seder-aze.8.1` provides upload, delivery, selection and lifecycle under [ADR 0012](adr/0012-media.md). `seder-aze.24.4` adds single references and bounded ordered lists. `seder-aze.24.5` adds image nodes to rich text after the text editor and asset fields are available. |
 | Record-backed choices | `seder-aze.24.6` builds on relationship editing and integrity in `seder-aze.6`. Store stable record IDs and resolve labels separately. |
 | Public routing and templates | `seder-aze.24.7` covers slug routing, uniqueness and ID-link compatibility. `seder-aze.24.8` covers template selection from a theme allowlist. Both build on themes and routing in `seder-aze.5`. |
@@ -126,7 +126,7 @@ Verify registry validation, admin round-trips, GraphQL writes and reads, and
 draft preview and publication. For rendered content, verify that outputs
 come from validated values and that user text and attributes are escaped.
 
-### Planned SEO and scheduling workflows
+### SEO and scheduling workflows
 
 - **SEO** (`seder-aze.24.16`). Show a search result preview first in the SEO
   tab. Use the current Content fields and the resolved defaults, including
@@ -136,7 +136,7 @@ come from validated values and that user text and attributes are escaped.
   URL, indexing and social overrides in labelled secondary groups. The
   same record form saves Content and SEO, and validation brings editors to
   the first tab with an error.
-- **Scheduling** (`seder-aze.24.17`). Expose Schedule publication next to
+- **Scheduling** (`seder-aze.24.17`, implemented under [ADR 0047](adr/0047-scheduled-publication.md)). Expose Schedule publication next to
   the immediate release actions for records with a saved draft. Collect a
   publish time and an optional expiry with an explicit time zone. Show the
   upcoming time and actions to change or cancel it in the Publishing panel.

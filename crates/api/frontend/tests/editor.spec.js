@@ -10,7 +10,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test('saves nested rich text and previews the saved draft before publishing', async ({ page }) => {
-  const title = page.getByLabel('Title');
+  const title = page.locator('input[name=title]');
   await title.fill('Harbour notes');
   const blocks = page.locator('[data-field-name=body_blocks]');
   const addBlock = blocks.getByRole('button', { name: 'Add block' });
@@ -52,7 +52,21 @@ test('saves nested rich text and previews the saved draft before publishing', as
   await expect(publishing.getByText('Published', { exact: true })).toBeVisible();
   await page.goto(`/articles/${recordId}`);
   await expect(page.getByRole('heading', { name: 'Harbour notes' })).toBeVisible();
+  await expect(page.locator('link[rel=canonical]')).toHaveAttribute('href', `/articles/${recordId}`);
   await expect(page.locator('article p').first()).toHaveText('Zażółć <gęślą>');
+
+  await page.goto(`/admin/records/${recordId}/edit`);
+  await page.locator('input[name=title]').fill('Unpublished draft edit');
+  await publishing.getByRole('button', { name: 'Save draft' }).click();
+  await publishing.getByText('Manage publication').click();
+  await publishing.getByRole('button', { name: 'Discard changes' }).click();
+  await page.getByRole('dialog', { name: 'Discard changes?' }).getByRole('button', { name: 'Discard changes' }).click();
+  await expect(page.locator('input[name=title]')).toHaveValue('Harbour notes');
+  await publishing.getByText('Manage publication').click();
+  await publishing.getByRole('button', { name: 'Unpublish' }).click();
+  await page.getByRole('dialog', { name: 'Unpublish?' }).getByRole('button', { name: 'Unpublish' }).click();
+  await expect(publishing.getByText('Draft', { exact: true })).toBeVisible();
+  expect((await page.request.get(`/articles/${recordId}`)).status()).toBe(404);
 });
 
 test('clears obsolete reference results while the next query is pending', async ({ page }) => {
@@ -89,4 +103,202 @@ test('clears obsolete reference results while the next query is pending', async 
   await expect(picker.getByRole('option', { name: /Fresh result/ })).toBeVisible();
   await search.press('Enter');
   await expect(picker.locator('[data-reference-value]')).toHaveValue('fresh-record');
+});
+
+test('saves fields from tabs and the publishing sidebar together', async ({ page }) => {
+  await page.goto('/admin/guides/new');
+  const content = page.getByRole('tab', { name: 'Content' });
+  const metadata = page.getByRole('tab', { name: 'Metadata' });
+  const review = page.getByRole('tab', { name: 'Review' });
+  const save = page.getByRole('button', { name: 'Save draft' });
+
+  await expect(content).toHaveAttribute('aria-selected', 'true');
+  await page.locator('input[name=title]').fill('Editorial guide');
+  await page.getByRole('region', { name: 'Details' }).getByLabel('Category').fill('Reference');
+  await metadata.click();
+  const priority = page.getByRole('tabpanel', { name: 'Metadata' }).getByLabel('Priority');
+  await priority.fill('0');
+  await content.click();
+  await save.click();
+  await expect(metadata).toHaveAttribute('aria-selected', 'true');
+  const summary = page.getByRole('tabpanel', { name: 'Metadata' }).getByLabel('Summary');
+  await expect(priority).toBeFocused();
+  await priority.fill('1');
+  await summary.fill('Shared structure');
+
+  await metadata.focus();
+  await metadata.press('ArrowRight');
+  await expect(review).toBeFocused();
+  await page.getByRole('tabpanel', { name: 'Review' }).getByLabel('Internal note').fill('Reviewed');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await save.click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  await expect(page.locator('input[name=title]')).toHaveValue('Editorial guide');
+  await expect(page.getByRole('region', { name: 'Details' }).getByLabel('Category')).toHaveValue('Reference');
+  await metadata.click();
+  await expect(summary).toHaveValue('Shared structure');
+  await review.click();
+  await expect(page.getByRole('tabpanel', { name: 'Review' }).getByLabel('Internal note')).toHaveValue('Reviewed');
+});
+
+test('opens the tab with a server validation error and keeps submitted fields', async ({ page }) => {
+  await page.goto('/admin/guides/new');
+  await page.locator('input[name=title]').fill('Guide in progress');
+  await page.getByLabel('Category').fill('Reference');
+  await page.locator('#editor-form').evaluate(form => { form.noValidate = true; });
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page.getByRole('alert')).toContainText('priority');
+  await expect(page.getByRole('tab', { name: 'Metadata' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByLabel('Category')).toHaveValue('Reference');
+  await page.getByRole('tab', { name: 'Content' }).click();
+  await expect(page.locator('input[name=title]')).toHaveValue('Guide in progress');
+});
+
+
+test.describe('editor without JavaScript', () => {
+  test.use({ javaScriptEnabled: false });
+
+  test('shows each field group and saves the sidebar with the main form', async ({ page }) => {
+    await page.goto('/admin/guides/new');
+    await expect(page.getByRole('tablist')).toHaveCount(0);
+    for (const heading of ['Content', 'Metadata', 'Review', 'Details']) {
+      await expect(page.getByRole('heading', { name: heading, exact: true })).toBeVisible();
+    }
+    await page.locator('input[name=title]').fill('Guide without scripts');
+    await page.getByLabel('Priority').fill('1');
+    await page.getByLabel('Category').fill('Reference');
+    await page.getByRole('button', { name: 'Save draft' }).click();
+    await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit\?notice=saved$/);
+    await expect(page.getByLabel('Category')).toHaveValue('Reference');
+  });
+});
+
+test('shows derived values as hints and restores them when an override is cleared', async ({ page }) => {
+  await page.goto('/admin/guides/new');
+  await page.locator('input[name=title]').fill('Harbour');
+  const metadata = page.getByRole('tab', { name: 'Metadata' });
+  await metadata.click();
+  await page.getByLabel('Priority').fill('1');
+  const save = page.getByRole('button', { name: 'Save draft' });
+  await save.click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  await metadata.click();
+  const heading = page.locator('[name=display_heading]');
+  const featured = page.locator('[name=featured]');
+  await expect(featured).toHaveValue('');
+  await featured.selectOption('false');
+  await expect(heading).toHaveValue('');
+  await expect(heading).toHaveAttribute('placeholder', 'Harbour guide');
+  await heading.fill('Manual headline');
+  await save.click();
+  await expect(page.getByText('Draft saved', { exact: true })).toBeVisible();
+  await metadata.click();
+  await expect(heading).toHaveValue('Manual headline');
+  await expect(featured).toHaveValue('false');
+  await featured.selectOption('');
+  await heading.clear();
+  await page.getByRole('button', { name: 'Publish now' }).click();
+  await expect(page.locator('[data-publish-panel]')).toHaveAttribute('data-status', 'published');
+  await expect(page.locator('[name=edition_date]')).toHaveValue('');
+  await expect(page.getByRole('region', { name: 'Details' }).getByText(/Fallback: \d{4}-\d{2}-\d{2}/)).toBeVisible();
+  await metadata.click();
+  await expect(heading).toHaveValue('');
+  await expect(heading).toHaveAttribute('placeholder', 'Harbour guide');
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
+  const preview = page.getByRole('dialog', { name: 'Draft preview' });
+  await expect(preview.getByText('API response', { exact: true })).toBeVisible();
+  const response = JSON.parse(await preview.locator('[data-json-source]').textContent());
+  expect(response.data.getDocument.data.display_heading).toBe('Harbour guide');
+  expect(response.data.getDocument.data.featured).toBe(true);
+  expect(response.data.getDocument.derivedFields).toContain('display_heading');
+});
+
+test('previews unsaved SEO, opens the invalid section and clears overrides', async ({ page }) => {
+  const rejected = await page.request.post('/admin/articles/seo-preview', { form: { csrf_token: 'invalid' } });
+  expect(rejected.status()).toBe(403);
+  const title = page.locator('input[name=title]');
+  await title.fill('Harbour');
+  await page.getByLabel('Summary').fill('Read about the harbour.');
+  const seo = page.getByRole('tab', { name: 'SEO', exact: true });
+  await seo.click();
+  const result = page.getByRole('region', { name: 'Search result preview' });
+  await expect(result.getByText('Harbour', { exact: true })).toBeVisible();
+  await expect(result.getByText('Read about the harbour.', { exact: true })).toBeVisible();
+  const seoTitle = page.getByLabel('SEO title');
+  await expect(seoTitle).toHaveValue('');
+  await expect(seoTitle).toHaveAttribute('placeholder', 'Harbour');
+  await seoTitle.fill('Explore Gdańsk');
+  await expect(result.getByText('Explore Gdańsk', { exact: true })).toBeVisible();
+  await expect(page.getByText('14 / 60 characters', { exact: true })).toBeVisible();
+
+  await page.getByText('Canonical URL and indexing', { exact: true }).click();
+  const canonical = page.getByLabel('Canonical URL', { exact: true });
+  await canonical.fill('//invalid.test');
+  const save = page.getByRole('button', { name: 'Save draft' });
+  await save.click();
+  await expect(page.getByRole('alert')).toContainText('seo.canonical');
+  await expect(seo).toHaveAttribute('aria-selected', 'true');
+  await expect(canonical).toBeVisible();
+  await expect(seoTitle).toHaveValue('Explore Gdańsk');
+  await canonical.clear();
+  await save.click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await seo.click();
+  await expect(result.getByText(/\/articles\/[0-9a-f]+/)).toBeVisible();
+  await expect(seoTitle).toHaveValue('Explore Gdańsk');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await seoTitle.clear();
+  await expect(result.getByText('Harbour', { exact: true })).toBeVisible();
+  await save.click();
+
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
+  const preview = page.getByRole('dialog', { name: 'Draft preview' });
+  const response = JSON.parse(await preview.locator('[data-json-source]').textContent());
+  expect(response.data.getDocument.data.seo.title).toBe('Harbour');
+  expect(response.data.getDocument.seoOverriddenFields).toEqual([]);
+});
+
+test('schedules a saved revision, rejects past times and cancels the schedule', async ({ page }) => {
+  await page.locator('input[name=title]').fill('Scheduled notes');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  const publishing = page.getByRole('complementary', { name: 'Publishing' });
+
+  await publishing.getByRole('button', { name: 'Schedule publication' }).click();
+  let dialog = page.getByRole('dialog', { name: 'Schedule publication' });
+  await dialog.getByLabel('Publish date and time (UTC)').fill('2000-01-01T09:00:00');
+  await dialog.getByRole('button', { name: 'Save schedule' }).click();
+  dialog = page.getByRole('dialog', { name: 'Schedule publication' });
+  await expect(dialog.getByRole('alert')).toContainText('future time');
+  await expect(dialog.getByLabel('Publish date and time (UTC)')).toHaveValue(/^2000-01-01T09:00(:00)?$/);
+
+  await dialog.getByLabel('Publish date and time (UTC)').fill('2099-06-01T09:30:00');
+  await dialog.getByRole('button', { name: 'Save schedule' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  const schedule = publishing.getByRole('region', { name: 'Publication schedule' });
+  await expect(schedule.getByText('Scheduled', { exact: true })).toBeVisible();
+  await expect(schedule.locator('time')).toHaveAttribute('datetime', '2099-06-01T09:30:00Z');
+  const editUrl = page.url();
+
+  // A later draft leaves the pinned schedule in place.
+  await page.locator('input[name=title]').fill('Scheduled notes, revised');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(schedule.getByText('Scheduled', { exact: true })).toBeVisible();
+  await page.goto('/admin/articles');
+  const row = page.getByRole('row', { name: /Scheduled notes, revised/ });
+  await expect(row.getByText('Scheduled', { exact: true })).toBeVisible();
+
+  await page.goto(editUrl);
+  await publishing.getByRole('button', { name: 'Change schedule' }).click();
+  await page.getByRole('dialog', { name: 'Change schedule' })
+    .getByRole('button', { name: 'Cancel schedule' }).click();
+  await expect(publishing.getByRole('button', { name: 'Schedule publication' })).toBeVisible();
+  await expect(schedule.getByText('Scheduled', { exact: true })).toHaveCount(0);
 });

@@ -41,6 +41,23 @@ The options fields are all optional:
 
 Omitting `options` preserves those defaults. Reads return published snapshots only. Filtering, sorting, locale and pagination use the shared application service. It validates field names against the registry, reads at most 10,000 published records for an operation, then filters, sorts and paginates them in memory. Locale filtering currently happens after pagination, so a page can contain fewer than `limit` records. This bound is intended for the first editorial slice; a storage-level query plan is future work.
 
+### Read-time scalar values
+
+The `data` object on a GraphQL document includes resolved scalar
+[fallbacks](contenttypes-yaml.md#read-time-field-fallbacks).
+The `derivedFields` array lists the top-level keys supplied at read time.
+An explicit override takes precedence and is omitted from `derivedFields`.
+Filters and sorting in `listDocuments` use the resolved values.
+
+### SEO metadata
+
+For opted-in types, `data.seo` contains the resolved metadata, and
+`seoOverriddenFields` lists the explicit keys in the requested snapshot.
+For example, a write with `seo: {title: "Harbour notes", noindex: true}`
+stores those two overrides. Other SEO properties follow their sources.
+A blank or null override clears that key. See the
+[SEO preset reference](contenttypes-yaml.md#seo-preset).
+
 ## Publication times
 
 Documents expose `firstPublishedAt` and `lastPublishedAt` as RFC 3339 UTC
@@ -49,6 +66,14 @@ strings, or `null` before first publication
 `firstPublishedAt`. Records published before these fields existed take the
 time their published revision was saved. `createdAt` and `updatedAt`
 remain Unix-second strings for now.
+
+## Publication schedule
+
+`publicationSchedule(id)` requires the write bearer token and returns the
+pending `publishAt` and `unpublishAt` times in RFC 3339 UTC, the scheduled
+`revision` and any `error` from a failed scheduled publication. It also
+reports schedules for records that are not public yet
+([ADR 0047](../adr/0047-scheduled-publication.md)).
 
 ## Content mutations
 

@@ -149,6 +149,14 @@ pub fn normalise_datetime(input: &str) -> Option<String> {
         .ok()
 }
 
+pub fn unix_from_datetime(input: &str) -> Option<i64> {
+    Some(
+        OffsetDateTime::parse(input, &Rfc3339)
+            .ok()?
+            .unix_timestamp(),
+    )
+}
+
 pub fn datetime_to_input(input: &str) -> Option<String> {
     let mut datetime = normalise_datetime(input)?;
     datetime.pop();

@@ -1,8 +1,11 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+pub mod fallback;
 pub mod label;
 pub mod rich_text;
+pub mod seo;
 pub mod validate;
 pub mod value;
 
@@ -43,9 +46,17 @@ pub struct RecordType {
     pub taxonomies: Vec<String>,
     #[serde(default)]
     pub versioning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seo: Option<seo::Preset>,
     /// A field name or `{field}` pattern for record pickers (ADR 0042).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+}
+
+impl RecordType {
+    pub fn seo_preset(&self) -> Option<&seo::Preset> {
+        self.seo.as_ref().filter(|preset| preset.is_enabled())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -55,6 +66,10 @@ pub enum Field {
     Text {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         #[serde(default)]
         max_length: Option<usize>,
         #[serde(default)]
@@ -63,6 +78,10 @@ pub enum Field {
     Textarea {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         #[serde(default)]
         max_length: Option<usize>,
         #[serde(default)]
@@ -71,10 +90,14 @@ pub enum Field {
     Richtext {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
     },
     Slug {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
         #[serde(default)]
         max_length: Option<usize>,
         #[serde(default)]
@@ -85,30 +108,50 @@ pub enum Field {
     Date {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         #[serde(default)]
         default: Option<String>,
     },
     Datetime {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         #[serde(default)]
         default: Option<String>,
     },
     Email {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         #[serde(default)]
         default: Option<String>,
     },
     Url {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         #[serde(default)]
         default: Option<String>,
     },
     Number {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         #[serde(default)]
         min: Option<f64>,
         #[serde(default)]
@@ -119,6 +162,10 @@ pub enum Field {
     Select {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         options: IndexMap<String, String>,
         #[serde(default)]
         default: Option<serde_json::Value>,
@@ -130,6 +177,10 @@ pub enum Field {
     Integer {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         #[serde(default)]
         min: Option<i64>,
         #[serde(default)]
@@ -140,17 +191,25 @@ pub enum Field {
     Boolean {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
         #[serde(default)]
         default: Option<bool>,
     },
     Set {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
         fields: IndexMap<String, Field>,
     },
     Collection {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
         fields: IndexMap<String, Field>,
         #[serde(default)]
         limit: Option<usize>,
@@ -158,6 +217,8 @@ pub enum Field {
     Block {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
         blocks: BlockVariants,
         #[serde(default)]
         limit: Option<usize>,
@@ -165,10 +226,29 @@ pub enum Field {
     Relation {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
         to: String,
         #[serde(default)]
         multiple: bool,
     },
+}
+
+/// Editor placement overrides for a top-level field.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldAdmin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<FieldPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldPlacement {
+    Main,
+    Sidebar,
 }
 
 pub type FieldMap = IndexMap<String, Field>;
@@ -183,11 +263,68 @@ pub enum BlockVariant {
 }
 
 impl Field {
+    pub fn admin(&self) -> Option<&FieldAdmin> {
+        match self {
+            Self::Text { admin, .. }
+            | Self::Textarea { admin, .. }
+            | Self::Richtext { admin, .. }
+            | Self::Slug { admin, .. }
+            | Self::Date { admin, .. }
+            | Self::Datetime { admin, .. }
+            | Self::Email { admin, .. }
+            | Self::Url { admin, .. }
+            | Self::Number { admin, .. }
+            | Self::Select { admin, .. }
+            | Self::Integer { admin, .. }
+            | Self::Boolean { admin, .. }
+            | Self::Set { admin, .. }
+            | Self::Collection { admin, .. }
+            | Self::Block { admin, .. }
+            | Self::Relation { admin, .. } => admin.as_ref(),
+        }
+    }
+
+    pub fn fallback(&self) -> Option<&str> {
+        match self {
+            Self::Text { fallback, .. }
+            | Self::Textarea { fallback, .. }
+            | Self::Date { fallback, .. }
+            | Self::Datetime { fallback, .. }
+            | Self::Email { fallback, .. }
+            | Self::Url { fallback, .. }
+            | Self::Number { fallback, .. }
+            | Self::Select { fallback, .. }
+            | Self::Integer { fallback, .. }
+            | Self::Boolean { fallback, .. } => fallback.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// An explicitly configured default, before applying write or read policy.
+    pub fn default_value(&self) -> Option<Value> {
+        match self {
+            Field::Text { default, .. }
+            | Field::Slug { default, .. }
+            | Field::Textarea { default, .. }
+            | Field::Date { default, .. }
+            | Field::Datetime { default, .. }
+            | Field::Email { default, .. }
+            | Field::Url { default, .. } => default.clone().map(Value::String),
+            Field::Select { default, .. } => default.clone(),
+            Field::Integer { default, .. } => default.map(Value::from),
+            Field::Number { default, .. } => default
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number),
+            Field::Boolean { default, .. } => default.map(Value::Bool),
+            _ => None,
+        }
+    }
+
     pub fn is_required(&self) -> bool {
         match self {
             Field::Text { required, .. } => *required,
             Field::Textarea { required, .. } => *required,
-            Field::Richtext { required } => *required,
+            Field::Richtext { required, .. } => *required,
             Field::Slug { required, .. } => *required,
             Field::Date { required, .. } => *required,
             Field::Datetime { required, .. } => *required,
