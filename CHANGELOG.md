@@ -6,14 +6,15 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-13
+
 ### Added
 
 - A media library: upload JPEG, PNG, GIF, WebP, AVIF, SVG or PDF files in
   the admin, describe them with a title, alt text and a focal point, and
   reference them with `type: relation, to: media`. Published originals are
   served at `/media/{id}/original.{ext}` and GraphQL exposes `mediaUrl`
-  (ADR 0049). Image derivatives through embedded Murklet are planned
-  (ADR 0048).
+  (ADR 0049).
 - `MEDIA_PATH` and `MEDIA_MAX_BYTES` configure media storage.
 - `file` and `image` fields for single media items or ordered, bounded
   lists. Image fields accept only images and search images only, pickers
@@ -34,6 +35,22 @@ to the product contract.
 
 - The record type key `media` is reserved for the built-in media library.
 - The example article type has a `cover_image` image and a `gallery`.
+
+### Upgrade notes
+
+- A project schema that declares a `media` type no longer loads; rename it.
+- Uploads and image variants live under `MEDIA_PATH` (default
+  `./data/media`); back it up with the database.
+- Acknowledge the changed example schema with `task dev:force`.
+- Seder now builds Murklet's image stack; the first build takes longer.
+
+### Known limitations
+
+- Media are stored on the local filesystem; replacing an uploaded file is
+  not supported.
+- Public originals and variants are cached for an hour, so unpublishing can
+  take that long to reach clients.
+- Image-only picker search filters after a 50-record scan.
 
 ## [0.11.0] - 2026-12-13
 
@@ -242,6 +259,7 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.12.0]: https://github.com/guttenbergovitz/seder/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/guttenbergovitz/seder/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/guttenbergovitz/seder/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/guttenbergovitz/seder/compare/v0.8.0...v0.9.0

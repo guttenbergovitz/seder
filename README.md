@@ -8,7 +8,7 @@ Seder is an independent Rust CMS project, evolving toward a lightweight,
 self-hosted, content-first system inspired by Bolt's declarative content
 model, editorial experience and template-driven rendering.
 
-## Seder 0.11.0
+## Seder 0.12.0
 
 YAML content types drive server-rendered forms for validated publishing
 fields, single and multiple choices, ordered relations, repeatable
@@ -18,14 +18,17 @@ actions, schedule publication and expiry, and can inspect the API response
 of a draft. Types can arrange fields in tabs and a publishing sidebar,
 derive blank values from other fields, and opt in to an SEO preset.
 Editors can reuse a component such as a CTA across pages and publish it
-independently. Draft previews and public pages
+independently. A media library stores uploads with alternative text and a
+focal point; `file` and `image` fields and rich text reference them, and an
+embedded [Murklet](https://github.com/guttenbergovitz/murklet) serves
+focal-point image variants. Draft previews and public pages
 use the corresponding content versions. SQLite is the default, with a
 PostgreSQL adapter and separate integration tests. GraphQL supports public
 reads and authenticated writes.
 
 The development build includes a catalogue with 50 component examples.
 The example Articles collection includes the SEO preset and its search preview.
-Managed media, locale editions and fallback, and
+Locale editions and fallback, and
 installable themes remain on the [roadmap](documentation/ROADMAP.md).
 See [STATUS.md](STATUS.md) for the verified release scope and remaining work.
 

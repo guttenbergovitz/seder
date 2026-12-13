@@ -3,7 +3,7 @@
 **Last assessed:** 2026-12-13
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.11.0
+**Release:** 0.12.0
 
 ## Verified implementation
 
@@ -76,15 +76,14 @@ is tracked in `seder-aze.21`.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 12 API unit tests, 27 GraphQL tests, 6 application tests,
-36 schema tests and 10 SQLite tests. The default run skips the eight
-PostgreSQL tests.
-All eight passed separately against a PostgreSQL 16 test database with
-`--test-threads=1`, including the shared publication and schedule lifecycle
-checks. The eight Playwright tests in `crates/api/frontend` (ADR 0046)
-passed in Chromium, covering rich text, reference search, tabs and the
-sidebar with and without JavaScript, derived values, the SEO preview and
-the scheduling workflow. Concurrent initialisation of a
+includes 13 API unit tests, 29 GraphQL tests, 13 application tests,
+38 schema tests and 10 SQLite tests. The default run skips the eight
+PostgreSQL tests. They passed for 0.11.0 against PostgreSQL 16; 0.12.0
+does not change storage and they were not rerun. The ten Playwright tests
+in `crates/api/frontend` (ADR 0046) passed in Chromium, covering rich text
+with library images, reference search, tabs and the sidebar with and
+without JavaScript, derived values, the SEO preview, scheduling, media
+upload with the focal point, and cover and gallery picking. Concurrent initialisation of a
 fresh PostgreSQL database remains open in Beads issue `seder-aze.19`.
 
 Chrome verification covered draft save, preview, publication and public
