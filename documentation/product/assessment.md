@@ -31,6 +31,9 @@ failures, two failing GraphQL filter tests, and unexercised PostgreSQL paths.
 | --- | --- | --- |
 | YAML schema parsing into ordered collection, singleton and taxonomy maps | Implemented and verified | `crates/schema`; schema tests pass. Runtime grammar currently supports a small field enum. |
 | Scalar validation for text, integer and boolean, plus set/relation forms | Implemented and verified, incomplete | Schema validation suite passes; limited field kinds and no complete registry-wide semantic validation. |
+| Repeatable `collection` field | Implemented and verified, incomplete | Ordered arrays of typed nested entries, bounded by a configurable limit; admin supports add, remove and reordering. Nested collection fields are rejected, and other field kinds remain planned. |
+| `textarea` and `select` fields | Implemented and verified | Multiline strings and ordered option maps use shared validation, application defaults and native editor controls. |
+| Publishing scalar fields | Implemented | Slugs, dates, datetimes and numbers share validation and write preparation across GraphQL and admin. Datetimes are stored in UTC and slugs can be generated from a declared source. See [ADR 0032](../adr/0032-publishing-scalar-fields.md). |
 | SQLite document CRUD | Implemented and verified | SQLite storage tests pass. |
 | PostgreSQL repository | Implemented but incomplete verification | Implementation and tests exist. Tests are reported as ignored by default; explicitly running them requires `TEST_POSTGRES=1` and a test database, and a connection failure fails the suite. This follow-up did not verify PostgreSQL. |
 | GraphQL health, reads, lists and CRUD mutations | Implemented and verified for current tests | At initial assessment, 2 filter tests failed with `malformed JSON`; the SQLite filter parameter index was corrected in the follow-up, and all 16 GraphQL integration tests now pass. |

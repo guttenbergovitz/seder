@@ -1,0 +1,243 @@
+use super::{Control, Story};
+use crate::admin::{
+    render_collection_editor, render_field,
+    ui::{button, icon, panel_header, validation_alert, ButtonVariant, Icon},
+};
+use schema::{Field, FieldMap, FieldOptions};
+use serde_json::{json, Value};
+
+const DISABLED: Control = Control::new("Disabled", "disabled", &[]);
+const CHECKED: Control = Control::new("Checked", "checked", &[]);
+const REQUIRED: Control = Control::new("Required", "required", &[]);
+const GAP: Control = Control::new(
+    "Gap",
+    "class",
+    &[
+        ("", "Default"),
+        ("u-gap-small", "Small"),
+        ("u-gap-large", "Large"),
+    ],
+);
+const TONE: Control = Control::new(
+    "Tone",
+    "class",
+    &[
+        ("", "Neutral"),
+        ("badge--accent", "Accent"),
+        ("badge--success", "Success"),
+        ("badge--danger", "Danger"),
+    ],
+);
+
+macro_rules! story {
+    ($id:literal, $name:literal, $purpose:literal, $origin:literal, $markup:expr $(, $control:expr)* $(,)?) => {{
+        const CONTROLS: &[Control] = &[$($control),*];
+        Story {
+            id: $id,
+            name: $name,
+            purpose: $purpose,
+            origin: $origin,
+            markup: ($markup).into(),
+            controls: CONTROLS,
+        }
+    }};
+}
+
+pub(super) fn groups() -> [(&'static str, Vec<Story>); 7] {
+    [
+        ("Foundations", foundations()),
+        ("Atoms", atoms()),
+        ("Molecules", molecules()),
+        ("Organisms", organisms()),
+        ("Layout primitives", layouts()),
+        ("Templates", templates()),
+        ("Pages", pages()),
+    ]
+}
+
+fn foundations() -> Vec<Story> {
+    vec![
+        story!("color", "Colour tokens", "Semantic colours for backgrounds, text, borders, actions and feedback.", "CSS tokens",
+            "<div class='palette'>
+                <div class='palette__surface'><code>--surface</code></div>
+                <div class='palette__accent'><code>--accent-action</code></div>
+                <div class='palette__success'><code>--success-soft</code></div>
+                <div class='palette__danger'><code>--danger-soft</code></div>
+            </div>"),
+        story!("spacing", "Spacing & shape", "Space, corners and surfaces are composed from shared CSS custom properties.", "CSS tokens",
+            "<div class='ui-cluster'><div class='ui-box'><code>--radius-panel</code></div><div class='ui-box ui-box--raised'><code>--gap-list</code></div></div>", GAP),
+        story!("typography", "Typography", "Display for headings, interface text for prose and mono for metadata.", "Shared CSS",
+            "<p class='type-sample'>A place for thoughtful content.</p>",
+            Control::new("Role", "class", &[("", "Body"), ("type-sample--display", "Display"), ("type-sample--mono", "Mono")])),
+    ]
+}
+
+fn atoms() -> Vec<Story> {
+    vec![
+        story!("button", "Button", "A labelled action with a clear hierarchy, size and disabled state.", "Shared renderer",
+            button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), false, false),
+            Control::new("Variant", "class", &[("button-primary", "Primary"), ("button-secondary", "Secondary"), ("button-danger", "Danger")]),
+            Control::new("Size", "class", &[("", "Default"), ("button-small", "Small"), ("button--large", "Large")]),
+            Control::new("Label", "label", &[]), DISABLED),
+        story!("icon-button", "Icon button", "A compact action with an accessible text label.", "Shared CSS",
+            format!("<button class='icon-button' type='button' aria-label='Preview' title='Preview'>{}</button>", icon(Icon::Eye)), DISABLED),
+        story!("link", "Link", "Navigate to another section or resource.", "Shared CSS",
+            "<a class='ui-link' href='#button'>Read about buttons</a>"),
+        story!("icon", "Icon", "The shared vector symbols used in labels and controls.", "Shared renderer",
+            format!("<div class='ui-cluster'>{}{}{}{}{}</div>", icon(Icon::File), icon(Icon::Folder), icon(Icon::Edit), icon(Icon::Check), icon(Icon::Trash)), GAP),
+        story!("badge", "Badge & tag", "Short text that identifies a state or category.", "CSS primitive",
+            "<span class='badge'>Draft</span>", TONE),
+        story!("avatar", "Avatar", "A compact identity marker with an initials fallback.", "CSS primitive",
+            "<span class='avatar' role='img' aria-label='Alex Morgan'>AM</span>",
+            Control::new("Size", "class", &[("", "Default"), ("avatar--small", "Small"), ("avatar--large", "Large")])),
+        story!("divider", "Divider", "Separate adjacent groups visually or semantically.", "CSS primitive",
+            "<div class='ui-cluster'>Before<hr class='ui-divider' data-sample>After</div>",
+            Control::new("Orientation", "class", &[("", "Horizontal"), ("ui-divider--vertical", "Vertical")])),
+        story!("input", "Input", "Native text, numeric, date, time and file inputs share the same control surface.", "Native input",
+            "<label class='field'><span class='field-label'>Value</span><input class='ui-input' type='text' data-sample></label>",
+            Control::new("Type", "type", &[("text", "Text"), ("email", "Email"), ("search", "Search"), ("url", "URL"), ("tel", "Telephone"), ("password", "Password"), ("number", "Number"), ("date", "Date"), ("datetime-local", "Datetime"), ("time", "Time"), ("file", "File"), ("color", "Colour")]),
+            DISABLED, REQUIRED),
+        story!("textarea", "Textarea", "Edit longer text in a multiline control.", "Shared renderer",
+            field_markup("notes", &Field::Textarea { required: false, max_length: Some(500), default: None }, Some(&Value::from("Notes from the workshop."))),
+            DISABLED, REQUIRED),
+        story!("select", "Select", "Choose from a declared set of options.", "Shared renderer",
+            field_markup("category", &Field::Select {
+                required: false,
+                options: FieldOptions::from([("news".into(), "News".into()), ("guide".into(), "Guide".into())]),
+                default: Some("guide".into()),
+            }, None), DISABLED, REQUIRED),
+        story!("checkbox", "Checkbox", "Make an independent true or false choice.", "Native input",
+            "<label class='ui-choice'><input type='checkbox' data-sample> Featured article</label>", CHECKED, DISABLED),
+        story!("radio", "Radio", "Select one option within a mutually exclusive group.", "Native input",
+            "<label class='ui-choice'><input type='radio' name='radio-demo' data-sample> Standard</label>", CHECKED, DISABLED),
+        story!("switch", "Switch", "Toggle a setting with an immediate on or off state.", "CSS primitive",
+            "<label class='ui-choice'><input class='ui-switch' type='checkbox' role='switch' data-sample> Show timestamps</label>", CHECKED, DISABLED),
+        story!("slider", "Slider", "Choose a value within a bounded range.", "Native input",
+            "<label class='field'><span class='field-label'>Density</span><input class='ui-range' type='range' min='0' max='100' value='40' data-sample></label>",
+            Control::new("Value", "value", &[("40", "40"), ("0", "0"), ("75", "75"), ("100", "100")]), DISABLED),
+        story!("progress", "Progress", "Show how far an operation has advanced.", "Native progress",
+            "<progress class='ui-progress' aria-label='Upload' max='100' value='45'></progress>",
+            Control::new("Value", "value", &[("45", "45%"), ("0", "0%"), ("75", "75%"), ("100", "100%")])),
+        story!("spinner", "Spinner", "Show work with no known completion percentage.", "CSS primitive",
+            "<span class='ui-spinner' role='status' aria-label='Loading'></span>",
+            Control::new("Size", "class", &[("", "Default"), ("ui-spinner--small", "Small"), ("ui-spinner--large", "Large")])),
+        story!("skeleton", "Skeleton", "Reserve the space a piece of content will occupy while it loads.", "CSS primitive",
+            "<div class='ui-skeleton' role='status' aria-label='Loading'></div>",
+            Control::new("Shape", "class", &[("", "Line"), ("ui-skeleton--block", "Block"), ("ui-skeleton--circle", "Circle")])),
+    ]
+}
+
+fn molecules() -> Vec<Story> {
+    vec![
+        story!("button-group", "Button group", "Group actions that belong to the same decision.", "Shared renderer",
+            format!("<div class='ui-cluster' role='group' aria-label='Draft actions'>{}{}</div>",
+                button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), false, false),
+                button(ButtonVariant::Secondary, "Preview draft", Some(Icon::Eye), false, false)), GAP),
+        story!("field", "Field with help", "Associate a visible label and supporting text with a control.", "HTML composition",
+            "<div class='field'><label class='field-label' for='display-name'>Display name</label><input id='display-name' type='text' aria-describedby='display-name-help' value='Editorial team' data-sample><small id='display-name-help' class='ui-help'>This name appears on published articles.</small></div>", REQUIRED, DISABLED),
+        story!("radio-group", "Radio group", "Give a set of radio choices one shared question.", "Native fieldset",
+            "<fieldset class='ui-choice-group' data-sample><legend>Visibility</legend><label class='ui-choice'><input type='radio' name='visibility' checked> Public</label><label class='ui-choice'><input type='radio' name='visibility'> Private</label></fieldset>", DISABLED),
+        story!("alert", "Validation alert", "Collect form errors in one place while the entered values remain available.", "Shared renderer",
+            validation_alert(&["Title is required.", "Choose one category."])),
+        story!("card", "Card", "Group related information in a bordered surface.", "Shared heading",
+            format!("<section class='panel' aria-labelledby='sample-card-title'>{}<div class='ui-panel-body'><p>Local notes from the editorial team.</p><span class='badge'>Draft</span></div></section>",
+                panel_header("sample-card-title", "Field notes", Some("Article"))),
+            Control::new("Elevation", "class", &[("", "Raised"), ("panel--flat", "Flat")])),
+        story!("details", "Details & accordion", "Progressively reveal related content.", "Native details",
+            "<div class='ui-stack'><details class='ui-details' name='examples'><summary>Content</summary><p>Fields for this record type.</p></details><details class='ui-details' name='examples'><summary>Publication</summary><p>Preview and publish settings.</p></details></div>", GAP),
+        story!("breadcrumbs", "Breadcrumbs", "Show the path from a broader section to the current view.", "HTML composition",
+            "<nav aria-label='Breadcrumb' class='ui-breadcrumb'><a class='ui-link' href='#record-editor'>Content</a><span aria-hidden='true'>/</span><a class='ui-link' href='#table'>Articles</a><span aria-hidden='true'>/</span><span aria-current='page'>Field notes</span></nav>"),
+        story!("pagination", "Pagination", "Move through a larger set of records one page at a time.", "HTML composition",
+            "<nav aria-label='Pagination' class='ui-cluster ui-pagination'><button class='button button-secondary button-small' type='button' data-page='1' aria-current='page'>1</button><button class='button button-secondary button-small' type='button' data-page='2'>2</button><button class='button button-secondary button-small' type='button' data-page='3'>3</button><output aria-live='polite'>Page 1 of 3</output></nav>"),
+        story!("tabs", "Tabs", "Switch between related views of the same content.", "Interactive example",
+            "<div data-tabs><div role='tablist' aria-label='Article details' class='ui-tabs'><button id='story-tab-content' type='button' role='tab' aria-selected='true' aria-controls='story-content'>Content</button><button id='story-tab-meta' type='button' role='tab' aria-selected='false' aria-controls='story-meta' tabindex='-1'>Metadata</button></div><div class='ui-panel-body' id='story-content' role='tabpanel' aria-labelledby='story-tab-content' tabindex='0'>Article body</div><div class='ui-panel-body' id='story-meta' role='tabpanel' aria-labelledby='story-tab-meta' tabindex='0' hidden>Publication date</div></div>"),
+        story!("tooltip", "Tooltip", "Supply a short clarification on hover or keyboard focus.", "CSS primitive",
+            "<span class='ui-tip'><button class='button button-secondary' type='button' aria-describedby='story-tip'>Slug</button><span id='story-tip' role='tooltip'>A short identifier for the article.</span></span>"),
+        story!("menu", "Disclosure menu", "Reveal a short list of destinations.", "Native details",
+            "<details class='ui-menu'><summary class='button button-secondary'>Browse content</summary><div class='ui-menu__items'><a class='ui-link' href='#record-editor'>Articles</a><a class='ui-link' href='#collection-editor'>Sections</a></div></details>"),
+    ]
+}
+
+fn organisms() -> Vec<Story> {
+    vec![
+        story!("collection-editor", "Editable collection", "Add, remove and reorder items with the same controls used in the editor.", "Shared renderer",
+            collection_markup(),
+            Control::new("Initial items", "list", &[("filled", "Two items"), ("empty", "Empty")])),
+        story!("table", "Record table", "Compare records across consistent columns.", "Shared CSS",
+            "<div class='ui-table-scroll'><table class='ui-table'><caption class='sr-only'>Editorial records</caption><thead><tr><th scope='col'>Title</th><th scope='col'>Status</th><th scope='col'>Edited</th></tr></thead><tbody><tr><th scope='row'>Field notes</th><td><span class='badge'>Draft</span></td><td>12 Dec</td></tr><tr><th scope='row'>Studio guide</th><td><span class='badge badge--success'>Published</span></td><td>11 Dec</td></tr></tbody></table></div>",
+            Control::new("Density", "class", &[("", "Default"), ("ui-table-scroll--compact", "Compact")])),
+        story!("dialog", "Dialog", "Ask for a decision in a focused layer, with escape and focus return.", "Native dialog",
+            overlay_markup("dialog", "Preview settings", "Choose how this entry appears in the preview.")),
+        story!("drawer", "Drawer", "Show supporting controls in a side panel.", "Native dialog",
+            overlay_markup("drawer", "Filters", "Refine the records shown in this view.")),
+        story!("toast", "Toast", "Report a completed action without interrupting the current view.", "Interactive example",
+            "<div class='ui-stack' data-notice><button class='button button-secondary' type='button' data-toast>Show message</button><div class='ui-toast' role='status' hidden><span>Draft saved.</span><button class='button button-secondary button-small' type='button' data-dismiss-toast>Dismiss</button></div></div>"),
+    ]
+}
+
+fn layouts() -> Vec<Story> {
+    let tiles = "<div class='ui-box'>First region</div><div class='ui-box'>Second region</div><div class='ui-box'>Third region</div>";
+    vec![
+        story!("box", "Box", "A padded wrapper with optional border and surface treatments.", "CSS layout primitive",
+            "<div class='ui-box'>Content region</div>",
+            Control::new("Surface", "class", &[("", "Default"), ("ui-box--raised", "Raised"), ("ui-box--flat", "Unbordered")])),
+        story!("container", "Container", "Centre content and limit the measure without fixing the viewport width.", "CSS layout primitive",
+            "<div class='ui-container'><div class='ui-box'>Centred content</div></div>",
+            Control::new("Measure", "class", &[("", "Default"), ("ui-container--narrow", "Narrow"), ("ui-container--wide", "Wide")])),
+        story!("stack", "Stack", "Lay out a vertical sequence with a consistent gap.", "CSS layout primitive",
+            format!("<div class='ui-stack'>{tiles}</div>"), GAP),
+        story!("cluster", "Cluster", "Lay out inline items that wrap when space runs out.", "CSS layout primitive",
+            format!("<div class='ui-cluster'>{tiles}</div>"), GAP,
+            Control::new("Alignment", "class", &[("", "Start"), ("ui-cluster--center", "Centre"), ("ui-cluster--spread", "Spread")])),
+        story!("grid", "Grid", "Arrange repeated regions in responsive columns.", "CSS layout primitive",
+            format!("<div class='ui-grid'>{tiles}</div>"), GAP,
+            Control::new("Columns", "class", &[("", "Automatic"), ("ui-grid--two", "Up to two"), ("ui-grid--three", "Up to three")])),
+        story!("sidebar-layout", "Sidebar layout", "Pair a compact side region with a flexible content region.", "CSS layout primitive",
+            "<div class='ui-sidebar'><aside class='ui-box ui-box--raised'>Navigation</aside><div class='ui-box'>Main content</div></div>", GAP,
+            Control::new("Sidebar", "class", &[("", "Left"), ("ui-sidebar--end", "Right")])),
+    ]
+}
+
+fn templates() -> Vec<Story> {
+    let header = panel_header("sample-template-title", "Content", None);
+    vec![story!("editor-layout", "Editor layout", "Compose an editor from a content panel and a separate publishing region.", "Layout composition",
+        format!("<div class='ui-sidebar ui-sidebar--end'><aside class='ui-box ui-box--raised'><h3>Publishing</h3></aside><section class='panel' aria-labelledby='sample-template-title'>{header}<div class='ui-panel-body'>Main form region</div></section></div>"), GAP)]
+}
+
+fn pages() -> Vec<Story> {
+    let field = field_markup(
+        "headline",
+        &text_field(),
+        Some(&Value::from("Studio notes")),
+    );
+    vec![story!("record-editor", "Record editor", "A composed editing page with content fields and a publishing region.", "Shared renderer composition",
+        format!("<div class='ui-sidebar ui-sidebar--end'><aside class='ui-box ui-box--raised'><h3>Publishing</h3><span class='badge'>Draft</span></aside><section class='panel'>{}<div class='ui-panel-body'>{field}{}</div></section></div>",
+            panel_header("sample-editor-title", "Edit article", None),
+            button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), false, false)))]
+}
+
+fn text_field() -> Field {
+    Field::Text {
+        required: true,
+        max_length: Some(100),
+        default: None,
+    }
+}
+
+fn field_markup(name: &str, field: &Field, value: Option<&Value>) -> String {
+    let mut markup = String::new();
+    render_field(&mut markup, name, name, field, value);
+    markup
+}
+
+fn collection_markup() -> String {
+    let fields = FieldMap::from([("heading".into(), text_field())]);
+    let entries = json!([{"heading":"Introduction"},{"heading":"Reading notes"}]);
+    let mut markup = String::new();
+    render_collection_editor(&mut markup, "sections", &fields, 3, Some(&entries));
+    markup
+}
+
+fn overlay_markup(kind: &str, title: &str, content: &str) -> String {
+    format!("<div class='ui-stack'><button class='button button-secondary' type='button' data-open-dialog='{kind}-example'>Open {kind}</button><dialog class='ui-dialog ui-dialog--{kind}' id='{kind}-example' aria-labelledby='{kind}-heading'><div class='ui-dialog__body'><h3 id='{kind}-heading'>{title}</h3><p>{content}</p><button class='button button-secondary' type='button' data-close-dialog>Close</button></div></dialog></div>")
+}

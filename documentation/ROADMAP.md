@@ -33,6 +33,67 @@ creates and edits a draft, previews it, publishes it, opens its public URL,
 and confirms it remains after restart. GraphQL, admin and public rendering
 share application services and publication rules. SQLite is the default.
 
+## Field-system increment: core editorial fields
+
+**State:** implemented and verified. Beads issues `seder-aze.12` and
+`seder-aze.13` record the work.
+
+Add the repeatable `collection` field, distinct from the fixed-object `set`
+field, then add multiline text and constrained choice fields. These follow
+Bolt's established editorial model while retaining Seder's typed registry and
+validation rules. See [ADR 0030](adr/0030-repeatable-collection-field.md) and
+[ADR 0031](adr/0031-textarea-and-select-fields.md).
+
+## Field-system increment: publishing scalar fields
+
+**State:** implemented and verified. Beads issue `seder-aze.17` records the
+work.
+
+`slug`, `date`, `datetime` and `number` work across registry and nested
+validation, admin forms, shared defaults, GraphQL writes and the editorial
+workflow. Slugs support Unicode-aware generation from a source field with
+manual overrides; datetimes normalise to UTC; numbers accept integer and
+fractional JSON values. Unique slug constraints, automatic routing, temporal
+bounds, scheduling, polymorphic blocks, media and rich text remain separate
+work. See [ADR 0032](adr/0032-publishing-scalar-fields.md).
+
+Verification covered registry and nested value validation, GraphQL writes,
+and draft preview and publication in Chrome with an isolated SQLite
+database. The admin checks included slug generation with JavaScript
+disabled, manual overrides, clearing to regenerate, UTC datetime precision
+and recovery from invalid input.
+
+## Admin design-system increment: component library
+
+**State:** catalogue and shared primitives implemented. The remaining admin
+component migration is tracked in Beads issue `seder-aze.21`.
+
+Extract shared server-rendered buttons, form fields, validation messages,
+panels and editable-list controls from the existing admin. Use them in
+the collection editor first, then reuse them for typed blocks. Document
+component variants and states with examples from the admin. Use BEM for
+new and migrated component classes and keep utility classes limited to
+documented cross-component needs. Document the CSS custom properties that
+themes can override, and verify a token override and both built-in themes
+on the migrated views. See the [admin design system](design-system/README.md).
+
+The development catalogue at `/design-system` is implemented. Its examples
+share editor renderers, styles and browser behaviour. Contributors can
+search the Atomic Design groups and layout primitives, change specimen
+variants, switch themes, adjust the preview width and copy the resulting
+HTML. See the [catalogue guide](design-system/catalogue.md).
+
+## Field-system increment: typed blocks
+
+**State:** planned. Beads issue `seder-aze.20` tracks the increment.
+
+Add a `block` field for an ordered sequence of named variants, each with its
+own field definitions. Editors can mix sections such as text and quotations
+in a single field, choose a variant when adding an entry, and reorder entries
+without changing their values. Admin and GraphQL writes should share
+validation and preserve the sequence through preview and publication.
+See [proposed ADR 0033](adr/0033-typed-block-field.md).
+
 ## Slice 2: safe schema evolution
 
 Compare validated registry semantics, report incompatible changes, inspect

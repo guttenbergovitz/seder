@@ -9,3 +9,5 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 serde_json = "1"
 indexmap = { version = "2", features = ["serde"] }
+time = { version = "0.3", features = ["parsing", "formatting"] }
+deunicode = "1"

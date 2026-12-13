@@ -4,6 +4,43 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
+## 0.9.0 (unreleased)
+
+### Added
+
+- Repeatable `collection` fields with bounded, ordered entries. Editors can
+  add, remove and reorder items, and validation identifies individual items
+  in error paths.
+- `textarea` fields for multiline text and `select` fields with ordered
+  choices.
+- Publishing fields for slugs, dates, datetimes and numbers. Slugs can be
+  generated from a declared text field, overridden or regenerated.
+  Datetimes use UTC, and numbers accept integers and fractions.
+- A responsive admin layout with light and dark themes, self-hosted fonts
+  and icons, and a documented design system.
+- An opt-in development component catalogue at `/design-system`. It includes
+  searchable examples, variant controls, light and dark previews, and
+  copyable HTML. The local Compose app enables the route.
+- `task dev:force` to acknowledge an intentional schema change against the
+  local development database.
+
+### Changed
+
+- The example article schema demonstrates the new field types. Existing
+  local development databases require a one-time schema acknowledgement
+  when adopting the changed example.
+- Seder checks field configuration at startup and reports invalid
+  definitions with their field paths.
+- Admin forms and catalogue examples share field rendering, styles and
+  collection controls. Adding, removing and moving collection items
+  preserves a useful keyboard focus target.
+- The Compose app includes a development login and, along with PostgreSQL,
+  publishes its port on the host loopback address.
+
+### Fixed
+
+- PostgreSQL can create the first revision of a new record.
+
 ## [0.8.0] - 2026-12-12
 
 ### Added

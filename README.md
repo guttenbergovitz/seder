@@ -10,12 +10,14 @@ model, editorial experience and template-driven rendering.
 
 ## Current state
 
-The first editorial workflow is implemented: YAML-defined collections drive
-server-rendered admin forms, authenticated editors can save drafts, preview and
-publish them, and public routes render published records. GraphQL remains
+YAML-defined content types drive server-rendered admin forms with multiline
+text, constrained choices, repeatable collections, slugs, dates, datetimes
+and numbers.
+Authenticated editors can save drafts, preview and publish them, and public
+routes render published records. GraphQL remains
 available for public reads and authenticated content mutations. SQLite is the
-default; PostgreSQL has an adapter but needs a configured database for parity
-verification. Project initialisation, theme inheritance, media management,
+default. The PostgreSQL adapter has a separate integration test suite.
+Project initialisation, theme inheritance, media management,
 roles and user management remain future work. See the
 [capability assessment](documentation/product/assessment.md) and
 [status](STATUS.md) for verified details.
@@ -35,19 +37,16 @@ task dev
 task test
 ```
 
-The API listens on port 3000 by default. `DATABASE_URL` selects a SQLite path
-or PostgreSQL connection; `SCHEMA_PATH` selects the content type YAML. See
-`.env.example` and [the development guide](documentation/guides/development.md).
+With `task dev`, open `http://127.0.0.1:3000/admin/login`. The
+[development guide](documentation/guides/development.md) covers the local
+Compose credentials and how to acknowledge an intentional schema change.
+Preview the shared admin controls at `http://127.0.0.1:3000/design-system`.
 
-The server listens on port 3000 by default. Set ADMIN_USERNAME and
-ADMIN_PASSWORD together to enable /admin/login; there is no default account.
-Set GRAPHQL_ADMIN_TOKEN to enable GraphQL mutations. For local plain-HTTP
-development, set COOKIE_SECURE=0. DATABASE_URL selects a SQLite path or
-PostgreSQL connection, SCHEMA_PATH selects the content type YAML, and
-TEMPLATE_PATH selects the HTML record template. Run with
-cargo run --locked -p api from the project root. See the
-[development guide](documentation/guides/development.md) and
-[authentication reference](documentation/reference/api-authentication.md).
+To run outside Compose, use `cargo run --locked -p api` from the project
+root. Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` together to enable the admin
+login. Set `GRAPHQL_ADMIN_TOKEN` to enable GraphQL mutations. See
+[`.env.example`](.env.example) and the [authentication
+reference](documentation/reference/api-authentication.md).
 
 ## Product and contributor documentation
 
@@ -55,6 +54,8 @@ cargo run --locked -p api from the project root. See the
 - [Capability assessment](documentation/product/assessment.md): verified implementation, gaps, test results and baselines.
 - [Roadmap](documentation/ROADMAP.md): product slices and acceptance intent; durable work is tracked in Beads.
 - [ADR process](documentation/adr/README.md): accepted decisions and proposals.
+- [Design system](documentation/design-system/README.md): admin colours, typography, tokens, layout and components.
+- [Glossary](GLOSSARY.md): Seder content-model terms.
 - [Contributor instructions](AGENTS.md): repository workflow, Rust idioms and Beads conventions.
 - [Changelog](CHANGELOG.md): user-facing release history.
 

@@ -165,7 +165,7 @@ impl Repository for PostgresRepository {
         ).await?;
         transaction.execute(
             "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, 1, $2, $3)",
-            &[&id, &1_i32, &data_json, &now],
+            &[&id, &data_json, &now],
         ).await?;
         transaction.commit().await?;
 
