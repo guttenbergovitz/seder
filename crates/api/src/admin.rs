@@ -69,7 +69,7 @@ impl AppState {
     ) -> Self {
         Self {
             service,
-            registry,
+            registry: Arc::new(editor_registry(&registry)),
             graphql_schema,
             graphql_admin_token,
             admin_credentials,
@@ -78,6 +78,88 @@ impl AppState {
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+}
+
+/// The registry as the editor renders it: `file` and `image` fields become
+/// references to media, with `media:image` marking image-only pickers.
+fn editor_registry(registry: &Registry) -> Registry {
+    fn convert(fields: &FieldMap) -> FieldMap {
+        fields
+            .iter()
+            .map(|(name, field)| (name.clone(), convert_field(field)))
+            .collect()
+    }
+    fn convert_field(field: &Field) -> Field {
+        match field {
+            Field::File(asset) | Field::Image(asset) => Field::Relation {
+                required: asset.required,
+                admin: asset.admin.clone(),
+                to: if matches!(field, Field::Image(_)) {
+                    format!("{MEDIA_TYPE}:image")
+                } else {
+                    MEDIA_TYPE.to_string()
+                },
+                multiple: asset.multiple,
+            },
+            Field::Set {
+                required,
+                admin,
+                fields,
+            } => Field::Set {
+                required: *required,
+                admin: admin.clone(),
+                fields: convert(fields),
+            },
+            Field::Collection {
+                required,
+                admin,
+                fields,
+                limit,
+            } => Field::Collection {
+                required: *required,
+                admin: admin.clone(),
+                fields: convert(fields),
+                limit: *limit,
+            },
+            Field::Block {
+                required,
+                admin,
+                blocks,
+                limit,
+            } => Field::Block {
+                required: *required,
+                admin: admin.clone(),
+                blocks: blocks
+                    .iter()
+                    .map(|(key, variant)| {
+                        let variant = match variant {
+                            BlockVariant::Inline { fields } => BlockVariant::Inline {
+                                fields: convert(fields),
+                            },
+                            BlockVariant::Reference { component } => BlockVariant::Reference {
+                                component: component.clone(),
+                            },
+                        };
+                        (key.clone(), variant)
+                    })
+                    .collect(),
+                limit: *limit,
+            },
+            other => other.clone(),
+        }
+    }
+    let mut converted = registry.clone();
+    for types in [
+        &mut converted.collections,
+        &mut converted.singletons,
+        &mut converted.taxonomies,
+        &mut converted.components,
+    ] {
+        for definition in types.values_mut() {
+            definition.fields = convert(&definition.fields);
+        }
+    }
+    converted
 }
 
 #[derive(Clone)]
@@ -391,15 +473,40 @@ async fn record_options(
 ) -> Response {
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
     let search: String = query.q.chars().take(MAX_OPTION_QUERY_CHARS).collect();
-    match state
-        .service
-        .record_options(&record_type, &search, limit)
-        .await
-    {
+    // `media:image` is the editor's target for image fields (ADR 0050).
+    let (target, images_only) = match record_type.strip_suffix(":image") {
+        Some(target) => (target, true),
+        None => (record_type.as_str(), false),
+    };
+    // ponytail: filtering after the limit can return fewer images than asked;
+    // a kind filter in the service query is the upgrade.
+    let scan = if images_only { 50 } else { limit };
+    match state.service.record_options(target, &search, scan).await {
         Ok(options) => {
             let options: Vec<Value> = options
                 .into_iter()
-                .map(|option| serde_json::json!({"id": option.id, "label": option.label}))
+                .filter(|option| {
+                    !images_only
+                        || option
+                            .mime
+                            .as_deref()
+                            .is_some_and(|mime| mime.starts_with("image/"))
+                })
+                .take(limit)
+                .map(|option| {
+                    let thumbnail = option
+                        .mime
+                        .as_deref()
+                        .filter(|mime| mime.starts_with("image/"))
+                        .map(|_| format!("/admin/media/{}/original", option.id));
+                    {
+                        let mut value = serde_json::json!({"id": option.id, "label": option.label});
+                        if let Some(thumbnail) = thumbnail {
+                            value["thumbnail"] = thumbnail.into();
+                        }
+                        value
+                    }
+                })
                 .collect();
             ([(header::CACHE_CONTROL, "no-store")], Json(options)).into_response()
         }
@@ -1058,7 +1165,8 @@ async fn relation_datalists(
     }
     let mut html = String::new();
     for target in targets {
-        let records = state.service.draft_records(target, 100, 0).await?;
+        let source = target.strip_suffix(":image").unwrap_or(target);
+        let records = state.service.draft_records(source, 100, 0).await?;
         html.push_str(&format!("<datalist id='{}'>", relation_datalist_id(target)));
         for record in records {
             let label = ["title", "name"]
@@ -2468,6 +2576,10 @@ fn parse_field_input(
         Field::Relation {
             multiple: false, ..
         } => (!value.trim().is_empty()).then(|| Value::String(value.to_string())),
+        // The editor registry turns these into relations before parsing.
+        Field::File(_) | Field::Image(_) => {
+            (!value.trim().is_empty()).then(|| Value::String(value.to_string()))
+        }
         Field::Collection { .. } | Field::Block { .. } => {
             errors.push(format!(
                 "{name}: nested repeatable fields are not supported"
@@ -2543,7 +2655,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("seder-admin-media-{}", std::process::id()));
         let registry = Arc::new(
             Registry::from_yaml(
-                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      image: {type: relation, to: media}\n",
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      image: {type: relation, to: media}\n      cover: {type: image}\n",
             )
             .unwrap(),
         );
@@ -2718,6 +2830,36 @@ mod tests {
             .to_str()
             .unwrap()
             .starts_with("sandbox"));
+
+        let (_, headers, _) = send(&router, upload(&csrf, "c.pdf", b"%PDF-1.7\n")).await;
+        let pdf_id = headers[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .split('/')
+            .nth(3)
+            .unwrap()
+            .to_string();
+        let options = |kind: &str| {
+            let router = router.clone();
+            let request = get(&format!("/admin/{kind}/options"));
+            async move {
+                let (status, _, body) = send(&router, request).await;
+                assert_eq!(status, StatusCode::OK);
+                serde_json::from_slice::<Vec<Value>>(&body).unwrap()
+            }
+        };
+        let images = options("media:image").await;
+        assert!(images.iter().all(|option| option["id"] != pdf_id.as_str()));
+        assert!(images.iter().any(|option| option["id"] == id.as_str()
+            && option["thumbnail"] == format!("/admin/media/{id}/original").as_str()));
+        let files = options("media").await;
+        assert!(files
+            .iter()
+            .any(|option| option["id"] == pdf_id.as_str() && option.get("thumbnail").is_none()));
+        let (_, _, new_page) = send(&router, get("/admin/pages/new")).await;
+        let new_page = String::from_utf8(new_page).unwrap();
+        assert!(new_page.contains("data-reference-type='media:image'"));
+        assert!(new_page.contains("data-reference-type='media'"));
 
         service.unpublish(&id).await.unwrap();
         assert_eq!(

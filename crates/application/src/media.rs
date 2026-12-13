@@ -117,6 +117,31 @@ fn is_svg(bytes: &[u8]) -> bool {
     }
 }
 
+/// Delivery description of a media record for themes and API clients:
+/// `id`, `url`, `title`, `alt`, `filename`, `mime`, `width`, `height` and
+/// `focal_x`/`focal_y` when set. Drafts point at the authenticated route.
+pub fn asset_json(
+    id: &str,
+    data: &serde_json::Value,
+    published: bool,
+) -> Option<serde_json::Value> {
+    let kind = MediaKind::from_mime(data["mime"].as_str()?)?;
+    let url = if published {
+        format!("/media/{id}/original.{}", kind.extension)
+    } else {
+        format!("/admin/media/{id}/original")
+    };
+    let mut asset = serde_json::json!({"id": id, "url": url, "mime": kind.mime});
+    for key in [
+        "title", "alt", "filename", "width", "height", "focal_x", "focal_y",
+    ] {
+        if let Some(value) = data.get(key).filter(|value| !value.is_null()) {
+            asset[key] = value.clone();
+        }
+    }
+    Some(asset)
+}
+
 /// Pixel dimensions read from the image header, when the format has them.
 pub fn dimensions(kind: MediaKind, bytes: &[u8]) -> Option<(u64, u64)> {
     if !kind.is_raster() {

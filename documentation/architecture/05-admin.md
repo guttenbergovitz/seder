@@ -91,7 +91,9 @@ a file in Upload file posts it to `/admin/media/upload`; rejected files
 return to the list with the reason. The media editor shows the file, its
 facts and public URL above the form, and a click on an image sets
 `focal_x` and `focal_y`. Upload-only fields are not editable
-([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)).
+([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)). `file` and `image` fields
+use the record picker with media thumbnails; image fields list images only
+and lists keep their order ([ADR 0050](../adr/0050-file-and-image-fields.md)).
 
 The Publishing panel follows [ADR 0043](../adr/0043-system-publication-metadata.md).
 It shows the saved publication state alongside a separate unsaved-changes

@@ -130,10 +130,19 @@ function enhanceReference(picker) {
   clear.className = 'reference-clear';
   clear.setAttribute('aria-label', 'Clear selection');
   clear.textContent = '×';
+  // Media pickers show the chosen file; non-images hide the broken preview.
+  const isMedia = /^media(:|$)/.test(picker.dataset.referenceType);
+  const preview = document.createElement('img');
+  preview.className = 'reference-thumb';
+  preview.alt = '';
+  preview.hidden = true;
+  preview.addEventListener('error', () => { preview.hidden = true; });
+  if (isMedia) picker.classList.add('reference-picker--media');
   const hadFocus = document.activeElement === value;
   value.type = 'hidden';
   value.removeAttribute('list');
   picker.prepend(search);
+  if (isMedia) picker.prepend(preview);
   picker.append(clear, open, list);
 
   let options = [];
@@ -146,6 +155,10 @@ function enhanceReference(picker) {
     open.hidden = clear.hidden = !value.value;
     open.href = `/admin/records/${encodeURIComponent(value.value)}/edit`;
     picker.classList.toggle('has-value', value.value !== '');
+    if (isMedia) {
+      preview.hidden = !value.value;
+      if (value.value) preview.src = `/admin/media/${encodeURIComponent(value.value)}/original`;
+    }
   };
   const close = () => {
     list.hidden = true;
@@ -191,6 +204,14 @@ function enhanceReference(picker) {
       item.id = `${listId}-${index}`;
       item.setAttribute('role', 'option');
       item.setAttribute('aria-selected', 'false');
+      if (option.thumbnail) {
+        const thumb = document.createElement('img');
+        thumb.className = 'reference-option-thumb';
+        thumb.src = option.thumbnail;
+        thumb.alt = '';
+        thumb.loading = 'lazy';
+        item.append(thumb);
+      }
       const name = document.createElement('span');
       name.textContent = option.label;
       item.append(name);

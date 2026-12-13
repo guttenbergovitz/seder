@@ -35,9 +35,12 @@ collections:
         type: integer
         min: 0
       cover_image:
-        type: relation
-        to: media
+        type: image
         admin: {placement: sidebar}
+      gallery:
+        type: image
+        multiple: true
+        limit: 12
       related_article:
         type: relation
         to: articles

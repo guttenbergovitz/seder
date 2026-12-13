@@ -266,6 +266,25 @@ pub enum Field {
         #[serde(default)]
         multiple: bool,
     },
+    /// A reference to any media item (ADR 0050).
+    File(AssetField),
+    /// A reference to a media item whose original is an image (ADR 0050).
+    Image(AssetField),
+}
+
+/// Options shared by `file` and `image` fields. Values are media record IDs,
+/// or an ordered array of them with `multiple: true`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetField {
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<FieldAdmin>,
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 /// Editor placement overrides for a top-level field.
@@ -315,6 +334,7 @@ impl Field {
             | Self::Collection { admin, .. }
             | Self::Block { admin, .. }
             | Self::Relation { admin, .. } => admin.as_ref(),
+            Self::File(asset) | Self::Image(asset) => asset.admin.as_ref(),
         }
     }
 
@@ -371,6 +391,15 @@ impl Field {
             Field::Collection { required, .. } => *required,
             Field::Block { required, .. } => *required,
             Field::Relation { required, .. } => *required,
+            Field::File(asset) | Field::Image(asset) => asset.required,
+        }
+    }
+
+    /// The options of a `file` or `image` field.
+    pub fn asset(&self) -> Option<&AssetField> {
+        match self {
+            Field::File(asset) | Field::Image(asset) => Some(asset),
+            _ => None,
         }
     }
 }

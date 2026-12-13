@@ -85,6 +85,8 @@ pub struct ResolvedRecord {
 pub struct RecordOption {
     pub id: String,
     pub label: String,
+    /// The original's MIME type, for media records.
+    pub mime: Option<String>,
 }
 
 const MAX_OPTION_SCAN: usize = 10_000;
@@ -240,6 +242,7 @@ impl ContentService {
     ) -> Result<Record, ApplicationError> {
         self.prepare_record(record_type, &mut data);
         let references = self.validate_shape(record_type, &data)?;
+        self.check_image_references(record_type, &data).await?;
         self.repository
             .create_with_references(
                 &CreateRecord {
@@ -276,6 +279,8 @@ impl ContentService {
         self.preserve_existing_slugs(&current.record_type, &current.data, &mut data);
         self.prepare_record(&current.record_type, &mut data);
         let references = self.validate_shape(&current.record_type, &data)?;
+        self.check_image_references(&current.record_type, &data)
+            .await?;
         self.repository
             .update_with_references(id, &UpdateRecord { data }, references)
             .await
@@ -673,7 +678,10 @@ impl ContentService {
         } else {
             record
         };
-        render_with_components(template_source, record, &components, &unresolved)
+        let assets = self
+            .referenced_media(&record.record_type, &record.data, mode)
+            .await?;
+        render_with_components(template_source, record, &components, &unresolved, &assets)
     }
 
     pub async fn public_records(&self, record_type: &str) -> Result<Vec<Record>, ApplicationError> {
@@ -725,6 +733,9 @@ impl ContentService {
             .map(|record| RecordOption {
                 label: self.record_label(record),
                 id: record.id.clone(),
+                mime: (record.record_type == MEDIA_TYPE)
+                    .then(|| record.data["mime"].as_str().map(str::to_string))
+                    .flatten(),
             })
             .filter(|option| {
                 query.is_empty()
@@ -733,6 +744,36 @@ impl ContentService {
             })
             .take(limit)
             .collect())
+    }
+
+    /// Media referenced anywhere in `data`, described by
+    /// [`media::asset_json`] and keyed by record ID. Published mode only
+    /// resolves published media; unavailable items are omitted.
+    pub async fn referenced_media(
+        &self,
+        record_type: &str,
+        data: &Value,
+        mode: RenderMode,
+    ) -> Result<BTreeMap<String, Value>, ApplicationError> {
+        let mut assets = BTreeMap::new();
+        for reference in record_references(&self.registry, record_type, data) {
+            if reference.target_type != MEDIA_TYPE || assets.contains_key(&reference.target_id) {
+                continue;
+            }
+            let published = mode == RenderMode::Published;
+            let record = if published {
+                self.public_record(&reference.target_id).await?
+            } else {
+                self.preview(&reference.target_id).await?
+            };
+            if let Some(asset) = record
+                .filter(|record| record.record_type == MEDIA_TYPE)
+                .and_then(|record| media::asset_json(&record.id, &record.data, published))
+            {
+                assets.insert(reference.target_id, asset);
+            }
+        }
+        Ok(assets)
     }
 
     /// Labels for the records that `data` references, keyed by record ID.
@@ -840,6 +881,36 @@ impl ContentService {
         let limit = limit.min(100);
         let start = offset.min(records.len());
         Ok(records.into_iter().skip(start).take(limit).collect())
+    }
+
+    /// Rejects `image` field values that point at media without an image
+    /// original. A media item's type is fixed at upload, so this holds once
+    /// checked; missing records are reported by the storage reference check.
+    async fn check_image_references(
+        &self,
+        record_type: &str,
+        data: &Value,
+    ) -> Result<(), ApplicationError> {
+        let mut errors = Vec::new();
+        for reference in image_references(&self.registry, record_type, data) {
+            if let Some(target) = self.preview(&reference.target_id).await? {
+                let is_image = target.record_type == MEDIA_TYPE
+                    && target.data["mime"]
+                        .as_str()
+                        .is_some_and(|mime| mime.starts_with("image/"));
+                if !is_image {
+                    errors.push(FieldError {
+                        path: reference.path,
+                        message: "expected an image from the media library".to_string(),
+                    });
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ApplicationError::Validation(errors))
+        }
     }
 
     fn validate_shape(
@@ -987,7 +1058,9 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
             | Field::Select { .. }
             | Field::Integer { .. }
             | Field::Boolean { .. }
-            | Field::Relation { .. } => {}
+            | Field::Relation { .. }
+            | Field::File(_)
+            | Field::Image(_) => {}
         }
     }
 }
@@ -1025,15 +1098,36 @@ fn record_references(
     references
 }
 
+/// References held by `image` fields in `data`.
+fn image_references(
+    registry: &Registry,
+    record_type: &str,
+    data: &Value,
+) -> Vec<RelationReference> {
+    let mut images = Vec::new();
+    if let Some(definition) = registry.get_type(record_type) {
+        for (name, field) in &definition.fields {
+            if let Some(value) = data.get(name) {
+                collect_references(name, field, value, &mut |reference, image| {
+                    if image {
+                        images.push(reference);
+                    }
+                });
+            }
+        }
+    }
+    images
+}
+
 fn collect_object_relation_references(
     path: &str,
     fields: &FieldMap,
     value: &Value,
-    references: &mut Vec<RelationReference>,
+    references: &mut dyn FnMut(RelationReference, bool),
 ) {
     for (name, field) in fields {
         if let Some(value) = value.get(name) {
-            collect_relation_references(&format!("{path}.{name}"), field, value, references);
+            collect_references(&format!("{path}.{name}"), field, value, references);
         }
     }
 }
@@ -1044,26 +1138,52 @@ fn collect_relation_references(
     value: &Value,
     references: &mut Vec<RelationReference>,
 ) {
+    collect_references(field_path, field, value, &mut |reference, _| {
+        references.push(reference)
+    });
+}
+
+/// Visits every reference in `value`; the flag marks `image` fields.
+fn collect_references(
+    field_path: &str,
+    field: &Field,
+    value: &Value,
+    references: &mut dyn FnMut(RelationReference, bool),
+) {
+    let (target, multiple, image) = match field {
+        Field::Relation { to, multiple, .. } => (to.as_str(), *multiple, false),
+        Field::File(asset) => (MEDIA_TYPE, asset.multiple, false),
+        Field::Image(asset) => (MEDIA_TYPE, asset.multiple, true),
+        _ => ("", false, false),
+    };
     match field {
-        Field::Relation { to, multiple, .. } => {
-            if *multiple {
-                if let Some(values) = value.as_array() {
-                    for (index, value) in values.iter().enumerate() {
-                        if let Some(id) = value.as_str() {
-                            references.push(RelationReference {
-                                path: format!("{field_path}[{index}]"),
-                                target_type: to.clone(),
-                                target_id: id.to_string(),
-                            });
-                        }
-                    }
-                }
-            } else if let Some(id) = value.as_str() {
-                references.push(RelationReference {
-                    path: field_path.to_string(),
-                    target_type: to.clone(),
-                    target_id: id.to_string(),
-                });
+        Field::Relation { .. } | Field::File(_) | Field::Image(_) => {
+            let ids: Vec<(String, &str)> = if multiple {
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(index, value)| {
+                        Some((format!("{field_path}[{index}]"), value.as_str()?))
+                    })
+                    .collect()
+            } else {
+                value
+                    .as_str()
+                    .map(|id| (field_path.to_string(), id))
+                    .into_iter()
+                    .collect()
+            };
+            for (path, id) in ids {
+                references(
+                    RelationReference {
+                        path,
+                        target_type: target.to_string(),
+                        target_id: id.to_string(),
+                    },
+                    image,
+                );
             }
         }
         Field::Set { fields, .. } => {
@@ -1101,11 +1221,14 @@ fn collect_relation_references(
                         }
                         Some(BlockVariant::Reference { component }) => {
                             if let Some(id) = item.get("ref").and_then(Value::as_str) {
-                                references.push(RelationReference {
-                                    path: format!("{field_path}[{index}].ref"),
-                                    target_type: component.clone(),
-                                    target_id: id.to_string(),
-                                });
+                                references(
+                                    RelationReference {
+                                        path: format!("{field_path}[{index}].ref"),
+                                        target_type: component.clone(),
+                                        target_id: id.to_string(),
+                                    },
+                                    false,
+                                );
                             }
                         }
                         None => {}
@@ -1149,7 +1272,13 @@ pub fn render_record(
     template_source: &str,
     record: &Record,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
-    render_with_components(template_source, record, &BTreeMap::new(), &[])
+    render_with_components(
+        template_source,
+        record,
+        &BTreeMap::new(),
+        &[],
+        &BTreeMap::new(),
+    )
 }
 
 fn render_with_components(
@@ -1157,6 +1286,7 @@ fn render_with_components(
     record: &Record,
     block_components: &BTreeMap<&str, Vec<Option<Value>>>,
     unresolved_components: &[String],
+    assets: &BTreeMap<String, Value>,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
     let mut environment = Environment::new();
     environment.add_filter("web_url", |value: Option<String>| {
@@ -1181,6 +1311,7 @@ fn render_with_components(
         record => minijinja::value::Value::from_serialize(record),
         block_components => minijinja::value::Value::from_serialize(block_components),
         unresolved_components => minijinja::value::Value::from_serialize(unresolved_components),
+        assets => minijinja::value::Value::from_serialize(assets),
     };
     Ok(template.render(context)?)
 }
@@ -1340,6 +1471,121 @@ mod tests {
             .join("originals")
             .join(format!("{}.png", media.id))
             .exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn asset_fields_check_kinds_limits_and_resolve_published_media() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      cover_image: {type: image}\n      download: {type: file}\n      gallery: {type: image, multiple: true, limit: 2}\n",
+            )
+            .unwrap(),
+        );
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let root = std::env::temp_dir().join(format!("seder-asset-fields-{}", std::process::id()));
+        let service = ContentService::new(registry, repository)
+            .with_media_store(MediaStore::new(&root, 1024));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+        let first = service.upload_media("first.png", png).await.unwrap();
+        let second = service.upload_media("second.png", png).await.unwrap();
+        let pdf = service
+            .upload_media("report.pdf", b"%PDF-1.7\n")
+            .await
+            .unwrap();
+        service
+            .update_draft(
+                &first.id,
+                json!({"title": "First", "alt": "A \"quoted\" <harbour>"}),
+            )
+            .await
+            .unwrap();
+        service.publish(&first.id).await.unwrap();
+
+        let Err(ApplicationError::Validation(errors)) = service
+            .create_draft(
+                "pages",
+                json!({"title": "x", "cover_image": pdf.id, "gallery": [first.id, pdf.id]}),
+            )
+            .await
+        else {
+            panic!("a PDF was accepted in an image field");
+        };
+        let paths: Vec<_> = errors.iter().map(|error| error.path.as_str()).collect();
+        assert_eq!(paths, ["cover_image", "gallery[1]"]);
+        assert!(matches!(
+            service
+                .create_draft(
+                    "pages",
+                    json!({"title": "x", "gallery": [first.id, second.id, first.id]})
+                )
+                .await,
+            Err(ApplicationError::Validation(_))
+        ));
+        assert!(matches!(
+            service
+                .create_draft("pages", json!({"title": "x", "download": "missing"}))
+                .await,
+            Err(ApplicationError::InvalidRelation(_))
+        ));
+
+        let page = service
+            .create_draft(
+                "pages",
+                json!({"title": "Harbour", "cover_image": first.id, "download": pdf.id, "gallery": [second.id, first.id]}),
+            )
+            .await
+            .unwrap();
+        service.publish(&page.id).await.unwrap();
+        let public = service.public_record(&page.id).await.unwrap().unwrap();
+        assert_eq!(public.data["gallery"], json!([second.id, first.id]));
+
+        service.unpublish(&second.id).await.unwrap();
+        let assets = service
+            .referenced_media("pages", &public.data, RenderMode::Published)
+            .await
+            .unwrap();
+        assert_eq!(assets.len(), 2, "unpublished media are left out");
+        assert_eq!(
+            assets[&first.id]["url"],
+            format!("/media/{}/original.png", first.id)
+        );
+        assert_eq!(assets[&pdf.id]["mime"], "application/pdf");
+        let drafts = service
+            .referenced_media("pages", &public.data, RenderMode::Draft)
+            .await
+            .unwrap();
+        assert_eq!(
+            drafts[&second.id]["url"],
+            format!("/admin/media/{}/original", second.id)
+        );
+
+        let html = service
+            .render_composition(
+                include_str!("../../../themes/default/templates/record.html"),
+                &public,
+                RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert!(html.contains(&format!(
+            // MiniJinja escapes `/` in attributes; browsers decode it.
+            "<img src=\"&#x2f;media&#x2f;{}&#x2f;original.png\" alt=\"A &quot;quoted&quot; &lt;harbour&gt;\" width=\"3\" height=\"2\"",
+            first.id
+        )));
+        assert_eq!(
+            html.matches("<img").count(),
+            2,
+            "cover and the published gallery image"
+        );
+        assert!(matches!(
+            service.delete_draft(&first.id).await,
+            Err(ApplicationError::RecordReferenced(_))
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -283,6 +283,22 @@ pub struct Document {
 
 #[ComplexObject]
 impl Document {
+    /// Published media that this document references, with delivery URLs
+    /// and alternative text (ADR 0050).
+    async fn assets(&self, ctx: &Context<'_>) -> Result<Vec<Value>> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        Ok(service
+            .referenced_media(
+                &self.record_type,
+                &self.data,
+                application::RenderMode::Published,
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .into_values()
+            .collect())
+    }
+
     /// Path of the original file for a media record, or null (ADR 0049).
     async fn media_url(&self) -> Option<String> {
         if self.record_type != schema::MEDIA_TYPE {

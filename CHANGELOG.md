@@ -15,11 +15,16 @@ to the product contract.
   (ADR 0049). Image derivatives through embedded Murklet are planned
   (ADR 0048).
 - `MEDIA_PATH` and `MEDIA_MAX_BYTES` configure media storage.
+- `file` and `image` fields for single media items or ordered, bounded
+  lists. Image fields accept only images and search images only, pickers
+  show thumbnails, GraphQL documents expose resolved `assets`, and the
+  default theme renders the cover image and gallery with alternative text
+  (ADR 0050).
 
 ### Changed
 
 - The record type key `media` is reserved for the built-in media library.
-- The example article type has a `cover_image` field.
+- The example article type has a `cover_image` image and a `gallery`.
 
 ## [0.11.0] - 2026-12-13
 

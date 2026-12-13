@@ -189,6 +189,8 @@ All field variants accept `required`, defaulting to `false`.
 | `collection` | `fields: map<string, field>`, `limit: integer?` | Ordered array of JSON objects; rejects unknown fields in each entry, validates nested values and enforces the configured limit. When omitted, the limit is 100. |
 | `block` | `blocks: map<string, variant>`, `limit: integer?` | Ordered array of entries with a declared `type` key. Inline entries carry `data` and reusable entries carry a record ID in `ref`. |
 | `relation` | `to: string`, `multiple: boolean?` | A record ID, or an ordered array of IDs with `multiple: true`. The target type must be declared in the registry. Writes check that referenced records exist and match `to`. |
+| `file` | `multiple: boolean?`, `limit: integer?` | A media record ID, or an ordered array of IDs with `multiple: true`. Writes check that each item exists. `limit` (1 to 100, default 100) requires `multiple`. |
+| `image` | `multiple: boolean?`, `limit: integer?` | As `file`, and each referenced media item must have an image original. |
 
 Server-rendered themes can render a validated document with
 `{{ record.data.body | rich_text }}`. The filter escapes text and attributes
@@ -371,6 +373,8 @@ See [ADR 0039](../adr/0039-declared-relation-targets.md).
 Every registry includes the built-in `media` collection
 ([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)); a schema
 that declares a `media` type fails to load. Reference uploaded files with
+`type: file` or `type: image`
+([ADR 0050](../adr/0050-file-and-image-fields.md)), or with
 `type: relation, to: media`. Media records have editable `title`, `alt`,
 `focal_x` and `focal_y` (0 to 1) and upload-only `filename`, `mime`,
 `bytes`, `width` and `height`. Writes cannot create media or change the

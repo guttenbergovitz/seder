@@ -80,6 +80,11 @@ reports schedules for records that are not public yet
 Media records are documents of type `media`. `mediaUrl` returns the path of
 the original, `/media/{id}/original.{ext}`, for media documents and `null`
 otherwise. The path serves the file while the record is published.
+Every document also exposes `assets`, the published media it references
+through `file`, `image` or relation fields. Each asset has `id`, `url`,
+`mime` and, when known, `title`, `alt`, `filename`, `width`, `height`,
+`focal_x` and `focal_y`. `data` keeps the referenced IDs in their saved
+order ([ADR 0050](../adr/0050-file-and-image-fields.md)).
 `createDocument(type: "media")` is rejected; upload files through the admin
 ([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)). Updates can
 change `title`, `alt`, `focal_x` and `focal_y`; the file fields keep their

@@ -8,7 +8,8 @@ collections:
       summary: {type: textarea}
       body: {type: richtext}
       related: {type: relation, to: articles}
-      cover: {type: relation, to: media, admin: {placement: sidebar}}
+      cover: {type: image, admin: {placement: sidebar}}
+      gallery: {type: image, multiple: true, limit: 3}
       body_blocks:
         type: block
         blocks:

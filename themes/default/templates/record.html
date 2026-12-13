@@ -7,6 +7,11 @@
     <p>{{ data.label }}</p>
   {% endif %}
 {% endmacro %}
+{% macro image(asset) %}
+  {% if asset and asset.mime is startingwith("image/") %}
+    <img src="{{ asset.url }}" alt="{{ asset.alt or '' }}"{% if asset.width %} width="{{ asset.width }}"{% endif %}{% if asset.height %} height="{{ asset.height }}"{% endif %} loading="lazy">
+  {% endif %}
+{% endmacro %}
 <html lang="en">
   <head>
     <meta charset="utf-8">
@@ -25,6 +30,7 @@
     <main>
       <article>
         <h1>{{ record.data.title }}</h1>
+        {% if record.data.cover_image %}<figure>{{ image(assets[record.data.cover_image]) }}</figure>{% endif %}
         {% if unresolved_components %}
           <aside aria-label="Unresolved components">
             <ul>{% for warning in unresolved_components %}<li>{{ warning }}</li>{% endfor %}</ul>
@@ -51,6 +57,11 @@
               {% if cta %}{{ call_to_action(cta) }}{% endif %}
             {% endif %}
           {% endfor %}
+        {% endif %}
+        {% if record.data.gallery %}
+          <ul aria-label="Gallery">
+            {% for id in record.data.gallery %}{% if assets[id] %}<li>{{ image(assets[id]) }}</li>{% endif %}{% endfor %}
+          </ul>
         {% endif %}
       </article>
     </main>

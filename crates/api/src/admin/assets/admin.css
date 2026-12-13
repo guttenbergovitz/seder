@@ -2109,3 +2109,34 @@ html:not([data-choice-ordering]) [data-choice-controls] {
     margin: 0;
   }
 }
+
+.reference-thumb {
+  flex: none;
+  width: 45px;
+  height: 45px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+  object-fit: cover;
+}
+
+.reference-thumb[hidden] {
+  display: none;
+}
+
+.reference-options .reference-option-thumb {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 5px;
+  object-fit: cover;
+}
+
+.reference-options [role='option']:has(.reference-option-thumb) {
+  justify-content: flex-start;
+  align-items: center;
+}
+
+.reference-options [role='option']:has(.reference-option-thumb) small {
+  margin-left: auto;
+}

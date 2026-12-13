@@ -337,12 +337,29 @@ test('uploads media, sets its focal point and picks it as an article cover', asy
   expect(response.headers()['content-type']).toBe('image/png');
   expect(Buffer.from(await response.body()).equals(png)).toBe(true);
 
+  await page.goto('/admin/media');
+  await page.locator('[data-media-file]').setInputFiles({ name: 'Harbour notes.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7\n') });
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
   await page.goto('/admin/articles/new');
   await page.locator('input[name=title]').fill('Harbour story');
   const cover = page.locator('[data-reference-picker]:has([name=cover]) [role=combobox]');
   await cover.fill('harb');
-  await page.getByRole('option', { name: /Harbour/ }).click();
+  const coverOptions = page.locator('[data-reference-picker]:has([name=cover])').getByRole('option');
+  await expect(coverOptions).toHaveCount(1);
+  await expect(coverOptions.locator('img')).toHaveCount(1);
+  await coverOptions.click();
+  await expect(page.locator('[data-reference-picker]:has([name=cover]) .reference-thumb')).toBeVisible();
+  const gallery = page.locator('[data-field-name=gallery]');
+  await gallery.getByRole('button', { name: 'Add reference' }).click();
+  await gallery.getByRole('combobox').last().fill('harb');
+  await gallery.getByRole('option', { name: /Harbour/ }).click();
   await page.getByRole('button', { name: 'Save draft' }).click();
   await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
   await expect(cover).toHaveValue('Harbour');
+  await expect(gallery.getByRole('combobox')).toHaveValue('Harbour');
+
+  const preview = await page.request.get(page.url().replace('/edit', '/preview'));
+  const html = await preview.text();
+  expect(html).toContain('alt="Harbour at dusk"');
 });
