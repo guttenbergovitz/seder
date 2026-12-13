@@ -4,31 +4,44 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
-## 0.9.0 (unreleased)
+## [0.9.0] - 2026-12-13
 
 ### Added
 
 - Repeatable `collection` fields with bounded, ordered entries. Editors can
   add, remove and reorder items, and validation identifies individual items
   in error paths.
+- Typed `block` fields for ordered text, quotation and other inline
+  variants. Editors can move entries without losing the variant's data.
+- Reusable components with independent editing and publication. The example
+  CTA can be inserted alongside inline blocks and shared across pages.
+- Record suggestions for single-reference fields in the admin. Schema loading
+  reports any relation whose target type is undeclared.
+- Ordered multiple-reference editing with record suggestions, including in
+  nested collection entries and typed blocks.
 - `textarea` fields for multiline text and `select` fields with ordered
   choices.
+- Opt-in multiple selection with ordered option keys, a choice limit and
+  editable ordering in the admin. When acknowledging schema drift, Seder
+  checks the shape of stored select values in drafts and published snapshots.
 - Publishing fields for slugs, dates, datetimes and numbers. Slugs can be
   generated from a declared text field, overridden or regenerated.
   Datetimes use UTC, and numbers accept integers and fractions.
+- Validated `email` and `url` fields in the YAML schema, admin and GraphQL.
+  Addresses retain their original spelling and support internationalised domains.
 - A responsive admin layout with light and dark themes, self-hosted fonts
   and icons, and a documented design system.
 - An opt-in development component catalogue at `/design-system`. It includes
-  searchable examples, variant controls, light and dark previews, and
+  47 searchable examples, variant controls, light and dark previews, and
   copyable HTML. The local Compose app enables the route.
 - `task dev:force` to acknowledge an intentional schema change against the
   local development database.
 
 ### Changed
 
-- The example article schema demonstrates the new field types. Existing
-  local development databases require a one-time schema acknowledgement
-  when adopting the changed example.
+- GraphQL deletion rejects records still referenced by another record's
+  current document or published snapshot and identifies the referring field.
+- The example article schema demonstrates the new fields and shared CTA.
 - Seder checks field configuration at startup and reports invalid
   definitions with their field paths.
 - Admin forms and catalogue examples share field rendering, styles and
@@ -40,6 +53,15 @@ to the product contract.
 ### Fixed
 
 - PostgreSQL can create the first revision of a new record.
+
+### Upgrade notes
+
+- Review YAML changes before adopting the new example on an existing
+  database. For local Compose, acknowledge the changed schema with
+  `task dev:force` as described in the development guide.
+- Correct undeclared relation targets before startup. When changing a select
+  between single and multiple values, migrate incompatible values in current
+  documents and published snapshots before acknowledging the schema.
 
 ## [0.8.0] - 2026-12-12
 
@@ -84,4 +106,5 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.9.0]: https://github.com/guttenbergovitz/seder/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/guttenbergovitz/seder/compare/v0.7.0...v0.8.0

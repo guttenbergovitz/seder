@@ -8,19 +8,20 @@ Seder is an independent Rust CMS project, evolving toward a lightweight,
 self-hosted, content-first system inspired by Bolt's declarative content
 model, editorial experience and template-driven rendering.
 
-## Current state
+## Seder 0.9.0
 
-YAML-defined content types drive server-rendered admin forms with multiline
-text, constrained choices, repeatable collections, slugs, dates, datetimes
-and numbers.
-Authenticated editors can save drafts, preview and publish them, and public
-routes render published records. GraphQL remains
-available for public reads and authenticated content mutations. SQLite is the
-default. The PostgreSQL adapter has a separate integration test suite.
-Project initialisation, theme inheritance, media management,
-roles and user management remain future work. See the
-[capability assessment](documentation/product/assessment.md) and
-[status](STATUS.md) for verified details.
+YAML content types drive server-rendered forms for validated publishing
+fields, single and multiple choices, ordered relations, repeatable
+collections and typed blocks. Editors can reuse a component such as a CTA
+across pages and publish it independently. Draft previews and public pages
+use the corresponding content versions. SQLite is the default, with a
+PostgreSQL adapter and separate integration tests. GraphQL supports public
+reads and authenticated writes.
+
+The development build includes a catalogue with 47 component examples.
+Structured rich text, managed media, locale editions and fallback, and
+installable themes remain on the [roadmap](documentation/ROADMAP.md).
+See [STATUS.md](STATUS.md) for the verified release scope and remaining work.
 
 The product direction is in the [charter](documentation/product/charter.md).
 See the [changelog](CHANGELOG.md) for release history and the [ADR index](documentation/adr/README.md)
@@ -51,7 +52,7 @@ reference](documentation/reference/api-authentication.md).
 ## Product and contributor documentation
 
 - [Product charter](documentation/product/charter.md): mission and target developer experience.
-- [Capability assessment](documentation/product/assessment.md): verified implementation, gaps, test results and baselines.
+- [Capability assessment](documentation/product/assessment.md): historical Slice 0 findings and baselines.
 - [Roadmap](documentation/ROADMAP.md): product slices and acceptance intent; durable work is tracked in Beads.
 - [ADR process](documentation/adr/README.md): accepted decisions and proposals.
 - [Design system](documentation/design-system/README.md): admin colours, typography, tokens, layout and components.
