@@ -16,6 +16,12 @@ add and reorder repeatable groups such as page sections.
 A field with `type: set`. Its value is one object containing a fixed group of
 declared sub-fields. Unlike a collection field, it does not repeat.
 
+## Block field
+
+A record field with `type: block`. It holds an ordered list of entries.
+Each entry identifies its variant and stores values for that variant's
+declared fields.
+
 ## Slug
 
 A short identifier made up of lowercase ASCII letters and digits separated

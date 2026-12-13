@@ -1,4 +1,12 @@
 <!doctype html>
+{% macro call_to_action(data) %}
+  {% set destination = data.destination | web_url %}
+  {% if destination and data.label %}
+    <p><a href="{{ destination }}">{{ data.label }}</a></p>
+  {% elif data.label %}
+    <p>{{ data.label }}</p>
+  {% endif %}
+{% endmacro %}
 <html lang="en">
   <head>
     <meta charset="utf-8">
@@ -9,8 +17,29 @@
     <main>
       <article>
         <h1>{{ record.data.title }}</h1>
+        {% if unresolved_components %}
+          <aside aria-label="Unresolved components">
+            <ul>{% for warning in unresolved_components %}<li>{{ warning }}</li>{% endfor %}</ul>
+          </aside>
+        {% endif %}
+        {% if record.type == "calls_to_action" %}{{ call_to_action(record.data) }}{% endif %}
         {% if record.data.introduction %}<p>{{ record.data.introduction }}</p>{% endif %}
         {% if record.data.body %}<div>{{ record.data.body }}</div>{% endif %}
+        {% if record.data.body_blocks %}
+          {% for block in record.data.body_blocks %}
+            {% if block.type == "text" %}
+              <p>{{ block.data.content }}</p>
+            {% elif block.type == "quote" %}
+              <figure>
+                <blockquote>{{ block.data.content }}</blockquote>
+                {% if block.data.attribution %}<figcaption>{{ block.data.attribution }}</figcaption>{% endif %}
+              </figure>
+            {% elif block.type == "cta" and block.ref %}
+              {% set cta = block_components.body_blocks[loop.index0] %}
+              {% if cta %}{{ call_to_action(cta) }}{% endif %}
+            {% endif %}
+          {% endfor %}
+        {% endif %}
       </article>
     </main>
   </body>

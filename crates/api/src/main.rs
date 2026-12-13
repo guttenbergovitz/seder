@@ -5,7 +5,8 @@ use argon2::{
 };
 use async_graphql::{EmptySubscription, Schema};
 use axum::{extract::State, http::HeaderMap, response::Html};
-use schema::Registry;
+use schema::{BlockVariant, Field, FieldMap, Registry};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{env, error::Error, fs, path::PathBuf, sync::Arc};
 use storage::Repository;
@@ -45,7 +46,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         )
         .into());
     }
-    check_schema_hash(&repository, &schema_yaml).await?;
+    check_schema_hash(
+        repository.as_ref(),
+        &registry,
+        &schema_yaml,
+        env::var("ACCEPT_SCHEMA_CHANGE").as_deref() == Ok("1"),
+    )
+    .await?;
 
     let service = Arc::new(ContentService::new(registry.clone(), repository));
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
@@ -104,26 +111,119 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 }
 
 async fn check_schema_hash(
-    repository: &Arc<dyn Repository>,
+    repository: &dyn Repository,
+    registry: &Registry,
     schema_yaml: &str,
+    accept_change: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut hasher = Sha256::new();
     hasher.update(schema_yaml.as_bytes());
     let schema_hash = format!("{:x}", hasher.finalize());
     match repository.get_metadata("schema_hash").await? {
         Some(stored_hash) if stored_hash != schema_hash => {
-            if env::var("ACCEPT_SCHEMA_CHANGE").as_deref() != Ok("1") {
+            if !accept_change {
                 return Err(format!(
                     "schema drift detected (stored {stored_hash}, current {schema_hash}); set ACCEPT_SCHEMA_CHANGE=1 to acknowledge"
                 )
                 .into());
             }
+            check_stored_select_shapes(repository, registry).await?;
             repository.set_metadata("schema_hash", &schema_hash).await?;
         }
         Some(_) => {}
         None => repository.set_metadata("schema_hash", &schema_hash).await?,
     }
     Ok(())
+}
+
+async fn check_stored_select_shapes(
+    repository: &dyn Repository,
+    registry: &Registry,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    const PAGE_SIZE: usize = 100;
+    for (record_type, definition) in registry
+        .collections
+        .iter()
+        .chain(&registry.singletons)
+        .chain(&registry.taxonomies)
+        .chain(&registry.components)
+    {
+        for published in [false, true] {
+            let mut offset = 0;
+            loop {
+                let records = if published {
+                    repository
+                        .list_published(record_type, PAGE_SIZE, offset)
+                        .await?
+                } else {
+                    repository.list(record_type, PAGE_SIZE, offset).await?
+                };
+                for record in &records {
+                    if let Some(path) = incompatible_select_path(&definition.fields, &record.data) {
+                        let version = if published {
+                            "published snapshot"
+                        } else {
+                            "current document"
+                        };
+                        return Err(format!(
+                            "schema change requires a migration: {version} '{}' ({record_type}) has an incompatible select value at '{path}'",
+                            record.id
+                        ).into());
+                    }
+                }
+                if records.len() < PAGE_SIZE {
+                    break;
+                }
+                offset += records.len();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn incompatible_select_path(fields: &FieldMap, data: &Value) -> Option<String> {
+    fields.iter().find_map(|(name, field)| {
+        let value = data.get(name)?;
+        match field {
+            Field::Select { multiple, .. }
+                if !value.is_null()
+                    && ((*multiple && !value.is_array()) || (!multiple && !value.is_string())) =>
+            {
+                Some(name.to_string())
+            }
+            Field::Set { fields, .. } => {
+                incompatible_select_path(fields, value).map(|path| format!("{name}.{path}"))
+            }
+            Field::Collection { fields, .. } => {
+                value
+                    .as_array()?
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, item)| {
+                        incompatible_select_path(fields, item)
+                            .map(|path| format!("{name}[{index}].{path}"))
+                    })
+            }
+            Field::Block { blocks, .. } => {
+                value
+                    .as_array()?
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, item)| {
+                        let variant = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .and_then(|key| blocks.get(key))?;
+                        let BlockVariant::Inline { fields } = variant else {
+                            return None;
+                        };
+                        incompatible_select_path(fields, item.get("data")?)
+                            .map(|path| format!("{name}[{index}].data.{path}"))
+                    })
+            }
+            _ => None,
+        }
+    })
 }
 
 async fn graphql_handler(
@@ -160,4 +260,83 @@ fn constant_time_equal(left: &str, right: &str) -> bool {
             difference | (left ^ right)
         })
         == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use storage::{sqlite::SqliteRepository, CreateRecord, UpdateRecord};
+
+    #[tokio::test]
+    async fn schema_acknowledgement_checks_drafts_and_published_select_cardinality() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        let previous = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      sections:
+        type: collection
+        fields:
+          topic:
+            type: select
+            options: {news: News}
+"#;
+        let proposed = previous.replace("type: select", "type: select\n            multiple: true");
+        let registry = Registry::from_yaml(previous).unwrap();
+        let next_registry = Registry::from_yaml(&proposed).unwrap();
+        check_schema_hash(&repository, &registry, previous, false)
+            .await
+            .unwrap();
+        let old_hash = repository.get_metadata("schema_hash").await.unwrap();
+
+        let record = repository
+            .create(&CreateRecord {
+                record_type: "articles".to_string(),
+                data: json!({"sections": [{"topic":"news"}]}),
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(repository.publish(&record.id).await.unwrap());
+        let error = check_schema_hash(&repository, &next_registry, &proposed, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("current document"));
+        assert!(error.to_string().contains("sections[0].topic"));
+        assert_eq!(
+            repository.get_metadata("schema_hash").await.unwrap(),
+            old_hash
+        );
+
+        repository
+            .update(
+                &record.id,
+                &UpdateRecord {
+                    data: json!({"sections": [{"topic":["news"]}]}),
+                },
+            )
+            .await
+            .unwrap();
+        let error = check_schema_hash(&repository, &next_registry, &proposed, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("published snapshot"));
+        assert_eq!(
+            repository.get_metadata("schema_hash").await.unwrap(),
+            old_hash
+        );
+
+        assert!(repository.publish(&record.id).await.unwrap());
+        check_schema_hash(&repository, &next_registry, &proposed, true)
+            .await
+            .unwrap();
+        let error = check_schema_hash(&repository, &registry, previous, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("sections[0].topic"));
+    }
 }

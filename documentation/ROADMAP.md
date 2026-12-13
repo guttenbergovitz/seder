@@ -2,14 +2,15 @@
 
 This document records product slices and their intended outcomes. It is not a
 list of implementation tasks: durable work, dependencies and status live in
-[Beads](guides/beads.md). The current verified state is in
-[the capability assessment](product/assessment.md).
+[Beads](guides/beads.md). The current verified state is in [STATUS.md](../STATUS.md).
+The [capability assessment](product/assessment.md) preserves the Slice 0
+baseline.
 
 ## Slice 0: repository assessment
 
 **State:** assessment and baseline repair are recorded. Formatting, filter
-tests, Clippy, workspace checks and Rust docs pass. PostgreSQL integration
-tests remain unverified without a configured test database.
+tests, Clippy, workspace checks and Rust docs were repaired. The release
+verification in [STATUS.md](../STATUS.md) also records PostgreSQL tests.
 
 - Verify code against current documentation.
 - Record Bolt behaviour with source references and distinguish observation,
@@ -25,8 +26,8 @@ standalone deployment, template-rendered sites and the forms API exception.
 ## Slice 1: first editorial workflow
 
 **State:** implemented and verified for the constrained scope described in
-ADR 0029. The executable acceptance flow is covered by the API workflow test;
-PostgreSQL parity remains unverified without a configured database.
+ADR 0029. The API workflow test exercises editorial actions with SQLite.
+The PostgreSQL repository has a separate integration suite.
 
 A developer defines an article collection in YAML, starts Seder, signs in,
 creates and edits a draft, previews it, publishes it, opens its public URL,
@@ -85,26 +86,28 @@ HTML. See the [catalogue guide](design-system/catalogue.md).
 
 ## Field-system increment: typed blocks
 
-**State:** planned. Beads issue `seder-aze.20` tracks the increment.
+**State:** implemented in Beads issue `seder-aze.20`.
 
-Add a `block` field for an ordered sequence of named variants, each with its
+The `block` field holds an ordered sequence of named variants, each with its
 own field definitions. Editors can mix sections such as text and quotations
 in a single field, choose a variant when adding an entry, and reorder entries
-without changing their values. Admin and GraphQL writes should share
+without changing their values. Admin and GraphQL writes share
 validation and preserve the sequence through preview and publication.
-See [proposed ADR 0033](adr/0033-typed-block-field.md).
+See [ADR 0033](adr/0033-typed-block-field.md).
 
 ## Field-system increment: field capability gaps
 
-**State:** planned. Beads epic `seder-aze.24` tracks implementation, based
+**State:** in progress. Beads epic `seder-aze.24` tracks implementation, based
 on the [field comparison](research/field-type-parity.md).
 
 ### Implementation sequence and boundaries
 
 | Increment | Scope and dependencies |
 | --- | --- |
-| Email, URL and fixed options | `seder-aze.24.1` adds validated address strings. `seder-aze.24.2` adds ordered multiple selections with stable option keys and preserves the single-select representation. See [proposed ADR 0036](adr/0036-validated-text-and-multiple-choices.md). |
-| Typed blocks | `seder-aze.20` adds ordered variants with a distinct field definition per variant. Reuse shared editor components from `seder-aze.21` and preserve the uniform shape of existing collections. See [proposed ADR 0033](adr/0033-typed-block-field.md). |
+| Email and URL | Implemented in `seder-aze.24.1`. The registry, admin and GraphQL validate address strings and preserve their spelling. See [ADR 0036](adr/0036-validated-text-and-multiple-choices.md). |
+| Multiple selections | Implemented in `seder-aze.24.2`. The admin and GraphQL save ordered multiple selections using stable option keys. Schema acknowledgement checks existing select shapes before accepting a new hash. See [ADR 0036](adr/0036-validated-text-and-multiple-choices.md). |
+| Typed blocks | Implemented in `seder-aze.20`. Ordered variants have distinct field definitions and use the shared ordered-list editor. See [ADR 0033](adr/0033-typed-block-field.md). |
+| Reusable content components | Implemented in `seder-aze.24.13` for shared values. Multiple hosts can place the same separately published component in their block lists. Locale-specific editions and fallback remain in the localisation slice. See [ADR 0038](adr/0038-reusable-content-components.md). |
 | Structured rich text | `seder-aze.24.3` implements a text-first subset of [ADR 0022](adr/0022-richtext.md). Store a validated Tiptap/ProseMirror JSON tree with paragraphs, headings, lists, quotations, links and inline formatting. The editor restores the tree and public rendering generates HTML from validated nodes. Reject unsupported nodes, attributes and raw HTML on writes. |
 | Files, images and galleries | `seder-aze.8.1` provides upload, delivery, selection and lifecycle under [ADR 0012](adr/0012-media.md). `seder-aze.24.4` adds single references and bounded ordered lists. `seder-aze.24.5` adds image nodes to rich text after the text editor and asset fields are available. |
 | Record-backed choices | `seder-aze.24.6` builds on relationship editing and integrity in `seder-aze.6`. Store stable record IDs and resolve labels separately. |
@@ -121,6 +124,12 @@ draft preview and publication. For rendered content, verify that outputs
 come from validated values and that user text and attributes are escaped.
 
 ### Localisation constraints for new fields
+
+[Proposed ADR 0037](adr/0037-localisation-policy-per-content-type.md) puts
+the localisation mode and fallback policy in the definition of each
+collection, singleton and reusable component type. Beads issue
+`seder-aze.7.1` tracks shared values, translated fields and complete
+document editions, with separate fallback rules for missing public editions.
 
 [ADR 0008](adr/0008-localisation.md) defines one logical record with shared
 fields and localisable values. [ADR 0013](adr/0013-localisation-storage.md)
@@ -159,13 +168,20 @@ template content queries.
 
 ## Slice 4: relations and taxonomies
 
-Add complete relationship editing and integrity, inverse queries, ordered
-relations and hierarchical categories/tags.
+Registry target validation and admin suggestions for single references are
+implemented in `seder-aze.6.1`. See [ADR 0039](adr/0039-declared-relation-targets.md).
+Deletion protection for current documents and published snapshots is
+implemented in `seder-aze.6.2`. See [ADR 0040](adr/0040-restrict-deletion-of-referenced-records.md).
+The ordered multiple-reference editor is implemented in `seder-aze.6.3`,
+including nested lists in collections and typed blocks. The remaining
+slice covers inverse queries and hierarchical categories and tags.
 
 ## Slice 5: localisation
 
-Support field-level translations, configured locales, fallback, translation
-completeness, locale-aware publication and routing.
+Support configured locales, translated fields, complete document editions,
+fallback, translation completeness, locale-aware publication and routing.
+Verify that each reusable component resolves by its own type policy with
+the resolved host edition's locale as its starting point.
 
 ## Slice 6: media and rich content
 

@@ -1,11 +1,13 @@
 use crate::{
-    value::{is_valid_date, normalise_datetime, slugify},
-    Field, Registry,
+    value::{is_valid_date, is_valid_email, is_valid_web_url, normalise_datetime, slugify},
+    BlockVariant, BlockVariants, Field, FieldMap, FieldOptions, Registry,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 pub const MAX_COLLECTION_ITEMS: usize = 100;
+pub const MAX_SELECT_ITEMS: usize = 100;
 pub const MAX_NESTED_FIELD_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,14 +18,41 @@ pub struct FieldError {
 
 pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
     let mut errors = Vec::new();
+    for (key, component) in &registry.components {
+        if key.trim().is_empty()
+            || registry.collections.contains_key(key)
+            || registry.singletons.contains_key(key)
+            || registry.taxonomies.contains_key(key)
+        {
+            errors.push(FieldError {
+                path: format!("components.{key}"),
+                message: "component type must have a non-empty, unique record type key".to_string(),
+            });
+        }
+        for (name, field) in &component.fields {
+            if let Field::Block { blocks, .. } = field {
+                for (variant, definition) in blocks {
+                    if matches!(definition, BlockVariant::Reference { .. }) {
+                        errors.push(FieldError {
+                            path: format!("{key}.{name}.blocks.{variant}"),
+                            message: "component types cannot embed component references"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
     for (record_type, definition) in registry
         .collections
         .iter()
         .chain(registry.singletons.iter())
         .chain(registry.taxonomies.iter())
+        .chain(registry.components.iter())
     {
         for (field_name, field) in &definition.fields {
             validate_field_definition(
+                registry,
                 &format!("{record_type}.{field_name}"),
                 field,
                 0,
@@ -56,10 +85,11 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
 }
 
 fn validate_field_definition(
+    registry: &Registry,
     path: &str,
     field: &Field,
     depth: usize,
-    inside_collection: bool,
+    inside_repeatable: bool,
     errors: &mut Vec<FieldError>,
 ) {
     if depth > MAX_NESTED_FIELD_DEPTH {
@@ -130,6 +160,30 @@ fn validate_field_definition(
             }
             None
         }
+        Field::Email { default, .. } => {
+            if default
+                .as_deref()
+                .is_some_and(|value| !is_valid_email(value))
+            {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "default must be a valid email address".to_string(),
+                });
+            }
+            None
+        }
+        Field::Url { default, .. } => {
+            if default
+                .as_deref()
+                .is_some_and(|value| !is_valid_web_url(value))
+            {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "default must be an absolute HTTP or HTTPS URL".to_string(),
+                });
+            }
+            None
+        }
         Field::Number {
             min, max, default, ..
         } => {
@@ -153,7 +207,11 @@ fn validate_field_definition(
             None
         }
         Field::Select {
-            options, default, ..
+            options,
+            default,
+            multiple,
+            required,
+            limit,
         } => {
             if options.is_empty() {
                 errors.push(FieldError {
@@ -161,14 +219,31 @@ fn validate_field_definition(
                     message: "select requires at least one option".to_string(),
                 });
             }
-            if default
-                .as_ref()
-                .is_some_and(|default| !options.contains_key(default))
-            {
+            if limit.is_some_and(|limit| !*multiple || !(1..=MAX_SELECT_ITEMS).contains(&limit)) {
                 errors.push(FieldError {
                     path: path.to_string(),
-                    message: "select default must match an option value".to_string(),
+                    message: format!("select limit requires multiple: true and must be between 1 and {MAX_SELECT_ITEMS}"),
                 });
+            }
+            if let Some(default) = default {
+                if *multiple {
+                    validate_multiple_select(
+                        &format!("{path}.default"),
+                        default,
+                        options,
+                        *required,
+                        limit.unwrap_or(MAX_SELECT_ITEMS),
+                        errors,
+                    );
+                } else if !default
+                    .as_str()
+                    .is_some_and(|key| options.contains_key(key))
+                {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "select default must match an option value".to_string(),
+                    });
+                }
             }
             if options.contains_key("") {
                 errors.push(FieldError {
@@ -179,10 +254,10 @@ fn validate_field_definition(
             None
         }
         Field::Collection { fields, limit, .. } => {
-            if inside_collection {
+            if inside_repeatable {
                 errors.push(FieldError {
                     path: path.to_string(),
-                    message: "collection fields cannot contain another collection".to_string(),
+                    message: "repeatable fields cannot contain another collection".to_string(),
                 });
             }
             if limit.is_some_and(|limit| limit == 0 || limit > MAX_COLLECTION_ITEMS) {
@@ -193,16 +268,73 @@ fn validate_field_definition(
             }
             Some((fields, true))
         }
+        Field::Block { blocks, limit, .. } => {
+            if depth != 0 {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "block fields are only supported at the record root".to_string(),
+                });
+                return;
+            }
+            if blocks.is_empty() || blocks.keys().any(|key| key.trim().is_empty()) {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: "block requires at least one variant and non-empty variant keys"
+                        .to_string(),
+                });
+            }
+            if limit.is_some_and(|limit| !(1..=MAX_COLLECTION_ITEMS).contains(&limit)) {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: format!("limit must be between 1 and {MAX_COLLECTION_ITEMS}"),
+                });
+            }
+            for (key, variant) in blocks {
+                match variant {
+                    BlockVariant::Inline { fields } => {
+                        for (name, field) in fields {
+                            validate_field_definition(
+                                registry,
+                                &format!("{path}.blocks.{key}.{name}"),
+                                field,
+                                depth + 1,
+                                true,
+                                errors,
+                            );
+                        }
+                    }
+                    BlockVariant::Reference { component } => {
+                        if !registry.components.contains_key(component) {
+                            errors.push(FieldError {
+                                path: format!("{path}.blocks.{key}.component"),
+                                message: format!("unknown component type '{component}'"),
+                            });
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Field::Relation { to, .. } => {
+            if to.trim().is_empty() || registry.get_type(to).is_none() {
+                errors.push(FieldError {
+                    path: path.to_string(),
+                    message: format!("unknown relation target type '{to}'"),
+                });
+            }
+            None
+        }
         _ => None,
     };
 
     if let Some((fields, collection)) = nested_fields {
         for (nested_name, nested_field) in fields {
             validate_field_definition(
+                registry,
                 &format!("{path}.{nested_name}"),
                 nested_field,
                 depth + 1,
-                inside_collection || collection,
+                inside_repeatable || collection,
                 errors,
             );
         }
@@ -247,6 +379,142 @@ pub fn validate(type_key: &str, data: &Value, registry: &Registry) -> Result<(),
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn validate_multiple_select(
+    path: &str,
+    value: &Value,
+    options: &FieldOptions,
+    required: bool,
+    limit: usize,
+    errors: &mut Vec<FieldError>,
+) {
+    let Some(items) = value.as_array() else {
+        errors.push(FieldError {
+            path: path.to_string(),
+            message: "expected an array of option keys".to_string(),
+        });
+        return;
+    };
+    if items.len() > limit || (items.is_empty() && required) {
+        let min = usize::from(required);
+        errors.push(FieldError {
+            path: path.to_string(),
+            message: format!("expected between {min} and {limit} choices"),
+        });
+        return;
+    }
+
+    let mut seen = HashSet::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let message = match item.as_str() {
+            None => "expected a string option key",
+            Some(key) if !options.contains_key(key) => "value is not one of the configured options",
+            Some(key) if !seen.insert(key) => "option is already selected",
+            Some(_) => continue,
+        };
+        errors.push(FieldError {
+            path: format!("{path}[{index}]"),
+            message: message.to_string(),
+        });
+    }
+}
+
+fn validate_object_fields(
+    path: &str,
+    object: &Map<String, Value>,
+    fields: &FieldMap,
+    errors: &mut Vec<FieldError>,
+) {
+    for key in object.keys().filter(|key| !fields.contains_key(*key)) {
+        errors.push(FieldError {
+            path: format!("{path}.{key}"),
+            message: "unknown field".to_string(),
+        });
+    }
+    for (name, field) in fields {
+        validate_field(&format!("{path}.{name}"), field, object.get(name), errors);
+    }
+}
+
+fn validate_blocks(
+    path: &str,
+    value: &Value,
+    blocks: &BlockVariants,
+    limit: usize,
+    errors: &mut Vec<FieldError>,
+) {
+    let Some(items) = value.as_array() else {
+        errors.push(FieldError {
+            path: path.to_string(),
+            message: "expected array of blocks".to_string(),
+        });
+        return;
+    };
+    if items.len() > limit {
+        errors.push(FieldError {
+            path: path.to_string(),
+            message: format!("block limit {limit} exceeded"),
+        });
+    }
+    for (index, item) in items.iter().enumerate() {
+        let item_path = format!("{path}[{index}]");
+        let Some(object) = item.as_object() else {
+            errors.push(FieldError {
+                path: item_path,
+                message: "expected block object".to_string(),
+            });
+            continue;
+        };
+        let Some(variant) = object
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(|key| blocks.get(key))
+        else {
+            errors.push(FieldError {
+                path: format!("{item_path}.type"),
+                message: "expected a declared block variant".to_string(),
+            });
+            continue;
+        };
+        let payload = match variant {
+            BlockVariant::Inline { .. } => "data",
+            BlockVariant::Reference { .. } => "ref",
+        };
+        for key in object
+            .keys()
+            .filter(|key| key.as_str() != "type" && key.as_str() != payload)
+        {
+            errors.push(FieldError {
+                path: format!("{item_path}.{key}"),
+                message: "unknown block entry key".to_string(),
+            });
+        }
+        match variant {
+            BlockVariant::Inline { fields } => {
+                if let Some(data) = object.get("data").and_then(Value::as_object) {
+                    validate_object_fields(&format!("{item_path}.data"), data, fields, errors);
+                } else {
+                    errors.push(FieldError {
+                        path: format!("{item_path}.data"),
+                        message: "expected block payload object".to_string(),
+                    });
+                }
+            }
+            BlockVariant::Reference { .. } => {
+                if !object
+                    .get("ref")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+                {
+                    errors.push(FieldError {
+                        path: format!("{item_path}.ref"),
+                        message: "expected a component record ID".to_string(),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -321,6 +589,22 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
                     });
                 }
             }
+            Field::Email { .. } => {
+                if !val.as_str().is_some_and(is_valid_email) {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "expected a valid email address".to_string(),
+                    });
+                }
+            }
+            Field::Url { .. } => {
+                if !val.as_str().is_some_and(is_valid_web_url) {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "expected an absolute HTTP or HTTPS URL".to_string(),
+                    });
+                }
+            }
             Field::Number { min, max, .. } => {
                 if let Some(value) = val.as_f64() {
                     if let Some(min) = min {
@@ -346,6 +630,20 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
                     });
                 }
             }
+            Field::Select {
+                multiple: true,
+                options,
+                required,
+                limit,
+                ..
+            } => validate_multiple_select(
+                path,
+                val,
+                options,
+                *required,
+                limit.unwrap_or(MAX_SELECT_ITEMS),
+                errors,
+            ),
             Field::Select { options, .. } => {
                 if let Some(value) = val.as_str() {
                     if !options.contains_key(value) {
@@ -396,21 +694,7 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
             }
             Field::Set { fields, .. } => {
                 if let Some(obj) = val.as_object() {
-                    // Check unknown fields in set
-                    for key in obj.keys() {
-                        if !fields.contains_key(key) {
-                            errors.push(FieldError {
-                                path: format!("{}.{}", path, key),
-                                message: "unknown field".to_string(),
-                            });
-                        }
-                    }
-                    // Validate nested fields
-                    for (nested_name, nested_field) in fields {
-                        let nested_path = format!("{}.{}", path, nested_name);
-                        let nested_value = obj.get(nested_name);
-                        validate_field(&nested_path, nested_field, nested_value, errors);
-                    }
+                    validate_object_fields(path, obj, fields, errors);
                 } else {
                     errors.push(FieldError {
                         path: path.to_string(),
@@ -436,22 +720,7 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
                             });
                             continue;
                         };
-                        for key in object.keys() {
-                            if !fields.contains_key(key) {
-                                errors.push(FieldError {
-                                    path: format!("{item_path}.{key}"),
-                                    message: "unknown field".to_string(),
-                                });
-                            }
-                        }
-                        for (nested_name, nested_field) in fields {
-                            validate_field(
-                                &format!("{item_path}.{nested_name}"),
-                                nested_field,
-                                object.get(nested_name),
-                                errors,
-                            );
-                        }
+                        validate_object_fields(&item_path, object, fields, errors);
                     }
                 } else {
                     errors.push(FieldError {
@@ -459,6 +728,15 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
                         message: "expected array of objects".to_string(),
                     });
                 }
+            }
+            Field::Block { blocks, limit, .. } => {
+                validate_blocks(
+                    path,
+                    val,
+                    blocks,
+                    limit.unwrap_or(MAX_COLLECTION_ITEMS),
+                    errors,
+                );
             }
             Field::Relation { multiple, .. } => {
                 if *multiple {

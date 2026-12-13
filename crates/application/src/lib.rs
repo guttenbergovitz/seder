@@ -1,17 +1,26 @@
 use minijinja::Environment;
 use schema::{
-    validate::{validate, FieldError},
-    value::{normalise_datetime, slugify},
-    Field, FieldMap, Registry,
+    validate::{validate, FieldError, MAX_COLLECTION_ITEMS},
+    value::{is_valid_web_url, normalise_datetime, slugify},
+    BlockVariant, Field, FieldMap, Registry,
 };
 use serde_json::{Map, Number, Value};
-use std::{error::Error, fmt, sync::Arc};
-use storage::{CreateRecord, Record, Repository, UpdateRecord};
+use std::{
+    collections::{BTreeMap, HashMap},
+    error::Error,
+    fmt,
+    sync::Arc,
+};
+use storage::{
+    CreateRecord, InboundReference, InvalidReference, Record, RelationReference, Repository,
+    UpdateRecord,
+};
 
 #[derive(Debug)]
 pub enum ApplicationError {
     Validation(Vec<FieldError>),
     InvalidRelation(String),
+    RecordReferenced(InboundReference),
     InvalidQuery(String),
     NotFound(String),
     Storage(Box<dyn Error + Send + Sync>),
@@ -22,6 +31,7 @@ impl fmt::Display for ApplicationError {
         match self {
             Self::Validation(errors) => write!(formatter, "record validation failed: {errors:?}"),
             Self::InvalidRelation(message) => formatter.write_str(message),
+            Self::RecordReferenced(reference) => reference.fmt(formatter),
             Self::InvalidQuery(message) => formatter.write_str(message),
             Self::NotFound(message) => formatter.write_str(message),
             Self::Storage(error) => write!(formatter, "storage operation failed: {error}"),
@@ -34,6 +44,12 @@ impl Error for ApplicationError {}
 pub struct ContentService {
     registry: Arc<Registry>,
     repository: Arc<dyn Repository>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RenderMode {
+    Draft,
+    Published,
 }
 
 impl ContentService {
@@ -60,17 +76,29 @@ impl ContentService {
         locale: Option<String>,
         base_id: Option<String>,
     ) -> Result<Record, ApplicationError> {
+        if self.registry.components.contains_key(record_type)
+            && (locale.is_some() || base_id.is_some())
+        {
+            return Err(ApplicationError::Validation(vec![FieldError {
+                path: String::new(),
+                message: "component records use shared values until localisation is configured"
+                    .to_string(),
+            }]));
+        }
         self.prepare_record(record_type, &mut data);
-        self.validate(record_type, &data).await?;
+        let references = self.validate_shape(record_type, &data)?;
         self.repository
-            .create(&CreateRecord {
-                record_type: record_type.to_string(),
-                data,
-                locale,
-                base_id,
-            })
+            .create_with_references(
+                &CreateRecord {
+                    record_type: record_type.to_string(),
+                    data,
+                    locale,
+                    base_id,
+                },
+                references,
+            )
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(record_write_error)
     }
 
     pub async fn update_draft(&self, id: &str, data: Value) -> Result<Record, ApplicationError> {
@@ -83,11 +111,11 @@ impl ContentService {
         let mut data = data;
         self.preserve_existing_slugs(&current.record_type, &current.data, &mut data);
         self.prepare_record(&current.record_type, &mut data);
-        self.validate(&current.record_type, &data).await?;
+        let references = self.validate_shape(&current.record_type, &data)?;
         self.repository
-            .update(id, &UpdateRecord { data })
+            .update_with_references(id, &UpdateRecord { data }, references)
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(record_write_error)
     }
 
     pub async fn publish(&self, id: &str) -> Result<bool, ApplicationError> {
@@ -99,7 +127,18 @@ impl ContentService {
         else {
             return Ok(false);
         };
-        self.validate(&record.record_type, &record.data).await?;
+        for reference in self.validate_shape(&record.record_type, &record.data)? {
+            let target = self
+                .repository
+                .read(&reference.target_id)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            if !target.is_some_and(|target| target.record_type == reference.target_type) {
+                return Err(ApplicationError::InvalidRelation(
+                    InvalidReference(reference).to_string(),
+                ));
+            }
+        }
         self.repository
             .publish(id)
             .await
@@ -107,10 +146,22 @@ impl ContentService {
     }
 
     pub async fn delete_draft(&self, id: &str) -> Result<bool, ApplicationError> {
+        let target_id = id.to_string();
+        let registry = Arc::clone(&self.registry);
         self.repository
-            .delete(id)
+            .delete_with_reference_check(
+                id,
+                Some(Box::new(move |target_type, source_type, data| {
+                    record_references(&registry, source_type, data)
+                        .into_iter()
+                        .find(|reference| {
+                            reference.target_type == target_type && reference.target_id == target_id
+                        })
+                        .map(|reference| reference.path)
+                })),
+            )
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(record_write_error)
     }
 
     pub async fn preview(&self, id: &str) -> Result<Option<Record>, ApplicationError> {
@@ -125,6 +176,63 @@ impl ContentService {
             .read_published(id)
             .await
             .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn render_composition(
+        &self,
+        template_source: &str,
+        record: &Record,
+        mode: RenderMode,
+    ) -> Result<String, Box<dyn Error + Send + Sync>> {
+        let mut components = BTreeMap::new();
+        let mut unresolved = Vec::new();
+        let mut cache: HashMap<&str, Option<Record>> = HashMap::new();
+        if let Some(definition) = self.registry.get_type(&record.record_type) {
+            for (name, field) in &definition.fields {
+                let Field::Block { blocks, limit, .. } = field else {
+                    continue;
+                };
+                let Some(items) = record.data.get(name).and_then(Value::as_array) else {
+                    continue;
+                };
+                let limit = limit.unwrap_or(MAX_COLLECTION_ITEMS);
+                let mut placements = Vec::with_capacity(items.len().min(limit));
+                for (index, item) in items.iter().take(limit).enumerate() {
+                    let variant = item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .and_then(|key| blocks.get(key));
+                    let mut data = None;
+                    if let Some(BlockVariant::Reference { component }) = variant {
+                        let id = item.get("ref").and_then(Value::as_str).unwrap_or_default();
+                        if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(id) {
+                            let target = match mode {
+                                RenderMode::Draft => self.repository.read(id).await?,
+                                RenderMode::Published => self.repository.read_published(id).await?,
+                            };
+                            entry.insert(target);
+                        }
+                        data = cache
+                            .get(id)
+                            .and_then(Option::as_ref)
+                            .filter(|target| target.record_type == *component)
+                            .map(|target| target.data.clone());
+                        if data.is_none() && mode == RenderMode::Draft {
+                            let locale = record
+                                .locale
+                                .as_deref()
+                                .map_or_else(String::new, |locale| format!(" for {locale}"));
+                            unresolved.push(format!(
+                                "{name}[{index}].ref: component '{id}' is unavailable{locale}"
+                            ));
+                        }
+                    }
+                    placements.push(data);
+                }
+                components.insert(name.as_str(), placements);
+            }
+        }
+        render_with_components(template_source, record, &components, &unresolved)
     }
 
     pub async fn public_records(&self, record_type: &str) -> Result<Vec<Record>, ApplicationError> {
@@ -215,40 +323,13 @@ impl ContentService {
         Ok(records.into_iter().skip(start).take(limit).collect())
     }
 
-    async fn validate(&self, record_type: &str, data: &Value) -> Result<(), ApplicationError> {
+    fn validate_shape(
+        &self,
+        record_type: &str,
+        data: &Value,
+    ) -> Result<Vec<RelationReference>, ApplicationError> {
         validate(record_type, data, &self.registry).map_err(ApplicationError::Validation)?;
-        let Some(record_definition) = self.registry.get_type(record_type) else {
-            return Err(ApplicationError::Validation(vec![FieldError {
-                path: String::new(),
-                message: format!("unknown type '{record_type}'"),
-            }]));
-        };
-        let Some(object) = data.as_object() else {
-            return Err(ApplicationError::Validation(vec![FieldError {
-                path: String::new(),
-                message: "expected object".to_string(),
-            }]));
-        };
-
-        let mut references = Vec::new();
-        for (field_name, definition) in &record_definition.fields {
-            if let Some(value) = object.get(field_name) {
-                collect_relation_references(field_name, definition, value, &mut references);
-            }
-        }
-        for (field_path, target_type, id) in references {
-            let target = self
-                .repository
-                .read(&id)
-                .await
-                .map_err(ApplicationError::Storage)?;
-            if !target.is_some_and(|target| target.record_type == target_type) {
-                return Err(ApplicationError::InvalidRelation(format!(
-                    "field '{field_path}' references '{id}', which is missing or not a '{target_type}' record"
-                )));
-            }
-        }
-        Ok(())
+        Ok(record_references(&self.registry, record_type, data))
     }
 
     fn prepare_record(&self, record_type: &str, data: &mut Value) {
@@ -307,17 +388,24 @@ fn field_default(field: &Field, top_level: bool) -> Option<Value> {
     match field {
         Field::Slug { default, .. }
         | Field::Date { default, .. }
-        | Field::Datetime { default, .. } => default.clone().map(Value::String),
+        | Field::Datetime { default, .. }
+        | Field::Email { default, .. }
+        | Field::Url { default, .. } => default.clone().map(Value::String),
         Field::Number { default, .. } => default.and_then(Number::from_f64).map(Value::Number),
+        Field::Select {
+            default, multiple, ..
+        } if top_level || *multiple => default.clone(),
         // Existing field kinds only apply defaults at the record root.
         _ if !top_level => None,
-        Field::Text { default, .. }
-        | Field::Textarea { default, .. }
-        | Field::Select { default, .. } => default.clone().map(Value::String),
+        Field::Text { default, .. } | Field::Textarea { default, .. } => {
+            default.clone().map(Value::String)
+        }
         Field::Integer { default, .. } => default.map(Value::from),
         Field::Boolean { default, .. } => default.map(Value::Bool),
         Field::Collection { .. } => Some(Value::Array(Vec::new())),
-        Field::Set { .. } | Field::Relation { .. } => None,
+        Field::Set { .. } | Field::Block { .. } | Field::Relation { .. } | Field::Select { .. } => {
+            None
+        }
     }
 }
 
@@ -357,9 +445,26 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
                     }
                 }
             }
+            Field::Block { blocks, .. } => {
+                if let Some(items) = value.as_array_mut() {
+                    for item in items {
+                        let variant = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .and_then(|key| blocks.get(key));
+                        if let Some((BlockVariant::Inline { fields }, data)) =
+                            variant.zip(item.get_mut("data").and_then(Value::as_object_mut))
+                        {
+                            prepare_fields(fields, data, false);
+                        }
+                    }
+                }
+            }
             Field::Text { .. }
             | Field::Textarea { .. }
             | Field::Date { .. }
+            | Field::Email { .. }
+            | Field::Url { .. }
             | Field::Number { .. }
             | Field::Select { .. }
             | Field::Integer { .. }
@@ -369,11 +474,50 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
     }
 }
 
+fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
+    if let Some(error) = error.downcast_ref::<InvalidReference>() {
+        return ApplicationError::InvalidRelation(error.to_string());
+    }
+    match error.downcast::<InboundReference>() {
+        Ok(reference) => ApplicationError::RecordReferenced(*reference),
+        Err(error) => ApplicationError::Storage(error),
+    }
+}
+
+fn record_references(
+    registry: &Registry,
+    record_type: &str,
+    data: &Value,
+) -> Vec<RelationReference> {
+    let mut references = Vec::new();
+    if let Some(definition) = registry.get_type(record_type) {
+        for (name, field) in &definition.fields {
+            if let Some(value) = data.get(name) {
+                collect_relation_references(name, field, value, &mut references);
+            }
+        }
+    }
+    references
+}
+
+fn collect_object_relation_references(
+    path: &str,
+    fields: &FieldMap,
+    value: &Value,
+    references: &mut Vec<RelationReference>,
+) {
+    for (name, field) in fields {
+        if let Some(value) = value.get(name) {
+            collect_relation_references(&format!("{path}.{name}"), field, value, references);
+        }
+    }
+}
+
 fn collect_relation_references(
     field_path: &str,
     field: &Field,
     value: &Value,
-    references: &mut Vec<(String, String, String)>,
+    references: &mut Vec<RelationReference>,
 ) {
     match field {
         Field::Relation { to, multiple, .. } => {
@@ -381,46 +525,65 @@ fn collect_relation_references(
                 if let Some(values) = value.as_array() {
                     for (index, value) in values.iter().enumerate() {
                         if let Some(id) = value.as_str() {
-                            references.push((
-                                format!("{field_path}[{index}]"),
-                                to.clone(),
-                                id.to_string(),
-                            ));
+                            references.push(RelationReference {
+                                path: format!("{field_path}[{index}]"),
+                                target_type: to.clone(),
+                                target_id: id.to_string(),
+                            });
                         }
                     }
                 }
             } else if let Some(id) = value.as_str() {
-                references.push((field_path.to_string(), to.clone(), id.to_string()));
+                references.push(RelationReference {
+                    path: field_path.to_string(),
+                    target_type: to.clone(),
+                    target_id: id.to_string(),
+                });
             }
         }
         Field::Set { fields, .. } => {
-            if let Some(object) = value.as_object() {
-                for (name, nested_field) in fields {
-                    if let Some(nested_value) = object.get(name) {
-                        collect_relation_references(
-                            &format!("{field_path}.{name}"),
-                            nested_field,
-                            nested_value,
-                            references,
-                        );
-                    }
-                }
-            }
+            collect_object_relation_references(field_path, fields, value, references);
         }
         Field::Collection { fields, .. } => {
             if let Some(items) = value.as_array() {
                 for (index, item) in items.iter().enumerate() {
-                    if let Some(object) = item.as_object() {
-                        for (name, nested_field) in fields {
-                            if let Some(nested_value) = object.get(name) {
-                                collect_relation_references(
-                                    &format!("{field_path}[{index}].{name}"),
-                                    nested_field,
-                                    nested_value,
+                    collect_object_relation_references(
+                        &format!("{field_path}[{index}]"),
+                        fields,
+                        item,
+                        references,
+                    );
+                }
+            }
+        }
+        Field::Block { blocks, .. } => {
+            if let Some(items) = value.as_array() {
+                for (index, item) in items.iter().enumerate() {
+                    let variant = item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .and_then(|key| blocks.get(key));
+                    match variant {
+                        Some(BlockVariant::Inline { fields }) => {
+                            if let Some(data) = item.get("data") {
+                                collect_object_relation_references(
+                                    &format!("{field_path}[{index}].data"),
+                                    fields,
+                                    data,
                                     references,
                                 );
                             }
                         }
+                        Some(BlockVariant::Reference { component }) => {
+                            if let Some(id) = item.get("ref").and_then(Value::as_str) {
+                                references.push(RelationReference {
+                                    path: format!("{field_path}[{index}].ref"),
+                                    target_type: component.clone(),
+                                    target_id: id.to_string(),
+                                });
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
@@ -430,6 +593,8 @@ fn collect_relation_references(
         | Field::Slug { .. }
         | Field::Date { .. }
         | Field::Datetime { .. }
+        | Field::Email { .. }
+        | Field::Url { .. }
         | Field::Number { .. }
         | Field::Select { .. }
         | Field::Integer { .. }
@@ -458,11 +623,25 @@ pub fn render_record(
     template_source: &str,
     record: &Record,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
+    render_with_components(template_source, record, &BTreeMap::new(), &[])
+}
+
+fn render_with_components(
+    template_source: &str,
+    record: &Record,
+    block_components: &BTreeMap<&str, Vec<Option<Value>>>,
+    unresolved_components: &[String],
+) -> Result<String, Box<dyn Error + Send + Sync>> {
     let mut environment = Environment::new();
+    environment.add_filter("web_url", |value: Option<String>| {
+        value.filter(|value| is_valid_web_url(value))
+    });
     environment.add_template("record.html", template_source)?;
     let template = environment.get_template("record.html")?;
     let context = minijinja::context! {
-        record => minijinja::value::Value::from_serialize(record)
+        record => minijinja::value::Value::from_serialize(record),
+        block_components => minijinja::value::Value::from_serialize(block_components),
+        unresolved_components => minijinja::value::Value::from_serialize(unresolved_components),
     };
     Ok(template.render(context)?)
 }
@@ -471,6 +650,99 @@ pub fn render_record(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn two_hosts_resolve_the_same_component_at_publication_without_losing_order() {
+        let registry =
+            Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = ContentService::new(registry, repository.clone());
+        let template = include_str!("../../../themes/default/templates/record.html");
+        let component = service.create_draft("calls_to_action", json!({
+            "title": "Registration", "label": "Join & learn", "destination": "https://example.com/signup"
+        })).await.unwrap();
+        let inline = json!({"type":"text", "data":{"content":"Local text"}});
+        let reference = json!({"type":"cta", "ref":component.id});
+        let first = service
+            .create_draft(
+                "articles",
+                json!({"title":"First","body_blocks":[inline,reference]}),
+            )
+            .await
+            .unwrap();
+        let second = service
+            .create_draft(
+                "articles",
+                json!({"title":"Second","body_blocks":[reference,inline]}),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&first.id).await.unwrap());
+        assert!(service.publish(&second.id).await.unwrap());
+        let first_public = service.public_record(&first.id).await.unwrap().unwrap();
+        let second_public = service.public_record(&second.id).await.unwrap().unwrap();
+        let render = |record, mode| service.render_composition(template, record, mode);
+        assert!(!render(&first_public, RenderMode::Published)
+            .await
+            .unwrap()
+            .contains("Join"));
+        assert!(render(&first, RenderMode::Draft)
+            .await
+            .unwrap()
+            .contains("Join &amp; learn"));
+
+        assert!(service.publish(&component.id).await.unwrap());
+        let first_html = render(&first_public, RenderMode::Published).await.unwrap();
+        let second_html = render(&second_public, RenderMode::Published).await.unwrap();
+        let link = "<a href=\"https:&#x2f;&#x2f;example.com&#x2f;signup\">Join &amp; learn</a>";
+        assert!(
+            first_html.contains(link) && second_html.contains(link),
+            "{first_html}\n{second_html}"
+        );
+        assert!(first_html.find("Local text") < first_html.find(link));
+        assert!(second_html.find(link) < second_html.find("Local text"));
+
+        service.update_draft(&component.id, json!({
+            "title": "Registration", "label": "Register today", "destination": "https://example.com/register"
+        })).await.unwrap();
+        assert!(render(&first_public, RenderMode::Published)
+            .await
+            .unwrap()
+            .contains(link));
+        assert!(render(&second, RenderMode::Draft)
+            .await
+            .unwrap()
+            .contains("Register today"));
+        assert!(service.publish(&component.id).await.unwrap());
+        for host in [&first_public, &second_public] {
+            assert!(render(host, RenderMode::Published)
+                .await
+                .unwrap()
+                .contains("Register today"));
+        }
+
+        let stale = repository
+            .create(&CreateRecord {
+                record_type: "articles".to_string(),
+                data: json!({"title":"Stale","body_blocks":[{"type":"cta","ref":"missing"}]}),
+                locale: Some("pl".to_string()),
+                base_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(render(&stale, RenderMode::Draft)
+            .await
+            .unwrap()
+            .contains("body_blocks[0].ref: component &#x27;missing&#x27; is unavailable for pl"));
+        assert!(!render(&stale, RenderMode::Published)
+            .await
+            .unwrap()
+            .contains("unavailable"));
+    }
 
     #[test]
     fn collection_relation_values_keep_indexed_paths() {
@@ -491,16 +763,16 @@ mod tests {
         assert_eq!(
             references,
             vec![
-                (
-                    "sections[0].author".to_string(),
-                    "authors".to_string(),
-                    "author-1".to_string()
-                ),
-                (
-                    "sections[1].author".to_string(),
-                    "authors".to_string(),
-                    "author-2".to_string()
-                ),
+                RelationReference {
+                    path: "sections[0].author".to_string(),
+                    target_type: "authors".to_string(),
+                    target_id: "author-1".to_string(),
+                },
+                RelationReference {
+                    path: "sections[1].author".to_string(),
+                    target_type: "authors".to_string(),
+                    target_id: "author-2".to_string(),
+                },
             ]
         );
     }

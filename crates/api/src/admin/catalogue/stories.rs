@@ -1,9 +1,9 @@
 use super::{Control, Story};
 use crate::admin::{
-    render_collection_editor, render_field,
+    relation_datalist_id, render_block_editor, render_collection_editor, render_field,
     ui::{button, icon, panel_header, validation_alert, ButtonVariant, Icon},
 };
-use schema::{Field, FieldMap, FieldOptions};
+use schema::{BlockVariant, BlockVariants, Field, FieldMap, FieldOptions};
 use serde_json::{json, Value};
 
 const DISABLED: Control = Control::new("Disabled", "disabled", &[]);
@@ -105,7 +105,17 @@ fn atoms() -> Vec<Story> {
                 required: false,
                 options: FieldOptions::from([("news".into(), "News".into()), ("guide".into(), "Guide".into())]),
                 default: Some("guide".into()),
+                multiple: false,
+                limit: None,
             }, None), DISABLED, REQUIRED),
+        story!("multiple-select", "Multiple select", "Choose and reorder values from a declared set of options.", "Shared renderer",
+            field_markup("topics", &Field::Select {
+                required: false,
+                options: FieldOptions::from([("news".into(), "News".into()), ("guide".into(), "Guide".into()), ("notes".into(), "Notes".into())]),
+                default: Some(json!(["guide", "news"])),
+                multiple: true,
+                limit: Some(3),
+            }, None)),
         story!("checkbox", "Checkbox", "Make an independent true or false choice.", "Native input",
             "<label class='ui-choice'><input type='checkbox' data-sample> Featured article</label>", CHECKED, DISABLED),
         story!("radio", "Radio", "Select one option within a mutually exclusive group.", "Native input",
@@ -163,6 +173,10 @@ fn organisms() -> Vec<Story> {
         story!("collection-editor", "Editable collection", "Add, remove and reorder items with the same controls used in the editor.", "Shared renderer",
             collection_markup(),
             Control::new("Initial items", "list", &[("filled", "Two items"), ("empty", "Empty")])),
+        story!("block-editor", "Typed blocks", "Mix inline entries and reusable components in one ordered list.", "Shared renderer",
+            block_markup(), Control::new("Initial blocks", "list", &[("filled", "Two blocks"), ("empty", "Empty")])),
+        story!("relation-editor", "Ordered references", "Add and reorder related records by label or ID.", "Shared renderer",
+            relation_markup()),
         story!("table", "Record table", "Compare records across consistent columns.", "Shared CSS",
             "<div class='ui-table-scroll'><table class='ui-table'><caption class='sr-only'>Editorial records</caption><thead><tr><th scope='col'>Title</th><th scope='col'>Status</th><th scope='col'>Edited</th></tr></thead><tbody><tr><th scope='row'>Field notes</th><td><span class='badge'>Draft</span></td><td>12 Dec</td></tr><tr><th scope='row'>Studio guide</th><td><span class='badge badge--success'>Published</span></td><td>11 Dec</td></tr></tbody></table></div>",
             Control::new("Density", "class", &[("", "Default"), ("ui-table-scroll--compact", "Compact")])),
@@ -235,6 +249,63 @@ fn collection_markup() -> String {
     let entries = json!([{"heading":"Introduction"},{"heading":"Reading notes"}]);
     let mut markup = String::new();
     render_collection_editor(&mut markup, "sections", &fields, 3, Some(&entries));
+    markup
+}
+
+fn block_markup() -> String {
+    let content = || Field::Textarea {
+        required: true,
+        max_length: None,
+        default: None,
+    };
+    let blocks = BlockVariants::from([
+        (
+            "text".into(),
+            BlockVariant::Inline {
+                fields: FieldMap::from([("content".into(), content())]),
+            },
+        ),
+        (
+            "quote".into(),
+            BlockVariant::Inline {
+                fields: FieldMap::from([
+                    ("content".into(), content()),
+                    ("attribution".into(), text_field()),
+                ]),
+            },
+        ),
+        (
+            "cta".into(),
+            BlockVariant::Reference {
+                component: "catalogue_ctas".into(),
+            },
+        ),
+    ]);
+    let entries = json!([
+        {"type": "text", "data": {"content": "The walk began at the harbour."}},
+        {"type": "quote", "data": {"content": "Keep going.", "attribution": "Ada"}}
+    ]);
+    let mut markup = format!(
+        "<datalist id='{}'><option value='signup-cta'>Workshop sign-up</option></datalist>",
+        relation_datalist_id("catalogue_ctas")
+    );
+    render_block_editor(&mut markup, "body_blocks", &blocks, 3, Some(&entries));
+    markup
+}
+
+fn relation_markup() -> String {
+    let target = "catalogue_articles";
+    let field = Field::Relation {
+        required: false,
+        to: target.into(),
+        multiple: true,
+    };
+    let records = json!(["field-notes", "studio-guide"]);
+    let mut markup = format!(
+        "<datalist id='{}'><option value='field-notes'>Field notes</option><option value='studio-guide'>Studio guide</option><option value='review'>Review</option></datalist>",
+        relation_datalist_id(target)
+    );
+    render_field(&mut markup, "related", "related", &field, Some(&records));
     markup
 }
 

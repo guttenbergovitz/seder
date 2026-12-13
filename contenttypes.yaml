@@ -34,6 +34,13 @@ collections:
       views:
         type: integer
         min: 0
+      related_article:
+        type: relation
+        to: articles
+      related_articles:
+        type: relation
+        to: articles
+        multiple: true
       sections:
         type: collection
         limit: 12
@@ -43,3 +50,44 @@ collections:
             required: true
           introduction:
             type: text
+      body_blocks:
+        type: block
+        limit: 12
+        blocks:
+          text:
+            fields:
+              content:
+                type: textarea
+                required: true
+                max_length: 5000
+          quote:
+            fields:
+              content:
+                type: textarea
+                required: true
+                max_length: 2000
+              attribution:
+                type: text
+              related_articles:
+                type: relation
+                to: articles
+                multiple: true
+          cta:
+            component: calls_to_action
+
+components:
+  calls_to_action:
+    name: Calls to action
+    singular_name: Call to action
+    fields:
+      title:
+        type: text
+        required: true
+        max_length: 100
+      label:
+        type: text
+        required: true
+        max_length: 100
+      destination:
+        type: url
+        required: true

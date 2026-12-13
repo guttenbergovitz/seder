@@ -1061,6 +1061,16 @@ input[type='checkbox'] {
   color: var(--danger);
 }
 
+[data-multiple-select] .collection-item-header {
+  margin-bottom: 0;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+html:not([data-choice-ordering]) [data-choice-controls] {
+  display: none;
+}
+
 .login-page {
   position: relative;
   display: grid;

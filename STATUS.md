@@ -3,7 +3,7 @@
 **Last assessed:** 2026-12-13
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Workspace version:** 0.9.0
+**Release:** 0.9.0
 
 ## Verified implementation
 
@@ -13,7 +13,7 @@ repositories; `application` centralises content lifecycle, validation and
 MiniJinja rendering; `api` serves GraphQL, authenticated server-rendered
 administration and public article pages.
 
-Slice 1 is implemented for the current constrained workflow. Editors can
+Editors can
 create drafts, preview them, publish, and continue editing while the prior
 published snapshot remains public. SQLite persistence survives repository
 reopen. The admin provides a responsive, self-hosted light/dark interface with
@@ -26,6 +26,32 @@ nested paths and limits, and have add, remove and move controls. Textareas
 count Unicode scalar values; selects validate stored values against ordered
 options and render escaped labels. See ADRs 0030 and 0031 and the
 [content model glossary](GLOSSARY.md).
+Multiple select values retain their order and use a shared validator across
+the admin and GraphQL. Schema acknowledgement checks stored select shapes
+against the new definition in current documents and published snapshots.
+
+The `block` field supports ordered inline variants with independent field
+definitions. The shared editor lets authors add, move and remove blocks.
+Admin and GraphQL validate variant payloads and references at indexed paths.
+The example article renders text and quotation blocks in draft preview and
+on the public page. See [ADR 0033](documentation/adr/0033-typed-block-field.md).
+
+Reusable component types have their own records and publication lifecycle.
+Reference blocks resolve current components in preview and published
+components on public pages. The example CTA is shared across hosts, with
+locale-specific policies planned under ADR 0037. See
+[ADR 0038](documentation/adr/0038-reusable-content-components.md).
+
+The registry validates relation targets across record kinds and nested fields.
+Relation inputs suggest records by title or name, and multiple references
+can be reordered in the editor. The editor and GraphQL save stable IDs and
+use the same write-time target checks. See
+[ADR 0039](documentation/adr/0039-declared-relation-targets.md).
+
+GraphQL deletion reports the referring record and field when a current
+document or published snapshot still targets it. SQLite and PostgreSQL
+coordinate reference checks and writes across database connections. See
+[ADR 0040](documentation/adr/0040-restrict-deletion-of-referenced-records.md).
 
 The publishing scalar increment adds `slug`, `date`, `datetime` and
 `number` to the YAML registry, GraphQL writes and admin forms. Slugs can be
@@ -33,8 +59,13 @@ generated from a source field or overridden, datetimes are stored in UTC,
 and bounded numbers accept integers and fractions. See [ADR
 0032](documentation/adr/0032-publishing-scalar-fields.md).
 
+The registry, admin and GraphQL support validated `email` and `url` strings.
+Writes and defaults preserve the original spelling, including
+internationalised domains. See [ADR
+0036](documentation/adr/0036-validated-text-and-multiple-choices.md).
+
 The development build includes a [component
-catalogue](documentation/design-system/catalogue.md) with 44 examples,
+catalogue](documentation/design-system/catalogue.md) with 47 examples,
 variant controls and copyable HTML. Compose enables the opt-in route.
 Some admin views still use page-specific markup. The remaining migration
 is tracked in `seder-aze.21`.
@@ -43,9 +74,10 @@ is tracked in `seder-aze.21`.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 7 admin tests, 18 GraphQL tests, 3 application tests, 19 schema tests
-and 6 SQLite tests. The default run skips the five PostgreSQL tests.
-All five passed separately against a fresh PostgreSQL 16 database with
+includes 9 admin tests, a schema acknowledgement test, 23 GraphQL tests,
+4 application tests, 24 schema tests and 7 SQLite tests. The default run
+skips the six PostgreSQL tests.
+All six passed separately against a fresh PostgreSQL 16 database with
 `RUST_TEST_THREADS=1 task test-postgres`. Concurrent initialisation of a
 fresh PostgreSQL database remains open in Beads issue `seder-aze.19`.
 
@@ -54,11 +86,34 @@ rendering, invalid form values, mobile light and dark themes, and slug
 generation and regeneration without JavaScript. The catalogue was checked
 at 390 and 1440 CSS pixels in both themes, including variant controls,
 copying HTML and reordering sample items.
+The multiple select was checked in Chrome at 390 CSS pixels in dark mode
+and 1440 in light mode, including saving, clearing all choices, retaining
+values after a validation error, and reordering the component specimen and
+its HTML.
+Typed blocks passed Chrome checks at the same widths and themes, including
+add, remove, keyboard reordering, indexed validation with form recovery,
+draft preview, publication and the catalogue's HTML preview.
+The single-reference input passed Chrome checks at the same widths and
+themes, including draft suggestions, rejected IDs and reopening a saved
+reference.
+Ordered references passed the same Chrome layout checks. The browser test
+moved a block and its nested references, recovered submitted values after a
+validation error, cleared a list, and verified the published GraphQL data
+and the catalogue example.
+The same Chrome layouts covered creating a CTA in the component editor,
+placing it at different positions in two hosts, previewing a draft change,
+republishing it for both public hosts and rejecting deletion while used.
 
-ADR 0024, 0026, 0028-0032 are accepted and implemented to their stated scope.
-ADR 0025 (standalone default deployment) and ADR 0027 (forms API exception)
-remain proposals. Semantic schema migration planning, remaining field types,
-full theme support, media management, persisted users/roles, durable sessions
-and project initialisation remain planned. See the
-[roadmap](documentation/ROADMAP.md) and
-[capability assessment](documentation/product/assessment.md).
+## Remaining work
+
+| Area | Remaining scope |
+| --- | --- |
+| Editorial fields | Structured rich text, managed files and images, record-backed choices, embeds, and field help and visibility. |
+| Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
+| Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
+| Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
+| Administration and distribution | Complete adoption of shared admin primitives, persisted users and roles, durable sessions, audit history, and project initialisation. |
+
+Structured rich text starts with text-only ProseMirror documents
+(`seder-aze.24.3`). Media nodes follow the asset work. See the
+[roadmap](documentation/ROADMAP.md) and [ADR index](documentation/adr/README.md).

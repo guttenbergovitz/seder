@@ -197,6 +197,16 @@ Nested collection items should be quieter than the main form card. Avoid adding
 another heavy shadow for every item. Validation must retain the submitted order
 and identify indexed nested fields clearly.
 
+The typed block editor uses the same item shell and controls. A labelled
+variant select chooses a local template for the next entry. The entry
+header includes the variant alongside the position. The catalogue shows
+the same block editor with populated and empty fixtures.
+
+The ordered reference editor also uses the shared item shell. Each row has a
+record ID field with native suggestions. A matching suggestion supplies a
+label below the input. When an ordered editor is inside a collection item
+or block, the form renumbers its rows before renumbering the parent rows.
+
 ## Publishing rail
 
 The publishing card communicates current state and groups lifecycle actions.

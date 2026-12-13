@@ -56,7 +56,11 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0030 | Repeatable collection field | Accepted |
 | 0031 | Textarea and select fields | Accepted |
 | 0032 | Publishing scalar fields | Accepted |
-| 0033 | Typed block field | Proposed |
+| 0033 | [Typed block field](0033-typed-block-field.md) | Accepted |
 | 0034 | Development component catalogue | Accepted |
 | 0035 | [Shared admin UI primitives](0035-shared-admin-ui-primitives.md) | Accepted |
-| 0036 | [Validated text and multiple choices](0036-validated-text-and-multiple-choices.md) | Proposed |
+| 0036 | [Validated text and multiple choices](0036-validated-text-and-multiple-choices.md) | Accepted |
+| 0037 | [Localisation policy per content type](0037-localisation-policy-per-content-type.md) | Proposed |
+| 0038 | [Reusable content components](0038-reusable-content-components.md) | Accepted |
+| 0039 | [Declared relation targets](0039-declared-relation-targets.md) | Accepted |
+| 0040 | [Restrict deletion of referenced records](0040-restrict-deletion-of-referenced-records.md) | Accepted |

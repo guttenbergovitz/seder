@@ -1,4 +1,4 @@
-# GraphQL API: list documents
+# GraphQL API: documents
 
 **Status:** This describes the current `listDocuments` query contract. The
 API is exposed at `/graphql`.
@@ -51,3 +51,17 @@ Create and update retain their previous immediate-publication behaviour by
 default. Pass publish: false to save a draft. Publishing moves the public
 pointer to the latest revision; edits to a published record do not change the
 public snapshot until the draft is published. Admin forms always save drafts.
+
+Reusable components are records of a type declared under `components`.
+They use the same document queries and mutations. Host data keeps its
+original reference entries, such as `{"type":"cta","ref":"signup-cta-id"}`.
+Clients composing their own pages can read published component records by ID.
+Hosted page templates receive the resolved fields separately.
+
+`deleteDocument(id: ...)` checks declared relations in other records'
+current documents and published snapshots. A reference blocks deletion and
+produces a GraphQL error giving the referring record ID, type, version and
+field path. Remove or replace the reference and publish the corrected version
+if a snapshot still uses it. An inactive revision or a self-reference does
+not block deletion. Successful deletion returns `true`; a missing record
+returns `false`. See [ADR 0040](../adr/0040-restrict-deletion-of-referenced-records.md).

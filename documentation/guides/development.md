@@ -40,6 +40,15 @@ Stop the existing Compose app, run `task dev:force` once against the same
 development database, then stop that run and return to `task dev`. This
 updates the stored schema hash. Existing record data is left as stored.
 
+Acknowledgement checks select value shapes in current documents and
+published snapshots. Before changing cardinality on a populated field,
+back up the database, stop writers, and explicitly migrate the affected
+values in both versions. For example, changing a single select to multiple
+selection requires converting `"news"` to `["news"]`. For the reverse
+change, decide which value to retain from each array before choosing how to
+represent an empty selection. An incompatible record blocks startup and the
+error identifies its ID, version and field path.
+
 ## Run the editorial workflow
 
 From the repository root, set an administrator username and password. A

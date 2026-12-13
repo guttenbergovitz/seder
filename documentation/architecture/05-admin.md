@@ -34,12 +34,28 @@ autoescaping. Template files are read from disk on each render, which permits
 manual reloads without a Cargo build. Rich text remains escaped.
 
 The forms support text, textarea, select, integer, boolean, set, relation,
-repeatable collection, slug, date, datetime and number fields. Collection
+repeatable collection, typed block, slug, date, datetime, number, email and URL fields. Collection
 entries have add, remove and move controls. A slug with a source receives a
 live suggestion until manually edited, and the server generates it when the
 input is left blank. Date, UTC datetime and number fields use native input
 controls. The editor uses text inputs when a native control would clear a
-submitted value or discard datetime precision. Richer field kinds, singletons,
+submitted value or discard datetime precision. Email and URL inputs use
+keyboard hints and keep the submitted text on a server validation error.
+Multiple selects show labelled checkboxes and controls to change the order
+saved with the document.
+Typed blocks use the shared ordered editor. Choose a variant when adding a
+block. Each entry renders that variant's fields and keeps its discriminator
+and data together during a move.
+Component types have their own editorial lists. A reference variant in a
+host block uses the record picker for its configured type. Draft preview
+resolves current component drafts, and public templates resolve only
+published snapshots.
+Relation fields in records, collections and blocks use labelled inputs with
+record suggestions from the configured type. The authenticated editor can
+show drafts and accepts explicit IDs. Multiple relations use the shared
+ordered editor. The server reports invalid entries by index and returns the
+submitted IDs in their original order.
+Richer field kinds, singletons,
 taxonomy editing, field help text,
 media selection, revision history, concurrent edit detection, user roles and
 audit history remain future work.

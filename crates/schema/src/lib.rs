@@ -13,6 +13,8 @@ pub struct Registry {
     pub singletons: IndexMap<String, RecordType>,
     #[serde(default)]
     pub taxonomies: IndexMap<String, RecordType>,
+    #[serde(default)]
+    pub components: IndexMap<String, RecordType>,
 }
 
 impl Registry {
@@ -25,6 +27,7 @@ impl Registry {
             .get(type_key)
             .or_else(|| self.singletons.get(type_key))
             .or_else(|| self.taxonomies.get(type_key))
+            .or_else(|| self.components.get(type_key))
     }
 }
 
@@ -82,6 +85,18 @@ pub enum Field {
         #[serde(default)]
         default: Option<String>,
     },
+    Email {
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        default: Option<String>,
+    },
+    Url {
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        default: Option<String>,
+    },
     Number {
         #[serde(default)]
         required: bool,
@@ -97,7 +112,11 @@ pub enum Field {
         required: bool,
         options: IndexMap<String, String>,
         #[serde(default)]
-        default: Option<String>,
+        default: Option<serde_json::Value>,
+        #[serde(default)]
+        multiple: bool,
+        #[serde(default)]
+        limit: Option<usize>,
     },
     Integer {
         #[serde(default)]
@@ -127,6 +146,13 @@ pub enum Field {
         #[serde(default)]
         limit: Option<usize>,
     },
+    Block {
+        #[serde(default)]
+        required: bool,
+        blocks: BlockVariants,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     Relation {
         #[serde(default)]
         required: bool,
@@ -138,6 +164,14 @@ pub enum Field {
 
 pub type FieldMap = IndexMap<String, Field>;
 pub type FieldOptions = IndexMap<String, String>;
+pub type BlockVariants = IndexMap<String, BlockVariant>;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum BlockVariant {
+    Inline { fields: FieldMap },
+    Reference { component: String },
+}
 
 impl Field {
     pub fn is_required(&self) -> bool {
@@ -147,12 +181,14 @@ impl Field {
             Field::Slug { required, .. } => *required,
             Field::Date { required, .. } => *required,
             Field::Datetime { required, .. } => *required,
+            Field::Email { required, .. } | Field::Url { required, .. } => *required,
             Field::Number { required, .. } => *required,
             Field::Select { required, .. } => *required,
             Field::Integer { required, .. } => *required,
             Field::Boolean { required, .. } => *required,
             Field::Set { required, .. } => *required,
             Field::Collection { required, .. } => *required,
+            Field::Block { required, .. } => *required,
             Field::Relation { required, .. } => *required,
         }
     }

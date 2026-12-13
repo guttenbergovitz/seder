@@ -1,11 +1,13 @@
-# Slice 0: current capability assessment
+# Slice 0: capability assessment baseline
 
 **Assessment date:** 2026-12-12
 
 **Branch:** `feature/project-direction`
 **Toolchain:** Rust 1.100.1, pinned by `rust-toolchain.toml`
 
-This document records the repository state inspected for the product mandate.
+For the current release scope and verification, see [STATUS.md](../../STATUS.md)
+and the [changelog](../../CHANGELOG.md). This document records the repository
+state inspected for the original product mandate.
 Code presence alone is not treated as proof: the evidence column describes
 what was exercised. The scope was README/STATUS, workspace manifests, current
 architecture and ADRs, schema, storage, API and integration tests.
