@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-13
+
 ### Added
 
 - Define named editor tabs and sidebar fields in the content type schema.
@@ -39,6 +41,20 @@ to the product contract.
   render structured rich text in the default theme and draft preview.
 - Invalidate stale reference search results as the query changes and show
   search failures in the picker.
+
+### Upgrade notes
+
+- Storage adds schedule columns and indexes on start; existing records have
+  no schedule.
+- Acknowledge the changed example schema with `task dev:force`.
+- Schedules are applied by the API process; run one process per database
+  or accept that several processes poll the same deadlines safely.
+
+### Known limitations
+
+- Schedule times are entered and shown in UTC only.
+- A due action can take up to one polling interval, five seconds, plus
+  processing time.
 
 ## [0.10.0] - 2026-12-13
 
@@ -197,6 +213,7 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.11.0]: https://github.com/guttenbergovitz/seder/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/guttenbergovitz/seder/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/guttenbergovitz/seder/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/guttenbergovitz/seder/compare/v0.7.0...v0.8.0
