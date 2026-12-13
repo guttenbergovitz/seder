@@ -100,6 +100,9 @@ fn atoms() -> Vec<Story> {
         story!("textarea", "Textarea", "Edit longer text in a multiline control.", "Shared renderer",
             field_markup("notes", &Field::Textarea { required: false, max_length: Some(500), default: None }, Some(&Value::from("Notes from the workshop."))),
             DISABLED, REQUIRED),
+        story!("rich-text", "Rich text", "Edit structured text with a limited set of formatting.", "Shared renderer",
+            field_markup("body", &Field::Richtext { required: false }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
+            DISABLED, REQUIRED),
         story!("select", "Select", "Choose from a declared set of options.", "Shared renderer",
             field_markup("category", &Field::Select {
                 required: false,

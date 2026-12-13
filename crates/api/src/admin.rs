@@ -159,6 +159,10 @@ async fn admin_asset(Path(path): Path<String>) -> Response {
             include_str!("admin/assets/components.css").as_bytes(),
             "text/css; charset=utf-8",
         ),
+        "richtext.js" => static_asset(
+            include_str!("admin/assets/richtext.js").as_bytes(),
+            "text/javascript; charset=utf-8",
+        ),
         "components.js" => static_asset(
             include_str!("admin/assets/components.js").as_bytes(),
             "text/javascript; charset=utf-8",
@@ -1270,6 +1274,10 @@ fn render_field(
         return;
     }
     let input_name = escape_html(input_name);
+    if matches!(field, Field::Richtext { .. }) {
+        render_rich_text_editor(page, &input_name, label, field.is_required(), current);
+        return;
+    }
     if let Field::Select {
         multiple: true,
         options,
@@ -1375,6 +1383,71 @@ fn render_field(
         _ => render_scalar_input(page, &input_name, field, current),
     }
     page.push_str("</label>");
+}
+
+const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
+    &[
+        ("bold", "Bold (Ctrl+B)", "<path d='M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8'/>"),
+        ("italic", "Italic (Ctrl+I)", "<path d='M19 4h-9M14 20H5M15 4 9 20'/>"),
+        ("link", "Link (Ctrl+K)", "<path d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71'/><path d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'/>"),
+    ],
+    &[
+        ("bulletList", "Bulleted list", "<path d='M3 6h.01M3 12h.01M3 18h.01M8 6h13M8 12h13M8 18h13'/>"),
+        ("orderedList", "Numbered list", "<path d='M10 6h11M10 12h11M10 18h11M4 6h1v4M4 10h2M6 18H4c0-1 2-2 2-3s-1-1.5-2-1'/>"),
+        ("blockquote", "Quotation", "<path d='M17 6H3M21 12H8M21 18H8M3 12v6'/>"),
+    ],
+    &[
+        ("moveUp", "Move block up (Alt+Up)", "<path d='m5 12 7-7 7 7M12 19V5'/>"),
+        ("moveDown", "Move block down (Alt+Down)", "<path d='M12 5v14M19 12l-7 7-7-7'/>"),
+    ],
+    &[
+        ("undo", "Undo (Ctrl+Z)", "<path d='M3 7v6h6'/><path d='M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13'/>"),
+        ("redo", "Redo (Ctrl+Shift+Z)", "<path d='M21 7v6h-6'/><path d='M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7'/>"),
+    ],
+];
+
+fn render_rich_text_editor(
+    page: &mut String,
+    input_name: &str,
+    label: &str,
+    required: bool,
+    current: Option<&Value>,
+) {
+    use std::fmt::Write as _;
+    let label_id = format!("{input_name}-label");
+    let required = if required {
+        "<span class='required-mark' aria-label='required'>*</span>"
+    } else {
+        ""
+    };
+    let _ = write!(
+        page,
+        "<div class='field'><span class='field-label' id='{label_id}'>{}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'><select class='rich-style' data-rich-style aria-label='Text style'><option value='paragraph'>Paragraph</option><option value='2'>Heading 2</option><option value='3'>Heading 3</option><option value='4'>Heading 4</option></select>",
+        field_label(label)
+    );
+    for group in RICH_TEXT_TOOLS {
+        page.push_str(
+            "<span class='rich-separator' aria-hidden='true'></span><span class='rich-group'>",
+        );
+        for (command, title, paths) in *group {
+            let pressed = if matches!(*command, "undo" | "redo" | "moveUp" | "moveDown") {
+                ""
+            } else {
+                " aria-pressed='false'"
+            };
+            let _ = write!(
+                page,
+                "<button class='rich-button' type='button' data-rich-command='{command}' title='{title}' aria-label='{title}'{pressed}><svg class='icon' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>{paths}</svg></button>"
+            );
+        }
+        page.push_str("</span>");
+    }
+    // The textarea is the no-script JSON fallback; the module hides it once mounted.
+    let _ = write!(
+        page,
+        "</div><div class='rich-link' data-rich-link hidden><input type='text' inputmode='url' placeholder='https://example.com, /path or #section' aria-label='Link address' data-rich-link-input><button class='button button-primary button-small' type='button' data-rich-link-apply>Apply</button><button class='button button-secondary button-small' type='button' data-rich-link-remove>Remove</button></div><div class='rich-surface' id='{input_name}-surface' data-rich-surface></div><div class='rich-status' data-rich-status aria-live='polite'></div><textarea class='code-input' name='{input_name}' aria-labelledby='{label_id}'>{}</textarea></div></div><script type='module' src='/admin/assets/richtext.js?v=2'></script>",
+        escape_html(&current.map(Value::to_string).unwrap_or_default())
+    );
 }
 
 fn render_multiple_select(
@@ -1765,8 +1838,12 @@ fn parse_field_input(
             }
         },
         Field::Boolean { .. } => Some(Value::Bool(value == "true" || value == "on")),
-        Field::Set { .. } | Field::Relation { multiple: true, .. } if value.is_empty() => None,
-        Field::Set { .. } | Field::Relation { multiple: true, .. } => {
+        Field::Set { .. } | Field::Richtext { .. } | Field::Relation { multiple: true, .. }
+            if value.is_empty() =>
+        {
+            None
+        }
+        Field::Set { .. } | Field::Richtext { .. } | Field::Relation { multiple: true, .. } => {
             match serde_json::from_str::<Value>(value) {
                 Ok(value) => Some(value),
                 Err(_) => {
@@ -1845,6 +1922,23 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use storage::{sqlite::SqliteRepository, Repository};
     use tower::ServiceExt;
+
+    #[test]
+    fn rich_text_editor_is_not_wrapped_in_a_label() {
+        // A wrapping label forwards clicks in the editor to the first toolbar button.
+        let mut page = String::new();
+        let value = serde_json::json!({"type": "doc", "content": [{"type": "paragraph"}]});
+        render_field(
+            &mut page,
+            "body",
+            "body",
+            &Field::Richtext { required: false },
+            Some(&value),
+        );
+        assert!(!page.contains("<label"));
+        assert!(page.contains("aria-labelledby='body-label'"));
+        assert!(page.contains("&quot;paragraph&quot;"));
+    }
 
     #[test]
     fn escape_html_encodes_markup_and_quotes() {

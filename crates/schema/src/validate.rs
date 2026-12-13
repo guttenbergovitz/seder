@@ -529,6 +529,11 @@ fn validate_field(path: &str, field: &Field, value: Option<&Value>, errors: &mut
             }
         }
         Some(val) => match field {
+            Field::Richtext { .. } => {
+                if let Err(error) = crate::rich_text::validate(val, path) {
+                    errors.push(error);
+                }
+            }
             Field::Text { max_length, .. } | Field::Textarea { max_length, .. } => {
                 if let Some(s) = val.as_str() {
                     if let Some(max) = max_length {

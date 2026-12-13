@@ -1,6 +1,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+pub mod rich_text;
 pub mod validate;
 pub mod value;
 
@@ -62,6 +63,10 @@ pub enum Field {
         max_length: Option<usize>,
         #[serde(default)]
         default: Option<String>,
+    },
+    Richtext {
+        #[serde(default)]
+        required: bool,
     },
     Slug {
         #[serde(default)]
@@ -178,6 +183,7 @@ impl Field {
         match self {
             Field::Text { required, .. } => *required,
             Field::Textarea { required, .. } => *required,
+            Field::Richtext { required } => *required,
             Field::Slug { required, .. } => *required,
             Field::Date { required, .. } => *required,
             Field::Datetime { required, .. } => *required,

@@ -56,6 +56,11 @@ tasks:
       RUSTDOCFLAGS: "-D warnings"
     cmds: [cargo doc --workspace --no-deps --document-private-items --locked]
 
+  admin-assets:
+    desc: Rebuild the checked-in rich text editor bundle (needs npm)
+    dir: crates/api/frontend
+    cmds: [npm ci, npm run build]
+
   clean:
     desc: Clean build artifacts
     cmds:

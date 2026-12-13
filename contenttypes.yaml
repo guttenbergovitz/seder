@@ -10,6 +10,8 @@ collections:
       summary:
         type: textarea
         max_length: 500
+      body:
+        type: richtext
       slug:
         type: slug
         uses: title

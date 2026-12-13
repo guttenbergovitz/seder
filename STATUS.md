@@ -108,12 +108,14 @@ republishing it for both public hosts and rejecting deletion while used.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Structured rich text, managed files and images, record-backed choices, embeds, and field help and visibility. |
+| Editorial fields | Managed files and images, record-backed choices, embeds, and field help and visibility. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
 | Administration and distribution | Complete adoption of shared admin primitives, persisted users and roles, durable sessions, audit history, and project initialisation. |
 
-Structured rich text starts with text-only ProseMirror documents
-(`seder-aze.24.3`). Media nodes follow the asset work. See the
+Text-only structured rich text is implemented as the `richtext` field
+(`seder-aze.24.3`, [ADR 0041](documentation/adr/0041-text-only-rich-text.md)).
+Public HTML rendering through `schema::rich_text::render_html` has no
+consumer yet. Media nodes follow the asset work. See the
 [roadmap](documentation/ROADMAP.md) and [ADR index](documentation/adr/README.md).

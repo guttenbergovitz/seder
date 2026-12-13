@@ -403,9 +403,11 @@ fn field_default(field: &Field, top_level: bool) -> Option<Value> {
         Field::Integer { default, .. } => default.map(Value::from),
         Field::Boolean { default, .. } => default.map(Value::Bool),
         Field::Collection { .. } => Some(Value::Array(Vec::new())),
-        Field::Set { .. } | Field::Block { .. } | Field::Relation { .. } | Field::Select { .. } => {
-            None
-        }
+        Field::Set { .. }
+        | Field::Block { .. }
+        | Field::Relation { .. }
+        | Field::Richtext { .. }
+        | Field::Select { .. } => None,
     }
 }
 
@@ -462,6 +464,7 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
             }
             Field::Text { .. }
             | Field::Textarea { .. }
+            | Field::Richtext { .. }
             | Field::Date { .. }
             | Field::Email { .. }
             | Field::Url { .. }
@@ -590,6 +593,7 @@ fn collect_relation_references(
         }
         Field::Text { .. }
         | Field::Textarea { .. }
+        | Field::Richtext { .. }
         | Field::Slug { .. }
         | Field::Date { .. }
         | Field::Datetime { .. }

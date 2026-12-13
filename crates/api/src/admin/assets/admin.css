@@ -1008,7 +1008,7 @@ input[type='checkbox'] {
 
 .collection-field {
   min-width: 0;
-  margin: 0;
+  margin: 0 0 21px;
   padding: 0;
   border: 0;
 }
@@ -1325,4 +1325,232 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   .login-card {
     padding: 30px 24px;
   }
+}
+
+.rich-editor {
+  display: grid;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.rich-editor:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.rich-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0;
+  padding: 5px 4px;
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--radius-control) var(--radius-control) 0 0;
+  background: var(--surface);
+}
+
+.rich-toolbar .rich-style {
+  width: auto;
+  min-height: 32px;
+  padding: 4px 20px 4px 8px;
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--text-strong);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rich-toolbar .rich-style:hover {
+  background-color: var(--surface-muted);
+}
+
+.rich-toolbar .rich-style:focus {
+  border-color: var(--accent);
+  box-shadow: none;
+}
+
+.rich-separator {
+  width: 1px;
+  height: 20px;
+  margin: 0 2px;
+  background: var(--border);
+}
+
+.rich-button {
+  display: inline-grid;
+  width: 26px;
+  height: 30px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  transition: background-color 120ms ease;
+}
+
+.rich-group {
+  display: flex;
+}
+
+.rich-group:last-child {
+  margin-inline-start: auto;
+}
+
+.rich-separator:has(+ .rich-group:last-child) {
+  display: none;
+}
+
+.rich-button .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.rich-button:hover:not(:disabled) {
+  background: var(--surface-muted);
+  color: var(--text-strong);
+}
+
+.rich-button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-action);
+}
+
+.rich-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.rich-button:focus-visible,
+.rich-style:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.rich-link {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.rich-link[hidden] {
+  display: none;
+}
+
+.rich-link input[type='text'] {
+  min-height: 35px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.rich-link input[aria-invalid='true'] {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-soft);
+}
+
+.rich-editor:not([data-ready]) > :not(textarea) {
+  display: none;
+}
+
+.rich-editor > textarea {
+  border: 0;
+  border-radius: var(--radius-control);
+  box-shadow: none;
+}
+
+.rich-surface {
+  cursor: text;
+}
+
+.rich-content {
+  min-height: 220px;
+  padding: 16px 18px;
+  outline: none;
+  color: var(--text-strong);
+  font-size: 15px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.rich-content:focus-visible {
+  outline: none;
+}
+
+.rich-content > * {
+  margin: 0 0 0.85em;
+}
+
+.rich-content > :last-child {
+  margin-bottom: 0;
+}
+
+.rich-content h2,
+.rich-content h3,
+.rich-content h4 {
+  margin-top: 1.1em;
+  color: var(--text-strong);
+  font-family: var(--font-display);
+  font-weight: 400;
+  line-height: 1.25;
+}
+
+.rich-content > :first-child {
+  margin-top: 0;
+}
+
+.rich-content h2 {
+  font-size: 26px;
+}
+
+.rich-content h3 {
+  font-size: 21px;
+}
+
+.rich-content h4 {
+  font-size: 17px;
+}
+
+.rich-content ul,
+.rich-content ol {
+  padding-inline-start: 1.5em;
+}
+
+.rich-content li > p {
+  margin: 0.2em 0;
+}
+
+.rich-content blockquote {
+  margin-inline: 0;
+  padding: 2px 0 2px 16px;
+  border-inline-start: 3px solid var(--accent);
+  color: var(--text);
+  font-style: italic;
+}
+
+.rich-content a {
+  color: var(--accent-action);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.rich-content strong {
+  font-weight: 700;
+}
+
+.rich-status {
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: right;
 }

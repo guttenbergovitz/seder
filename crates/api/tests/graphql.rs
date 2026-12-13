@@ -23,6 +23,8 @@ collections:
       summary:
         type: textarea
         max_length: 1000
+      body:
+        type: richtext
       status:
         type: select
         options:
@@ -996,4 +998,46 @@ async fn test_graphql_localization() {
     let docs = data["listDocuments"].as_array().unwrap();
     assert_eq!(docs.len(), 1);
     assert_eq!(docs[0]["locale"], "pl");
+}
+
+#[tokio::test]
+async fn rich_text_keeps_its_structure_and_rejects_malformed_documents_through_graphql() {
+    let schema = create_test_schema().await;
+    let document = r#"{type: "doc", content: [{type: "paragraph", content: [{type: "text", text: "Zażółć", marks: [{type: "bold"}]}]}]}"#;
+    let response = schema
+        .execute(format!(
+            r#"mutation {{ createDocument(type: "articles", publish: true, data: {{title: "Rich", body: {document}}}) {{ id data }} }}"#
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let created = response.data.into_json().unwrap();
+    let id = created["createDocument"]["id"].as_str().unwrap();
+    let body = &created["createDocument"]["data"]["body"];
+    assert_eq!(body["content"][0]["content"][0]["text"], "Zażółć");
+
+    let response = schema
+        .execute(format!(r#"{{ getDocument(id: "{id}") {{ data }} }}"#))
+        .await;
+    assert_eq!(
+        response.data.into_json().unwrap()["getDocument"]["data"]["body"],
+        *body
+    );
+
+    for bad in [
+        r#""<p>raw</p>""#,
+        r#"{type: "doc", content: [{type: "image"}]}"#,
+        r#"{type: "doc", content: [{type: "paragraph", content: [{type: "text", text: "x", marks: [{type: "link", attrs: {href: "javascript:alert(1)"}}]}]}]}"#,
+    ] {
+        let response = schema
+            .execute(format!(
+                r#"query {{ validateDocument(type: "articles", data: {{title: "Rich", body: {bad}}}) {{ valid errors {{ path }} }} }}"#
+            ))
+            .await;
+        let data = response.data.into_json().unwrap();
+        assert_eq!(data["validateDocument"]["valid"], false, "{bad}");
+        assert!(data["validateDocument"]["errors"][0]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("body"));
+    }
 }

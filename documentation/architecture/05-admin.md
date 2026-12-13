@@ -33,7 +33,7 @@ MiniJinja renders the public route from a prefetched record using HTML
 autoescaping. Template files are read from disk on each render, which permits
 manual reloads without a Cargo build. Rich text remains escaped.
 
-The forms support text, textarea, select, integer, boolean, set, relation,
+The forms support text, textarea, rich text, select, integer, boolean, set, relation,
 repeatable collection, typed block, slug, date, datetime, number, email and URL fields. Collection
 entries have add, remove and move controls. A slug with a source receives a
 live suggestion until manually edited, and the server generates it when the
@@ -59,6 +59,17 @@ Richer field kinds, singletons,
 taxonomy editing, field help text,
 media selection, revision history, concurrent edit detection, user roles and
 audit history remain future work.
+
+Rich text fields use a Tiptap editor limited to the node and mark set in
+[ADR 0041](../adr/0041-text-only-rich-text.md). The toolbar offers a text
+style list, bold, italic, links, lists, quotations, moving the current block
+up or down (also Alt+Up and Alt+Down) and undo. The editor writes the JSON
+document to a hidden textarea, which remains the editable fallback without
+JavaScript. The bundle `crates/api/src/admin/assets/richtext.js` is
+committed. Rebuild it with `task admin-assets` after changing
+`crates/api/frontend/`; `npm run check` there reports a stale bundle. Bump
+the `?v=` query on the asset URL when a shipped asset changes, because admin
+assets are cached for an hour.
 
 ## Future admin work
 
