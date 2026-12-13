@@ -83,7 +83,7 @@ test('clears obsolete reference results while the next query is pending', async 
     }
   });
 
-  const picker = page.locator('[data-reference-picker]');
+  const picker = page.locator('[data-reference-picker]:has([name=related])');
   const search = picker.getByRole('combobox');
   await search.focus();
   await expect(picker.getByRole('option', { name: /Old result/ })).toBeVisible();
@@ -301,4 +301,48 @@ test('schedules a saved revision, rejects past times and cancels the schedule', 
     .getByRole('button', { name: 'Cancel schedule' }).click();
   await expect(publishing.getByRole('button', { name: 'Schedule publication' })).toBeVisible();
   await expect(schedule.getByText('Scheduled', { exact: true })).toHaveCount(0);
+});
+
+test('uploads media, sets its focal point and picks it as an article cover', async ({ page }) => {
+  // A 4 × 2 PNG; the server reads its type and size from the content.
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEElEQVR4nGM4UWEDRwzIHACe2gvhFuP11QAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  await page.goto('/admin/media');
+  await page.locator('[data-media-file]').setInputFiles({ name: 'page.html', mimeType: 'image/png', buffer: Buffer.from('<html>') });
+  await expect(page.getByRole('alert')).toContainText('Upload a JPEG, PNG');
+
+  await page.locator('[data-media-file]').setInputFiles({ name: 'Harbour.png', mimeType: 'image/png', buffer: png });
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  const facts = page.getByRole('region', { name: 'File' });
+  await expect(facts.getByText('4 × 2 px')).toBeVisible();
+  const image = facts.locator('[data-focal-picker] img');
+  await expect(image).toHaveJSProperty('naturalWidth', 4);
+  const box = await image.boundingBox();
+  expect(box.width).toBeGreaterThan(0);
+  await page.mouse.click(box.x + box.width * 0.25, box.y + box.height * 0.75);
+  const focalX = page.locator('[name=focal_x]');
+  const focalY = page.locator('[name=focal_y]');
+  await expect(focalX).not.toHaveValue('');
+  expect(Number(await focalX.inputValue())).toBeCloseTo(0.25, 1);
+  expect(Number(await focalY.inputValue())).toBeCloseTo(0.75, 1);
+  const chosen = Number(await focalX.inputValue());
+  await page.locator('[name=alt]').fill('Harbour at dusk');
+  await page.getByRole('button', { name: 'Publish changes' }).click();
+  await expect(page.getByRole('complementary', { name: 'Publishing' }).getByText('Published', { exact: true })).toBeVisible();
+  expect(Number(await focalX.inputValue())).toBe(chosen);
+  const publicUrl = await facts.locator('a').getAttribute('href');
+  const response = await page.request.get(publicUrl);
+  expect(response.headers()['content-type']).toBe('image/png');
+  expect(Buffer.from(await response.body()).equals(png)).toBe(true);
+
+  await page.goto('/admin/articles/new');
+  await page.locator('input[name=title]').fill('Harbour story');
+  const cover = page.locator('[data-reference-picker]:has([name=cover]) [role=combobox]');
+  await cover.fill('harb');
+  await page.getByRole('option', { name: /Harbour/ }).click();
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  await expect(cover).toHaveValue('Harbour');
 });

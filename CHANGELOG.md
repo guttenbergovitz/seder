@@ -6,6 +6,21 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- A media library: upload JPEG, PNG, GIF, WebP, AVIF, SVG or PDF files in
+  the admin, describe them with a title, alt text and a focal point, and
+  reference them with `type: relation, to: media`. Published originals are
+  served at `/media/{id}/original.{ext}` and GraphQL exposes `mediaUrl`
+  (ADR 0049). Image derivatives through embedded Murklet are planned
+  (ADR 0048).
+- `MEDIA_PATH` and `MEDIA_MAX_BYTES` configure media storage.
+
+### Changed
+
+- The record type key `media` is reserved for the built-in media library.
+- The example article type has a `cover_image` field.
+
 ## [0.11.0] - 2026-12-13
 
 ### Added

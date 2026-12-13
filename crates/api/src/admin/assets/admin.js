@@ -464,6 +464,7 @@ if (editorForm && publishPanel) {
     discarded: 'Draft restored to the published version.',
     scheduled: 'Publication schedule saved.',
     'schedule-cancelled': 'Publication schedule cancelled.',
+    uploaded: 'File uploaded and published.',
   };
   const url = new URL(location.href);
   const notice = notices[url.searchParams.get('notice')];
@@ -537,3 +538,32 @@ if (seoEditor) {
   new MutationObserver(refreshSeo).observe(panel, { attributes: true, attributeFilter: ['hidden'] });
   refreshSeo();
 }
+
+// Media library: upload as soon as a file is chosen (ADR 0049).
+document.querySelectorAll('[data-media-file]').forEach(input => {
+  input.addEventListener('change', () => {
+    if (input.files.length) input.form.requestSubmit();
+  });
+});
+
+// Media focal point: a click on the preview sets focal_x and focal_y.
+document.querySelectorAll('[data-focal-picker]').forEach(picker => {
+  const form = document.querySelector('[data-editor-form]');
+  const inputs = ['focal_x', 'focal_y'].map(name => form?.querySelector(`[name="${name}"]`));
+  const marker = picker.querySelector('[data-focal-marker]');
+  if (inputs.some(input => !input)) return;
+  const place = () => {
+    const [x, y] = inputs.map(input => input.value === '' ? 0.5 : Number(input.value));
+    marker.style.left = `${x * 100}%`;
+    marker.style.top = `${y * 100}%`;
+  };
+  picker.addEventListener('click', event => {
+    const box = picker.querySelector('img').getBoundingClientRect();
+    const clamp = value => Math.min(1, Math.max(0, value)).toFixed(3);
+    inputs[0].value = clamp((event.clientX - box.left) / box.width);
+    inputs[1].value = clamp((event.clientY - box.top) / box.height);
+    inputs.forEach(input => input.dispatchEvent(new Event('input', { bubbles: true })));
+    place();
+  });
+  inputs.forEach(input => input.addEventListener('input', place));
+});

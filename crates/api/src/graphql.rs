@@ -283,6 +283,17 @@ pub struct Document {
 
 #[ComplexObject]
 impl Document {
+    /// Path of the original file for a media record, or null (ADR 0049).
+    async fn media_url(&self) -> Option<String> {
+        if self.record_type != schema::MEDIA_TYPE {
+            return None;
+        }
+        let kind = self.data["mime"]
+            .as_str()
+            .and_then(application::media::MediaKind::from_mime)?;
+        Some(format!("/media/{}/original.{}", self.id, kind.extension))
+    }
+
     /// When the record was first published, in RFC 3339 UTC (ADR 0043).
     async fn first_published_at(&self, ctx: &Context<'_>) -> Result<Option<String>> {
         Ok(publication(ctx, &self.id)

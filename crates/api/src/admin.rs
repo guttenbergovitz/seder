@@ -1,4 +1,5 @@
 mod catalogue;
+mod media;
 mod schedule;
 mod seo;
 mod ui;
@@ -18,6 +19,7 @@ use schema::{
     validate::{MAX_COLLECTION_ITEMS, MAX_SELECT_ITEMS},
     value::{datetime_from_input, datetime_to_input, is_valid_date},
     BlockVariant, BlockVariants, Field, FieldMap, FieldPlacement, RecordType, Registry,
+    MEDIA_FILE_FIELDS, MEDIA_TYPE,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -108,6 +110,13 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
         .route("/logout", post(logout))
         .route("/{record_type}", get(record_list).post(create_record))
         .route("/{record_type}/new", get(new_record))
+        .route(
+            "/media/upload",
+            post(media::upload).layer(axum::extract::DefaultBodyLimit::max(
+                media::MAX_REQUEST_BYTES,
+            )),
+        )
+        .route("/media/{id}/original", get(media::admin_original))
         .route("/{record_type}/options", get(record_options))
         .route("/{record_type}/seo-preview", post(preview_seo))
         .route("/records/{id}/edit", get(edit_record).post(update_record))
@@ -126,6 +135,7 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
         .route("/favicon.ico", get(favicon))
         .route("/admin", get(|| async { Redirect::to("/admin/dashboard") }))
         .route("/{record_type}/{id}", get(public_record))
+        .route("/media/{id}/{file}", get(media::public_original))
         .route(
             "/graphql",
             get(crate::graphql_playground).post(crate::graphql_handler),
@@ -437,6 +447,7 @@ async fn record_list(
     State(state): State<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(record_type): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let Some(definition) = editable_type(&state.registry, &record_type) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -450,20 +461,49 @@ async fn record_list(
     let singular_name = escape_html(&definition.singular_name);
     let record_type_html = escape_html(&record_type);
     let record_count = records.len();
-    let kind = if state.registry.components.contains_key(&record_type) {
-        "Reusable components"
+    let (kind, intro) = if record_type == MEDIA_TYPE {
+        (
+            "Library",
+            "Upload images and documents once and use them across your content.".to_string(),
+        )
+    } else if state.registry.components.contains_key(&record_type) {
+        (
+            "Reusable components",
+            format!("Write, review and publish {name_lower} from one quiet workspace."),
+        )
     } else {
-        "Content collection"
+        (
+            "Content collection",
+            format!("Write, review and publish {name_lower} from one quiet workspace."),
+        )
     };
     let mut content = format!(
-        "<div class='page-header'><div class='page-heading'><p class='eyebrow'>{kind}</p><h1>{name}</h1><p>Write, review and publish {name_lower} from one quiet workspace.</p></div><div class='page-actions'><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div></div><section class='panel' aria-labelledby='records-title'>{}",
-        icon(Icon::Plus),
+        "<div class='page-header'><div class='page-heading'><p class='eyebrow'>{kind}</p><h1>{name}</h1><p>{intro}</p></div><div class='page-actions'>{}</div></div><section class='panel' aria-labelledby='records-title'>{}",
+        if record_type == MEDIA_TYPE {
+            media::upload_form(&session.csrf_token)
+        } else {
+            format!(
+                "<a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a>",
+                icon(Icon::Plus)
+            )
+        },
         panel_header(
             "records-title",
             &format!("All {}", definition.name),
             Some(&format!("{record_count} {}", if record_count == 1 { "entry" } else { "entries" }))
         )
     );
+    if let Some(message) = query
+        .get("upload_error")
+        .filter(|_| record_type == MEDIA_TYPE)
+    {
+        content.insert_str(
+            content
+                .find("<section class='panel'")
+                .unwrap_or(content.len()),
+            &validation_alert(&[message.as_str()]),
+        );
+    }
     if records.is_empty() {
         content.push_str(&format!(
             "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
@@ -490,9 +530,13 @@ async fn record_list(
                 .get(&record.id)
                 .map(|state| schedule::badge(&state.schedule))
                 .unwrap_or("");
+            let record_icon = if record.record_type == MEDIA_TYPE {
+                media::thumbnail(&record)
+            } else {
+                icon(Icon::File)
+            };
             content.push_str(&format!(
-                "<tr><td><a class='record-title' href='/admin/records/{id}/edit'><span class='record-icon'>{}</span><span><strong>{label_html}</strong><small>{id}</small></span></a></td><td><span class='badge {tone}'>{status}</span>{schedule_badge}</td><td><span class='record-date'>{}</span></td><td><div class='record-actions'><a class='icon-button' href='/admin/records/{id}/edit' aria-label='Edit {label_html}' title='Edit record'>{}</a></div></td></tr>",
-                icon(Icon::File),
+                "<tr><td><a class='record-title' href='/admin/records/{id}/edit'><span class='record-icon'>{record_icon}</span><span><strong>{label_html}</strong><small>{id}</small></span></a></td><td><span class='badge {tone}'>{status}</span>{schedule_badge}</td><td><span class='record-date'>{}</span></td><td><div class='record-actions'><a class='icon-button' href='/admin/records/{id}/edit' aria-label='Edit {label_html}' title='Edit record'>{}</a></div></td></tr>",
                 escape_html(&display_timestamp(&record.updated_at)),
                 icon(Icon::Edit)
             ));
@@ -517,6 +561,9 @@ async fn new_record(
 ) -> Response {
     if editable_type(&state.registry, &record_type).is_none() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if record_type == MEDIA_TYPE {
+        return Redirect::to("/admin/media").into_response();
     }
     editor_response(&state, &record_type, None, None, &session.csrf_token, &[]).await
 }
@@ -1081,6 +1128,9 @@ fn render_editor(
         ));
     }
     content.push_str("<a class='button button-secondary publish-jump' href='#publishing'>Publishing</a></div></div><div data-editor-notice role='status'></div>");
+    if let (MEDIA_TYPE, Some(id), Some(data)) = (record_type, record_id, data) {
+        content.push_str(&media::preview(id, data));
+    }
     if !errors.is_empty() {
         let messages: Vec<_> = errors.iter().map(String::as_str).collect();
         content.push_str(&validation_alert(&messages));
@@ -1098,8 +1148,12 @@ fn render_editor(
 
     let first = publication.and_then(|state| state.first_published_at.as_deref());
     let derived = schema::fallback::values(definition, data.unwrap_or(&Value::Null), first);
-    let (main_fields, sidebar): (Vec<_>, Vec<_>) =
-        definition.fields.iter().partition(|(_, field)| {
+    let is_media = record_type == MEDIA_TYPE;
+    let (main_fields, sidebar): (Vec<_>, Vec<_>) = definition
+        .fields
+        .iter()
+        .filter(|(name, _)| !(is_media && MEDIA_FILE_FIELDS.contains(&name.as_str())))
+        .partition(|(_, field)| {
             field.admin().and_then(|admin| admin.placement) != Some(FieldPlacement::Sidebar)
         });
     let mut tabs: Vec<(&str, Vec<(&String, &Field)>)> = Vec::new();
@@ -2091,6 +2145,10 @@ fn record_data(
     let mut data = Map::new();
     let mut errors = Vec::new();
     for (name, field) in &definition.fields {
+        if record_type == MEDIA_TYPE && MEDIA_FILE_FIELDS.contains(&name.as_str()) {
+            // The service keeps the uploaded file facts.
+            continue;
+        }
         match field {
             Field::Collection { fields: nested, .. } => {
                 let items = parse_collection_input(name, nested, fields, &mut errors);
@@ -2479,6 +2537,204 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use storage::{sqlite::SqliteRepository, Repository};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn media_uploads_are_checked_and_originals_follow_publication() {
+        let root = std::env::temp_dir().join(format!("seder-admin-media-{}", std::process::id()));
+        let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      image: {type: relation, to: media}\n",
+            )
+            .unwrap(),
+        );
+        let repository: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(
+            application::ContentService::new(registry.clone(), repository)
+                .with_media_store(application::media::MediaStore::new(&root, 1024)),
+        );
+        let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .finish();
+        let password_hash = {
+            use argon2::{
+                password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
+                Argon2,
+            };
+            Argon2::default()
+                .hash_password(b"pw", &SaltString::generate(&mut OsRng))
+                .unwrap()
+                .to_string()
+        };
+        let state = AppState::new(
+            service.clone(),
+            registry,
+            graphql_schema,
+            None,
+            Some(AdminCredentials {
+                username: "admin".to_string(),
+                password_hash,
+            }),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../themes/default/templates/record.html"),
+            false,
+        );
+        let router = auth_router(state, false);
+        async fn send(
+            router: &Router,
+            request: HttpRequest<Body>,
+        ) -> (StatusCode, HeaderMap, Vec<u8>) {
+            let response = router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, headers, body.to_vec())
+        }
+        let (_, headers, _) = send(
+            &router,
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=admin&password=pw"))
+                .unwrap(),
+        )
+        .await;
+        let cookie = headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let get = |uri: &str| {
+            HttpRequest::builder()
+                .uri(uri)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, _, page) = send(&router, get("/admin/media")).await;
+        assert_eq!(status, StatusCode::OK);
+        let page = String::from_utf8(page).unwrap();
+        assert!(page.contains("action='/admin/media/upload' enctype='multipart/form-data'"));
+        assert!(page.contains("<p class='nav-label'>Library</p>"));
+        let csrf = page
+            .split_once("name='csrf_token' value='")
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .unwrap()
+            .0
+            .to_string();
+        let upload = |csrf: &str, name: &str, bytes: &[u8]| {
+            let mut body = format!(
+                "--b\r\ncontent-disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n--b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{name}\"\r\ncontent-type: text/plain\r\n\r\n"
+            )
+            .into_bytes();
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n--b--\r\n");
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/media/upload")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+
+        let (status, _, _) = send(&router, upload("wrong", "a.png", png)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, headers, _) = send(&router, upload(&csrf, "a.exe", b"MZ")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(headers[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with("/admin/media?upload_error=Upload%20a%20JPEG"));
+        let (_, _, page) = send(&router, get(headers[header::LOCATION].to_str().unwrap())).await;
+        assert!(String::from_utf8(page)
+            .unwrap()
+            .contains("Upload a JPEG, PNG"));
+        let (_, headers, _) = send(&router, upload(&csrf, "big.png", &[0x89; 2048])).await;
+        assert!(headers[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains("larger"));
+
+        // The client's declared type is ignored; the content decides.
+        let (status, headers, _) = send(&router, upload(&csrf, "Łódź map.png", png)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let id = headers[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .strip_prefix("/admin/records/")
+            .and_then(|path| path.strip_suffix("/edit?notice=uploaded"))
+            .unwrap()
+            .to_string();
+        let (_, _, edit) = send(&router, get(&format!("/admin/records/{id}/edit"))).await;
+        let edit = String::from_utf8(edit).unwrap();
+        assert!(edit.contains("data-focal-picker"));
+        assert!(edit.contains(&format!("/media/{id}/original.png")));
+        assert!(!edit.contains("name='mime'"));
+
+        let public = |uri: String| HttpRequest::builder().uri(uri).body(Body::empty()).unwrap();
+        let (status, headers, body) =
+            send(&router, public(format!("/media/{id}/original.png"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, png);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert!(headers[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("filename*=UTF-8''%C5%81%C3%B3d%C5%BA%20map.png"));
+        for missing in [
+            format!("/media/{id}/original.jpg"),
+            "/media/zz/original.png".to_string(),
+        ] {
+            assert_eq!(
+                send(&router, public(missing)).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            send(&router, public(format!("/admin/media/{id}/original")))
+                .await
+                .0,
+            StatusCode::SEE_OTHER
+        );
+
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+        let (_, headers, _) = send(&router, upload(&csrf, "x.svg", svg)).await;
+        let svg_id = headers[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .split('/')
+            .nth(3)
+            .unwrap()
+            .to_string();
+        let (_, headers, _) = send(&router, public(format!("/media/{svg_id}/original.svg"))).await;
+        assert!(headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .starts_with("sandbox"));
+
+        service.unpublish(&id).await.unwrap();
+        assert_eq!(
+            send(&router, public(format!("/media/{id}/original.png")))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, headers, _) = send(&router, get(&format!("/admin/media/{id}/original"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            send(&router, get("/admin/media/new")).await.0,
+            StatusCode::SEE_OTHER
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn rich_text_editor_is_not_wrapped_in_a_label() {

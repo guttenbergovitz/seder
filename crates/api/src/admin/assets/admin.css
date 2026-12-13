@@ -1991,3 +1991,121 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   flex-wrap: wrap;
   margin-top: 0;
 }
+
+.media-upload {
+  margin: 0;
+}
+
+.media-upload label.button {
+  cursor: pointer;
+}
+
+.media-upload label.button:focus-within {
+  outline: 3px solid var(--info);
+  outline-offset: 3px;
+}
+
+.record-icon:has(.media-thumb) {
+  overflow: hidden;
+  padding: 0;
+  background: var(--surface-muted);
+}
+
+.media-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.media-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(220px, 1fr);
+  gap: 22px;
+  align-items: start;
+  margin-bottom: 22px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+
+.media-preview > .field-note {
+  grid-column: 1;
+  margin: -12px 0 0;
+}
+
+.media-preview__frame {
+  grid-row: 1;
+  display: grid;
+  place-items: center;
+  min-height: 160px;
+  border-radius: var(--radius-control);
+  background:
+    repeating-conic-gradient(var(--surface-muted) 0 25%, var(--surface-raised) 0 50%) 0 0 / 16px 16px;
+}
+
+.media-focal {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: crosshair;
+}
+
+.media-focal img {
+  display: block;
+  width: auto;
+  min-width: 240px;
+  max-width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+}
+
+.media-focal__marker {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--accent), 0 2px 8px rgba(0, 0, 0, 0.35);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.media-facts {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 14px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.media-facts dt {
+  color: var(--muted);
+}
+
+.media-facts dd {
+  margin: 0;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .media-preview {
+    grid-template-columns: 1fr;
+  }
+
+  .media-preview > *,
+  .media-facts {
+    grid-column: 1;
+    grid-row: auto;
+  }
+
+  .media-preview > .field-note {
+    margin: 0;
+  }
+}

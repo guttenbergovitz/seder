@@ -72,3 +72,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0046 | [Browser tests for editorial workflows](0046-editor-browser-tests.md) | Accepted |
 | 0047 | [Scheduled publication and expiry](0047-scheduled-publication.md) | Accepted |
 | 0048 | [Image delivery through embedded Murklet](0048-image-delivery-through-embedded-murklet.md) | Accepted |
+| 0049 | [Media uploads and original delivery](0049-media-uploads-and-original-delivery.md) | Accepted |

@@ -1,9 +1,12 @@
+pub mod media;
+
+use media::{MediaKind, MediaStore};
 use minijinja::Environment;
 use schema::{
     fallback, seo,
     validate::{validate, FieldError, MAX_COLLECTION_ITEMS},
     value::{is_valid_web_url, normalise_datetime, slugify},
-    BlockVariant, Field, FieldMap, Registry,
+    BlockVariant, Field, FieldMap, Registry, MEDIA_FILE_FIELDS, MEDIA_TYPE,
 };
 use serde_json::{Map, Value};
 use std::{
@@ -60,6 +63,14 @@ pub fn publication_clock() -> Result<i64, Box<dyn Error + Send + Sync>> {
 pub struct ContentService {
     registry: Arc<Registry>,
     repository: Arc<dyn Repository>,
+    media: Option<MediaStore>,
+}
+
+/// A media original ready for delivery.
+pub struct MediaOriginal {
+    pub bytes: Vec<u8>,
+    pub kind: MediaKind,
+    pub filename: String,
 }
 
 /// A stored snapshot with effective scalar values and their provenance.
@@ -89,6 +100,101 @@ impl ContentService {
         Self {
             registry,
             repository,
+            media: None,
+        }
+    }
+
+    /// Enables uploads and original delivery from local storage.
+    pub fn with_media_store(mut self, store: MediaStore) -> Self {
+        self.media = Some(store);
+        self
+    }
+
+    pub fn media_store(&self) -> Option<&MediaStore> {
+        self.media.as_ref()
+    }
+
+    /// Stores an uploaded original and publishes its media record (ADR 0049).
+    pub async fn upload_media(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<Record, ApplicationError> {
+        let store = self.media.as_ref().ok_or_else(|| {
+            upload_error("Media uploads are not configured on this server.".to_string())
+        })?;
+        if bytes.is_empty() {
+            return Err(upload_error("Choose a file to upload.".to_string()));
+        }
+        if bytes.len() > store.max_bytes() {
+            return Err(upload_error(format!(
+                "The file is larger than the {} MiB limit.",
+                store.max_bytes() / (1024 * 1024)
+            )));
+        }
+        let kind = MediaKind::sniff(bytes).ok_or_else(|| {
+            upload_error("Upload a JPEG, PNG, GIF, WebP, AVIF, SVG or PDF file.".to_string())
+        })?;
+        let filename = media::clean_filename(filename);
+        let title = filename
+            .rsplit_once('.')
+            .map_or(filename.as_str(), |(stem, _)| stem)
+            .trim();
+        let mut data = serde_json::json!({
+            "title": if title.is_empty() { filename.as_str() } else { title },
+            "filename": filename,
+            "mime": kind.mime,
+            "bytes": bytes.len(),
+        });
+        if let Some((width, height)) = media::dimensions(kind, bytes) {
+            data["width"] = width.into();
+            data["height"] = height.into();
+        }
+        let record = self.insert_draft(MEDIA_TYPE, data, None, None).await?;
+        if let Err(error) = store.write(&record.id, kind, bytes).await {
+            // Without its original the record is useless; remove it again.
+            let _ = self.repository.delete(&record.id).await;
+            return Err(ApplicationError::Storage(Box::new(error)));
+        }
+        self.repository
+            .publish(&record.id)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        Ok(record)
+    }
+
+    /// The stored original for a media record; with `published_only`, only
+    /// while the record is published.
+    pub async fn media_original(
+        &self,
+        id: &str,
+        published_only: bool,
+    ) -> Result<Option<MediaOriginal>, ApplicationError> {
+        let Some(store) = &self.media else {
+            return Ok(None);
+        };
+        let record = if published_only {
+            self.public_record(id).await?
+        } else {
+            self.preview(id).await?
+        };
+        let Some(record) = record.filter(|record| record.record_type == MEDIA_TYPE) else {
+            return Ok(None);
+        };
+        let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
+            return Ok(None);
+        };
+        match store.read(&record.id, kind).await {
+            Ok(bytes) => Ok(Some(MediaOriginal {
+                bytes,
+                kind,
+                filename: record.data["filename"]
+                    .as_str()
+                    .unwrap_or("upload")
+                    .to_string(),
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ApplicationError::Storage(Box::new(error))),
         }
     }
 
@@ -104,7 +210,7 @@ impl ContentService {
     pub async fn create_draft_localized(
         &self,
         record_type: &str,
-        mut data: Value,
+        data: Value,
         locale: Option<String>,
         base_id: Option<String>,
     ) -> Result<Record, ApplicationError> {
@@ -117,6 +223,21 @@ impl ContentService {
                     .to_string(),
             }]));
         }
+        if record_type == MEDIA_TYPE {
+            return Err(upload_error(
+                "Create media by uploading a file.".to_string(),
+            ));
+        }
+        self.insert_draft(record_type, data, locale, base_id).await
+    }
+
+    async fn insert_draft(
+        &self,
+        record_type: &str,
+        mut data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+    ) -> Result<Record, ApplicationError> {
         self.prepare_record(record_type, &mut data);
         let references = self.validate_shape(record_type, &data)?;
         self.repository
@@ -141,6 +262,17 @@ impl ContentService {
             .map_err(ApplicationError::Storage)?
             .ok_or_else(|| ApplicationError::NotFound(format!("record '{id}' was not found")))?;
         let mut data = data;
+        if current.record_type == MEDIA_TYPE {
+            // Only an upload sets the file facts; edits keep the stored ones.
+            if let Some(object) = data.as_object_mut() {
+                for field in MEDIA_FILE_FIELDS {
+                    match current.data.get(field) {
+                        Some(value) => object.insert(field.to_string(), value.clone()),
+                        None => object.remove(field),
+                    };
+                }
+            }
+        }
         self.preserve_existing_slugs(&current.record_type, &current.data, &mut data);
         self.prepare_record(&current.record_type, &mut data);
         let references = self.validate_shape(&current.record_type, &data)?;
@@ -330,6 +462,26 @@ impl ContentService {
     }
 
     pub async fn delete_draft(&self, id: &str) -> Result<bool, ApplicationError> {
+        let media_kind = match &self.media {
+            Some(_) => self
+                .preview(id)
+                .await?
+                .filter(|record| record.record_type == MEDIA_TYPE)
+                .and_then(|record| record.data["mime"].as_str().and_then(MediaKind::from_mime)),
+            None => None,
+        };
+        let deleted = self.delete_record(id).await?;
+        if let (true, Some(store), Some(kind)) = (deleted, &self.media, media_kind) {
+            // ponytail: a failed removal leaves an orphaned file, never a
+            // dangling reference; a storage sweep can reclaim it later.
+            if let Err(error) = store.remove(id, kind).await {
+                eprintln!("failed to remove media original {id}: {error}");
+            }
+        }
+        Ok(deleted)
+    }
+
+    async fn delete_record(&self, id: &str) -> Result<bool, ApplicationError> {
         let target_id = id.to_string();
         let registry = Arc::clone(&self.registry);
         self.repository
@@ -840,6 +992,13 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
     }
 }
 
+fn upload_error(message: String) -> ApplicationError {
+    ApplicationError::Validation(vec![FieldError {
+        path: "file".to_string(),
+        message,
+    }])
+}
+
 fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
     if let Some(error) = error.downcast_ref::<InvalidReference>() {
         return ApplicationError::InvalidRelation(error.to_string());
@@ -1087,6 +1246,101 @@ mod tests {
                 .data["title"],
             "Editor B"
         );
+    }
+
+    #[tokio::test]
+    async fn media_uploads_protect_file_facts_and_follow_reference_rules() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      image: {type: relation, to: media}\n",
+            )
+            .unwrap(),
+        );
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let root = std::env::temp_dir().join(format!("seder-media-service-{}", std::process::id()));
+        let service =
+            ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 64));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+
+        for (name, bytes, message) in [
+            ("empty.png", &b""[..], "Choose a file"),
+            ("big.png", &[0_u8; 65][..], "larger than"),
+            ("page.html", b"<html>", "Upload a JPEG"),
+        ] {
+            let Err(ApplicationError::Validation(errors)) = service.upload_media(name, bytes).await
+            else {
+                panic!("{name} was accepted");
+            };
+            assert_eq!(errors[0].path, "file");
+            assert!(errors[0].message.contains(message), "{}", errors[0].message);
+        }
+        assert!(matches!(
+            service
+                .create_draft(MEDIA_TYPE, json!({"title": "x"}))
+                .await,
+            Err(ApplicationError::Validation(_))
+        ));
+
+        let media = service
+            .upload_media("../Mapa Łodzi.png", png)
+            .await
+            .unwrap();
+        assert_eq!(media.data["title"], "Mapa Łodzi");
+        assert_eq!(media.data["filename"], "Mapa Łodzi.png");
+        assert_eq!(media.data["mime"], "image/png");
+        assert_eq!(media.data["width"], 3);
+        let original = service
+            .media_original(&media.id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.bytes, png);
+
+        let edited = service
+            .update_draft(
+                &media.id,
+                json!({"title": "Map", "alt": "A map", "focal_x": 0.25, "mime": "text/html", "bytes": 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.data["mime"], "image/png");
+        assert_eq!(edited.data["bytes"], png.len());
+        assert_eq!(edited.data["alt"], "A map");
+
+        let page = service
+            .create_draft("pages", json!({"title": "Home", "image": media.id}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.delete_draft(&media.id).await,
+            Err(ApplicationError::RecordReferenced(_))
+        ));
+        service
+            .update_draft(&page.id, json!({"title": "Home"}))
+            .await
+            .unwrap();
+
+        service.unpublish(&media.id).await.unwrap();
+        assert!(service
+            .media_original(&media.id, true)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(service
+            .media_original(&media.id, false)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(service.delete_draft(&media.id).await.unwrap());
+        assert!(!root
+            .join("originals")
+            .join(format!("{}.png", media.id))
+            .exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

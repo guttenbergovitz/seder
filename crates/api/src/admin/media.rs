@@ -1,0 +1,249 @@
+//! Media library upload and original delivery (ADR 0049).
+
+use super::{
+    csrf_valid, editor_error_messages, internal_error,
+    ui::{escape_html, icon, Icon},
+    AppState, AuthenticatedSession,
+};
+use application::{ApplicationError, MediaOriginal};
+use axum::{
+    body::Body,
+    extract::{Multipart, Path, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Redirect, Response},
+    Extension,
+};
+use serde_json::Value;
+use storage::Record;
+
+/// Request body ceiling: the largest accepted file plus form overhead.
+/// The configured media limit is checked again in the service.
+pub(super) const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024 + 64 * 1024;
+
+pub(super) fn upload_form(csrf: &str) -> String {
+    format!(
+        "<form class='media-upload' method='post' action='/admin/media/upload' enctype='multipart/form-data'><input type='hidden' name='csrf_token' value='{}'><label class='button button-primary'>{}<span>Upload file</span><input class='sr-only' type='file' name='file' required accept='image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml,application/pdf' data-media-file></label><noscript><button class='button button-secondary' type='submit'>Send</button></noscript></form>",
+        escape_html(csrf),
+        icon(Icon::Plus)
+    )
+}
+
+pub(super) async fn upload(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    mut multipart: Multipart,
+) -> Response {
+    let mut csrf = None;
+    let mut file = None;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(error) => return (error.status(), error.body_text()).into_response(),
+        };
+        match field.name() {
+            Some("csrf_token") => match field.text().await {
+                Ok(text) => csrf = Some(text),
+                Err(error) => return (error.status(), error.body_text()).into_response(),
+            },
+            Some("file") => {
+                let name = field.file_name().unwrap_or("upload").to_string();
+                match field.bytes().await {
+                    Ok(bytes) => file = Some((name, bytes)),
+                    Err(error) => return (error.status(), error.body_text()).into_response(),
+                }
+            }
+            _ => {}
+        }
+    }
+    if !csrf.is_some_and(|csrf| csrf_valid(&csrf, &session.csrf_token)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (name, bytes) = file.unwrap_or_default();
+    match state.service.upload_media(&name, &bytes).await {
+        Ok(record) => Redirect::to(&format!(
+            "/admin/records/{}/edit?notice=uploaded",
+            record.id
+        ))
+        .into_response(),
+        Err(error) => {
+            let Some(messages) = editor_error_messages(&error) else {
+                return internal_error(error);
+            };
+            let message = messages
+                .iter()
+                .map(|message| message.strip_prefix("file: ").unwrap_or(message))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Redirect::to(&format!(
+                "/admin/media?upload_error={}",
+                percent_encode(&message)
+            ))
+            .into_response()
+        }
+    }
+}
+
+pub(super) async fn public_original(
+    State(state): State<AppState>,
+    Path((id, file)): Path<(String, String)>,
+) -> Response {
+    original_response(&state, &id, Some(&file), true).await
+}
+
+pub(super) async fn admin_original(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    original_response(&state, &id, None, false).await
+}
+
+async fn original_response(
+    state: &AppState,
+    id: &str,
+    file: Option<&str>,
+    published_only: bool,
+) -> Response {
+    let original = match state.service.media_original(id, published_only).await {
+        Ok(Some(original)) => original,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(ApplicationError::NotFound(_)) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    // The public path names the format, so a stale or guessed extension is not served.
+    if file.is_some_and(|file| file != format!("original.{}", original.kind.extension)) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    deliver(original, published_only)
+}
+
+fn deliver(original: MediaOriginal, public: bool) -> Response {
+    let MediaOriginal {
+        bytes,
+        kind,
+        filename,
+    } = original;
+    let mut response = Body::from(bytes).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind.mime));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    // SVG can carry script; sandboxing it keeps it from running in Seder's origin.
+    if kind.mime == "image/svg+xml" {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'; style-src 'unsafe-inline'"),
+        );
+    }
+    // ponytail: an hour of caching means unpublishing can take that long to
+    // reach clients and CDNs; versioned URLs or purges are the upgrade.
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if public {
+            "public, max-age=3600"
+        } else {
+            "private, no-store"
+        }),
+    );
+    let ascii: String = filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii_graphic() && !matches!(character, '"' | '\\') || character == ' '
+            {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "inline; filename=\"{ascii}\"; filename*=UTF-8''{}",
+        percent_encode(&filename)
+    )) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
+}
+
+/// Path to a published original, as API clients and themes link to it.
+pub(super) fn public_path(id: &str, data: &Value) -> Option<String> {
+    let kind = data["mime"]
+        .as_str()
+        .and_then(application::media::MediaKind::from_mime)?;
+    Some(format!("/media/{id}/original.{}", kind.extension))
+}
+
+pub(super) fn thumbnail(record: &Record) -> String {
+    let is_image = record.data["mime"]
+        .as_str()
+        .is_some_and(|mime| mime.starts_with("image/"));
+    if is_image {
+        format!(
+            "<img class='media-thumb' src='/admin/media/{}/original' alt='' loading='lazy'>",
+            escape_html(&record.id)
+        )
+    } else {
+        icon(Icon::File)
+    }
+}
+
+pub(super) fn preview(id: &str, data: &Value) -> String {
+    let id_html = escape_html(id);
+    let text = |key: &str| data[key].as_str().map(escape_html).unwrap_or_default();
+    let is_image = data["mime"]
+        .as_str()
+        .is_some_and(|mime| mime.starts_with("image/"));
+    let mut html = String::from("<section class='media-preview' aria-label='File'>");
+    if is_image {
+        let x = data["focal_x"].as_f64().unwrap_or(0.5);
+        let y = data["focal_y"].as_f64().unwrap_or(0.5);
+        html.push_str(&format!(
+            "<div class='media-preview__frame'><button class='media-focal' type='button' data-focal-picker aria-label='Set the focal point: click the most important part of the image'><img src='/admin/media/{id_html}/original' alt='{}'><span class='media-focal__marker' data-focal-marker style='left:{:.1}%;top:{:.1}%' aria-hidden='true'></span></button></div><p class='field-note'>Click the image to set the focal point used when crops cut the edges.</p>",
+            text("alt"),
+            x * 100.0,
+            y * 100.0
+        ));
+    }
+    let size = data["bytes"].as_u64().map(human_bytes).unwrap_or_default();
+    let dimensions = match (data["width"].as_u64(), data["height"].as_u64()) {
+        (Some(width), Some(height)) => format!("<dt>Dimensions</dt><dd>{width} × {height} px</dd>"),
+        _ => String::new(),
+    };
+    let link = public_path(id, data)
+        .map(|path| format!("<dt>Public URL</dt><dd><a href='{0}' target='_blank' rel='noopener'><code>{0}</code></a></dd>", escape_html(&path)))
+        .unwrap_or_default();
+    html.push_str(&format!(
+        "<dl class='media-facts'><dt>File</dt><dd>{}</dd><dt>Type</dt><dd>{}</dd><dt>Size</dt><dd>{size}</dd>{dimensions}{link}</dl><p class='field-note'>The public URL works while this item is published.</p></section>",
+        text("filename"),
+        text("mime"),
+    ));
+    html
+}
+
+fn human_bytes(bytes: u64) -> String {
+    // Display only; precision loss above 2^53 bytes is irrelevant here.
+    #[allow(clippy::cast_precision_loss)]
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", value / 1024.0)
+    } else {
+        format!("{:.1} MiB", value / (1024.0 * 1024.0))
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}

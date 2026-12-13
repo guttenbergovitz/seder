@@ -34,6 +34,10 @@ collections:
       views:
         type: integer
         min: 0
+      cover_image:
+        type: relation
+        to: media
+        admin: {placement: sidebar}
       related_article:
         type: relation
         to: articles

@@ -133,7 +133,7 @@ fallback under ADR 0044.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Managed files and images, record-backed choices, embeds, and field help and visibility. |
+| Editorial fields | Image derivatives, file and image fields, record-backed choices, embeds, and field help and visibility. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
@@ -153,6 +153,13 @@ API process applies due actions at startup and every five seconds, keeps
 failed publications visible for review, and exposes the schedule to
 authorised GraphQL clients
 ([ADR 0047](documentation/adr/0047-scheduled-publication.md)).
+
+The built-in media library accepts uploads of common image formats and PDF,
+protects upload-only file facts, serves published originals and works with
+relation fields and deletion checks
+([ADR 0049](documentation/adr/0049-media-uploads-and-original-delivery.md)).
+Image derivatives through embedded Murklet wait for Murklet's embedding API
+(`seder-aze.8.2`, [ADR 0048](documentation/adr/0048-image-delivery-through-embedded-murklet.md)).
 
 Text-only structured rich text is implemented as the `richtext` field
 (`seder-aze.24.3`, [ADR 0041](documentation/adr/0041-text-only-rich-text.md)).

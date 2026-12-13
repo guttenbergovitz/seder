@@ -22,9 +22,43 @@ pub struct Registry {
     pub components: IndexMap<String, RecordType>,
 }
 
+/// Key of the built-in media record type (ADR 0049).
+pub const MEDIA_TYPE: &str = "media";
+
+/// Media fields that only an upload may set (ADR 0049).
+pub const MEDIA_FILE_FIELDS: [&str; 5] = ["filename", "mime", "bytes", "width", "height"];
+
+const MEDIA_DEFINITION: &str = r#"
+name: Media
+singular_name: Media item
+label: title
+fields:
+  title: {type: text, required: true, max_length: 200}
+  alt: {type: textarea, max_length: 1000}
+  focal_x: {type: number, min: 0, max: 1}
+  focal_y: {type: number, min: 0, max: 1}
+  filename: {type: text, required: true, max_length: 255}
+  mime: {type: text, required: true, max_length: 100}
+  bytes: {type: integer, required: true, min: 1}
+  width: {type: integer, min: 1}
+  height: {type: integer, min: 1}
+"#;
+
 impl Registry {
+    /// Parses project YAML and adds the built-in media type, whose key is
+    /// reserved.
     pub fn from_yaml(yaml: &str) -> Result<Self, serde_yaml::Error> {
-        serde_yaml::from_str(yaml)
+        let mut registry: Self = serde_yaml::from_str(yaml)?;
+        if registry.get_type(MEDIA_TYPE).is_some() {
+            return Err(<serde_yaml::Error as serde::de::Error>::custom(format!(
+                "record type key '{MEDIA_TYPE}' is reserved for the built-in media library"
+            )));
+        }
+        registry.collections.insert(
+            MEDIA_TYPE.to_string(),
+            serde_yaml::from_str(MEDIA_DEFINITION)?,
+        );
+        Ok(registry)
     }
 
     pub fn get_type(&self, type_key: &str) -> Option<&RecordType> {
@@ -365,7 +399,15 @@ collections:
         min: 0
 "#;
         let registry = Registry::from_yaml(yaml).unwrap();
-        assert_eq!(registry.collections.len(), 1);
+        // The project type plus the built-in media type.
+        assert_eq!(registry.collections.len(), 2);
+        assert!(validate::validate_registry(&registry).is_ok());
+        assert!(Registry::from_yaml(
+            "collections:\n  media: {name: M, singular_name: M, fields: {}}\n"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("reserved"));
 
         let article = registry.collections.get("articles").unwrap();
         assert_eq!(article.name, "Articles");

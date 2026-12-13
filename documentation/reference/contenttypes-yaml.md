@@ -352,11 +352,12 @@ See [ADR 0038](../adr/0038-reusable-content-components.md).
 
 ### Relation fields
 
-`to` names a collection, singleton or taxonomy declared in the same file.
+`to` names a collection, singleton or taxonomy declared in the same file,
+or the built-in `media` type.
 References may target the source type itself. In the authenticated editor,
-relation fields suggest up to 100 records of the target type using their
-title or name, with the ID as a fallback. Editors can also enter an ID
-directly. The options can include drafts.
+relation fields search drafts of the target type by their record label
+([ADR 0042](../adr/0042-record-labels-and-reference-pickers.md)). Without
+JavaScript, editors enter an ID with suggestions for up to 100 records.
 
 With `multiple: true`, the editor provides a row for each referenced record
 and saves IDs in the row order. Remove all rows to save an empty array.
@@ -364,6 +365,16 @@ Existing duplicates and optional values keep their representation. The same
 control is available inside collection entries and block payloads. Sets are
 edited as JSON.
 See [ADR 0039](../adr/0039-declared-relation-targets.md).
+
+### Media
+
+Every registry includes the built-in `media` collection
+([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)); a schema
+that declares a `media` type fails to load. Reference uploaded files with
+`type: relation, to: media`. Media records have editable `title`, `alt`,
+`focal_x` and `focal_y` (0 to 1) and upload-only `filename`, `mime`,
+`bytes`, `width` and `height`. Writes cannot create media or change the
+upload-only fields.
 
 ## Validation boundaries
 

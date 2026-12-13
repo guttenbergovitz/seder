@@ -75,6 +75,16 @@ pending `publishAt` and `unpublishAt` times in RFC 3339 UTC, the scheduled
 reports schedules for records that are not public yet
 ([ADR 0047](../adr/0047-scheduled-publication.md)).
 
+## Media
+
+Media records are documents of type `media`. `mediaUrl` returns the path of
+the original, `/media/{id}/original.{ext}`, for media documents and `null`
+otherwise. The path serves the file while the record is published.
+`createDocument(type: "media")` is rejected; upload files through the admin
+([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)). Updates can
+change `title`, `alt`, `focal_x` and `focal_y`; the file fields keep their
+uploaded values.
+
 ## Content mutations
 
 GraphQL create, update, delete and publish mutations require the configured
