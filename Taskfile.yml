@@ -10,6 +10,11 @@ tasks:
     cmds:
       - docker compose -f docker/docker-compose.yml up
 
+  dev:force:
+    desc: Start dev environment and acknowledge schema changes
+    cmds:
+      - docker compose -f docker/docker-compose.yml run --rm --service-ports -e ACCEPT_SCHEMA_CHANGE=1 app
+
   format:
     desc: Format Rust source
     cmds: [cargo fmt --all]
