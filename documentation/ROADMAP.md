@@ -126,6 +126,27 @@ Verify registry validation, admin round-trips, GraphQL writes and reads, and
 draft preview and publication. For rendered content, verify that outputs
 come from validated values and that user text and attributes are escaped.
 
+### Planned SEO and scheduling workflows
+
+- **SEO** (`seder-aze.24.16`). Show a search result preview first in the SEO
+  tab. Use the current Content fields and the resolved defaults, including
+  unsaved edits. Label the preview as an approximation. Show the effective
+  title and description next to their overrides, identify inherited values
+  and let editors clear an override to restore its source. Put canonical
+  URL, indexing and social overrides in labelled secondary groups. The
+  same record form saves Content and SEO, and validation brings editors to
+  the first tab with an error.
+- **Scheduling** (`seder-aze.24.17`). Expose Schedule publication next to
+  the immediate release actions for records with a saved draft. Collect a
+  publish time and an optional expiry with an explicit time zone. Show the
+  upcoming time and actions to change or cancel it in the Publishing panel.
+  Keep current public availability visible while a schedule is pending.
+  Show which revision is scheduled and how saving another draft affects
+  it. Confirm the effect of Publish now on an existing schedule before
+  submitting. Surface a failed job with the next available editorial
+  action. Record revision and time-zone policy in the scheduling ADR before
+  implementing the job.
+
 ### Localisation constraints for new fields
 
 [Proposed ADR 0037](adr/0037-localisation-policy-per-content-type.md) puts

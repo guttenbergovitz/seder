@@ -146,7 +146,7 @@ fn molecules() -> Vec<Story> {
         story!("button-group", "Button group", "Group actions that belong to the same decision.", "Shared renderer",
             format!("<div class='ui-cluster' role='group' aria-label='Draft actions'>{}{}</div>",
                 button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), false, false),
-                button(ButtonVariant::Secondary, "Preview draft", Some(Icon::Eye), false, false)), GAP),
+                button(ButtonVariant::Secondary, "Preview", Some(Icon::Eye), false, false)), GAP),
         story!("field", "Field with help", "Associate a visible label and supporting text with a control.", "HTML composition",
             "<div class='field'><label class='field-label' for='display-name'>Display name</label><input id='display-name' type='text' aria-describedby='display-name-help' value='Editorial team' data-sample><small id='display-name-help' class='ui-help'>This name appears on published articles.</small></div>", REQUIRED, DISABLED),
         story!("radio-group", "Radio group", "Give a set of radio choices one shared question.", "Native fieldset",

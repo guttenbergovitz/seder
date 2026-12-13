@@ -4,6 +4,24 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
+## [Unreleased]
+
+### Changed
+
+- Open the formatted API response and the rendered draft page from one
+  Preview action. Use shared admin components for Publishing, retain the
+  saved status while editing, and group lifecycle actions under Manage
+  publication.
+
+### Fixed
+
+- Publish the validated draft revision and report a conflict if another
+  write replaced it. Discarding changes keeps the existing public revision.
+- Initialise rich-text editors in new collection entries and blocks, and
+  render structured rich text in the default theme and draft preview.
+- Invalidate stale reference search results as the query changes and show
+  search failures in the picker.
+
 ## [0.10.0] - 2026-12-13
 
 ### Added

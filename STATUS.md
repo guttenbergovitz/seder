@@ -124,16 +124,18 @@ pickers, dialog and record list; the panel's dark theme was not captured.
 | Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
 | Administration and distribution | Complete adoption of shared admin primitives, persisted users and roles, durable sessions, audit history, and project initialisation. |
 
-The Publishing panel shows a Draft, Published or Changed status with first
-and latest publication times, publishes unsaved changes together with the
-save, and offers confirmed Discard changes and Unpublish actions. GraphQL
-documents expose `firstPublishedAt` and `lastPublishedAt`
-([ADR 0043](documentation/adr/0043-system-publication-metadata.md)).
-Scheduled publication is planned in `seder-aze.24.17`.
+The Publishing panel keeps the saved state visible while edits are in
+progress. Publishing includes validated form changes. Discard changes and
+Unpublish are confirmed from Manage publication. Preview opens the
+formatted API response and provides access to the themed draft page.
+GraphQL exposes `firstPublishedAt` and `lastPublishedAt` under
+[ADR 0043](documentation/adr/0043-system-publication-metadata.md).
+SEO and scheduling workflows are described in the
+[roadmap](documentation/ROADMAP.md#planned-seo-and-scheduling-workflows).
 
 Text-only structured rich text is implemented as the `richtext` field
 (`seder-aze.24.3`, [ADR 0041](documentation/adr/0041-text-only-rich-text.md)).
-The APIs deliver the validated JSON document tree. The optional
-`schema::rich_text::render_html` helper produces escaped HTML for
-server-rendered themes and has no consumer yet. Media nodes follow the asset work. See the
+The APIs deliver the validated JSON document tree. The default theme and
+its draft preview use the `rich_text` template filter to render formatted
+HTML. Media nodes follow the asset work. See the
 [roadmap](documentation/ROADMAP.md) and [ADR index](documentation/adr/README.md).

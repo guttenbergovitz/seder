@@ -121,7 +121,7 @@ Identifiers and dates are secondary mono metadata.
 - Truncate long record titles and secondary identifiers within their intended
   columns, not the entire page.
 - Row hover may raise the surface, but navigation must not depend on hover.
-- Edit and preview actions remain available as labelled icon buttons.
+- Use a labelled icon button to edit a record. Preview is available from the editor.
 - Hide optional columns only at the mobile breakpoint; preserve the record
   title and available actions.
 
@@ -209,17 +209,18 @@ or block, the form renumbers its rows before renumbering the parent rows.
 
 ## Publishing rail
 
-The publishing card communicates current state and groups lifecycle actions.
-Its status box uses accent-soft emphasis, a small dot and explicit text. Save,
-preview and publish are distinct actions; their labels must describe the actual
-result.
+Use the shared box, stack, badge, buttons, disclosure and dialog to
+compose the Publishing panel. Keep the saved status visible when unsaved
+edits or a pending write are announced below it. Use one Save draft action
+and give Publish now or Publish changes primary emphasis when available.
+Place Discard changes and Unpublish inside Manage publication. Confirm
+their effects in a dialog before submitting the action.
 
-On desktop the card is sticky beside the fields. At 800px and below it stacks in
-normal document flow. Do not leave an empty sticky rail or duplicate the same
-primary action without a workflow reason.
-
-Publication state must never be represented only by the status dot. The text is
-the authoritative visible cue.
+On desktop the panel is sticky beside the fields. At 800px and below it
+stacks after the form. The page header links to it on narrow screens.
+The editor header offers one secondary Preview action. Use the shared
+dialog for the formatted API response and link to the rendered draft page
+from the dialog.
 
 ## Alerts and validation
 
