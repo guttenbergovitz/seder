@@ -161,7 +161,11 @@ relation fields and deletion checks
 reject non-images in image fields and resolve published assets for GraphQL
 and themes ([ADR 0050](documentation/adr/0050-file-and-image-fields.md)).
 Rich text can include library images with per-use alternative text and
-captions ([ADR 0051](documentation/adr/0051-images-in-rich-text.md)).
+captions ([ADR 0051](documentation/adr/0051-images-in-rich-text.md)), and
+tables with header rows or columns and captions
+([ADR 0053](documentation/adr/0053-tables-in-rich-text-and-the-table-field.md)).
+The `table` field, a grid display for collections and merged cells are
+planned in `seder-aze.24.19`, `seder-aze.24.20` and `seder-aze.24.21`.
 Image variants come from an embedded Murklet 0.10.0 at
 `/media/{id}/{preset}.{ext}`, cropped at the focal point
 ([ADR 0048](documentation/adr/0048-image-delivery-through-embedded-murklet.md),

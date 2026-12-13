@@ -125,8 +125,11 @@ form and its unsaved values in place. Both views use saved content.
 
 Rich text fields use a Tiptap editor limited to the node and mark set in
 [ADR 0041](../adr/0041-text-only-rich-text.md). The toolbar offers a text
-style list, bold, italic, links, lists, quotations, moving the current block
-up or down (also Alt+Up and Alt+Down) and undo. The editor writes the JSON
+style list, bold, italic, links, lists, quotations, library images, tables, moving the current block
+up or down (also Alt+Up and Alt+Down) and undo. Inside a table a bar adds
+and deletes rows and columns, toggles the header row and column, edits the
+caption and deletes the table; Tab moves between cells. Merging cells and
+column resizing are not offered ([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)). The editor writes the JSON
 document to a hidden textarea, which remains the editable fallback without
 JavaScript. The bundle `crates/api/src/admin/assets/richtext.js` is
 committed. Rebuild it with `task admin-assets` after changing

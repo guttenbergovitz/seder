@@ -408,3 +408,50 @@ test('inserts a library image into rich text with per-use alt text and caption',
   expect(html).toContain(`/admin/media/${mediaId}/large.webp`);
   expect(html).not.toContain('<figcaption>');
 });
+
+test('edits a rich text table and saves the merge-ready cell model', async ({ page }) => {
+  await page.locator('input[name=title]').fill('Tide table');
+  const editor = page.locator('[data-rich-editor]').first();
+  const bar = editor.getByRole('group', { name: 'Table' });
+  await editor.locator('.rich-content').click();
+  await expect(bar).toBeHidden();
+  await editor.getByRole('button', { name: 'Table', exact: true }).click();
+  await expect(bar).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Header row' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(editor.locator('.rich-content th')).toHaveCount(3);
+
+  await bar.getByRole('button', { name: 'Delete column' }).click();
+  await page.keyboard.type('Port');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('High <tide>');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('Gdańsk');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('06:10 & 18:30');
+  await bar.getByRole('button', { name: 'Add row' }).click();
+  await expect(editor.locator('.rich-content tr')).toHaveCount(4);
+  await editor.locator('.rich-content tr').last().locator('td').first().click();
+  await bar.getByRole('button', { name: 'Delete row' }).click();
+  await editor.locator('.rich-content tr').last().locator('td').first().click();
+  await bar.getByRole('button', { name: 'Delete row' }).click();
+  await expect(editor.locator('.rich-content tr')).toHaveCount(2);
+  await bar.getByLabel('Table caption').fill('Tides "today"');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const saved = JSON.parse(await page.locator('textarea[name=body]').inputValue());
+  const cell = (type, text) => ({ type, content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });
+  expect(saved.content.find(node => node.type === 'table')).toEqual({
+    type: 'table',
+    attrs: { caption: 'Tides "today"' },
+    content: [
+      { type: 'tableRow', content: [cell('tableHeader', 'Port'), cell('tableHeader', 'High <tide>')] },
+      { type: 'tableRow', content: [cell('tableCell', 'Gdańsk'), cell('tableCell', '06:10 & 18:30')] },
+    ],
+  });
+  await editor.locator('.rich-content td').first().click();
+  await expect(bar.getByLabel('Table caption')).toHaveValue('Tides "today"');
+
+  const html = await (await page.request.get(page.url().replace('/edit', '/preview'))).text();
+  expect(html).toContain('<table><caption>Tides &quot;today&quot;</caption><tbody><tr><th scope="col"><p>Port</p></th><th scope="col"><p>High &lt;tide&gt;</p></th></tr><tr><td><p>Gdańsk</p></td><td><p>06:10 &amp; 18:30</p></td></tr></tbody></table>');
+});

@@ -2237,3 +2237,68 @@ html:not([data-choice-ordering]) [data-choice-controls] {
     grid-template-columns: 1fr;
   }
 }
+
+.rich-table {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.rich-table[hidden] {
+  display: none;
+}
+
+.rich-table input {
+  flex: 1 1 160px;
+  min-height: 31px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
+.rich-table .button[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.rich-content .tableWrapper {
+  margin: 0 0 0.85em;
+  overflow-x: auto;
+}
+
+.rich-content table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.rich-content th,
+.rich-content td {
+  position: relative;
+  min-width: 4em;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong, var(--border));
+  vertical-align: top;
+  text-align: start;
+}
+
+.rich-content th {
+  background: var(--surface-muted);
+  font-weight: 650;
+}
+
+.rich-content th > p,
+.rich-content td > p {
+  margin: 0;
+}
+
+.rich-content .selectedCell::after {
+  position: absolute;
+  inset: 0;
+  background: var(--accent-soft);
+  content: '';
+  pointer-events: none;
+}

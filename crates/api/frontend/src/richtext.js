@@ -2,9 +2,14 @@ import { Editor, Extension, Node as TiptapNode } from '@tiptap/core';
 import { TextSelection } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 import Link from '@tiptap/extension-link';
+import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table';
 
 // Keep only the attributes the server accepts (ADR 0041).
-const ALLOWED = { heading: ['level'], orderedList: ['start'], image: ['media', 'alt', 'caption'] };
+const ALLOWED = {
+  heading: ['level'], orderedList: ['start'], image: ['media', 'alt', 'caption'], table: ['caption'],
+  tableCell: ['colspan', 'rowspan'], tableHeader: ['colspan', 'rowspan'],
+};
+const SPANS = new Set(['colspan', 'rowspan']);
 
 function clean(node) {
   const out = { type: node.type };
@@ -12,8 +17,10 @@ function clean(node) {
   if (keep && node.attrs) {
     const attrs = Object.fromEntries(keep
       .filter(key => node.attrs[key] != null && node.attrs[key] !== '')
+      .filter(key => !SPANS.has(key) || node.attrs[key] !== 1)
       .map(key => [key, node.attrs[key]]));
-    if (node.type !== 'orderedList' || (attrs.start ?? 1) !== 1) out.attrs = attrs;
+    // Spans of 1, a first number of 1 and an empty caption are the server defaults.
+    if (Object.keys(attrs).length && (node.type !== 'orderedList' || (attrs.start ?? 1) !== 1)) out.attrs = attrs;
   }
   if (node.text !== undefined) out.text = node.text;
   if (node.marks?.length) {
@@ -80,6 +87,32 @@ const SederImage = TiptapNode.create({
   },
 });
 
+// Tables follow the prosemirror-tables model (ADR 0053). Cells hold
+// paragraphs and images only; spans are kept so merged cells can be enabled
+// later, but no merge command is offered while the server accepts span 1.
+const SederTable = Table.extend({
+  addAttributes() {
+    return {
+      caption: {
+        default: null,
+        rendered: false,
+        parseHTML: element => element.querySelector('caption')?.textContent || null,
+      },
+    };
+  },
+});
+const SederTableCell = TableCell.extend({ content: '(paragraph | image)+' });
+const SederTableHeader = TableHeader.extend({ content: '(paragraph | image)+' });
+
+// The table holding the selection, with its position.
+function currentTable(state) {
+  const { $from } = state.selection;
+  for (let depth = $from.depth; depth > 0; depth--) {
+    if ($from.node(depth).type.name === 'table') return { node: $from.node(depth), pos: $from.before(depth) };
+  }
+  return null;
+}
+
 // Moves the top-level block holding the selection past its neighbour.
 function moveBlock(editor, direction, dryRun = false) {
   const { state, view } = editor;
@@ -113,6 +146,7 @@ const COMMANDS = {
   moveDown: editor => { moveBlock(editor, 1); editor.commands.focus(); },
   bold: editor => editor.chain().focus().toggleBold().run(),
   italic: editor => editor.chain().focus().toggleItalic().run(),
+  table: editor => editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
   bulletList: editor => editor.chain().focus().toggleBulletList().run(),
   orderedList: editor => editor.chain().focus().toggleOrderedList().run(),
   blockquote: editor => editor.chain().focus().toggleBlockquote().run(),
@@ -155,8 +189,29 @@ function mount(root) {
     }
     const level = [2, 3, 4].find(level => editor.isActive('heading', { level }));
     style.value = level ? String(level) : 'paragraph';
+    refreshTable(editor);
     const words = editor.getText().trim().split(/\s+/).filter(Boolean).length;
     status.textContent = words === 1 ? '1 word' : `${words} words`;
+  };
+
+  // Table bar: shown while the selection is inside a table.
+  const tableBar = root.querySelector('[data-rich-table]');
+  const tableCaption = tableBar.querySelector('[data-rich-table-caption]');
+  const tableButtons = [...tableBar.querySelectorAll('[data-rich-table-command]')];
+  const refreshTable = editor => {
+    const table = currentTable(editor.state);
+    tableBar.hidden = !table;
+    if (!table) return;
+    if (document.activeElement !== tableCaption) tableCaption.value = table.node.attrs.caption ?? '';
+    const firstRow = table.node.firstChild;
+    const headerRow = firstRow.childCount > 0 && [...firstRow.children].every(cell => cell.type.name === 'tableHeader');
+    const headerColumn = [...table.node.children].every(row => row.firstChild?.type.name === 'tableHeader');
+    for (const button of tableButtons) {
+      const command = button.dataset.richTableCommand;
+      if (command === 'toggleHeaderRow') button.setAttribute('aria-pressed', String(headerRow));
+      else if (command === 'toggleHeaderColumn') button.setAttribute('aria-pressed', String(headerColumn));
+      else button.disabled = !editor.can()[command]();
+    }
   };
 
   const editor = new Editor({
@@ -169,6 +224,10 @@ function mount(root) {
       }),
       MoveBlock,
       SederImage,
+      SederTable.configure({ resizable: false, allowTableNodeSelection: false }),
+      TableRow,
+      SederTableHeader,
+      SederTableCell,
       SederLink.configure({ openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: href => typeof href === 'string' && validHref(href) }),
     ],
     editorProps: {
@@ -295,6 +354,20 @@ function mount(root) {
   imageBar.querySelector('[data-rich-image-cancel]').addEventListener('click', closeImage);
   imageBar.addEventListener('keydown', event => {
     if (event.key === 'Escape') { event.preventDefault(); closeImage(); }
+  });
+
+  for (const button of tableButtons) {
+    button.addEventListener('mousedown', event => event.preventDefault());
+    button.addEventListener('click', () => editor.chain().focus()[button.dataset.richTableCommand]().run());
+  }
+  tableCaption.addEventListener('input', () => {
+    const table = currentTable(editor.state);
+    if (!table) return;
+    const caption = tableCaption.value.trim() || null;
+    editor.view.dispatch(editor.state.tr.setNodeAttribute(table.pos, 'caption', caption));
+  });
+  tableCaption.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === 'Escape') { event.preventDefault(); editor.commands.focus(); }
   });
 
   editor.on('seder-link', openLink);

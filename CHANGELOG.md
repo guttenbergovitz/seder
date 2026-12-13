@@ -6,6 +6,13 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- Tables in rich text: header rows and columns, captions, and text, link and
+  image cells, edited from a table bar in the admin and rendered as
+  accessible HTML. Cells already carry `colspan` and `rowspan`, limited to 1
+  until merged cells are enabled (ADR 0053).
+
 ## [0.12.0] - 2026-12-13
 
 ### Added

@@ -7,6 +7,70 @@ const MAX_TEXT_LENGTH: usize = 100_000;
 const MAX_LINK_LENGTH: usize = 2_048;
 const MAX_ALT_LENGTH: usize = 1_000;
 const MAX_CAPTION_LENGTH: usize = 500;
+/// Largest `colspan` or `rowspan` accepted. Merged cells are prepared for
+/// but not enabled yet (ADR 0053); raising this limit is the whole change.
+const MAX_SPAN: u64 = 1;
+pub const MAX_TABLE_ROWS: usize = 100;
+pub const MAX_TABLE_COLUMNS: usize = 20;
+
+/// Where header cells must appear in a table field (ADR 0053).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeaderCells {
+    None,
+    Row,
+    Column,
+    Both,
+}
+
+/// What a table may contain. Rich text tables use [`TableRules::RICH_TEXT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRules {
+    pub links: bool,
+    pub images: bool,
+    /// Required header placement; `None` lets editors choose.
+    pub header: Option<HeaderCells>,
+    pub max_rows: usize,
+    pub max_columns: usize,
+    pub caption: bool,
+}
+
+impl TableRules {
+    pub const RICH_TEXT: Self = Self {
+        links: true,
+        images: true,
+        header: None,
+        max_rows: MAX_TABLE_ROWS,
+        max_columns: MAX_TABLE_COLUMNS,
+        caption: true,
+    };
+}
+
+/// Validates a standalone table, such as a `table` field value.
+pub fn validate_table(table: &Value, path: &str, rules: TableRules) -> Result<(), FieldError> {
+    let mut writer = DocumentWriter {
+        root_table: rules,
+        ..DocumentWriter::default()
+    };
+    writer.node(table, path, Kind::TableRoot, 0)
+}
+
+/// Renders a standalone table as escaped HTML; see [`render_html_with`].
+pub fn render_table_with(
+    table: &Value,
+    path: &str,
+    rules: TableRules,
+    resolve: ImageResolver<'_>,
+) -> Result<String, FieldError> {
+    let mut writer = DocumentWriter {
+        html: Some(String::new()),
+        resolve: Some(resolve),
+        root_table: rules,
+        ..DocumentWriter::default()
+    };
+    writer.node(table, path, Kind::TableRoot, 0)?;
+    Ok(writer.html.unwrap_or_default())
+}
 
 /// How an image node's media reference is delivered (ADR 0051).
 pub struct ImageSource {
@@ -83,6 +147,8 @@ enum Kind {
     Inline,
     ListItem,
     Paragraph,
+    TableRoot,
+    Cell,
 }
 
 impl Kind {
@@ -91,8 +157,16 @@ impl Kind {
             Self::Document => node == "doc",
             Self::Block => matches!(
                 node,
-                "paragraph" | "heading" | "blockquote" | "bulletList" | "orderedList" | "image"
+                "paragraph"
+                    | "heading"
+                    | "blockquote"
+                    | "bulletList"
+                    | "orderedList"
+                    | "image"
+                    | "table"
             ),
+            Self::TableRoot => node == "table",
+            Self::Cell => matches!(node, "paragraph" | "image"),
             Self::Inline => matches!(node, "text" | "hardBreak"),
             Self::ListItem => node == "listItem",
             Self::Paragraph => node == "paragraph",
@@ -106,6 +180,19 @@ struct DocumentWriter<'r> {
     resolve: Option<ImageResolver<'r>>,
     nodes: usize,
     text_length: usize,
+    /// Rules for a standalone table at the root.
+    root_table: TableRules,
+    /// Rules of the table being written, if any.
+    table: Option<TableRules>,
+    /// Largest accepted span; `None` means [`MAX_SPAN`]. Tests raise it to
+    /// check merged-cell occupancy before merging is enabled.
+    max_span: Option<u64>,
+}
+
+impl Default for TableRules {
+    fn default() -> Self {
+        Self::RICH_TEXT
+    }
 }
 
 impl DocumentWriter<'_> {
@@ -138,7 +225,21 @@ impl DocumentWriter<'_> {
             return self.inline(object, node, path);
         }
         if node == "image" {
+            if self.table.is_some_and(|rules| !rules.images) {
+                return Err(error(
+                    &format!("{path}.type"),
+                    "images are not allowed in this table",
+                ));
+            }
             return self.image(object, path);
+        }
+        if node == "table" {
+            let rules = if matches!(expected, Kind::TableRoot) {
+                self.root_table
+            } else {
+                TableRules::RICH_TEXT
+            };
+            return self.table(object, path, depth, rules);
         }
         self.container(object, node, path, depth)
     }
@@ -260,6 +361,12 @@ impl DocumentWriter<'_> {
             let tag = match mark.get("type").and_then(Value::as_str) {
                 Some("bold") => "strong",
                 Some("italic") => "em",
+                Some("link") if self.table.is_some_and(|rules| !rules.links) => {
+                    return Err(error(
+                        &format!("{mark_path}.type"),
+                        "links are not allowed in this table",
+                    ))
+                }
                 Some("link") => "a",
                 _ => {
                     return Err(error(
@@ -293,6 +400,195 @@ impl DocumentWriter<'_> {
         for tag in opened.into_iter().rev() {
             self.close(tag);
         }
+        Ok(())
+    }
+
+    /// A table in the `prosemirror-tables` format (ADR 0053). Occupancy is
+    /// computed with spans so that every row covers the same columns and no
+    /// cells overlap, which keeps the check valid once spans may exceed 1.
+    fn table(
+        &mut self,
+        node: &Map<String, Value>,
+        path: &str,
+        depth: usize,
+        rules: TableRules,
+    ) -> Result<(), FieldError> {
+        check_keys(node, path, &["type", "attrs", "content"])?;
+        let attrs_path = format!("{path}.attrs");
+        let caption = match node.get("attrs") {
+            None => None,
+            Some(attrs) => {
+                let attrs = object(attrs, &attrs_path)?;
+                check_keys(attrs, &attrs_path, &["caption"])?;
+                match attrs.get("caption") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(caption))
+                        if caption.chars().count() <= MAX_CAPTION_LENGTH =>
+                    {
+                        Some(caption.as_str()).filter(|caption| !caption.trim().is_empty())
+                    }
+                    _ => {
+                        return Err(error(
+                            &format!("{attrs_path}.caption"),
+                            format!("expected text of at most {MAX_CAPTION_LENGTH} characters"),
+                        ))
+                    }
+                }
+            }
+        };
+        if caption.is_some() && !rules.caption {
+            return Err(error(
+                &format!("{attrs_path}.caption"),
+                "this table has no caption",
+            ));
+        }
+        let rows_path = format!("{path}.content");
+        let rows = match node.get("content") {
+            Some(Value::Array(rows)) if !rows.is_empty() && rows.len() <= rules.max_rows => rows,
+            _ => {
+                return Err(error(
+                    &rows_path,
+                    format!("expected 1 to {} table rows", rules.max_rows),
+                ))
+            }
+        };
+        let outer = self.table.replace(rules);
+        self.write("<table>");
+        if let Some(caption) = caption {
+            self.text_length += caption.chars().count();
+            self.write("<caption>");
+            self.escaped(caption);
+            self.write("</caption>");
+        }
+        self.write("<tbody>");
+        // Remaining rows that a cell above still covers, per column.
+        let mut covered: Vec<u64> = Vec::new();
+        let mut width = None;
+        for (row_index, row) in rows.iter().enumerate() {
+            let row_path = format!("{rows_path}[{row_index}]");
+            self.nodes += 1;
+            let row = object(row, &row_path)?;
+            if row.get("type").and_then(Value::as_str) != Some("tableRow") {
+                return Err(error(&format!("{row_path}.type"), "expected a table row"));
+            }
+            check_keys(row, &row_path, &["type", "content"])?;
+            let cells_path = format!("{row_path}.content");
+            let cells = match row.get("content") {
+                Some(Value::Array(cells))
+                    if !cells.is_empty() && cells.len() <= rules.max_columns =>
+                {
+                    cells
+                }
+                _ => {
+                    return Err(error(
+                        &cells_path,
+                        format!("expected 1 to {} cells", rules.max_columns),
+                    ))
+                }
+            };
+            self.write("<tr>");
+            let mut column = 0;
+            for (cell_index, cell) in cells.iter().enumerate() {
+                let cell_path = format!("{cells_path}[{cell_index}]");
+                self.nodes += 1;
+                let cell = object(cell, &cell_path)?;
+                let header = match cell.get("type").and_then(Value::as_str) {
+                    Some("tableHeader") => true,
+                    Some("tableCell") => false,
+                    _ => return Err(error(&format!("{cell_path}.type"), "expected a table cell")),
+                };
+                check_keys(cell, &cell_path, &["type", "attrs", "content"])?;
+                let (colspan, rowspan) =
+                    cell_spans(cell, &cell_path, self.max_span.unwrap_or(MAX_SPAN))?;
+                while covered.get(column).is_some_and(|rows| *rows > 0) {
+                    column += 1;
+                }
+                let end = column + usize::try_from(colspan).unwrap_or(usize::MAX);
+                if end > rules.max_columns {
+                    return Err(error(
+                        &cell_path,
+                        format!("tables have at most {} columns", rules.max_columns),
+                    ));
+                }
+                if covered.len() < end {
+                    covered.resize(end, 0);
+                }
+                if covered[column..end].iter().any(|rows| *rows > 0) {
+                    return Err(error(&cell_path, "table cells overlap"));
+                }
+                covered[column..end].fill(rowspan);
+                if let Some(placement) = rules.header {
+                    let expected = match placement {
+                        HeaderCells::None => false,
+                        HeaderCells::Row => row_index == 0,
+                        HeaderCells::Column => column == 0,
+                        HeaderCells::Both => row_index == 0 || column == 0,
+                    };
+                    if header != expected {
+                        return Err(error(
+                            &format!("{cell_path}.type"),
+                            if expected {
+                                "expected a header cell"
+                            } else {
+                                "expected a data cell"
+                            },
+                        ));
+                    }
+                }
+                let tag = if header { "th" } else { "td" };
+                self.write("<");
+                self.write(tag);
+                if header && row_index == 0 {
+                    self.write(" scope=\"col\"");
+                } else if header && column == 0 {
+                    self.write(" scope=\"row\"");
+                }
+                if colspan > 1 {
+                    self.write(&format!(" colspan=\"{colspan}\""));
+                }
+                if rowspan > 1 {
+                    self.write(&format!(" rowspan=\"{rowspan}\""));
+                }
+                self.write(">");
+                let content_path = format!("{cell_path}.content");
+                let content = match cell.get("content") {
+                    Some(Value::Array(content)) if !content.is_empty() => content,
+                    _ => return Err(error(&content_path, "expected a non-empty array of nodes")),
+                };
+                for (index, child) in content.iter().enumerate() {
+                    self.node(
+                        child,
+                        &format!("{content_path}[{index}]"),
+                        Kind::Cell,
+                        depth + 3,
+                    )?;
+                }
+                self.close(tag);
+                column = end;
+            }
+            let row_width = covered.iter().filter(|rows| **rows > 0).count();
+            match width {
+                None => width = Some(row_width),
+                Some(width) if width != row_width => {
+                    return Err(error(
+                        &cells_path,
+                        format!(
+                            "every row must cover {width} columns, this one covers {row_width}"
+                        ),
+                    ))
+                }
+                Some(_) => {}
+            }
+            for rows in &mut covered {
+                *rows = rows.saturating_sub(1);
+            }
+            self.write("</tr>");
+        }
+        if covered.iter().any(|rows| *rows > 0) {
+            return Err(error(&rows_path, "a cell spans past the last row"));
+        }
+        self.write("</tbody></table>");
+        self.table = outer;
         Ok(())
     }
 
@@ -386,6 +682,37 @@ impl DocumentWriter<'_> {
             }
         }
     }
+}
+
+/// `colspan` and `rowspan`, defaulting to 1 and limited to `max_span`.
+fn cell_spans(
+    cell: &Map<String, Value>,
+    path: &str,
+    max_span: u64,
+) -> Result<(u64, u64), FieldError> {
+    let attrs_path = format!("{path}.attrs");
+    let Some(attrs) = cell.get("attrs") else {
+        return Ok((1, 1));
+    };
+    let attrs = object(attrs, &attrs_path)?;
+    check_keys(attrs, &attrs_path, &["colspan", "rowspan"])?;
+    let span = |key: &str| -> Result<u64, FieldError> {
+        match attrs.get(key) {
+            None => Ok(1),
+            Some(value) => match value.as_u64() {
+                Some(span) if (1..=max_span).contains(&span) => Ok(span),
+                Some(span) if span > max_span && span <= MAX_TABLE_COLUMNS as u64 => Err(error(
+                    &format!("{attrs_path}.{key}"),
+                    "merged cells are not enabled yet",
+                )),
+                _ => Err(error(
+                    &format!("{attrs_path}.{key}"),
+                    "expected a positive span",
+                )),
+            },
+        }
+    };
+    Ok((span("colspan")?, span("rowspan")?))
 }
 
 fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, FieldError> {
@@ -595,6 +922,194 @@ mod tests {
             assert!(
                 validate(&doc(json!([invalid.clone()])), "body").is_err(),
                 "{invalid}"
+            );
+        }
+    }
+
+    fn cell(header: bool, text: &str, spans: Option<(u64, u64)>) -> Value {
+        let mut cell = json!({
+            "type": if header { "tableHeader" } else { "tableCell" },
+            "content": [paragraph(text)]
+        });
+        if let Some((colspan, rowspan)) = spans {
+            cell["attrs"] = json!({"colspan": colspan, "rowspan": rowspan});
+        }
+        cell
+    }
+
+    fn table(rows: Vec<Vec<Value>>) -> Value {
+        json!({"type": "table", "content": rows.into_iter().map(|cells| json!({"type": "tableRow", "content": cells})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn tables_render_headers_captions_and_escaped_cells() {
+        let mut grid = table(vec![
+            vec![
+                cell(true, "Plan", Some((1, 1))),
+                cell(true, "Price <€>", None),
+            ],
+            vec![cell(true, "Basic", None), cell(false, "10 & up", None)],
+        ]);
+        grid["attrs"] = json!({"caption": "Prices \"2027\""});
+        let value = doc(json!([grid]));
+        assert_eq!(
+            render_html(&value, "body").unwrap(),
+            "<table><caption>Prices &quot;2027&quot;</caption><tbody><tr><th scope=\"col\"><p>Plan</p></th><th scope=\"col\"><p>Price &lt;€&gt;</p></th></tr><tr><th scope=\"row\"><p>Basic</p></th><td><p>10 &amp; up</p></td></tr></tbody></table>"
+        );
+    }
+
+    #[test]
+    fn media_references_include_images_in_table_cells() {
+        let grid = table(vec![vec![json!({
+            "type": "tableCell",
+            "content": [{"type": "image", "attrs": {"media": "m1"}}]
+        })]]);
+        let value = doc(json!([grid]));
+        validate(&value, "body").unwrap();
+        assert_eq!(
+            media_references(&value, "body"),
+            [(
+                "body.content[0].content[0].content[0].content[0].attrs.media".to_string(),
+                "m1".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn tables_reject_uneven_grids_spans_and_foreign_content() {
+        let invalid = [
+            (
+                table(vec![
+                    vec![cell(false, "a", None), cell(false, "b", None)],
+                    vec![cell(false, "c", None)],
+                ]),
+                "covers",
+            ),
+            (
+                table(vec![vec![cell(false, "a", Some((2, 1)))]]),
+                "merged cells are not enabled",
+            ),
+            (
+                table(vec![vec![cell(false, "a", Some((0, 1)))]]),
+                "positive span",
+            ),
+            (json!({"type": "table", "content": []}), "table rows"),
+            (
+                json!({"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableCell", "attrs": {"colwidth": [100]}, "content": [paragraph("a")]}]}]}),
+                "unknown",
+            ),
+            (
+                json!({"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableCell", "content": [table(vec![vec![cell(false, "x", None)]])]}]}]}),
+                "unexpected",
+            ),
+            (
+                json!({"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableCell", "content": [{"type": "heading", "attrs": {"level": 2}}]}]}]}),
+                "unexpected",
+            ),
+            (
+                json!({"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableCell", "content": []}]}]}),
+                "non-empty",
+            ),
+            (
+                table(vec![(0..21).map(|_| cell(false, "a", None)).collect()]),
+                "cells",
+            ),
+        ];
+        for (value, message) in invalid {
+            let error = validate(&doc(json!([value.clone()])), "body").unwrap_err();
+            assert!(
+                error.message.contains(message),
+                "{value}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn table_occupancy_is_ready_for_merged_cells() {
+        let check = |value: &Value| {
+            let mut writer = DocumentWriter {
+                max_span: Some(3),
+                ..DocumentWriter::default()
+            };
+            writer.node(value, "t", Kind::TableRoot, 0)
+        };
+        // A 3-column grid: a header across all columns, then a cell two rows tall.
+        let merged = table(vec![
+            vec![cell(true, "All", Some((3, 1)))],
+            vec![
+                cell(false, "Tall", Some((1, 2))),
+                cell(false, "b", None),
+                cell(false, "c", None),
+            ],
+            vec![cell(false, "d", None), cell(false, "e", None)],
+        ]);
+        assert!(check(&merged).is_ok());
+        let uneven = table(vec![
+            vec![cell(false, "Tall", Some((1, 2))), cell(false, "b", None)],
+            vec![cell(false, "c", None), cell(false, "d", None)],
+        ]);
+        assert!(check(&uneven).unwrap_err().message.contains("covers"));
+        let past_end = table(vec![vec![cell(false, "a", Some((1, 2)))]]);
+        assert!(check(&past_end)
+            .unwrap_err()
+            .message
+            .contains("past the last row"));
+    }
+
+    #[test]
+    fn table_fields_enforce_cell_kinds_headers_and_captions() {
+        let rules = TableRules {
+            links: false,
+            images: false,
+            header: Some(HeaderCells::Row),
+            max_rows: 2,
+            max_columns: 2,
+            caption: false,
+        };
+        let ok = table(vec![
+            vec![cell(true, "A", None)],
+            vec![cell(false, "1", None)],
+        ]);
+        assert!(validate_table(&ok, "prices", rules).is_ok());
+        let linked = json!({"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableHeader", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "x", "marks": [{"type": "link", "attrs": {"href": "/a"}}]}]}
+        ]}]}]});
+        let imaged = json!({"type": "table", "content": [{"type": "tableRow", "content": [{"type": "tableHeader", "content": [
+            {"type": "image", "attrs": {"media": "abc"}}
+        ]}]}]});
+        let mut captioned = ok.clone();
+        captioned["attrs"] = json!({"caption": "x"});
+        for (value, message) in [
+            (linked, "links are not allowed"),
+            (imaged, "images are not allowed"),
+            (captioned, "no caption"),
+            (
+                table(vec![vec![cell(false, "A", None)]]),
+                "expected a header cell",
+            ),
+            (
+                table(vec![
+                    vec![cell(true, "A", None)],
+                    vec![cell(true, "B", None)],
+                ]),
+                "expected a data cell",
+            ),
+            (
+                table(vec![
+                    vec![cell(true, "A", None)],
+                    vec![cell(false, "1", None)],
+                    vec![cell(false, "2", None)],
+                ]),
+                "table rows",
+            ),
+            (doc(json!([])), "unexpected"),
+        ] {
+            let error = validate_table(&value, "prices", rules).unwrap_err();
+            assert!(
+                error.message.contains(message),
+                "{value}: {}",
+                error.message
             );
         }
     }
