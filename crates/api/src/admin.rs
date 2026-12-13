@@ -965,10 +965,22 @@ fn render_scalar_input(
         Field::Url { .. } => attributes.push_str(" inputmode='url' autocomplete='url'"),
         _ => {}
     }
-    page.push_str(&format!(
+    let input = format!(
         "<input type='{input_type}' name='{input_name}' value='{}'{attributes}>",
         escape_html(text)
-    ));
+    );
+    if let Field::Slug {
+        uses: Some(source), ..
+    } = field
+    {
+        // The script reveals the button once it has found the source field.
+        page.push_str(&format!(
+            "<span class='slug-input'>{input}<button class='button button-secondary' type='button' data-slug-generate hidden>Generate from {}</button></span>",
+            field_label(source).to_lowercase()
+        ));
+    } else {
+        page.push_str(&input);
+    }
 }
 
 fn field_label(name: &str) -> String {
@@ -2010,6 +2022,7 @@ mod tests {
 
         let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
         assert!(page.contains("data-slug-source='title'"));
+        assert!(page.contains("data-slug-generate hidden>Generate from title<"));
         assert!(page.contains("maxlength='80'"));
         assert!(page.contains("type='date' name='publication_date'"));
         assert!(page.contains("type='datetime-local' name='published_at'"));

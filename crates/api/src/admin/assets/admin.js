@@ -171,5 +171,14 @@ document.querySelectorAll('[data-slug-source]').forEach(slug => {
   form.addEventListener('formdata', event => {
     if (!manual) event.formData.set(slug.name, '');
   });
+  const generate = slug.parentElement.querySelector('[data-slug-generate]');
+  if (generate) {
+    generate.hidden = false;
+    generate.addEventListener('click', () => {
+      update();
+      manual = slug.value !== '';
+      slug.focus();
+    });
+  }
   if (!manual) update();
 });

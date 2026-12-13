@@ -1554,3 +1554,18 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   font-size: 11px;
   text-align: right;
 }
+
+.slug-input {
+  display: flex;
+  gap: 8px;
+}
+
+.slug-input > input {
+  flex: 1;
+  min-width: 0;
+}
+
+.slug-input > .button {
+  flex: none;
+  min-height: 45px;
+}

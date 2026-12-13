@@ -116,6 +116,7 @@ republishing it for both public hosts and rejecting deletion while used.
 
 Text-only structured rich text is implemented as the `richtext` field
 (`seder-aze.24.3`, [ADR 0041](documentation/adr/0041-text-only-rich-text.md)).
-Public HTML rendering through `schema::rich_text::render_html` has no
-consumer yet. Media nodes follow the asset work. See the
+The APIs deliver the validated JSON document tree. The optional
+`schema::rich_text::render_html` helper produces escaped HTML for
+server-rendered themes and has no consumer yet. Media nodes follow the asset work. See the
 [roadmap](documentation/ROADMAP.md) and [ADR index](documentation/adr/README.md).

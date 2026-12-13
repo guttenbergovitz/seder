@@ -37,7 +37,8 @@ The forms support text, textarea, rich text, select, integer, boolean, set, rela
 repeatable collection, typed block, slug, date, datetime, number, email and URL fields. Collection
 entries have add, remove and move controls. A slug with a source receives a
 live suggestion until manually edited, and the server generates it when the
-input is left blank. Date, UTC datetime and number fields use native input
+input is left blank. Its Generate button replaces an edited slug with one
+derived from the current source value. Date, UTC datetime and number fields use native input
 controls. The editor uses text inputs when a native control would clear a
 submitted value or discard datetime precision. Email and URL inputs use
 keyboard hints and keep the submitted text on a server validation error.
