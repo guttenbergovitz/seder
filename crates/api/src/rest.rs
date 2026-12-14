@@ -22,6 +22,10 @@ pub fn router() -> Router {
             get(list_content).post(create_content),
         )
         .route(
+            "/content/{record_type}/by-slug/{slug}",
+            get(get_content_by_slug),
+        )
+        .route(
             "/content/{record_type}/{id}",
             get(get_content).put(update_content).delete(delete_content),
         )
@@ -353,6 +357,40 @@ async fn list_content(
             )
                 .into_response()
         }
+        Err(error) => map_app_error(error),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SlugQuery {
+    locale: Option<String>,
+}
+
+async fn get_content_by_slug(
+    Extension(state): Extension<AppState>,
+    Path((record_type, slug)): Path<(String, String)>,
+    Query(query): Query<SlugQuery>,
+) -> Response {
+    if !known_collection_or_taxonomy(&state, &record_type) {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Unknown content type '{record_type}'."),
+            None,
+        );
+    }
+    match state
+        .service
+        .public_record_by_slug(&record_type, &slug, query.locale.as_deref())
+        .await
+    {
+        Ok(Some(resolved)) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Ok(None) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Published record with slug '{slug}' was not found in '{record_type}'."),
+            None,
+        ),
         Err(error) => map_app_error(error),
     }
 }
@@ -696,6 +734,7 @@ collections:
     singular_name: Article
     fields:
       title: {type: text, required: true, max_length: 80}
+      slug: {type: slug, uses: title}
       topic: {type: relation, to: topics}
       priority: {type: integer}
 taxonomies:
@@ -1000,5 +1039,211 @@ singletons:
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(singleton["data"]["site_name"], "Seder");
+    }
+
+    #[tokio::test]
+    async fn slug_uniqueness_visibility_changes_and_id_compatibility() {
+        let (app, _, _, editor_tok, _) = setup().await;
+
+        // 1. Draft slug is hidden from public lookup, yet blocks a duplicate draft.
+        let (status, _, first) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Hello World","slug":"hello-world"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let first_id = first["id"].as_str().unwrap().to_string();
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content/articles/by-slug/hello-world")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, conflict) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Another","slug":"hello-world"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(conflict["errors"][0]["path"], "slug");
+
+        // 2. Same slug in a different locale is allowed.
+        let (status, _, pl_doc) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Witaj","slug":"hello-world"},"locale":"pl","publish":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let pl_id = pl_doc["id"].as_str().unwrap().to_string();
+
+        // 3. Publish first record -> resolves by slug (unlocalised) AND by ID.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/content/articles/{first_id}/publish"))
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, by_slug) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content/articles/by-slug/hello-world")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(by_slug["id"], first_id);
+
+        let (status, _, pl_by_slug) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content/articles/by-slug/hello-world?locale=pl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pl_by_slug["id"], pl_id);
+
+        // GraphQL getDocumentBySlug and getDocument(id) both resolve the same record.
+        let (status, _, gql_res) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/graphql")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"query":"query {{ bySlug: getDocumentBySlug(type: \"articles\", slug: \"hello-world\") {{ id }} byId: getDocument(id: \"{first_id}\") {{ id }} }}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(gql_res["data"]["bySlug"]["id"], first_id);
+        assert_eq!(gql_res["data"]["byId"]["id"], first_id);
+
+        // 4. Changing draft slug keeps published slug live until republished;
+        // another record cannot hijack the still-live published slug.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/content/articles/{first_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Hello World","slug":"renamed-slug"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, hijack) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Hijack","slug":"hello-world"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(hijack["errors"][0]["path"], "slug");
+
+        // Publish renamed slug -> new slug resolves, old slug returns 404, ID still works.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/content/articles/{first_id}/publish"))
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content/articles/by-slug/hello-world")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, renamed) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content/articles/by-slug/renamed-slug")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(renamed["id"], first_id);
+
+        let (status, _, by_id) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{first_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(by_id["data"]["slug"], "renamed-slug");
+
+        // 5. Type without a slug field returns 400 Bad Request on by-slug lookup.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content/topics/by-slug/rust")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

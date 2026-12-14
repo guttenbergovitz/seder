@@ -212,7 +212,7 @@ rendered by the consuming application.
 | --- | --- |
 | Editorial fields | Mastodon embeds and a location field. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
-| Content delivery and schema | Slug lookup and uniqueness, and migration files for renames and conversions. |
+| Content delivery and schema | Migration files for renames and conversions. |
 | Administration and distribution | Audit history and project initialisation. |
 
 The Publishing panel keeps the saved state visible while edits are in

@@ -304,9 +304,20 @@ impl ContentService {
         locale: Option<String>,
         base_id: Option<String>,
     ) -> Result<Record, ApplicationError> {
+        let generated_slugs = self.missing_slug_fields(record_type, &data);
         self.prepare_record(record_type, &mut data);
+        self.disambiguate_generated_slugs(
+            record_type,
+            &mut data,
+            locale.as_deref(),
+            None,
+            &generated_slugs,
+        )
+        .await?;
         let references = self.validate_shape(record_type, &data)?;
         self.check_image_references(record_type, &data).await?;
+        self.check_slug_uniqueness(record_type, &data, locale.as_deref(), None)
+            .await?;
         self.repository
             .create_checked(
                 &CreateRecord {
@@ -342,10 +353,26 @@ impl ContentService {
             }
         }
         self.preserve_existing_slugs(&current.record_type, &current.data, &mut data);
+        let generated_slugs = self.missing_slug_fields(&current.record_type, &data);
         self.prepare_record(&current.record_type, &mut data);
+        self.disambiguate_generated_slugs(
+            &current.record_type,
+            &mut data,
+            current.locale.as_deref(),
+            Some(id),
+            &generated_slugs,
+        )
+        .await?;
         let references = self.validate_shape(&current.record_type, &data)?;
         self.check_image_references(&current.record_type, &data)
             .await?;
+        self.check_slug_uniqueness(
+            &current.record_type,
+            &data,
+            current.locale.as_deref(),
+            Some(id),
+        )
+        .await?;
         let parent = self
             .registry
             .taxonomies
@@ -379,6 +406,13 @@ impl ContentService {
 
     pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
         let references = self.validate_shape(&record.record_type, &record.data)?;
+        self.check_slug_uniqueness(
+            &record.record_type,
+            &record.data,
+            record.locale.as_deref(),
+            Some(&record.id),
+        )
+        .await?;
         if self
             .repository
             .publish_checked(&record.id, Some(record.revision), references)
@@ -389,6 +423,234 @@ impl ContentService {
         } else {
             Err(ApplicationError::PublicationConflict)
         }
+    }
+
+    /// Looks up a single published record by its primary top-level `slug` field
+    /// scoped to `(record_type, locale)` (ADR 0070).
+    pub async fn public_record_by_slug(
+        &self,
+        record_type: &str,
+        slug: &str,
+        locale: Option<&str>,
+    ) -> Result<Option<ResolvedRecord>, ApplicationError> {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Err(ApplicationError::NotFound(format!(
+                "unknown content type '{record_type}'"
+            )));
+        };
+        let slug_field = definition
+            .fields
+            .get("slug")
+            .filter(|field| matches!(field, Field::Slug { .. }))
+            .map(|_| "slug")
+            .or_else(|| {
+                definition
+                    .fields
+                    .iter()
+                    .find(|(_, field)| matches!(field, Field::Slug { .. }))
+                    .map(|(name, _)| name.as_str())
+            })
+            .ok_or_else(|| {
+                ApplicationError::InvalidQuery(format!(
+                    "content type '{record_type}' has no top-level slug field"
+                ))
+            })?;
+        let mut offset = 0;
+        const PAGE: usize = 200;
+        loop {
+            let records = self
+                .repository
+                .list_published(record_type, PAGE, offset)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            let count = records.len();
+            for record in records {
+                if record.locale.as_deref() == locale
+                    && record.data.get(slug_field).and_then(Value::as_str) == Some(slug)
+                {
+                    return self.resolve_record(record).await.map(Some);
+                }
+            }
+            if count < PAGE {
+                return Ok(None);
+            }
+            offset += PAGE;
+        }
+    }
+
+    fn missing_slug_fields(&self, record_type: &str, data: &Value) -> Vec<String> {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Vec::new();
+        };
+        definition
+            .fields
+            .iter()
+            .filter(|(_, field)| matches!(field, Field::Slug { uses: Some(_), .. }))
+            .filter(|(name, _)| {
+                data.get(name.as_str())
+                    .and_then(Value::as_str)
+                    .is_none_or(|value| value.trim().is_empty())
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    async fn disambiguate_generated_slugs(
+        &self,
+        record_type: &str,
+        data: &mut Value,
+        locale: Option<&str>,
+        exclude_id: Option<&str>,
+        generated: &[String],
+    ) -> Result<(), ApplicationError> {
+        if generated.is_empty() {
+            return Ok(());
+        }
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Ok(());
+        };
+        let mut taken: HashMap<&str, std::collections::HashSet<String>> = HashMap::new();
+        const PAGE: usize = 200;
+        for published_only in [false, true] {
+            let mut offset = 0;
+            loop {
+                let records = if published_only {
+                    self.repository
+                        .list_published(record_type, PAGE, offset)
+                        .await
+                } else {
+                    self.repository.list(record_type, PAGE, offset).await
+                }
+                .map_err(ApplicationError::Storage)?;
+                let count = records.len();
+                for other in records {
+                    if exclude_id == Some(other.id.as_str()) || other.locale.as_deref() != locale {
+                        continue;
+                    }
+                    for field_name in generated {
+                        if let Some(value) = other
+                            .data
+                            .get(field_name.as_str())
+                            .and_then(Value::as_str)
+                            .filter(|v| !v.is_empty())
+                        {
+                            taken
+                                .entry(field_name.as_str())
+                                .or_default()
+                                .insert(value.to_string());
+                        }
+                    }
+                }
+                if count < PAGE {
+                    break;
+                }
+                offset += PAGE;
+            }
+        }
+        let Some(object) = data.as_object_mut() else {
+            return Ok(());
+        };
+        for field_name in generated {
+            let Some(used) = taken.get(field_name.as_str()) else {
+                continue;
+            };
+            let Some(base) = object
+                .get(field_name.as_str())
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if !used.contains(&base) {
+                continue;
+            }
+            let max_length = match definition.fields.get(field_name.as_str()) {
+                Some(Field::Slug { max_length, .. }) => *max_length,
+                _ => None,
+            };
+            let mut suffix = 2_usize;
+            loop {
+                let tail = format!("-{suffix}");
+                let candidate = match max_length {
+                    Some(max) if base.chars().count() + tail.chars().count() > max => {
+                        let prefix: String = base
+                            .chars()
+                            .take(max.saturating_sub(tail.chars().count()))
+                            .collect();
+                        format!("{}{tail}", prefix.trim_end_matches('-'))
+                    }
+                    _ => format!("{base}{tail}"),
+                };
+                if !used.contains(&candidate) {
+                    object.insert(field_name.clone(), Value::String(candidate));
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_slug_uniqueness(
+        &self,
+        record_type: &str,
+        data: &Value,
+        locale: Option<&str>,
+        exclude_id: Option<&str>,
+    ) -> Result<(), ApplicationError> {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Ok(());
+        };
+        let slugs: Vec<(&str, &str)> = definition
+            .fields
+            .iter()
+            .filter(|(_, field)| matches!(field, Field::Slug { .. }))
+            .filter_map(|(name, _)| {
+                data.get(name)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| (name.as_str(), value))
+            })
+            .collect();
+        if slugs.is_empty() {
+            return Ok(());
+        }
+        const PAGE: usize = 200;
+        for published_only in [false, true] {
+            let mut offset = 0;
+            loop {
+                let records = if published_only {
+                    self.repository
+                        .list_published(record_type, PAGE, offset)
+                        .await
+                } else {
+                    self.repository.list(record_type, PAGE, offset).await
+                }
+                .map_err(ApplicationError::Storage)?;
+                let count = records.len();
+                for other in records {
+                    if exclude_id == Some(other.id.as_str()) || other.locale.as_deref() != locale {
+                        continue;
+                    }
+                    for &(field_name, candidate) in &slugs {
+                        if other.data.get(field_name).and_then(Value::as_str) == Some(candidate) {
+                            return Err(ApplicationError::Validation(vec![FieldError {
+                                path: field_name.to_string(),
+                                message: format!(
+                                    "slug '{candidate}' is already in use by another record"
+                                ),
+                            }]));
+                        }
+                    }
+                }
+                if count < PAGE {
+                    break;
+                }
+                offset += PAGE;
+            }
+        }
+        Ok(())
     }
 
     /// Withdraws the record from the public API and keeps its draft.

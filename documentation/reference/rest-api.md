@@ -68,6 +68,16 @@ Returns the published snapshot (`200 OK`) or `404 Not Found`. Append
 `?draft=true` with a valid bearer token to read the current draft snapshot
 (`Cache-Control: private, no-store`).
 
+### Read a record by slug
+
+`GET /api/v1/content/{type}/by-slug/{slug}`
+
+Looks up a single published record by its primary top-level `slug` field
+([ADR 0070](../adr/0070-slug-uniqueness-and-lookup.md)). Accepts an optional
+`?locale=` query parameter. Returns `200 OK`, `404 Not Found` if missing or
+unpublished, or `400 Bad Request` if the content type has no top-level `slug`
+field.
+
 ### Read a singleton
 
 `GET /api/v1/singletons/{type}`

@@ -161,6 +161,22 @@ impl QueryRoot {
         }
     }
 
+    /// Returns the published document matching `(type, slug, locale)` (ADR 0070).
+    async fn get_document_by_slug(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "type")] record_type: String,
+        slug: String,
+        locale: Option<String>,
+    ) -> Result<Option<Document>> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let resolved = service
+            .public_record_by_slug(&record_type, &slug, locale.as_deref())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(resolved.map(Document::from))
+    }
+
     // ponytail: locale fallback query - finds translation or base
     async fn get_localized_document(
         &self,
