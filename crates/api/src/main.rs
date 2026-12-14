@@ -8,6 +8,7 @@ use storage::Repository;
 mod admin;
 mod auth;
 mod graphql;
+mod init;
 mod rest;
 mod schema_change;
 mod schema_files;
@@ -18,6 +19,40 @@ pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let args: Vec<String> = env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--version" | "-V" | "version") => {
+            println!("seder {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help" | "-h" | "help") => {
+            println!(
+                "Seder CMS {}\n\n\
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+        Some("init") => {
+            let mut dir = PathBuf::from(".");
+            let mut force = false;
+            for arg in args.iter().skip(2) {
+                if arg == "--force" || arg == "-f" {
+                    force = true;
+                } else {
+                    dir = PathBuf::from(arg);
+                }
+            }
+            init::scaffold(&dir, force)?;
+            println!(
+                "Initialised Seder starter project in '{}'.\nNext steps:\n  1. Copy .env.example to .env and set ADMIN_PASSWORD\n  2. Run `seder` and open http://127.0.0.1:3000/admin",
+                dir.display()
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
     let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| "./data/seder.db".to_string());

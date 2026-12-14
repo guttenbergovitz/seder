@@ -18,7 +18,7 @@ tasks:
   schema:plan:
     desc: Report what the next start does with contenttypes.yaml changes, without changing anything
     cmds:
-      - docker compose -f docker/docker-compose.yml run --rm --no-deps app cargo run --bin api -- schema-plan
+      - docker compose -f docker/docker-compose.yml run --rm --no-deps app cargo run --bin seder -- schema-plan
 
   format:
     desc: Format Rust source
@@ -30,7 +30,7 @@ tasks:
 
   build:
     desc: Build production binary for Linux musl
-    cmds: [cargo build --release --locked --bin api --target x86_64-unknown-linux-musl]
+    cmds: [cargo build --release --locked --bin seder --target x86_64-unknown-linux-musl]
 
   test:
     desc: Run workspace tests

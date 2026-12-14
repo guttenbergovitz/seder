@@ -6,16 +6,33 @@ binary. Every setting is listed in the
 
 ## What an installation needs
 
-- **The binary.** `docker/Dockerfile` builds it; admin assets are compiled
-  in.
+- **The `seder` binary.** Download a release archive from GitHub Releases or
+  build with `cargo build --release --locked --bin seder`. All admin CSS, SVG
+  icons, fonts and JavaScript are compiled into the binary; Node.js and
+  frontend build tooling are **optional** and only needed when modifying
+  frontend source files.
 - **Your content types**, a `contenttypes.yaml` file
-  ([grammar](../reference/contenttypes-yaml.md)).
-- **A record template.** Start from `themes/default/templates/record.html`.
+  ([grammar](../reference/contenttypes-yaml.md)) — run `seder init` to scaffold
+  a working starter project.
 - **Persistent storage** for the database and `MEDIA_PATH`.
 - **HTTPS** in front of Seder, normally a reverse proxy.
+- **Optional legacy HTML template** only if `ENABLE_PUBLIC_HTML=1` (deprecated
+  in favour of `/api/v1` and `/graphql`, see
+  [ADR 0071](../adr/0071-public-html-transition.md)).
 
-The image contains the binary only. Mount the schema and template from the
-project, or build a derived image that copies them in.
+## Quick start with `seder init`
+
+```sh
+seder init ./my-site
+cd my-site
+cp .env.example .env
+# Edit .env and set a strong ADMIN_PASSWORD
+set -a; source .env; set +a
+seder
+```
+
+Open `http://127.0.0.1:3000/admin` to sign in, create API bearer tokens under
+**Settings → Users**, and query `/api/v1` or `/graphql`.
 
 ## Docker
 
@@ -52,35 +69,58 @@ container health checks.
 
 ## Plain binary
 
+Download a prebuilt archive from GitHub Releases (verified against
+`SHA256SUMS`), or build from source:
+
 ```sh
-cargo build --release --locked --bin api
+cargo build --release --locked --bin seder
 ```
 
-Copy `target/release/api` with your `contenttypes.yaml` and template, set
-the same variables, and run it under a service manager such as systemd.
-TLS root certificates for oEmbed lookups are built in.
+Copy `target/release/seder` with your `contenttypes.yaml`, set the environment
+variables, and run it under a service manager such as systemd. TLS root
+certificates for oEmbed lookups and all admin UI assets are built in.
 
 ## HTTPS and cookies
 
 Terminate TLS in a reverse proxy and forward to Seder on loopback, for
 example `HOST=127.0.0.1`. Leave `COOKIE_SECURE` unset in production: the
 session cookie is `Secure`, `HttpOnly` and `SameSite=Strict`. Admin sessions
-live in process memory, so a restart signs editors out and only one
-instance should serve a database.
+and API bearer tokens are persisted in SQLite or PostgreSQL
+([ADR 0066](../adr/0066-persistent-admin-identities.md)) and survive restarts.
 
 Seder requests oEmbed endpoints over HTTPS when editors paste video or post
 links. Allow outbound HTTPS to YouTube, Vimeo, Dailymotion, X and Bluesky,
 or accept that those links are saved without titles and thumbnails.
 
-## Backups
+## Backups and restore
 
 Back up the database and `MEDIA_PATH` together; media records refer to
 files by ID. `MEDIA_PATH/cache` holds rebuildable image variants and can be
 skipped.
 
-- **SQLite:** copy the database file while Seder is stopped, or use
-  `sqlite3 /data/seder.db ".backup /backup/seder.db"` while it runs.
-- **PostgreSQL:** use `pg_dump`.
+### Backing up
+
+- **SQLite (online):**
+  ```sh
+  sqlite3 ./data/seder.db ".backup ./backup/seder.db"
+  tar --exclude='./data/media/cache' -czf ./backup/media.tar.gz ./data/media
+  ```
+- **PostgreSQL:**
+  ```sh
+  pg_dump --format=custom --file=./backup/seder.dump "$DATABASE_URL"
+  tar --exclude='./data/media/cache' -czf ./backup/media.tar.gz ./data/media
+  ```
+
+### Restoring
+
+1. Stop the running `seder` process.
+2. Restore the database:
+   - **SQLite:** replace `./data/seder.db` (and remove stale `-wal`/`-shm`
+     files if present) with the backup file.
+   - **PostgreSQL:** `pg_restore --clean --if-exists --dbname="$DATABASE_URL" ./backup/seder.dump`.
+3. Extract `media.tar.gz` into `MEDIA_PATH`.
+4. Run `seder schema-plan` to confirm the schema matches the restored data,
+   then start `seder`.
 
 ## Changing content types
 
@@ -109,6 +149,14 @@ are not available yet.
 
 ## Upgrading Seder
 
-Read the [changelog](../../CHANGELOG.md) upgrade notes for every version
-you skip, back up, replace the image or binary, and start it. Storage
-tables are created and updated on start.
+1. Read the [changelog](../../CHANGELOG.md) upgrade notes for every version
+   you skip.
+2. Back up both the database and `MEDIA_PATH` (see **Backups and restore**).
+3. Run `seder schema-plan` with the new binary against a copy of your database
+   (or before restart) to confirm schema compatibility.
+4. Stop the old process, replace the binary or container image, and start the
+   new version. Storage tables and columns are created/migrated automatically
+   on start.
+5. Verify `GET /health` returns `ok` and inspect `/admin/settings/audit`. If
+   an upgrade fails, stop the new binary, restore the pre-upgrade database
+   backup, and restart the previous binary.

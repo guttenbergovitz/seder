@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+default-run = "seder"
+
+[[bin]]
+name = "seder"
+path = "src/main.rs"
 
 [dependencies]
 application = { path = "../application" }

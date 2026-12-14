@@ -84,6 +84,12 @@ editor and `/api/v1`, optimistic concurrency (`ETag`/`If-Match` and hidden
 `permissions` overrides in YAML, and a persisted `audit_events` log visible at
 `/admin/settings/audit` and `/api/v1/audit`.
 
+Self-hosted distribution (`seder` binary, `seder init` starter project
+scaffolding, `--version`/`--help`, GitHub Actions release binary workflow in
+`.github/workflows/release.yml`, and backup/restore/upgrade operations in
+[deployment.md](documentation/guides/deployment.md)) is in place with no
+required frontend build tooling.
+
 The registry validates relation targets across record kinds and nested fields.
 Relation fields and component block references use a combobox that searches
 drafts by a record label, set per type as a field or `{field}` pattern, and
