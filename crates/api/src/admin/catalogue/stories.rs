@@ -278,7 +278,15 @@ fn collection_markup() -> String {
     let fields = FieldMap::from([("heading".into(), text_field())]);
     let entries = json!([{"heading":"Introduction"},{"heading":"Reading notes"}]);
     let mut markup = String::new();
-    render_collection_editor(&mut markup, "sections", &fields, 3, Some(&entries), false);
+    render_collection_editor(
+        &mut markup,
+        "sections",
+        "Sections",
+        &fields,
+        3,
+        Some(&entries),
+        false,
+    );
     markup
 }
 
@@ -299,7 +307,15 @@ fn collection_markup_grid() -> String {
     ]);
     let entries = json!([{"port": "Hel", "minutes": 0}, {"port": "Jastarnia", "minutes": 25}]);
     let mut markup = String::new();
-    render_collection_editor(&mut markup, "stops", &fields, 5, Some(&entries), true);
+    render_collection_editor(
+        &mut markup,
+        "stops",
+        "Stops",
+        &fields,
+        5,
+        Some(&entries),
+        true,
+    );
     markup
 }
 
@@ -342,7 +358,14 @@ fn block_markup() -> String {
         "<datalist id='{}'><option value='signup-cta'>Workshop sign-up</option></datalist>",
         relation_datalist_id("catalogue_ctas")
     );
-    render_block_editor(&mut markup, "body_blocks", &blocks, 3, Some(&entries));
+    render_block_editor(
+        &mut markup,
+        "body_blocks",
+        "Body blocks",
+        &blocks,
+        3,
+        Some(&entries),
+    );
     markup
 }
 

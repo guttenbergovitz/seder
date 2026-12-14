@@ -16,7 +16,7 @@ collections:
         admin: {display: table}
         limit: 5
         fields:
-          port: {type: text, required: true}
+          port: {type: text, required: true, admin: {help: Harbour name as printed on tickets.}}
           minutes: {type: integer, min: 0}
           kind: {type: select, options: {ferry: Ferry, bus: Bus}}
           night: {type: boolean}
@@ -35,7 +35,9 @@ collections:
       summary: {type: textarea, admin: {tab: Metadata}}
       priority: {type: integer, required: true, min: 1, admin: {tab: Metadata}}
       category: {type: text, admin: {placement: sidebar}}
-      internal_note: {type: text, admin: {tab: Review}}
+      internal_note: {type: text, admin: {tab: Review, label: Editor's note, help: "Visible to editors <only>."}}
+      import_ref: {type: text, admin: {readonly: true, label: Import reference}}
+      sync_token: {type: text, admin: {hidden: true}}
       display_heading: {type: text, fallback: "{title} guide", admin: {tab: Metadata}}
       edition_date: {type: date, fallback: first_published_at, admin: {placement: sidebar}}
       featured_default: {type: boolean, default: true, admin: {tab: Review}}

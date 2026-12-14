@@ -77,3 +77,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0051 | [Images in rich text](0051-images-in-rich-text.md) | Accepted |
 | 0052 | [Media derivative URLs and presets](0052-media-derivative-urls-and-presets.md) | Accepted |
 | 0053 | [Tables in rich text and the table field](0053-tables-in-rich-text-and-the-table-field.md) | Accepted |
+| 0054 | [Field labels, help and editor visibility](0054-field-labels-help-and-editor-visibility.md) | Accepted |

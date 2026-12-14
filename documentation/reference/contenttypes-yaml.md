@@ -98,6 +98,31 @@ fields:
 Placement is presentation metadata. The fields retain their existing paths in
 stored records and the API.
 
+The `admin` block also sets editor text and visibility
+([ADR 0054](../adr/0054-field-labels-help-and-editor-visibility.md)):
+
+| Key | Fields | Behaviour |
+| --- | --- | --- |
+| `label` | any | Editor label, 1 to 100 characters. Defaults to the key with underscores as spaces and a capital first letter. |
+| `help` | any | Plain-text guidance, up to 500 characters, shown below the control and linked with `aria-describedby`. |
+| `hidden` | top-level | The editor does not show the field. |
+| `readonly` | top-level | The editor shows the value as text without a control. |
+
+The editor never submits hidden or read-only fields: saving keeps the
+stored value, and a new record leaves the field absent so `default` and
+`fallback` apply. Give a required hidden or read-only field a `default` or
+`fallback`, or new records cannot be saved from the editor. GraphQL writes
+are unaffected; these keys are not access control. `hidden` and `readonly`
+cannot be combined.
+
+```yaml
+fields:
+  import_ref:
+    type: text
+    admin: {label: Import reference, help: Set by the nightly import., readonly: true}
+  sync_token: {type: text, admin: {hidden: true}}
+```
+
 A `collection` can set `admin: {display: table}` to edit its items as grid
 rows, one column per field, with the same add, remove and move controls.
 Every nested field must hold a single value: `text`, `textarea`, `slug`,

@@ -129,7 +129,7 @@ test('saves fields from tabs and the publishing sidebar together', async ({ page
   await metadata.focus();
   await metadata.press('ArrowRight');
   await expect(review).toBeFocused();
-  await page.getByRole('tabpanel', { name: 'Review' }).getByLabel('Internal note').fill('Reviewed');
+  await page.getByRole('tabpanel', { name: 'Review' }).getByLabel("Editor's note").fill('Reviewed');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.emulateMedia({ colorScheme: 'dark' });
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
@@ -141,7 +141,7 @@ test('saves fields from tabs and the publishing sidebar together', async ({ page
   await metadata.click();
   await expect(summary).toHaveValue('Shared structure');
   await review.click();
-  await expect(page.getByRole('tabpanel', { name: 'Review' }).getByLabel('Internal note')).toHaveValue('Reviewed');
+  await expect(page.getByRole('tabpanel', { name: 'Review' }).getByLabel("Editor's note")).toHaveValue('Reviewed');
 });
 
 test('opens the tab with a server validation error and keeps submitted fields', async ({ page }) => {
@@ -575,4 +575,44 @@ test('merges and splits rich text table cells', async ({ page }) => {
   await split.click();
   await expect(editor.locator('th[colspan]')).toHaveCount(0);
   await expect(editor.locator('tr').first().locator('th')).toHaveCount(3);
+});
+
+test('shows labels and help, and keeps hidden and read-only values when saving', async ({ page }) => {
+  const graphql = async query => (await (await page.request.post('/graphql', {
+    data: { query }, headers: { Authorization: 'Bearer local-browser-graphql' },
+  })).json()).data;
+  const created = await graphql('mutation { createDocument(type: "guides", data: {title: "Tides", priority: 1, import_ref: "CMS-42 <legacy>", sync_token: "s-1"}) { id } }');
+  const id = created.createDocument.id;
+  await page.goto(`/admin/records/${id}/edit`);
+
+  await expect(page.locator('input[name=import_ref]')).toHaveCount(0);
+  await expect(page.getByText('Import reference')).toBeVisible();
+  await expect(page.getByText('CMS-42 <legacy>', { exact: true })).toBeVisible();
+  await page.getByRole('tab', { name: 'Review' }).click();
+  const note = page.getByRole('tabpanel', { name: 'Review' }).getByLabel("Editor's note");
+  await expect(note).toHaveAccessibleDescription('Visible to editors <only>.');
+  await expect(page.locator('[name=sync_token]')).toHaveCount(0);
+  await expect(page.getByText('Sync token')).toHaveCount(0);
+  await note.fill('Checked');
+  await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST' && response.url().includes(id)),
+    page.getByRole('button', { name: 'Save draft' }).click(),
+  ]);
+  await page.getByRole('tab', { name: 'Review' }).click();
+  await expect(page.getByRole('tabpanel', { name: 'Review' }).getByLabel("Editor's note")).toHaveValue('Checked');
+
+  // The preview dialog embeds the GraphQL response for the saved draft.
+  const html = await (await page.request.get(page.url())).text();
+  const data = JSON.stringify(JSON.parse(html.match(/<script type='application\/json' data-json-source>(.*?)<\/script>/s)[1]));
+  expect(data).toContain('"import_ref":"CMS-42 <legacy>"');
+  expect(data).toContain('"sync_token":"s-1"');
+  expect(data).toContain('"internal_note":"Checked"');
+});
+
+test('links nested help to new collection rows', async ({ page }) => {
+  const grid = page.locator('[data-field-name=stops]');
+  await grid.getByRole('button', { name: /Add item/ }).click();
+  await grid.getByRole('button', { name: /Add item/ }).click();
+  await expect(grid.getByLabel('Port').last()).toHaveAccessibleDescription('Harbour name as printed on tickets.');
+  await expect(grid.locator('[id="stops.1.port-help"]')).toHaveCount(1);
 });

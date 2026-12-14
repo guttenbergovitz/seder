@@ -124,7 +124,10 @@ publishing it, and replacing obsolete reference suggestions. CI runs it
 against a fresh in-memory SQLite database. See the
 [development guide](documentation/guides/development.md#browser-regression-tests).
 
-Top-level fields support named editor tabs and sidebar placement.
+Top-level fields support named editor tabs and sidebar placement. Fields
+can set editor labels and help, and top-level fields can be hidden or
+read-only in the editor, which keeps their stored values
+([ADR 0054](documentation/adr/0054-field-labels-help-and-editor-visibility.md)).
 The editor submits all fields in one form and reveals a tab with a validation
 error. Scalar fallback values are resolved at read time in GraphQL and themes.
 The editor shows inherited values, and clearing an override restores its

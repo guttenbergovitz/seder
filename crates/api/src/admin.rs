@@ -752,7 +752,13 @@ async fn update_record(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
-    let (data, input_errors) = record_data(&state.registry, &current.record_type, &form.fields);
+    let (mut data, input_errors) = record_data(&state.registry, &current.record_type, &form.fields);
+    keep_stored_values(
+        &state.registry,
+        &current.record_type,
+        &mut data,
+        &current.data,
+    );
     if !input_errors.is_empty() {
         return editor_response(
             &state,
@@ -780,6 +786,25 @@ async fn update_record(
     }
 }
 
+/// Saving from the editor keeps hidden and read-only values (ADR 0054).
+fn keep_stored_values(registry: &Registry, record_type: &str, data: &mut Value, stored: &Value) {
+    let (Some(definition), Some(object)) = (registry.get_type(record_type), data.as_object_mut())
+    else {
+        return;
+    };
+    for (name, field) in &definition.fields {
+        if field
+            .admin()
+            .is_some_and(schema::FieldAdmin::keeps_stored_value)
+        {
+            match stored.get(name) {
+                Some(value) => object.insert(name.clone(), value.clone()),
+                None => object.remove(name),
+            };
+        }
+    }
+}
+
 async fn render_write_error(
     state: &AppState,
     record_type: &str,
@@ -791,7 +816,13 @@ async fn render_write_error(
     let Some(messages) = editor_error_messages(&error) else {
         return internal_error(error);
     };
-    let (preserved, _) = record_data(&state.registry, record_type, fields);
+    let (mut preserved, _) = record_data(&state.registry, record_type, fields);
+    if let Some(Ok(Some(current))) = match id {
+        Some(id) => Some(state.service.preview(id).await),
+        None => None,
+    } {
+        keep_stored_values(&state.registry, record_type, &mut preserved, &current.data);
+    }
     editor_response(
         state,
         record_type,
@@ -1266,6 +1297,7 @@ fn render_editor(
         .fields
         .iter()
         .filter(|(name, _)| !(is_media && MEDIA_FILE_FIELDS.contains(&name.as_str())))
+        .filter(|(_, field)| !field.admin().is_some_and(|admin| admin.hidden))
         .partition(|(_, field)| {
             field.admin().and_then(|admin| admin.placement) != Some(FieldPlacement::Sidebar)
         });
@@ -1394,7 +1426,11 @@ fn render_editor_field(
     current: Option<&Value>,
     derived: Option<&Value>,
 ) {
-    match field {
+    let label = display_label(name, field);
+    with_help(page, name, field, |page| match field {
+        _ if field.admin().is_some_and(|admin| admin.readonly) => {
+            render_readonly_field(page, &label, field, current.or(derived));
+        }
         Field::Collection {
             fields,
             limit,
@@ -1403,6 +1439,7 @@ fn render_editor_field(
         } => render_collection_editor(
             page,
             name,
+            &label,
             fields,
             limit.unwrap_or(MAX_COLLECTION_ITEMS),
             current,
@@ -1411,12 +1448,83 @@ fn render_editor_field(
         Field::Block { blocks, limit, .. } => render_block_editor(
             page,
             name,
+            &label,
             blocks,
             limit.unwrap_or(MAX_COLLECTION_ITEMS),
             current,
         ),
-        _ => render_field_with_fallback(page, name, name, field, current, derived),
+        _ => render_field_with_fallback(page, name, &label, field, current, derived),
+    });
+}
+
+/// The editor label: `admin.label`, or one derived from the key (ADR 0054).
+/// The result is escaped HTML.
+fn display_label(key: &str, field: &Field) -> String {
+    field
+        .admin()
+        .and_then(|admin| admin.label.as_deref())
+        .map_or_else(|| field_label(key), escape_html)
+}
+
+/// Renders a field followed by its `admin.help`. The help is linked to the
+/// field's first control or group with `aria-describedby`.
+fn with_help(page: &mut String, input_name: &str, field: &Field, render: impl FnOnce(&mut String)) {
+    let Some(help) = field.admin().and_then(|admin| admin.help.as_deref()) else {
+        render(page);
+        return;
+    };
+    let mut fragment = String::new();
+    render(&mut fragment);
+    let id = escape_html(&format!("{input_name}-help"));
+    let control = [
+        "<fieldset",
+        "<textarea",
+        "<select",
+        "<input type='text'",
+        "<input type='checkbox'",
+        "<input class",
+        "<input name",
+        "role='group'",
+        "<p class='readonly-value'",
+        "<pre class='readonly-value'",
+    ]
+    .iter()
+    .filter_map(|tag| fragment.find(tag).map(|at| at + tag.len()))
+    .min();
+    if let Some(at) = control {
+        fragment.insert_str(at, &format!(" aria-describedby='{id}'"));
     }
+    page.push_str(&fragment);
+    page.push_str(&format!(
+        "<p class='field-note field-help' id='{id}'>{}</p>",
+        escape_html(help)
+    ));
+}
+
+/// A read-only field: its value as text, without a control (ADR 0054).
+fn render_readonly_field(page: &mut String, label: &str, field: &Field, value: Option<&Value>) {
+    let text = match (field, value) {
+        (_, None | Some(Value::Null)) => None,
+        (Field::Select { options, .. }, Some(Value::String(key))) => {
+            Some(options.get(key).unwrap_or(key).clone())
+        }
+        (_, Some(Value::Bool(true))) => Some("Yes".to_string()),
+        (_, Some(Value::Bool(false))) => Some("No".to_string()),
+        (_, Some(Value::String(text))) => Some(text.clone()),
+        (_, Some(Value::Number(number))) => Some(number.to_string()),
+        (_, Some(value)) => {
+            let json = serde_json::to_string_pretty(value).unwrap_or_default();
+            page.push_str(&format!(
+                "<div class='field field-readonly'><span class='field-label'>{label}</span><pre class='readonly-value'>{}</pre></div>",
+                escape_html(&json)
+            ));
+            return;
+        }
+    };
+    page.push_str(&format!(
+        "<div class='field field-readonly'><span class='field-label'>{label}</span><p class='readonly-value'>{}</p></div>",
+        text.map_or_else(|| "<span class='field-note'>Not set</span>".to_string(), |text| escape_html(&text))
+    ));
 }
 
 /// The Publishing panel's status and state-dependent actions (ADR 0043).
@@ -1681,6 +1789,7 @@ fn display_timestamp(value: &str) -> String {
 fn render_collection_editor(
     page: &mut String,
     name: &str,
+    label: &str,
     fields: &FieldMap,
     limit: usize,
     current: Option<&Value>,
@@ -1694,13 +1803,13 @@ fn render_collection_editor(
     } else {
         String::new()
     };
-    begin_ordered_editor(page, name, name, Some(limit), count, &grid_class);
+    begin_ordered_editor(page, name, label, Some(limit), count, &grid_class);
     if grid {
         // Each cell keeps its own label for assistive technology; the
         // header row is visual only.
         page.push_str("<div class='collection-table-head' aria-hidden='true'>");
-        for name in fields.keys() {
-            page.push_str(&format!("<span>{}</span>", field_label(name)));
+        for (name, field) in fields {
+            page.push_str(&format!("<span>{}</span>", display_label(name, field)));
         }
         page.push_str("<span></span></div>");
     }
@@ -1719,13 +1828,14 @@ fn render_collection_editor(
 fn render_block_editor(
     page: &mut String,
     name: &str,
+    label: &str,
     blocks: &BlockVariants,
     limit: usize,
     current: Option<&Value>,
 ) {
     let items = current.and_then(Value::as_array);
     let count = items.map_or(0, Vec::len);
-    begin_ordered_editor(page, name, name, Some(limit), count, "");
+    begin_ordered_editor(page, name, label, Some(limit), count, "");
     page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
@@ -1832,8 +1942,7 @@ fn begin_ordered_editor(
     let input_name = escape_html(name);
     let limit = limit.map_or_else(String::new, |limit| format!(" data-limit='{limit}'"));
     page.push_str(&format!(
-        "<fieldset class='collection-field{class}' data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'><legend><span class='field-label'>{}</span></legend>",
-        field_label(label)
+        "<fieldset class='collection-field{class}' data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'><legend><span class='field-label'>{label}</span></legend>"
     ));
 }
 
@@ -1930,7 +2039,10 @@ fn render_field(
     field: &Field,
     current: Option<&Value>,
 ) {
-    render_field_with_fallback(page, input_name, label, field, current, None);
+    let label = display_label(label, field);
+    with_help(page, input_name, field, |page| {
+        render_field_with_fallback(page, input_name, &label, field, current, None);
+    });
 }
 
 fn render_field_with_fallback(
@@ -2008,7 +2120,7 @@ fn render_field_with_fallback(
         } else {
             ""
         },
-        field_label(label),
+        label,
         required,
         if matches!(field, Field::Datetime { .. }) {
             " <small class='field-note'>(UTC)</small>"
@@ -2205,7 +2317,7 @@ fn render_rich_text_editor(
     let _ = write!(
         page,
         "<div class='field'><span class='field-label' id='{label_id}'>{}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'{invalid}{table_mode}><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'>",
-        field_label(label)
+        label
     );
     if table.is_none() {
         page.push_str("<select class='rich-style' data-rich-style aria-label='Text style'><option value='paragraph'>Paragraph</option><option value='2'>Heading 2</option><option value='3'>Heading 3</option><option value='4'>Heading 4</option></select>");
@@ -2254,7 +2366,6 @@ fn render_multiple_select(
     required: bool,
     limit: usize,
 ) {
-    let label = field_label(label);
     let min = usize::from(required);
     page.push_str(&format!(
         "<fieldset class='collection-field' data-multiple-select><legend><span class='field-label'>{label}</span></legend><p class='field-note'>Choose {min} to {limit} options. Selected options are saved in list order.</p><ol class='collection-list'>"
@@ -2343,6 +2454,13 @@ fn record_data(
     for (name, field) in &definition.fields {
         if record_type == MEDIA_TYPE && MEDIA_FILE_FIELDS.contains(&name.as_str()) {
             // The service keeps the uploaded file facts.
+            continue;
+        }
+        if field
+            .admin()
+            .is_some_and(schema::FieldAdmin::keeps_stored_value)
+        {
+            // Hidden and read-only fields are never submitted (ADR 0054).
             continue;
         }
         match field {

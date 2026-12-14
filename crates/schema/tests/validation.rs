@@ -710,3 +710,26 @@ fn table_display_needs_a_collection_of_single_value_fields() {
     ))
     .is_err());
 }
+
+#[test]
+fn admin_labels_help_and_visibility_are_checked() {
+    let yaml = |fields: &str| {
+        format!("collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n{fields}")
+    };
+    let valid = yaml(
+        "      code: {type: text, admin: {label: Import code, help: Set by the importer., readonly: true}}\n      token: {type: text, admin: {hidden: true}}\n      rows:\n        type: collection\n        fields:\n          name: {type: text, admin: {label: Name, help: Shown in lists.}}\n",
+    );
+    assert!(validate_registry(&Registry::from_yaml(&valid).unwrap()).is_ok());
+    for (fields, path) in [
+        ("      a: {type: text, admin: {label: \" \"}}\n", "pages.a.admin.label"),
+        (&format!("      a: {{type: text, admin: {{help: {}}}}}\n", "x".repeat(501)), "pages.a.admin.help"),
+        ("      a: {type: text, admin: {hidden: true, readonly: true}}\n", "pages.a.admin.hidden"),
+        (
+            "      rows:\n        type: collection\n        fields:\n          name: {type: text, admin: {readonly: true}}\n",
+            "pages.rows.name.admin.readonly",
+        ),
+    ] {
+        let errors = validate_registry(&Registry::from_yaml(&yaml(fields)).unwrap()).unwrap_err();
+        assert!(errors.iter().any(|error| error.path == path), "{fields}: {errors:?}");
+    }
+}

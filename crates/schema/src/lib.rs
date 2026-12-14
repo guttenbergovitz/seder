@@ -351,6 +351,25 @@ pub struct FieldAdmin {
     /// How a `collection` is edited; the stored value is the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<FieldDisplay>,
+    /// Editor label; derived from the key when absent (ADR 0054).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Plain-text editor guidance shown below the control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    /// The editor does not show or submit the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The editor shows the value without a control and does not submit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
+}
+
+impl FieldAdmin {
+    /// Whether the editor leaves the stored value untouched.
+    pub fn keeps_stored_value(&self) -> bool {
+        self.hidden || self.readonly
+    }
 }
 
 /// `table` edits a collection of single-value fields as a grid (ADR 0053).

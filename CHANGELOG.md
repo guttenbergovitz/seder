@@ -22,6 +22,11 @@ to the product contract.
   grid rows with the same controls and stored value, falling back to cards
   in narrow editors.
 
+- Field `admin` metadata for `label`, `help`, `hidden` and `readonly`.
+  The editor shows custom labels and accessible help in top-level and
+  nested fields, does not show hidden fields, shows read-only values as
+  text, and keeps both when saving (ADR 0054).
+
 ### Fixed
 
 - Concurrent first connections to a fresh PostgreSQL database no longer fail

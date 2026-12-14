@@ -17,6 +17,9 @@ pub struct FieldError {
     pub message: String,
 }
 
+const MAX_ADMIN_LABEL: usize = 100;
+const MAX_ADMIN_HELP: usize = 500;
+
 /// Fields a collection grid can show in one cell.
 fn grid_cell(field: &Field) -> bool {
     matches!(
@@ -137,6 +140,33 @@ fn validate_field_definition(
     }
 
     if let Some(admin) = field.admin() {
+        let report = |key: &str, message: &str| FieldError {
+            path: format!("{path}.admin.{key}"),
+            message: message.to_string(),
+        };
+        for (key, text, max) in [
+            ("label", &admin.label, MAX_ADMIN_LABEL),
+            ("help", &admin.help, MAX_ADMIN_HELP),
+        ] {
+            if text
+                .as_deref()
+                .is_some_and(|text| text.trim().is_empty() || text.chars().count() > max)
+            {
+                errors.push(report(key, &format!("must be 1 to {max} characters")));
+            }
+        }
+        if admin.hidden && admin.readonly {
+            errors.push(report(
+                "hidden",
+                "a field cannot be both hidden and read-only",
+            ));
+        }
+        if depth != 0 && admin.keeps_stored_value() {
+            errors.push(report(
+                if admin.hidden { "hidden" } else { "readonly" },
+                "only top-level fields can be hidden or read-only",
+            ));
+        }
         let nested = depth != 0 && (admin.placement.is_some() || admin.tab.is_some());
         if nested {
             errors.push(FieldError {

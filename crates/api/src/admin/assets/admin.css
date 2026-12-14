@@ -2387,3 +2387,54 @@ html:not([data-choice-ordering]) [data-choice-controls] {
     margin-bottom: 21px;
   }
 }
+
+/* Field help and read-only values (ADR 0054). */
+.field:has(+ .field-help),
+.collection-field:has(+ .field-help) {
+  margin-bottom: 6px;
+}
+
+.field-help {
+  margin: 0 0 21px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Grid cells keep their help for assistive technology only. */
+.collection-table .collection-item > .field-help {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+.readonly-value {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-control);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+pre.readonly-value {
+  max-height: 240px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+@container (max-width: 560px) {
+  .collection-table .collection-item > .field-help {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+  }
+}
