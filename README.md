@@ -115,7 +115,16 @@ See the [GraphQL reference](documentation/reference/graphql-api.md) and the
 
 ## Licence
 
-Seder is released under the [MIT Licence](LICENSE), © 2026 Krzysztof Krzyś.
+© 2026 Krzysztof Krzyś. Seder is licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE), or
+- [MIT Licence](LICENSE-MIT),
+
+at your option. Unless you explicitly state otherwise, any contribution
+intentionally submitted for inclusion in Seder, as defined in the Apache-2.0
+licence, shall be dual licensed as above, without any additional terms or
+conditions.
+
 Bundled fonts use the SIL Open Font Licence and icons the Lucide ISC
 licence; their notices are in `crates/api/src/admin/assets`.
 

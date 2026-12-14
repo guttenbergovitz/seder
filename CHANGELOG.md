@@ -14,7 +14,8 @@ to the product contract.
 
 ### Changed
 
-- Seder is released under the MIT Licence.
+- Seder is dual licensed under the MIT Licence or the Apache License 2.0,
+  at your option.
 
 ## [0.14.0] - 2026-12-14
 
