@@ -212,9 +212,12 @@ delivery and storage-side query planning remain separate work.
 See [ADR 0058](adr/0058-shared-typed-content-queries.md).
 
 Consumers own public rendering, routing and presentation under
-[ADR 0057](adr/0057-headless-content-delivery.md). Plan the transition from
-the existing built-in HTML routes and document compatibility for existing
-installations (`seder-aze.32`).
+[ADR 0057](adr/0057-headless-content-delivery.md). The two-phase transition
+and deprecation policy for the existing built-in HTML routes is defined in
+[ADR 0071](adr/0071-public-html-transition.md) (`seder-aze.32`):
+`GET /{type}/{id}` sends `Deprecation: true` headers and can be disabled via
+`ENABLE_PUBLIC_HTML=0` without affecting `/admin`, `/graphql`, `/api/v1` or
+`/media`.
 
 Persisted admin identities, role-based permissions (`admin`, `editor`,
 `viewer`), revocable database sessions, personal API bearer tokens and the

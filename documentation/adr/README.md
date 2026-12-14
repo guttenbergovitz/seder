@@ -94,3 +94,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0068 | [Inline creation and editing of related records](0068-inline-related-record-editing.md) | Accepted |
 | 0069 | [REST content delivery API](0069-rest-content-api.md) | Accepted |
 | 0070 | [Slug uniqueness and content API lookup](0070-slug-uniqueness-and-lookup.md) | Accepted |
+| 0071 | [Transition and deprecation policy for built-in public HTML routes](0071-public-html-transition.md) | Accepted |

@@ -59,6 +59,7 @@ pub struct AppState {
     pub admin_credentials: Option<AdminCredentials>,
     pub template_path: PathBuf,
     pub secure_cookie: bool,
+    pub public_html_enabled: bool,
 }
 
 impl AppState {
@@ -80,7 +81,13 @@ impl AppState {
             admin_credentials,
             template_path,
             secure_cookie,
+            public_html_enabled: true,
         }
+    }
+
+    pub fn with_public_html(mut self, enabled: bool) -> Self {
+        self.public_html_enabled = enabled;
+        self
     }
     fn replace_schema(&mut self, registry: Arc<Registry>) {
         let service = Arc::new(self.service.with_registry(registry.clone()));
@@ -1386,7 +1393,7 @@ async fn public_record(
     Extension(state): Extension<AppState>,
     Path((record_type, id)): Path<(String, String)>,
 ) -> Response {
-    if state.registry.components.contains_key(&record_type) {
+    if !state.public_html_enabled || state.registry.components.contains_key(&record_type) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let record = match state.service.public_record(&id).await {
@@ -1394,7 +1401,16 @@ async fn public_record(
         Ok(_) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
-    render_template(&state, &record, RenderMode::Published).await
+    let mut response = render_template(&state, &record, RenderMode::Published).await;
+    // Signal deprecation of built-in public HTML routes (ADR 0071).
+    response
+        .headers_mut()
+        .insert("deprecation", HeaderValue::from_static("true"));
+    response.headers_mut().insert(
+        header::LINK,
+        HeaderValue::from_static("</api/v1>; rel=\"successor-version\""),
+    );
+    response
 }
 
 async fn render_template(state: &AppState, record: &storage::Record, mode: RenderMode) -> Response {
@@ -3561,5 +3577,93 @@ collections:
         drop(router);
         drop(reopened);
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[tokio::test]
+    async fn public_html_deprecation_headers_and_opt_out_preserve_apis() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+            )
+            .unwrap(),
+        );
+        let repo: Arc<dyn Repository> = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = Arc::new(application::ContentService::new(
+            Arc::clone(&registry),
+            Arc::clone(&repo),
+        ));
+        let record = service
+            .create_draft("articles", serde_json::json!({"title": "Headless"}))
+            .await
+            .unwrap();
+        service.publish(&record.id).await.unwrap();
+        let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
+            .finish();
+        let base_state = AppState::new(
+            service,
+            registry,
+            gql,
+            None,
+            None,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../themes/default/templates/record.html"),
+            false,
+        );
+
+        // Enabled by default: returns 200 with Deprecation + Link headers.
+        let enabled_app = auth_router(base_state.clone(), false);
+        let res = enabled_app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/articles/{}", record.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["deprecation"], "true");
+        assert_eq!(
+            res.headers()[header::LINK],
+            "</api/v1>; rel=\"successor-version\""
+        );
+
+        // Disabled via ENABLE_PUBLIC_HTML=0: public HTML returns 404, REST stays 200.
+        let disabled_app = auth_router(base_state.with_public_html(false), false);
+        let html_res = disabled_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/articles/{}", record.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_res.status(), StatusCode::NOT_FOUND);
+
+        let rest_res = disabled_app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/content/articles/{}", record.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rest_res.status(), StatusCode::OK);
     }
 }

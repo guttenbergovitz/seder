@@ -160,6 +160,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         env::var("COOKIE_SECURE")
             .map(|value| !matches!(value.as_str(), "0" | "false" | "no"))
             .unwrap_or(true),
+    )
+    .with_public_html(
+        env::var("ENABLE_PUBLIC_HTML")
+            .map(|value| !matches!(value.as_str(), "0" | "false" | "no"))
+            .unwrap_or(true),
     );
 
     let editor = if env::var("ENABLE_SCHEMA_EDITOR").as_deref() == Ok("1") {

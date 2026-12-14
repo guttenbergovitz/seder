@@ -14,7 +14,8 @@ process. Schema imports resolve against the file declaring the import.
 | `PORT` | `3000` | Port to listen on. |
 | `DATABASE_URL` | `./data/seder.db` | A `postgres://` or `postgresql://` URL selects PostgreSQL; anything else is a SQLite file path. The parent directory of a SQLite file is created if missing. |
 | `SCHEMA_PATH` | `./contenttypes.yaml` | The content type definitions ([grammar](contenttypes-yaml.md)). An invalid file stops the start with the failing paths. |
-| `TEMPLATE_PATH` | `./themes/default/templates/record.html` | The MiniJinja template for public pages and draft previews. Edits apply without a restart. |
+| `TEMPLATE_PATH` | `./themes/default/templates/record.html` | Deprecated ([ADR 0071](../adr/0071-public-html-transition.md)). MiniJinja template for legacy public HTML pages and themed draft previews. Edits apply without a restart. |
+| `ENABLE_PUBLIC_HTML` | enabled | `0`, `false` or `no` disable the deprecated public HTML route (`GET /{type}/{id}`) while keeping `/admin`, `/graphql`, `/api/v1` and `/media` active ([ADR 0071](../adr/0071-public-html-transition.md)). |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD` | unset | Enable the single administrator login. Set both or neither; one alone stops the start. No default account exists ([authentication](api-authentication.md)). |
 | `GRAPHQL_ADMIN_TOKEN` | unset | Enables GraphQL mutations for requests with `Authorization: Bearer <token>`. Unset or empty disables them. |
 | `COOKIE_SECURE` | enabled | `0`, `false` or `no` drop the `Secure` flag from the session cookie, for local plain HTTP only. |

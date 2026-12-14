@@ -202,9 +202,9 @@ fallback under ADR 0044.
 
 GraphQL and the REST content API (`/api/v1`,
 [ADR 0069](documentation/adr/0069-rest-content-api.md)) are implemented over
-the shared application services. The transition from the existing public
-HTML routes is planned under
-[ADR 0057](documentation/adr/0057-headless-content-delivery.md).
+the shared application services. Built-in public HTML routes (`/{type}/{id}`)
+are deprecated under [ADR 0071](documentation/adr/0071-public-html-transition.md),
+emit `Deprecation: true` headers and can be disabled with `ENABLE_PUBLIC_HTML=0`.
 The built-in theme serves the admin. A future preview may display a draft
 rendered by the consuming application.
 
