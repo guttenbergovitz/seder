@@ -137,6 +137,8 @@ without writing (`seder-aze.4`,
 `video` fields store YouTube, Vimeo and Dailymotion videos with oEmbed
 metadata looked up in the admin, and render a player that loads on click
 (`seder-aze.24.9`, [ADR 0056](documentation/adr/0056-video-field-and-rich-text-embeds.md)).
+Rich text can embed those videos, X and Bluesky posts as quotations, and
+Google Maps and OpenStreetMap maps that load on click (`seder-aze.24.23`).
 The editor submits all fields in one form and reveals a tab with a validation
 error. Scalar fallback values are resolved at read time in GraphQL and themes.
 The editor shows inherited values, and clearing an override restores its
@@ -146,7 +148,7 @@ fallback under ADR 0044.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Record-backed choices, embeds of posts and maps in rich text, and a location field. |
+| Editorial fields | Record-backed choices, Mastodon embeds and a location field. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Migration files for renames and conversions, installable themes, typed queries, unique slugs and public routing. |

@@ -1,6 +1,6 @@
 # ADR 0056: Video field and rich text embeds
 
-- **Status:** Accepted (video); posts and maps proposed
+- **Status:** Accepted
 - **Date:** 2026-12-14
 
 ## Context
@@ -46,10 +46,12 @@ or render provider HTML.
 fixed player URL template:
 
 - video: YouTube, Vimeo and Dailymotion;
-- posts (rich text only): Bluesky, X and Mastodon on configured instances;
-- maps (rich text only): Google Maps share or embed links and
-  OpenStreetMap links. These have no oEmbed; the link is parsed and no
-  request is made.
+- posts (rich text only): Bluesky and X. Mastodon needs a configured list
+  of instances and is left for later;
+- maps (rich text only): Google Maps place, search, coordinate and embed
+  links and OpenStreetMap links. These have no oEmbed; the link is parsed
+  and no request is made. Shortened `maps.app.goo.gl` links would need a
+  redirect lookup and are rejected.
 
 The server requests a provider's endpoint with a canonical link built from
 the parsed video ID, so it never requests an address supplied by an editor.
@@ -84,8 +86,9 @@ player built from the provider's template and `id`: an `<iframe>` with a
 fixed origin (`youtube-nocookie.com` for YouTube, Vimeo with `dnt=1`) and
 the stored aspect ratio. The thumbnail is loaded from the provider's image
 host, which is the only request to the provider before a click. Posts render as a blockquote with the fetched text, author
-and a link; the provider's script is not loaded. Maps render as a
-sandboxed provider iframe. Themes may use the structured value instead.
+and a link; the provider's script is not loaded. Maps load on click like
+videos, from an embed address derived from the parsed link. Themes may use
+the structured value instead.
 
 **Fields.** `type: video` stores one video value. Rich text gains an
 `embed` block node accepting every provider kind.
@@ -94,9 +97,9 @@ sandboxed provider iframe. Themes may use the structured value instead.
 and the `ring` provider is the smallest option that fits the synchronous,
 bounded requests.
 
-**Scope now.** The `video` field with YouTube, Vimeo and Dailymotion is
-accepted and implemented first. The rich text `embed` node, posts and maps
-stay proposed until the open questions are settled.
+**Stored post and map values.** A post stores its provider, canonical
+link, author and text; a map stores its provider and the pasted link, from
+which the embed address is derived on every render.
 
 ## Consequences
 
@@ -108,7 +111,5 @@ stay proposed until the open questions are settled.
 - Fetched metadata can go stale; saving refreshes it.
 - A location field with geocoding is separate work (`seder-aze.24.22`).
 
-## Open questions
-
-- Posts: is the blockquote enough, or should a theme be able to opt in to
-  the provider's script?
+Posts render without the provider's script. A theme that wants the
+provider's own presentation can build it from the stored link.

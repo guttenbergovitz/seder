@@ -2490,3 +2490,16 @@ pre.readonly-value {
 .video-field__caption {
   margin-top: 10px;
 }
+
+/* Rich text embeds show a card, not the provider's player (ADR 0056). */
+.rich-content .rich-embed {
+  margin: 0 0 0.85em;
+  cursor: pointer;
+}
+
+.rich-content .rich-embed em,
+[data-rich-embed-preview] em {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 13px;
+}

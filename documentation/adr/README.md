@@ -79,4 +79,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0053 | [Tables in rich text and the table field](0053-tables-in-rich-text-and-the-table-field.md) | Accepted |
 | 0054 | [Field labels, help and editor visibility](0054-field-labels-help-and-editor-visibility.md) | Accepted |
 | 0055 | [Semantic schema change checks](0055-semantic-schema-change-checks.md) | Accepted |
-| 0056 | [Video field and rich text embeds](0056-video-field-and-rich-text-embeds.md) | Accepted (video); posts and maps proposed |
+| 0056 | [Video field and rich text embeds](0056-video-field-and-rich-text-embeds.md) | Accepted |

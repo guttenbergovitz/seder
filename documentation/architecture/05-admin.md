@@ -143,6 +143,11 @@ grids the help is kept for assistive technology only. Hidden fields are not
 rendered, read-only fields show their value as text, and saving keeps the
 stored value of both ([ADR 0054](../adr/0054-field-labels-help-and-editor-visibility.md)).
 
+The rich text toolbar's embed button opens a panel for a video, X or
+Bluesky post, or Google Maps or OpenStreetMap link. `/admin/embed-lookup`
+adds oEmbed metadata for videos and posts and parses map links without a
+request; the editor shows a card, not the provider's player.
+
 Video fields replace their JSON textarea with a link input. Pasting a
 YouTube, Vimeo or Dailymotion link calls `/admin/video-lookup`, which reads
 the provider's oEmbed endpoint (5 seconds, 64 KB, no redirects) and returns

@@ -1,5 +1,5 @@
+pub mod embed;
 pub mod media;
-pub mod video;
 
 use media::{MediaKind, MediaStore};
 use minijinja::Environment;

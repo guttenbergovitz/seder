@@ -647,3 +647,38 @@ test('keeps a pasted video link and renders a click-to-load player', async ({ pa
   await page.getByRole('link', { name: /Play video/ }).click();
   await expect(page.locator('iframe')).toHaveAttribute('src', 'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1');
 });
+
+test('embeds a map in rich text that loads on click', async ({ page }) => {
+  await page.locator('input[name=title]').fill('Harbour map');
+  const editor = page.locator('[data-rich-editor]').first();
+  await editor.locator('.rich-content').click();
+  await page.keyboard.type('Where to find us');
+  await editor.getByRole('button', { name: 'Embed a video, post or map' }).click();
+  const panel = editor.getByRole('group', { name: 'Embed' });
+  await panel.getByLabel('Embed link').fill('https://example.com/page');
+  await expect(panel.locator('[data-rich-embed-status]')).toContainText('Use a YouTube');
+  await expect(panel.getByRole('button', { name: 'Insert embed' })).toBeDisabled();
+  await panel.getByLabel('Embed link').fill('https://www.openstreetmap.org/#map=16/54.44690/18.57170');
+  await expect(panel.locator('[data-rich-embed-preview]')).toContainText('OpenStreetMap');
+  await panel.getByLabel('Caption').fill('Pier <south>');
+  await panel.getByRole('button', { name: 'Insert embed' }).click();
+  await expect(editor.locator('.rich-content .rich-embed')).toContainText('Pier <south>');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const saved = JSON.parse(await page.locator('textarea[name=body]').inputValue());
+  expect(saved.content.at(-1)).toEqual({
+    type: 'embed',
+    attrs: { provider: 'openstreetmap', url: 'https://www.openstreetmap.org/#map=16/54.44690/18.57170', caption: 'Pier <south>' },
+  });
+  await editor.locator('.rich-content .rich-embed').click();
+  await editor.getByRole('button', { name: 'Embed a video, post or map' }).click();
+  await expect(panel.getByRole('button', { name: 'Update embed' })).toBeVisible();
+  await panel.getByRole('button', { name: 'Cancel' }).click();
+
+  await page.goto(page.url().replace('/edit', '/preview'));
+  await expect(page.locator('figcaption')).toHaveText('Pier <south>');
+  await expect(page.locator('iframe')).toHaveCount(0);
+  await page.getByRole('link', { name: /Show map: 54.4469, 18.5717 \(OpenStreetMap\)/ }).click();
+  await expect(page.locator('iframe')).toHaveAttribute('src', /^https:\/\/www\.openstreetmap\.org\/export\/embed\.html\?bbox=/);
+});

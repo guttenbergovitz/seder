@@ -8,6 +8,7 @@ import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table
 const ALLOWED = {
   heading: ['level'], orderedList: ['start'], image: ['media', 'alt', 'caption'], table: ['caption'],
   tableCell: ['colspan', 'rowspan'], tableHeader: ['colspan', 'rowspan'],
+  embed: ['provider', 'url', 'id', 'hash', 'title', 'author', 'thumbnail', 'width', 'height', 'text', 'caption'],
 };
 const SPANS = new Set(['colspan', 'rowspan']);
 
@@ -84,6 +85,40 @@ const SederImage = TiptapNode.create({
     return node.attrs.caption
       ? ['figure', { 'data-media': node.attrs.media, class: 'rich-figure' }, image, ['figcaption', {}, node.attrs.caption]]
       : ['figure', { 'data-media': node.attrs.media, class: 'rich-figure' }, image];
+  },
+});
+
+const PROVIDERS = {
+  youtube: 'YouTube', vimeo: 'Vimeo', dailymotion: 'Dailymotion', x: 'X', bluesky: 'Bluesky',
+  google: 'Google Maps', openstreetmap: 'OpenStreetMap',
+};
+
+// A video, post or map (ADR 0056). The value lives in the node's
+// attributes; the editor shows a card, never the provider's player.
+function embedCard(attrs) {
+  const label = attrs.title || attrs.text || attrs.url;
+  const meta = [attrs.author, PROVIDERS[attrs.provider]].filter(Boolean).join(' · ');
+  const text = ['div', {}, ['strong', {}, label], ['span', {}, meta]];
+  const card = attrs.thumbnail ? [['img', { src: attrs.thumbnail, alt: '', loading: 'lazy' }], text] : [text];
+  return attrs.caption ? [...card, ['em', {}, attrs.caption]] : card;
+}
+
+const EMBED_KEYS = ['provider', 'url', 'id', 'hash', 'title', 'author', 'thumbnail', 'width', 'height', 'text', 'caption'];
+const SederEmbed = TiptapNode.create({
+  name: 'embed',
+  group: 'block',
+  atom: true,
+  selectable: true,
+  draggable: true,
+  addAttributes() {
+    return Object.fromEntries(EMBED_KEYS.map(key => [key, { default: null }]));
+  },
+  parseHTML() {
+    return [{ tag: 'div[data-embed]', getAttrs: element => { try { return JSON.parse(element.dataset.embed); } catch { return false; } } }];
+  },
+  renderHTML({ node }) {
+    const attrs = Object.fromEntries(Object.entries(node.attrs).filter(([, value]) => value != null));
+    return ['div', { class: 'video-card rich-embed', 'data-embed': JSON.stringify(attrs) }, ...embedCard(attrs)];
   },
 });
 
@@ -273,6 +308,7 @@ function mount(root) {
       }),
       ...field ? [TableDocument] : [MoveBlock],
       ...!field || field.images ? [SederImage] : [],
+      ...field ? [] : [SederEmbed],
       SederTable.configure({ resizable: false, allowTableNodeSelection: false }),
       TableRow,
       TableHeader.extend({ content: cellContent }),
@@ -419,6 +455,83 @@ function mount(root) {
     if (event.key === 'Enter' || event.key === 'Escape') { event.preventDefault(); editor.commands.focus(); }
   });
 
+  // Embed panel: paste a link, check the preview, add a caption.
+  const embedBar = root.querySelector('[data-rich-embed]');
+  const embedUrl = embedBar.querySelector('[data-rich-embed-url]');
+  const embedStatus = embedBar.querySelector('[data-rich-embed-status]');
+  const embedPreview = embedBar.querySelector('[data-rich-embed-preview]');
+  const embedCaption = embedBar.querySelector('[data-rich-embed-caption]');
+  const embedApply = embedBar.querySelector('[data-rich-embed-apply]');
+  const embedRemove = embedBar.querySelector('[data-rich-embed-remove]');
+  let embedValue = null;
+  let embedRequest = 0;
+  const showEmbed = () => {
+    embedApply.disabled = !embedValue;
+    embedPreview.hidden = !embedValue;
+    embedPreview.replaceChildren();
+    if (!embedValue) return;
+    for (const [tag, attrs, ...children] of embedCard(embedValue)) {
+      const element = Object.assign(document.createElement(tag), tag === 'img' ? attrs : {});
+      if (tag === 'div') {
+        for (const [child, , text] of children) element.append(Object.assign(document.createElement(child), { textContent: text }));
+      } else if (tag !== 'img') element.textContent = children[0];
+      embedPreview.append(element);
+    }
+  };
+  const lookUpEmbed = async () => {
+    const current = ++embedRequest;
+    const link = embedUrl.value.trim();
+    if (!link) { embedValue = null; embedStatus.textContent = ''; showEmbed(); return; }
+    if (embedValue && embedValue.url === link) return;
+    embedStatus.textContent = 'Looking up the link…';
+    let reply = null;
+    let ok = false;
+    try {
+      const response = await fetch(`/admin/embed-lookup?url=${encodeURIComponent(link)}`, { headers: { Accept: 'application/json' } });
+      ok = response.ok;
+      reply = await response.json();
+    } catch {}
+    if (current !== embedRequest) return;
+    embedValue = ok ? reply : reply?.value ?? null;
+    embedStatus.textContent = ok ? '' : reply?.error ?? 'The link could not be looked up.';
+    showEmbed();
+  };
+  let embedTimer;
+  embedUrl.addEventListener('input', () => { clearTimeout(embedTimer); embedTimer = setTimeout(lookUpEmbed, 400); });
+  embedUrl.addEventListener('change', () => { clearTimeout(embedTimer); lookUpEmbed(); });
+  const openEmbed = () => {
+    const editing = editor.isActive('embed');
+    const attrs = editing ? editor.getAttributes('embed') : {};
+    embedValue = editing ? Object.fromEntries(Object.entries(attrs).filter(([, value]) => value != null)) : null;
+    embedUrl.value = embedValue?.url ?? '';
+    embedCaption.value = embedValue?.caption ?? '';
+    embedStatus.textContent = '';
+    embedRemove.hidden = !editing;
+    embedApply.textContent = editing ? 'Update embed' : 'Insert embed';
+    showEmbed();
+    embedBar.hidden = false;
+    embedUrl.focus();
+  };
+  const closeEmbed = () => { embedBar.hidden = true; editor.commands.focus(); };
+  embedApply.addEventListener('click', () => {
+    if (!embedValue) return;
+    const caption = embedCaption.value.trim();
+    const attrs = Object.fromEntries(EMBED_KEYS.map(key => [key, embedValue[key] ?? null]));
+    attrs.caption = caption || null;
+    const chain = editor.chain().focus();
+    if (editor.isActive('embed')) chain.updateAttributes('embed', attrs).run();
+    else chain.insertContent({ type: 'embed', attrs }).run();
+    embedBar.hidden = true;
+  });
+  embedRemove.addEventListener('click', () => {
+    editor.chain().focus().deleteSelection().run();
+    embedBar.hidden = true;
+  });
+  embedBar.querySelector('[data-rich-embed-cancel]').addEventListener('click', closeEmbed);
+  embedBar.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); closeEmbed(); }
+  });
+
   editor.on('seder-link', openLink);
   root.querySelector('[data-rich-link-apply]').addEventListener('click', applyLink);
   root.querySelector('[data-rich-link-remove]').addEventListener('click', () => {
@@ -441,6 +554,7 @@ function mount(root) {
     button.addEventListener('click', () => {
       if (button.dataset.richCommand === 'link') openLink();
       else if (button.dataset.richCommand === 'image') openImage();
+      else if (button.dataset.richCommand === 'embed') openEmbed();
       else COMMANDS[button.dataset.richCommand](editor);
     });
   }

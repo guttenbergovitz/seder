@@ -2,6 +2,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod embed;
 pub mod evolution;
 pub mod fallback;
 pub mod label;

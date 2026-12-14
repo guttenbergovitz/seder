@@ -13,6 +13,9 @@ to the product contract.
   shows a preview card with a caption; API writes may send a bare link.
   Provider HTML is never stored, and the default theme renders a thumbnail
   link that loads a privacy-enhanced player on click (ADR 0056).
+- Rich text embeds of videos, X and Bluesky posts, and Google Maps and
+  OpenStreetMap links. Posts render as quotations with their text and
+  author, without the provider's script; videos and maps load on click.
 
 ## [0.13.0] - 2026-12-14
 
