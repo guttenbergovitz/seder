@@ -6,6 +6,22 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-14
+
+### Added
+
+- Instance locale configuration (`locales: { default, supported, fallbacks }`)
+  and per-content-type localisation policies (`shared`, `fields` overlay mode
+  and `document` edition mode) with independent editorial (`fallback`) and
+  public (`public_fallback`) fallback chains (ADRs 0008, 0013 and 0037).
+- `record_translations` table in SQLite and PostgreSQL storing non-default
+  locale overlays and complete editions with independent publication state,
+  inbound reference checks and cascade delete.
+- Locale-aware resolution, translation completeness tracking, canonical/
+  `hreflang` `alternates`, REST translation endpoints under `/api/v1`,
+  GraphQL locale arguments and translation mutations, and an admin editor
+  locale switcher bar.
+
 ## [0.19.0] - 2026-12-14
 
 ### Added
