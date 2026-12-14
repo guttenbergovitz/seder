@@ -34,8 +34,8 @@ by Cargo. Start a test database, set `DATABASE_URL` to its connection string,
 then run `task test-postgres`. The tests run in parallel, also against a
 fresh database. Connection errors fail the explicitly invoked suite.
 
-After changing `contenttypes.yaml`, run `task schema:plan` to see what the
-next start does: it lists field-level changes, validates every current
+After changing `contenttypes.yaml`, run `task schema:plan` (outside Compose,
+`cargo run --locked -p api -- schema-plan`) to see what the next start does: it lists field-level changes, validates every current
 document and published snapshot against the new schema, and exits with 0
 (start proceeds), 2 (needs acknowledgement) or 1 (start refused). Comments
 and formatting are not changes. A start accepts the change on its own when
@@ -66,6 +66,11 @@ mutations. Disable Secure cookies only when testing over local plain HTTP:
     export GRAPHQL_ADMIN_TOKEN='<choose a separate private token>'
     export COOKIE_SECURE=0
     cargo run --locked -p api
+
+Every setting is listed in the
+[configuration reference](../reference/configuration.md), and
+[`.env.example`](../../.env.example) has a commented copy. For production,
+see the [deployment guide](deployment.md).
 
 Uploaded media are stored under `MEDIA_PATH` (default `./data/media`).
 `MEDIA_MAX_BYTES` limits one file (default 20 MiB, at most 100 MiB).

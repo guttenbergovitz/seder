@@ -6,6 +6,16 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- A configuration reference listing every setting, a deployment guide for
+  Docker and plain binaries, and README sections on defining content and
+  using the API. `.env.example` now lists every setting.
+
+### Changed
+
+- Seder is released under the MIT Licence.
+
 ## [0.14.0] - 2026-12-14
 
 ### Added

@@ -2,13 +2,14 @@
 
 **Status:** The target design below remains aspirational. SQLite and
 PostgreSQL repositories currently store JSON records and revision snapshots;
-the implemented lifecycle subset is described below. Typed query builders,
-the remaining tables and safe schema migrations are not implemented. See the
+the implemented lifecycle subset is described below. Schema changes are
+checked against stored content at start (ADR 0055). Typed query builders,
+the remaining tables and migration files are not implemented. See the
 [capability assessment](../product/assessment.md).
 
 Implements ADR 0003 (multi-database), ADR 0007 (one record engine), ADR
 0009 (revisions), ADR 0013 (overlay documents), ADR 0015 (advisory locks),
-ADR 0016 (schema hash, migrations).
+ADR 0016 (schema hash, migrations) and ADR 0055 (schema change checks).
 
 ## Principles
 

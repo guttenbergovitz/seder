@@ -2,8 +2,6 @@
 
 **A little order in a world of content.**
 
-In memory of Bob den Otter, creator of Bolt CMS. A focused and kind man.
-
 Seder is an independent Rust CMS project, evolving toward a lightweight,
 self-hosted, content-first system inspired by Bolt's declarative content
 model, editorial experience and template-driven rendering.
@@ -52,20 +50,63 @@ task test
 
 With `task dev`, open `http://127.0.0.1:3000/admin/login`. The
 [development guide](documentation/guides/development.md) covers the local
-Compose credentials and how to acknowledge an intentional schema change.
+Compose credentials and how to check an intentional schema change.
 Preview the shared admin controls at `http://127.0.0.1:3000/design-system`.
 
 To run outside Compose, use `cargo run --locked -p api` from the project
 root. Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` together to enable the admin
-login. Set `GRAPHQL_ADMIN_TOKEN` to enable GraphQL mutations. See
-[`.env.example`](.env.example) and the [authentication
-reference](documentation/reference/api-authentication.md).
+login. Set `GRAPHQL_ADMIN_TOKEN` to enable GraphQL mutations.
+[`.env.example`](.env.example) lists every setting; Seder reads the process
+environment only, so load a copy with `set -a; . ./.env; set +a` or
+`docker run --env-file .env`. The
+[configuration reference](documentation/reference/configuration.md)
+describes each setting.
+The [deployment guide](documentation/guides/deployment.md) covers
+production with Docker or a plain binary.
+
+## Define content
+
+Content types live in [`contenttypes.yaml`](contenttypes.yaml). Each type
+lists its fields; the admin forms, validation and GraphQL documents follow
+from it:
+
+```yaml
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true, max_length: 100}
+      body: {type: richtext}
+      cover_image: {type: image}
+```
+
+The [`contenttypes.yaml` reference](documentation/reference/contenttypes-yaml.md)
+lists every field type and option. Public pages render through the
+[default theme template](themes/default/templates/record.html), a MiniJinja
+file that `TEMPLATE_PATH` can replace.
+
+## Use the API
+
+GraphQL is served at `/graphql`, with a playground on `GET /graphql`. Reads
+return published content; mutations need
+`Authorization: Bearer <GRAPHQL_ADMIN_TOKEN>`:
+
+```graphql
+query {
+  listDocuments(type: "articles", options: {limit: 10}) { id data }
+}
+```
+
+See the [GraphQL reference](documentation/reference/graphql-api.md) and the
+[authentication reference](documentation/reference/api-authentication.md).
 
 ## Product and contributor documentation
 
 - [Product charter](documentation/product/charter.md): mission and target developer experience.
 - [Capability assessment](documentation/product/assessment.md): historical Slice 0 findings and baselines.
 - [Roadmap](documentation/ROADMAP.md): product slices and acceptance intent; durable work is tracked in Beads.
+- Architecture: [overview](documentation/architecture/00-overview.md), [content model](documentation/architecture/02-content-model.md), [storage](documentation/architecture/03-storage.md) and [admin](documentation/architecture/05-admin.md).
 - [ADR process](documentation/adr/README.md): accepted decisions and proposals.
 - [Design system](documentation/design-system/README.md): admin colours, typography, tokens, layout and components.
 - [Glossary](GLOSSARY.md): Seder content-model terms.
@@ -74,4 +115,10 @@ reference](documentation/reference/api-authentication.md).
 
 ## Licence
 
-Not yet specified.
+Seder is released under the [MIT Licence](LICENSE), © 2026 Krzysztof Krzyś.
+Bundled fonts use the SIL Open Font Licence and icons the Lucide ISC
+licence; their notices are in `crates/api/src/admin/assets`.
+
+---
+
+In memory of Bob den Otter, creator of Bolt CMS. A focused and kind man.
