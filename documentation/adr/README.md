@@ -90,3 +90,5 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0064 | [Modular content schema files](0064-modular-schema-files.md) | Accepted |
 | 0065 | [Singleton records and project settings](0065-singleton-records.md) | Accepted |
 | 0066 | [Persisted admin identities and role authorisation](0066-persistent-admin-identities.md) | Proposed |
+| 0067 | [Inline media upload and picker in editorial fields](0067-inline-media-upload-and-picker.md) | Accepted |
+| 0068 | [Inline creation and editing of related records](0068-inline-related-record-editing.md) | Accepted |

@@ -420,7 +420,48 @@ fn relation_markup() -> String {
 }
 
 fn overlay_markup(kind: &str, title: &str, content: &str) -> String {
-    format!("<div class='ui-stack'><button class='button button-secondary' type='button' data-open-dialog='{kind}-example'>Open {kind}</button><dialog class='ui-dialog ui-dialog--{kind}' id='{kind}-example' aria-labelledby='{kind}-heading'><div class='ui-dialog__body'><h3 id='{kind}-heading'>{title}</h3><p>{content}</p><button class='button button-secondary' type='button' data-close-dialog>Close</button></div></dialog></div>")
+    use super::super::ui::{action, dialog, drawer, escape_html, ButtonVariant};
+    let id = format!("{kind}-example");
+    let heading = format!("{kind}-heading");
+    let trigger = action(
+        ButtonVariant::Secondary,
+        &format!("Open {kind}"),
+        None,
+        false,
+        "",
+        &format!(" data-open-dialog='{id}'"),
+    );
+    let overlay = if kind == "drawer" {
+        drawer(
+            &id,
+            &heading,
+            title,
+            Some("Slide-over editor and picker container."),
+            "",
+            &format!("<p>{}</p>", escape_html(content)),
+        )
+    } else {
+        let close = action(
+            ButtonVariant::Secondary,
+            "Close",
+            None,
+            false,
+            "",
+            " data-close-dialog",
+        );
+        dialog(
+            &id,
+            &format!(" ui-dialog--{kind}"),
+            &heading,
+            "",
+            &format!(
+                "<div class='ui-dialog__body'><h3 id='{heading}'>{}</h3><p>{}</p>{close}</div>",
+                escape_html(title),
+                escape_html(content),
+            ),
+        )
+    };
+    format!("<div class='ui-stack'>{trigger}{overlay}</div>")
 }
 
 fn publish_panel_markup() -> String {

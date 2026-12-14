@@ -401,6 +401,19 @@ function mount(root) {
     }
     choose(chosenMedia);
   };
+  const imageUpload = imageBar.querySelector('[data-rich-image-upload]');
+  imageUpload?.addEventListener('click', () => {
+    document.dispatchEvent(new CustomEvent('seder:open-media-drawer', {
+      detail: {
+        type: 'media:image',
+        onSelect: async option => {
+          chosenMedia = option.id;
+          await searchImages();
+          choose(option.id);
+        },
+      },
+    }));
+  });
   let imageTimer;
   imageSearch.addEventListener('input', () => {
     clearTimeout(imageTimer);

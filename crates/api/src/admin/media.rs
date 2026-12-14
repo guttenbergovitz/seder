@@ -11,7 +11,7 @@ use axum::{
     extract::{Multipart, Path},
     http::HeaderMap,
     http::{header, HeaderValue, StatusCode},
-    response::{IntoResponse, Redirect, Response},
+    response::{IntoResponse, Json, Redirect, Response},
     Extension,
 };
 use serde_json::Value;
@@ -33,19 +33,38 @@ pub(super) fn upload_form(csrf: &str) -> String {
 pub(super) async fn upload(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("application/json"));
     let mut csrf = None;
+    let mut kind = None;
     let mut file = None;
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(error) => return (error.status(), error.body_text()).into_response(),
+            Err(error) => {
+                if wants_json {
+                    return (
+                        error.status(),
+                        Json(serde_json::json!({ "error": error.body_text() })),
+                    )
+                        .into_response();
+                }
+                return (error.status(), error.body_text()).into_response();
+            }
         };
         match field.name() {
             Some("csrf_token") => match field.text().await {
                 Ok(text) => csrf = Some(text),
+                Err(error) => return (error.status(), error.body_text()).into_response(),
+            },
+            Some("kind") => match field.text().await {
+                Ok(text) => kind = Some(text),
                 Err(error) => return (error.status(), error.body_text()).into_response(),
             },
             Some("file") => {
@@ -59,15 +78,72 @@ pub(super) async fn upload(
         }
     }
     if !csrf.is_some_and(|csrf| csrf_valid(&csrf, &session.csrf_token)) {
+        if wants_json {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Invalid CSRF token." })),
+            )
+                .into_response();
+        }
         return StatusCode::FORBIDDEN.into_response();
     }
     let (name, bytes) = file.unwrap_or_default();
     match state.service.upload_media(&name, &bytes).await {
-        Ok(record) => Redirect::to(&format!(
-            "/admin/records/{}/edit?notice=uploaded",
-            record.id
-        ))
-        .into_response(),
+        Ok(record) => {
+            let mime = record
+                .data
+                .get("mime")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if kind.as_deref() == Some("image") && !mime.starts_with("image/") {
+                let _ = state.service.delete_draft(&record.id).await;
+                let message = "Choose an image file (JPEG, PNG, GIF, WebP, AVIF or SVG).";
+                if wants_json {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": message })),
+                    )
+                        .into_response();
+                }
+                return Redirect::to(&format!(
+                    "/admin/media?upload_error={}",
+                    percent_encode(message)
+                ))
+                .into_response();
+            }
+            if wants_json {
+                let has_thumb = state
+                    .service
+                    .media_store()
+                    .is_some_and(|store| store.preset_names().iter().any(|name| name == "thumb"));
+                let thumb = if mime.starts_with("image/") {
+                    if has_thumb && mime != "image/svg+xml" {
+                        Some(format!("/admin/media/{}/thumb.webp", record.id))
+                    } else {
+                        Some(format!("/admin/media/{}/original", record.id))
+                    }
+                } else {
+                    None
+                };
+                return (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "id": record.id,
+                        "label": state.service.record_label(&record),
+                        "mime_type": mime,
+                        "thumbnail": thumb,
+                        "preview_url": format!("/admin/media/{}/original", record.id),
+                        "status": "draft",
+                    })),
+                )
+                    .into_response();
+            }
+            Redirect::to(&format!(
+                "/admin/records/{}/edit?notice=uploaded",
+                record.id
+            ))
+            .into_response()
+        }
         Err(error) => {
             let Some(messages) = editor_error_messages(&error) else {
                 return internal_error(error);
@@ -77,6 +153,13 @@ pub(super) async fn upload(
                 .map(|message| message.strip_prefix("file: ").unwrap_or(message))
                 .collect::<Vec<_>>()
                 .join(" ");
+            if wants_json {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": message })),
+                )
+                    .into_response();
+            }
             Redirect::to(&format!(
                 "/admin/media?upload_error={}",
                 percent_encode(&message)

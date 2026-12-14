@@ -54,7 +54,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=23'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=19' defer></script><script src='/admin/assets/components.js?v=2' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=24'><link rel='stylesheet' href='/admin/assets/components.css?v=2'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=20' defer></script><script src='/admin/assets/components.js?v=2' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -342,6 +342,34 @@ fn panel_header(id: &str, title: &str, metadata: Option<&str>) -> String {
     )
 }
 
+pub enum BadgeTone {
+    Neutral,
+    Accent,
+    Success,
+    Danger,
+}
+
+pub fn badge(label: &str, tone: BadgeTone) -> String {
+    let modifier = match tone {
+        BadgeTone::Neutral => "",
+        BadgeTone::Accent => " badge--accent",
+        BadgeTone::Success => " badge--success",
+        BadgeTone::Danger => " badge--danger",
+    };
+    format!(
+        "<span class='badge{modifier}'>{}</span>",
+        escape_html(label)
+    )
+}
+
+pub fn alert(classes: &str, message: &str) -> String {
+    format!(
+        "<div class='alert{classes}' role='alert'>{}<p>{}</p></div>",
+        icon(Icon::Alert),
+        escape_html(message),
+    )
+}
+
 pub fn validation_alert(errors: &[&str]) -> String {
     let items = errors
         .iter()
@@ -351,6 +379,51 @@ pub fn validation_alert(errors: &[&str]) -> String {
         "<div class='alert' role='alert'>{}<div><h2>Please correct these errors</h2><ul>{items}</ul></div></div>",
         icon(Icon::Alert)
     )
+}
+
+/// The classes, attributes and body are trusted markup supplied by the caller.
+pub fn dialog(id: &str, classes: &str, labelled_by: &str, attributes: &str, body: &str) -> String {
+    format!(
+        "<dialog class='ui-dialog{classes}' id='{}' aria-labelledby='{}'{attributes}>{body}</dialog>",
+        escape_html(id),
+        escape_html(labelled_by),
+    )
+}
+
+/// Renders a slide-over drawer dialog with a sticky header and scrollable body.
+pub fn drawer(
+    id: &str,
+    heading_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    attributes: &str,
+    body: &str,
+) -> String {
+    let subtitle = subtitle
+        .map(|text| format!("<p class='field-note'>{}</p>", escape_html(text)))
+        .unwrap_or_default();
+    let close = icon_action(Icon::Close, "Close", "", " data-close-dialog");
+    let content = format!(
+        "<div class='ui-drawer__header'><div><h2 id='{}'>{}</h2>{subtitle}</div>{close}</div><div class='ui-drawer__body'>{body}</div>",
+        escape_html(heading_id),
+        escape_html(title),
+    );
+    dialog(
+        id,
+        " ui-dialog--drawer ui-drawer",
+        heading_id,
+        attributes,
+        &content,
+    )
+}
+
+/// Renders a data table with trusted header and row cell markup.
+pub fn data_table(class: &str, headers: &[&str], rows: &str) -> String {
+    let head = headers
+        .iter()
+        .map(|header| format!("<th>{header}</th>"))
+        .collect::<String>();
+    format!("<table class='{class}'><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>")
 }
 
 pub fn escape_html(value: &str) -> String {

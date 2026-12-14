@@ -90,7 +90,15 @@ Relation fields and component block references use a combobox that
 searches drafts of the target type by label through
 `GET /admin/{type}/options`
 ([ADR 0042](../adr/0042-record-labels-and-reference-pickers.md)). The
-selected record shows its label with Open and Clear controls; multiple
+selected record shows its label with Open, Edit and Clear controls, and
+non-media pickers offer a New action that opens a slide-over drawer
+(`/admin/{type}/drawer/new` and `/admin/records/{id}/drawer/edit`) so
+editors can create or quick-edit related records, vocabulary terms and
+reusable components without leaving the host form
+([ADR 0068](../adr/0068-inline-related-record-editing.md)). Media pickers
+and the rich-text image panel share an inline upload and library drawer
+backed by JSON upload responses on `POST /admin/media/upload`
+([ADR 0067](../adr/0067-inline-media-upload-and-picker.md)). Multiple
 relations hide records already chosen. Without JavaScript the field is an ID
 input with a datalist of the first 100 drafts.
 

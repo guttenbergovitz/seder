@@ -913,3 +913,52 @@ test('shows shared field feedback in the standalone catalogue', async ({ browser
   expect(writes).toEqual([]);
   await page.close();
 });
+
+for (const colorScheme of ['light', 'dark']) {
+  test(`uploads media and creates a related term inline via drawers in the ${colorScheme} theme`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme });
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+    const unsavedTitle = `Inline drawer draft (${colorScheme})`;
+    await page.locator('input[name=title]').fill(unsavedTitle);
+
+    // 1. Inline media upload from an image field without losing the unsaved title.
+    const coverPicker = page.locator('[data-reference-type="media:image"]').first();
+    await coverPicker.getByRole('button', { name: 'Upload' }).click();
+    const mediaDrawer = page.locator('[data-media-drawer]');
+    await expect(mediaDrawer).toBeVisible();
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP8z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC',
+      'base64',
+    );
+    await mediaDrawer.locator('[data-media-drawer-file]').setInputFiles({
+      name: `inline-${colorScheme}.png`,
+      mimeType: 'image/png',
+      buffer: png,
+    });
+    await expect(mediaDrawer).toBeHidden();
+    await expect(coverPicker.locator('[data-reference-value]')).not.toHaveValue('');
+    await expect(page.locator('input[name=title]')).toHaveValue(unsavedTitle);
+
+    // 2. Inline related-record creation and quick-edit in a slide-over drawer.
+    const reviewerPicker = page.locator('[data-reference-type=reviewers]').first();
+    await reviewerPicker.getByRole('button', { name: 'New' }).click();
+    const recordDrawer = page.locator('[data-record-drawer]');
+    await expect(recordDrawer).toBeVisible();
+    const reviewerName = `Inline Reviewer (${colorScheme})`;
+    await recordDrawer.locator('input[name=name]').fill(reviewerName);
+    await recordDrawer.getByRole('button', { name: 'Publish now' }).click();
+    await expect(recordDrawer).toBeHidden();
+    await expect(reviewerPicker.getByRole('combobox')).toHaveValue(reviewerName);
+    await expect(page.locator('input[name=title]')).toHaveValue(unsavedTitle);
+
+    await reviewerPicker.getByRole('button', { name: 'Edit' }).click();
+    await expect(recordDrawer).toBeVisible();
+    const renamedReviewer = `Edited Reviewer (${colorScheme})`;
+    await recordDrawer.locator('input[name=name]').fill(renamedReviewer);
+    await recordDrawer.getByRole('button', { name: 'Publish now' }).click();
+    await expect(recordDrawer).toBeHidden();
+    await expect(reviewerPicker.getByRole('combobox')).toHaveValue(renamedReviewer);
+    await expect(page.locator('input[name=title]')).toHaveValue(unsavedTitle);
+  });
+}

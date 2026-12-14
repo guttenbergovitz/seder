@@ -1,6 +1,6 @@
 use super::{
     csrf_valid, display_timestamp, editor_response_with_schedule, internal_error,
-    ui::{action, escape_html, labelled_field, ButtonVariant},
+    ui::{action, badge as ui_badge, escape_html, labelled_field, BadgeTone, ButtonVariant},
     AppState, AuthenticatedSession,
 };
 use application::{
@@ -139,13 +139,13 @@ pub(super) async fn change(
     .await
 }
 
-pub(super) fn badge(schedule: &Schedule) -> &'static str {
+pub(super) fn badge(schedule: &Schedule) -> String {
     if schedule.error.is_some() {
-        "<span class='badge badge--danger'>Schedule failed</span>"
+        ui_badge("Schedule failed", BadgeTone::Danger)
     } else if schedule.is_active() {
-        "<span class='badge badge--accent'>Scheduled</span>"
+        ui_badge("Scheduled", BadgeTone::Accent)
     } else {
-        ""
+        String::new()
     }
 }
 
@@ -168,7 +168,7 @@ pub(super) fn render(
     panel.push_str(
         "<section class='ui-stack u-gap-small publish-schedule' aria-label='Publication schedule'>",
     );
-    panel.push_str(badge(schedule));
+    panel.push_str(&badge(schedule));
     if active {
         panel.push_str("<dl class='publish-meta'>");
         for (label, time) in [
@@ -206,14 +206,13 @@ pub(super) fn render(
         &format!(" data-schedule-trigger data-open-dialog='{dialog}' aria-haspopup='dialog'"),
     ));
     panel.push_str("<p class='field-note' data-schedule-save-first hidden>Save your changes before changing the schedule.</p></section>");
-    let mut html = format!(
-        "<dialog class='ui-dialog schedule-dialog' id='{dialog}' aria-labelledby='{dialog}-title'{}><form class='ui-dialog__body ui-stack' method='post' data-publication-action action='/admin/records/{id}/schedule'><input type='hidden' name='csrf_token' value='{}'><input type='hidden' name='revision' value='{}'><input type='hidden' name='version' value='{}'><div><h3 id='{dialog}-title'>{title}</h3><p class='field-note'>Publication uses saved revision {}. Saving another draft leaves this schedule unchanged.</p></div>",
-        if feedback.is_some() { " data-reopen-schedule" } else { "" },
+    let mut form_body = format!(
+        "<form class='ui-dialog__body ui-stack' method='post' data-publication-action action='/admin/records/{id}/schedule'><input type='hidden' name='csrf_token' value='{}'><input type='hidden' name='revision' value='{}'><input type='hidden' name='version' value='{}'><div><h3 id='{dialog}-title'>{title}</h3><p class='field-note'>Publication uses saved revision {}. Saving another draft leaves this schedule unchanged.</p></div>",
         escape_html(csrf), state.draft_revision, schedule.version, state.draft_revision,
     );
     if let Some(feedback) = feedback {
         let _ = write!(
-            html,
+            form_body,
             "<p role='alert' class='field-note'>{}</p>",
             escape_html(feedback.message)
         );
@@ -244,18 +243,18 @@ pub(super) fn render(
                 .unwrap_or_default(),
         };
         let field_id = format!("{dialog}-{name}");
-        html.push_str(&labelled_field(&field_id, label, "", ""));
+        form_body.push_str(&labelled_field(&field_id, label, "", ""));
         let _ = write!(
-            html,
+            form_body,
             "<input type='datetime-local' id='{field_id}' step='1' name='{name}' value='{}'></div>",
             escape_html(&value)
         );
     }
     if state.status != PublicationStatus::Draft {
-        html.push_str("<p class='field-note'>Leave the publish time blank to schedule only expiry of the current public version.</p>");
+        form_body.push_str("<p class='field-note'>Leave the publish time blank to schedule only expiry of the current public version.</p>");
     }
-    html.push_str("<div class='dialog-actions'>");
-    html.push_str(&action(
+    form_body.push_str("<div class='dialog-actions'>");
+    form_body.push_str(&action(
         ButtonVariant::Secondary,
         "Close",
         None,
@@ -264,7 +263,7 @@ pub(super) fn render(
         " data-close-dialog",
     ));
     if active {
-        html.push_str(&action(
+        form_body.push_str(&action(
             ButtonVariant::Danger,
             "Cancel schedule",
             None,
@@ -273,7 +272,7 @@ pub(super) fn render(
             " name='intent' value='cancel' formnovalidate",
         ));
     }
-    html.push_str(&action(
+    form_body.push_str(&action(
         ButtonVariant::Primary,
         "Save schedule",
         None,
@@ -281,14 +280,33 @@ pub(super) fn render(
         "",
         " name='intent' value='save'",
     ));
-    html.push_str("</div></form></dialog>");
+    form_body.push_str("</div></form>");
+    let mut html = super::ui::dialog(
+        &dialog,
+        " schedule-dialog",
+        &format!("{dialog}-title"),
+        if feedback.is_some() {
+            " data-reopen-schedule"
+        } else {
+            ""
+        },
+        &form_body,
+    );
     if active {
-        let _ = write!(
-            html,
-            "<dialog class='ui-dialog' id='schedule-replace-{id}' aria-labelledby='schedule-replace-{id}-title' data-schedule-replace><div class='ui-dialog__body ui-stack'><h3 id='schedule-replace-{id}-title'>Publish immediately?</h3><p>Publishing immediately cancels the scheduled publication and expiry.</p><div class='dialog-actions'>{}{}</div></div></dialog>",
+        let replace_id = format!("schedule-replace-{id}");
+        let replace_title = format!("{replace_id}-title");
+        let replace_body = format!(
+            "<div class='ui-dialog__body ui-stack'><h3 id='{replace_title}'>Publish immediately?</h3><p>Publishing immediately cancels the scheduled publication and expiry.</p><div class='dialog-actions'>{}{}</div></div>",
             action(ButtonVariant::Secondary, "Keep schedule", None, false, "", " data-close-dialog"),
             action(ButtonVariant::Primary, "Publish immediately", None, false, "", " data-confirm-immediate"),
         );
+        html.push_str(&super::ui::dialog(
+            &replace_id,
+            "",
+            &replace_title,
+            " data-schedule-replace",
+            &replace_body,
+        ));
     }
     html
 }

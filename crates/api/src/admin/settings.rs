@@ -332,7 +332,7 @@ fn render(
             }
             content.push_str("</nav>");
         }
-        use super::ui::{form_action, ButtonVariant};
+        use super::ui::{form_action, labelled_field, ButtonVariant};
         let filename = files
             .files
             .get(selected)
@@ -343,8 +343,8 @@ fn render(
             })
             .unwrap_or_default();
         content.push_str(&format!(
-            "<form class='ui-stack' method='post' action='{SETTINGS_PATH}'><input type='hidden' name='csrf_token' value='{}'><input type='hidden' name='version' value='{}'><input type='hidden' name='file' value='{selected}'><label class='field'><span class='field-label'>{}</span><textarea class='code-input' name='yaml' rows='24' spellcheck='false'>\n{}</textarea></label><div class='ui-cluster'>",
-            escape_html(&session.csrf_token), escape_html(version), escape_html(&filename), escape_html(yaml),
+            "<form class='ui-stack' method='post' action='{SETTINGS_PATH}'><input type='hidden' name='csrf_token' value='{}'><input type='hidden' name='version' value='{}'><input type='hidden' name='file' value='{selected}'>{}<textarea class='code-input' id='schema-yaml' name='yaml' rows='24' spellcheck='false'>\n{}</textarea></div><div class='ui-cluster'>",
+            escape_html(&session.csrf_token), escape_html(version), labelled_field("schema-yaml", &escape_html(&filename), "", ""), escape_html(yaml),
         ));
         // Only the Save button is primary. Named submitters select the action.
         for (intent, label, variant) in [

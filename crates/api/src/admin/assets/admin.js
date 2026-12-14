@@ -252,6 +252,27 @@ function enhanceReference(picker) {
   preview.alt = '';
   preview.hidden = true;
   preview.addEventListener('error', () => { preview.hidden = true; });
+  const uploadButton = isMedia ? document.createElement('button') : null;
+  if (uploadButton) {
+    uploadButton.type = 'button';
+    uploadButton.className = 'button button-secondary button-small reference-upload';
+    uploadButton.textContent = 'Upload';
+    uploadButton.setAttribute('aria-haspopup', 'dialog');
+  }
+  // Depth-1 inline record creation/editing for non-media references (ADR 0068).
+  const allowInlineRecord = !isMedia && !picker.closest('[data-record-drawer]') && Boolean(document.querySelector('[data-record-drawer]'));
+  const createButton = allowInlineRecord ? document.createElement('button') : null;
+  const editButton = allowInlineRecord ? document.createElement('button') : null;
+  if (createButton && editButton) {
+    createButton.type = 'button';
+    createButton.className = 'button button-secondary button-small reference-inline-action';
+    createButton.textContent = 'New';
+    createButton.setAttribute('aria-haspopup', 'dialog');
+    editButton.type = 'button';
+    editButton.className = 'button button-secondary button-small reference-inline-action';
+    editButton.textContent = 'Edit';
+    editButton.setAttribute('aria-haspopup', 'dialog');
+  }
   if (isMedia) picker.classList.add('reference-picker--media');
   search.id = value.id;
   value.removeAttribute('id');
@@ -261,7 +282,11 @@ function enhanceReference(picker) {
   value.removeAttribute('list');
   picker.prepend(search);
   if (isMedia) picker.prepend(preview);
-  picker.append(clear, open, list);
+  picker.append(clear, open);
+  if (uploadButton) picker.append(uploadButton);
+  if (editButton) picker.append(editButton);
+  if (createButton) picker.append(createButton);
+  picker.append(list);
 
   let options = [];
   let active = -1;
@@ -271,6 +296,7 @@ function enhanceReference(picker) {
   const showSelection = () => {
     search.value = value.value ? label(value.value) : '';
     open.hidden = clear.hidden = !value.value;
+    if (editButton) editButton.hidden = !value.value;
     open.href = `/admin/records/${encodeURIComponent(value.value)}/edit`;
     picker.classList.toggle('has-value', value.value !== '');
     if (isMedia) {
@@ -301,6 +327,36 @@ function enhanceReference(picker) {
     showSelection();
     value.dispatchEvent(new Event('change', { bubbles: true }));
   };
+  uploadButton?.addEventListener('click', () => {
+    document.dispatchEvent(new CustomEvent('seder:open-media-drawer', {
+      detail: {
+        type: picker.dataset.referenceType,
+        onSelect: option => choose(option),
+      },
+    }));
+  });
+  createButton?.addEventListener('click', () => {
+    const params = new URLSearchParams();
+    if (picker.dataset.referenceFilter) params.set('filter', picker.dataset.referenceFilter);
+    const query = params.toString() ? `?${params}` : '';
+    document.dispatchEvent(new CustomEvent('seder:open-record-drawer', {
+      detail: {
+        title: `New ${picker.dataset.referenceType}`,
+        url: `/admin/${encodeURIComponent(picker.dataset.referenceType)}/drawer/new${query}`,
+        onSelect: option => choose(option),
+      },
+    }));
+  });
+  editButton?.addEventListener('click', () => {
+    if (!value.value) return;
+    document.dispatchEvent(new CustomEvent('seder:open-record-drawer', {
+      detail: {
+        title: `Edit ${label(value.value)}`,
+        url: `/admin/records/${encodeURIComponent(value.value)}/drawer/edit`,
+        onSelect: option => choose(option),
+      },
+    }));
+  });
   const taken = () => {
     const group = picker.closest('[data-collection]');
     if (!group?.querySelector(':scope > [data-relation-state]')) return new Set();
@@ -809,3 +865,190 @@ new MutationObserver(records => {
     }
   }
 }).observe(document.body, { childList: true, subtree: true });
+
+// Inline media upload and picker drawer (ADR 0067).
+const mediaDrawer = document.querySelector('[data-media-drawer]');
+if (mediaDrawer) {
+  const fileInput = mediaDrawer.querySelector('[data-media-drawer-file]');
+  const errorBox = mediaDrawer.querySelector('[data-media-drawer-error]');
+  const errorText = mediaDrawer.querySelector('[data-media-drawer-error-text]');
+  const statusNote = mediaDrawer.querySelector('[data-media-drawer-status]');
+  const searchInput = mediaDrawer.querySelector('[data-media-drawer-search]');
+  const results = mediaDrawer.querySelector('[data-media-drawer-results]');
+  let currentType = 'media';
+  let onSelect = null;
+  let searchSeq = 0;
+  let searchTimer;
+
+  const setError = message => {
+    errorBox.hidden = !message;
+    errorText.textContent = message || '';
+  };
+
+  const loadLibrary = async () => {
+    const seq = ++searchSeq;
+    const params = new URLSearchParams({ q: searchInput.value.trim() });
+    try {
+      const response = await fetch(`/admin/${encodeURIComponent(currentType)}/options?${params}`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) throw new Error(response.status);
+      const items = await response.json();
+      if (seq !== searchSeq) return;
+      results.replaceChildren(...items.map(option => {
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'media-drawer__item';
+        if (option.thumbnail) {
+          const img = document.createElement('img');
+          img.src = option.thumbnail;
+          img.alt = '';
+          img.loading = 'lazy';
+          card.append(img);
+        }
+        const label = document.createElement('span');
+        label.textContent = option.label;
+        card.append(label);
+        card.addEventListener('click', () => {
+          referenceLabels[option.id] = option.label;
+          mediaDrawer.close();
+          onSelect?.(option);
+        });
+        return card;
+      }));
+      if (!items.length) {
+        const empty = document.createElement('p');
+        empty.className = 'field-note';
+        empty.textContent = 'No matching media yet. Upload a file above.';
+        results.append(empty);
+      }
+    } catch {
+      if (seq === searchSeq) results.textContent = 'Could not load media library.';
+    }
+  };
+
+  searchInput.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(loadLibrary, 150);
+  });
+
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    const csrf = document.querySelector('form input[name="csrf_token"]')?.value || '';
+    const form = new FormData();
+    form.append('csrf_token', csrf);
+    if (currentType === 'media:image') form.append('kind', 'image');
+    form.append('file', file);
+    setError('');
+    statusNote.textContent = 'Uploading…';
+    try {
+      const response = await fetch('/admin/media/upload', {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+        body: form,
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        setError(payload.error || 'Upload failed.');
+        statusNote.textContent = '';
+        return;
+      }
+      statusNote.textContent = '';
+      referenceLabels[payload.id] = payload.label;
+      mediaDrawer.close();
+      onSelect?.(payload);
+    } catch {
+      setError('Could not upload the file.');
+      statusNote.textContent = '';
+    } finally {
+      fileInput.value = '';
+    }
+  });
+
+  document.addEventListener('seder:open-media-drawer', event => {
+    currentType = event.detail?.type || 'media';
+    onSelect = event.detail?.onSelect || null;
+    fileInput.accept = currentType === 'media:image'
+      ? 'image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml'
+      : 'image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml,application/pdf';
+    searchInput.value = '';
+    setError('');
+    statusNote.textContent = '';
+    mediaDrawer.showModal();
+    loadLibrary();
+  });
+}
+
+// Slide-over drawer for creating and quick-editing related records (ADR 0068).
+const recordDrawer = document.querySelector('[data-record-drawer]');
+if (recordDrawer) {
+  const heading = recordDrawer.querySelector('#record-drawer-title');
+  const content = recordDrawer.querySelector('[data-record-drawer-content]');
+  let onRecordSaved = null;
+
+  const wireDrawerForm = () => {
+    content.querySelectorAll('[data-reference-picker]').forEach(enhanceReference);
+    const form = content.querySelector('[data-drawer-form]');
+    if (!form) return;
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      // Renumber any repeatable collections inside the drawer before serialising.
+      Array.from(form.querySelectorAll('[data-collection]')).reverse().forEach(group => {
+        const prefix = group.dataset.fieldName;
+        group.querySelectorAll(':scope > [data-collection-items] > [data-collection-item]').forEach((row, index) => {
+          const oldIndex = row.dataset.collectionIndex;
+          renameOrderedInputs(row, `${prefix}.${oldIndex}.`, `${prefix}.${index}.`);
+          row.dataset.collectionIndex = index;
+        });
+      });
+      const formData = new FormData(form);
+      if (event.submitter?.name) formData.set(event.submitter.name, event.submitter.value);
+      const body = new URLSearchParams();
+      for (const [key, value] of formData.entries()) body.append(key, String(value));
+      try {
+        const response = await fetch(form.action, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+          body,
+        });
+        if (response.ok) {
+          const saved = await response.json();
+          referenceLabels[saved.id] = saved.label;
+          recordDrawer.close();
+          onRecordSaved?.(saved);
+          return;
+        }
+        if (response.status === 422) {
+          content.innerHTML = await response.text();
+          wireDrawerForm();
+          return;
+        }
+        content.innerHTML = '<div class="alert" role="alert"><p>Could not save the related record.</p></div>';
+      } catch {
+        content.innerHTML = '<div class="alert" role="alert"><p>Could not save the related record.</p></div>';
+      }
+    });
+  };
+
+  document.addEventListener('seder:open-record-drawer', async event => {
+    const { title, url, onSelect } = event.detail || {};
+    if (!url) return;
+    onRecordSaved = onSelect || null;
+    heading.textContent = title || 'Related record';
+    content.innerHTML = '<p class="field-note">Loading…</p>';
+    recordDrawer.showModal();
+    try {
+      const response = await fetch(url, { headers: { Accept: 'text/html' } });
+      if (!response.ok) throw new Error(response.status);
+      content.innerHTML = await response.text();
+      wireDrawerForm();
+      content.querySelector('input:not([type="hidden"]), textarea, select')?.focus();
+    } catch {
+      content.innerHTML = '<div class="alert" role="alert"><p>Could not load the form.</p></div>';
+    }
+  });
+}
