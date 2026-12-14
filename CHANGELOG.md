@@ -6,6 +6,19 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-14
+
+### Added
+
+- Ordered YAML schema data migrations via `seder migrate [--dir <path>] [--dry-run]`
+  (defaulting to `MIGRATIONS_DIR` or `./migrations`), recorded with SHA-256
+  checksums in `schema_migrations` across SQLite and PostgreSQL (ADR 0016,
+  `seder-aze.29`).
+- Migration operations `rename_field`, `convert_field` (`text`, `integer`,
+  `number`, `boolean`, `string_list`, `single_string`) and `toggle_localized`
+  rewriting drafts, published snapshots and translation overlays consistently,
+  followed by ADR 0055 startup verification.
+
 ## [0.22.0] - 2026-12-14
 
 ### Added
