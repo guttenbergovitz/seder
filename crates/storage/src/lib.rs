@@ -117,6 +117,47 @@ impl RecordTranslation {
     }
 }
 
+/// A stored historical snapshot in `record_revisions` (ADR 0009, ADR 0072).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordRevision {
+    pub record_id: String,
+    pub revision: i64,
+    pub data: Value,
+    pub created_at: String,
+}
+
+/// Raised when an update's `expected_revision` does not match the stored revision (ADR 0072).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevisionConflict {
+    pub expected: i64,
+    pub actual: i64,
+}
+
+impl fmt::Display for RevisionConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "revision conflict: expected revision {}, found {}",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl Error for RevisionConflict {}
+
+/// An append-only editorial or administrative audit event (ADR 0072).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub id: String,
+    pub timestamp: String,
+    pub actor_id: Option<String>,
+    pub actor_username: String,
+    pub action: String,
+    pub resource_type: String,
+    pub resource_id: String,
+    pub details: Value,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct RelationReference {
     pub path: String,
@@ -257,6 +298,17 @@ pub trait Repository: Send + Sync {
         record: &UpdateRecord,
         references: Vec<RelationReference>,
         parent: Option<HierarchyParent>,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        self.update_checked_revision(id, record, references, parent, None)
+            .await
+    }
+    async fn update_checked_revision(
+        &self,
+        id: &str,
+        record: &UpdateRecord,
+        references: Vec<RelationReference>,
+        parent: Option<HierarchyParent>,
+        expected_revision: Option<i64>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn check_vocabulary_hierarchy(
         &self,
@@ -452,6 +504,24 @@ pub trait Repository: Send + Sync {
         record_id: &str,
         locale: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn list_revisions(
+        &self,
+        record_id: &str,
+    ) -> Result<Vec<RecordRevision>, Box<dyn Error + Send + Sync>>;
+    async fn get_revision(
+        &self,
+        record_id: &str,
+        revision: i64,
+    ) -> Result<Option<RecordRevision>, Box<dyn Error + Send + Sync>>;
+    async fn append_audit_event(
+        &self,
+        event: &AuditEvent,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    async fn list_audit_events(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<AuditEvent>, Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(

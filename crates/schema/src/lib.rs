@@ -157,6 +157,41 @@ pub struct RecordType {
     /// Per-content-type localisation policy (ADR 0037).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub localisation: Option<localisation::LocalisationPolicy>,
+    /// Optional per-content-type role overrides for editorial actions (ADR 0072).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<CollectionPermissions>,
+}
+
+/// Optional per-content-type role overrides for editorial actions (ADR 0072).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionPermissions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<Vec<String>>,
+}
+
+impl CollectionPermissions {
+    /// Returns `Some(true/false)` when `action` has an explicit role list,
+    /// or `None` when the global role policy applies.
+    pub fn allows(&self, action: &str, role: &str) -> Option<bool> {
+        let list = match action {
+            "create" => self.create.as_ref(),
+            "read" => self.read.as_ref(),
+            "update" => self.update.as_ref(),
+            "delete" => self.delete.as_ref(),
+            "publish" => self.publish.as_ref(),
+            _ => None,
+        }?;
+        Some(list.iter().any(|allowed| allowed == role))
+    }
 }
 
 impl RecordType {

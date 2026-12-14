@@ -77,6 +77,13 @@ editor's locale switcher. Editorial and public fallback chains (`none`,
 `default`, `chain`), explicit empty overrides, independent block ordering,
 locale-aware publication and `alternates` (`hreflang`) metadata are supported.
 
+Editorial maturity features ([ADR 0072](documentation/adr/0072-editorial-maturity.md))
+are implemented: non-destructive revision history and restore in the admin
+editor and `/api/v1`, optimistic concurrency (`ETag`/`If-Match` and hidden
+`__expected_revision` returning `409 Conflict` on stale saves), per-content-type
+`permissions` overrides in YAML, and a persisted `audit_events` log visible at
+`/admin/settings/audit` and `/api/v1/audit`.
+
 The registry validates relation targets across record kinds and nested fields.
 Relation fields and component block references use a combobox that searches
 drafts by a record label, set per type as a field or `{field}` pattern, and

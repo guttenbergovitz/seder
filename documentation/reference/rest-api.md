@@ -98,6 +98,13 @@ singleton.
 - `POST /api/v1/content/{type}/{id}/translations/{locale}/unpublish` → `204 No Content`
 - `DELETE /api/v1/content/{type}/{id}/translations/{locale}` → `204 No Content`
 
+### Revisions, optimistic concurrency and audit events
+
+- `GET /api/v1/content/{type}/{id}` returns `ETag: "<revision>"`; `PUT /api/v1/content/{type}/{id}` accepts `If-Match: "<revision>"` or `expected_revision` in the JSON body and returns `409 Conflict` when the revision is stale ([ADR 0072](../adr/0072-editorial-maturity.md)).
+- `GET /api/v1/content/{type}/{id}/revisions` — lists stored revisions in reverse order (`200 OK`, requires `read`)
+- `POST /api/v1/content/{type}/{id}/revisions/{revision}/restore` — restores historical revision as a new draft revision (`200 OK`, requires `update`)
+- `GET /api/v1/audit` — lists recent audit events (`200 OK`, `admin` role required)
+
 ### Create, update, publish, unpublish and delete
 
 - `POST /api/v1/content/{type}` — body `{"data": {...}, "locale": null, "base_id": null, "publish": false}` → `201 Created`

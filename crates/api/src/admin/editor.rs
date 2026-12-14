@@ -7,7 +7,9 @@ use super::{
     },
     AppState, RICH_TEXT_ASSET,
 };
-use application::{ApplicationError, LocaleCompleteness, Publication, PublicationStatus};
+use application::{
+    ApplicationError, LocaleCompleteness, Publication, PublicationStatus, RecordRevision,
+};
 use axum::{
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
@@ -119,6 +121,8 @@ async fn editor_response_inner(
         }
     }
     let mut publication = None;
+    let mut revisions: Vec<RecordRevision> = Vec::new();
+    let mut current_revision: Option<i64> = None;
     if let Some(id) = record_id {
         match state.service.publication(&[id.to_string()]).await {
             Ok(mut states) => publication = states.remove(id),
@@ -126,6 +130,7 @@ async fn editor_response_inner(
         }
         match state.service.preview(id).await {
             Ok(Some(record)) => {
+                current_revision = Some(record.revision);
                 let view = state
                     .service
                     .resolve_with_publication(record, publication.as_ref());
@@ -133,6 +138,9 @@ async fn editor_response_inner(
             }
             Ok(None) => {}
             Err(error) => return internal_error(error),
+        }
+        if let Ok(list) = state.service.list_revisions(id).await {
+            revisions = list;
         }
     }
     let status = if errors.is_empty() {
@@ -149,6 +157,8 @@ async fn editor_response_inner(
             data,
             record_id.map(|id| EditorRecord {
                 id,
+                current_revision,
+                revisions: &revisions,
                 publication: publication.as_ref(),
                 schedule_feedback,
                 locale: locale_ctx.as_ref(),
@@ -310,6 +320,8 @@ pub(super) async fn relation_datalists(
 
 pub(super) struct EditorRecord<'a> {
     pub(super) id: &'a str,
+    pub(super) current_revision: Option<i64>,
+    pub(super) revisions: &'a [RecordRevision],
     pub(super) publication: Option<&'a Publication>,
     pub(super) schedule_feedback: Option<&'a schedule::Feedback<'a>>,
     pub(super) locale: Option<&'a EditorLocaleContext>,
@@ -325,6 +337,8 @@ pub(super) fn render_editor(
     relation_datalists: &str,
 ) -> String {
     let record_id = record.as_ref().map(|record| record.id);
+    let current_revision = record.as_ref().and_then(|record| record.current_revision);
+    let revisions = record.as_ref().map_or(&[][..], |record| record.revisions);
     let publication = record.as_ref().and_then(|record| record.publication);
     let locale_ctx = record.as_ref().and_then(|record| record.locale);
     let schedule_feedback = record.and_then(|record| record.schedule_feedback);
@@ -429,8 +443,11 @@ pub(super) fn render_editor(
             _ => format!("/admin/records/{id}/edit"),
         },
     );
+    let revision_input = current_revision.map_or_else(String::new, |rev| {
+        format!("<input type='hidden' name='__expected_revision' value='{rev}'>")
+    });
     content.push_str(&format!(
-        "<form method='post' action='{}' class='editor-grid' id='editor-form' data-editor-form{}><input type='hidden' name='csrf_token' value='{}'>",
+        "<form method='post' action='{}' class='editor-grid' id='editor-form' data-editor-form{}><input type='hidden' name='csrf_token' value='{}'>{revision_input}",
         escape_html(&form_action),
         if errors.iter().any(|message| !message.starts_with("Schedule: ")) { " data-editor-invalid" } else { "" },
         escape_html(csrf_token),
@@ -559,6 +576,40 @@ pub(super) fn render_editor(
         content.push_str("</section>");
     }
     content.push_str("</div></form>");
+    if let Some(id) = record_id {
+        if !revisions.is_empty() {
+            let mut rows = String::new();
+            for rev in revisions.iter().take(20) {
+                let is_current = current_revision == Some(rev.revision);
+                let mut badges = String::new();
+                if is_current {
+                    badges.push_str(&ui::badge("Current", ui::BadgeTone::Accent));
+                }
+                let action_cell = if is_current {
+                    String::from("<span class='field-note'>Active draft</span>")
+                } else {
+                    format!(
+                        "<form method='post' action='/admin/records/{}/revisions/{}/restore'><input type='hidden' name='csrf_token' value='{}'><button type='submit' class='button button-secondary'>Restore</button></form>",
+                        escape_html(id),
+                        rev.revision,
+                        escape_html(csrf_token),
+                    )
+                };
+                let saved_at = schema::value::rfc3339_from_unix(&rev.created_at)
+                    .unwrap_or_else(|| rev.created_at.clone());
+                rows.push_str(&format!(
+                    "<tr><td><strong>#{}</strong> {badges}</td><td>{}</td><td>{action_cell}</td></tr>",
+                    rev.revision,
+                    escape_html(&saved_at),
+                ));
+            }
+            content.push_str(&format!(
+                "<details class='ui-box' style='margin-top:1.5rem'><summary><strong>Revision history ({})</strong></summary><div style='margin-top:0.75rem'>{}</div></details>",
+                revisions.len(),
+                ui::data_table("records-table", &["Revision", "Saved", "Action"], &rows),
+            ));
+        }
+    }
     content.push_str(&dialogs);
     content.push_str(&inline_media_drawer());
     content.push_str(&inline_record_drawer());

@@ -46,7 +46,13 @@ pub fn router() -> Router {
             "/content/{record_type}/{id}/translations/{locale}/unpublish",
             post(unpublish_translation),
         )
+        .route("/content/{record_type}/{id}/revisions", get(list_revisions))
+        .route(
+            "/content/{record_type}/{id}/revisions/{revision}/restore",
+            post(restore_revision),
+        )
         .route("/singletons/{record_type}", get(get_singleton))
+        .route("/audit", get(list_audit_events))
 }
 
 #[derive(Serialize)]
@@ -148,6 +154,7 @@ struct UpdatePayload {
     data: Value,
     #[serde(default)]
     publish: bool,
+    expected_revision: Option<i64>,
 }
 
 fn problem(
@@ -209,6 +216,12 @@ fn map_app_error(error: ApplicationError) -> Response {
             StatusCode::CONFLICT,
             "Publication conflict",
             "The record state changed before publication could complete.",
+            None,
+        ),
+        ApplicationError::RevisionConflict { expected, actual } => problem(
+            StatusCode::CONFLICT,
+            "Revision conflict",
+            format!("Expected revision {expected}, but current revision is {actual}."),
             None,
         ),
         ApplicationError::ScheduleConflict | ApplicationError::InvalidSchedule(_) => problem(
@@ -460,12 +473,16 @@ async fn get_content(
             .await
         {
             Ok(Some(resolved)) if resolved.record.record_type == record_type => {
+                let etag = format!("\"{}\"", resolved.record.revision);
                 let mut response =
                     (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("private, no-store"),
                 );
+                if let Ok(value) = HeaderValue::from_str(&etag) {
+                    response.headers_mut().insert(header::ETAG, value);
+                }
                 response
             }
             Ok(_) => problem(
@@ -483,7 +500,12 @@ async fn get_content(
         .await
     {
         Ok(Some(resolved)) if resolved.record.record_type == record_type => {
-            (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
+            let etag = format!("\"{}\"", resolved.record.revision);
+            let mut response = (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+            if let Ok(value) = HeaderValue::from_str(&etag) {
+                response.headers_mut().insert(header::ETAG, value);
+            }
+            response
         }
         Ok(_) => problem(
             StatusCode::NOT_FOUND,
@@ -587,6 +609,37 @@ async fn create_content(
             None,
         );
     }
+    if !state
+        .service
+        .can_perform(&record_type, user.role, Action::Create)
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit creating '{}' records.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
+    }
+    if payload.publish
+        && !state
+            .service
+            .can_perform(&record_type, user.role, Action::Publish)
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit publishing '{}' records.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
+    }
     let record = match state
         .service
         .create_draft_localized(&record_type, payload.data, payload.locale, payload.base_id)
@@ -595,10 +648,32 @@ async fn create_content(
         Ok(record) => record,
         Err(error) => return map_app_error(error),
     };
+    state
+        .service
+        .record_audit(
+            Some(&user.id),
+            &user.username,
+            "create",
+            &record_type,
+            &record.id,
+            json!({ "revision": record.revision }),
+        )
+        .await;
     if payload.publish {
         if let Err(error) = state.service.publish_snapshot(&record).await {
             return map_app_error(error);
         }
+        state
+            .service
+            .record_audit(
+                Some(&user.id),
+                &user.username,
+                "publish",
+                &record_type,
+                &record.id,
+                json!({ "revision": record.revision }),
+            )
+            .await;
     }
     match state.service.resolve_record(record).await {
         Ok(resolved) => (StatusCode::CREATED, Json(RestRecord::from(resolved))).into_response(),
@@ -616,13 +691,33 @@ async fn update_content(
         Ok(user) => user,
         Err(denied) => return *denied,
     };
-    if payload.publish && !user.role.can(Action::Publish) {
+    if !state
+        .service
+        .can_perform(&record_type, user.role, Action::Update)
+    {
         return problem(
             StatusCode::FORBIDDEN,
             "Forbidden",
             format!(
-                "Role '{}' does not permit publishing records.",
-                user.role.as_str()
+                "Role '{}' does not permit updating '{}' records.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
+    }
+    if payload.publish
+        && !state
+            .service
+            .can_perform(&record_type, user.role, Action::Publish)
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit publishing '{}' records.",
+                user.role.as_str(),
+                record_type
             ),
             None,
         );
@@ -639,14 +734,46 @@ async fn update_content(
         }
         Err(error) => return map_app_error(error),
     }
-    let record = match state.service.update_draft(&id, payload.data).await {
+    let if_match_revision = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|raw| raw.trim().trim_matches('"'))
+        .and_then(|raw| raw.parse::<i64>().ok());
+    let expected_revision = payload.expected_revision.or(if_match_revision);
+    let record = match state
+        .service
+        .update_draft_checked(&id, payload.data, expected_revision)
+        .await
+    {
         Ok(record) => record,
         Err(error) => return map_app_error(error),
     };
+    state
+        .service
+        .record_audit(
+            Some(&user.id),
+            &user.username,
+            "update",
+            &record_type,
+            &record.id,
+            json!({ "revision": record.revision }),
+        )
+        .await;
     if payload.publish {
         if let Err(error) = state.service.publish_snapshot(&record).await {
             return map_app_error(error);
         }
+        state
+            .service
+            .record_audit(
+                Some(&user.id),
+                &user.username,
+                "publish",
+                &record_type,
+                &record.id,
+                json!({ "revision": record.revision }),
+            )
+            .await;
     }
     match state.service.resolve_record(record).await {
         Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
@@ -659,8 +786,24 @@ async fn publish_content(
     headers: HeaderMap,
     Path((record_type, id)): Path<(String, String)>,
 ) -> Response {
-    if let Err(denied) = authenticate_user(&state, &headers, Action::Publish).await {
-        return *denied;
+    let user = match authenticate_user(&state, &headers, Action::Publish).await {
+        Ok(user) => user,
+        Err(denied) => return *denied,
+    };
+    if !state
+        .service
+        .can_perform(&record_type, user.role, Action::Publish)
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit publishing '{}' records.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
     }
     match state.service.preview(&id).await {
         Ok(Some(existing)) if existing.record_type == record_type => {}
@@ -675,7 +818,20 @@ async fn publish_content(
         Err(error) => return map_app_error(error),
     }
     match state.service.publish(&id).await {
-        Ok(true) => (StatusCode::OK, Json(json!({ "id": id, "published": true }))).into_response(),
+        Ok(true) => {
+            state
+                .service
+                .record_audit(
+                    Some(&user.id),
+                    &user.username,
+                    "publish",
+                    &record_type,
+                    &id,
+                    json!({}),
+                )
+                .await;
+            (StatusCode::OK, Json(json!({ "id": id, "published": true }))).into_response()
+        }
         Ok(false) => problem(
             StatusCode::NOT_FOUND,
             "Not found",
@@ -691,8 +847,24 @@ async fn unpublish_content(
     headers: HeaderMap,
     Path((record_type, id)): Path<(String, String)>,
 ) -> Response {
-    if let Err(denied) = authenticate_user(&state, &headers, Action::Publish).await {
-        return *denied;
+    let user = match authenticate_user(&state, &headers, Action::Publish).await {
+        Ok(user) => user,
+        Err(denied) => return *denied,
+    };
+    if !state
+        .service
+        .can_perform(&record_type, user.role, Action::Publish)
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit unpublishing '{}' records.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
     }
     match state.service.preview(&id).await {
         Ok(Some(existing)) if existing.record_type == record_type => {}
@@ -904,6 +1076,146 @@ async fn delete_translation(
             format!("Translation '{locale}' for '{id}' was not found."),
             None,
         ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn list_revisions(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id)): Path<(String, String)>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers, Action::Read).await {
+        Ok(user) => user,
+        Err(denied) => return *denied,
+    };
+    if !state
+        .service
+        .can_perform(&record_type, user.role, Action::Read)
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit reading '{}' revisions.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    match state.service.list_revisions(&id).await {
+        Ok(revisions) => (StatusCode::OK, Json(json!({ "items": revisions }))).into_response(),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn restore_revision(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id, revision)): Path<(String, String, i64)>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers, Action::Update).await {
+        Ok(user) => user,
+        Err(denied) => return *denied,
+    };
+    if !state
+        .service
+        .can_perform(&record_type, user.role, Action::Update)
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit restoring '{}' revisions.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    let restored = match state.service.restore_revision(&id, revision).await {
+        Ok(record) => record,
+        Err(error) => return map_app_error(error),
+    };
+    state
+        .service
+        .record_audit(
+            Some(&user.id),
+            &user.username,
+            "restore",
+            &record_type,
+            &id,
+            json!({ "restored_from": revision, "revision": restored.revision }),
+        )
+        .await;
+    match state.service.resolve_record(restored).await {
+        Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Err(error) => map_app_error(error),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct AuditQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_audit_events(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers, Action::Read).await {
+        Ok(user) => user,
+        Err(denied) => return *denied,
+    };
+    if !user.role.can_manage_users() {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "Administrator role is required to view audit events.",
+            None,
+        );
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0);
+    match state.service.list_audit_events(limit, offset).await {
+        Ok(events) => {
+            let count = events.len();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "items": events,
+                    "meta": { "limit": limit, "offset": offset, "count": count }
+                })),
+            )
+                .into_response()
+        }
         Err(error) => map_app_error(error),
     }
 }
@@ -1707,5 +2019,253 @@ singletons:
         let gql_data = gql.data.into_json().unwrap();
         assert_eq!(gql_data["getDocument"]["resolvedLocale"], "pl");
         assert_eq!(gql_data["getDocument"]["data"]["title"], "O nas");
+    }
+
+    #[tokio::test]
+    async fn editorial_maturity_revisions_concurrency_permissions_and_audit() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  press_releases:
+    name: Press releases
+    singular_name: Press release
+    permissions:
+      publish: [admin]
+      delete: [admin]
+    fields:
+      title: {type: text, required: true}
+      body: {type: text}
+"#,
+            )
+            .unwrap(),
+        );
+        schema::validate::validate_registry(&registry).unwrap();
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            registry.clone(),
+            repo.clone(),
+        ));
+        let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .finish();
+        let state = AppState::new(
+            service.clone(),
+            registry,
+            graphql_schema,
+            None,
+            None,
+            PathBuf::from("schema.yaml"),
+            false,
+        );
+
+        let now = "1700000000";
+        for (id, username, role, token_id, raw_token) in [
+            (
+                "u-em-admin",
+                "em-admin",
+                Role::Admin,
+                "t-em-admin",
+                "seder_em_admin",
+            ),
+            (
+                "u-em-editor",
+                "em-editor",
+                Role::Editor,
+                "t-em-editor",
+                "seder_em_editor",
+            ),
+        ] {
+            repo.create_user(&User {
+                id: id.to_string(),
+                username: username.to_string(),
+                password_hash: auth::hash_password("pass-123456".to_string())
+                    .await
+                    .unwrap(),
+                role,
+                active: true,
+                created_at: now.to_string(),
+                updated_at: now.to_string(),
+            })
+            .await
+            .unwrap();
+            repo.create_api_token(&storage::ApiToken {
+                id: token_id.to_string(),
+                user_id: id.to_string(),
+                name: username.to_string(),
+                token_hash: auth::hash_token(raw_token),
+                created_at: now.to_string(),
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        let app = auth_router(state, false);
+
+        // 1. Collection permissions: editor can create draft, but CANNOT publish `press_releases`.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/press_releases")
+                .header(header::AUTHORIZATION, "Bearer seder_em_editor")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"data":{"title":"Draft 1"},"publish":true}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, created) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/press_releases")
+                .header(header::AUTHORIZATION, "Bearer seder_em_editor")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Version 1","body":"First"},"publish":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap().to_string();
+
+        // 2. Read draft returns ETag "1".
+        let (status, headers, _) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/press_releases/{id}?draft=true"))
+                .header(header::AUTHORIZATION, "Bearer seder_em_editor")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::ETAG).unwrap(), "\"1\"");
+
+        // 3. Optimistic concurrency: stale If-Match "99" fails with 409 Conflict; matching "1" succeeds -> rev 2.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/content/press_releases/{id}"))
+                .header(header::AUTHORIZATION, "Bearer seder_em_editor")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, "\"99\"")
+                .body(Body::from(r#"{"data":{"title":"Stale","body":"Oops"}}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _, updated) = send_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/content/press_releases/{id}"))
+                .header(header::AUTHORIZATION, "Bearer seder_em_editor")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, "\"1\"")
+                .body(Body::from(
+                    r#"{"data":{"title":"Version 2","body":"Second"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["data"]["title"], "Version 2");
+
+        // 4. Revision history lists revisions 2 and 1; restoring revision 1 creates revision 3 (non-destructive).
+        let (status, _, revs) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/press_releases/{id}/revisions"))
+                .header(header::AUTHORIZATION, "Bearer seder_em_editor")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let rev_items = revs["items"].as_array().unwrap();
+        assert_eq!(rev_items.len(), 2);
+        assert_eq!(rev_items[0]["revision"], 2);
+        assert_eq!(rev_items[1]["revision"], 1);
+
+        let (status, _, restored) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/content/press_releases/{id}/revisions/1/restore"
+                ))
+                .header(header::AUTHORIZATION, "Bearer seder_em_editor")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(restored["data"]["title"], "Version 1");
+
+        let (status, _, revs_after) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/press_releases/{id}/revisions"))
+                .header(header::AUTHORIZATION, "Bearer seder_em_editor")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(revs_after["items"].as_array().unwrap().len(), 3);
+
+        // 5. Admin can publish `press_releases` and read the audit log; editor gets 403 on `/api/v1/audit`.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/content/press_releases/{id}/publish"))
+                .header(header::AUTHORIZATION, "Bearer seder_em_admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/audit")
+                .header(header::AUTHORIZATION, "Bearer seder_em_editor")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, audit) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/audit")
+                .header(header::AUTHORIZATION, "Bearer seder_em_admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let actions: Vec<&str> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["action"].as_str().unwrap())
+            .collect();
+        assert!(actions.contains(&"create"), "{actions:?}");
+        assert!(actions.contains(&"update"), "{actions:?}");
+        assert!(actions.contains(&"restore"), "{actions:?}");
+        assert!(actions.contains(&"publish"), "{actions:?}");
     }
 }

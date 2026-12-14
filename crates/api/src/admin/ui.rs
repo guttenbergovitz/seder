@@ -136,6 +136,8 @@ pub fn admin_page(
         }
     }
     let settings_active = active == Some("/settings/schema")
+        || active == Some("/settings/users")
+        || active == Some("/settings/audit")
         || active.is_some_and(|key| registry.singletons.contains_key(key));
     body.push_str(&format!(
         "<details class='nav-group' data-nav-group='settings'{} open><summary>{}<span>Settings</span>{}</summary><div class='nav-group-items'>",
@@ -156,6 +158,21 @@ pub fn admin_page(
             ""
         },
         icon(Icon::Edit),
+        icon(Icon::ChevronRight),
+    ));
+    body.push_str(&format!(
+        "<a class='nav-link{}' href='/admin/settings/audit'{}>{}<span>Audit log</span>{}</a>",
+        if active == Some("/settings/audit") {
+            " active"
+        } else {
+            ""
+        },
+        if active == Some("/settings/audit") {
+            " aria-current='page'"
+        } else {
+            ""
+        },
+        icon(Icon::Eye),
         icon(Icon::ChevronRight),
     ));
     body.push_str(&format!(

@@ -125,6 +125,28 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
         crate::fallback::validate(record_type, definition, &mut errors);
         crate::seo::validate_preset(record_type, definition, &mut errors);
         crate::localisation::validate_type_policy(registry, record_type, definition, &mut errors);
+        if let Some(permissions) = &definition.permissions {
+            for (action_name, roles) in [
+                ("create", &permissions.create),
+                ("read", &permissions.read),
+                ("update", &permissions.update),
+                ("delete", &permissions.delete),
+                ("publish", &permissions.publish),
+            ] {
+                if let Some(roles) = roles {
+                    for (index, role) in roles.iter().enumerate() {
+                        if !matches!(role.as_str(), "admin" | "editor" | "viewer") {
+                            errors.push(FieldError {
+                                path: format!("{record_type}.permissions.{action_name}[{index}]"),
+                                message: format!(
+                                    "unknown role '{role}'; expected 'admin', 'editor' or 'viewer'"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         for (field_name, field) in &definition.fields {
             validate_field_definition(
                 registry,

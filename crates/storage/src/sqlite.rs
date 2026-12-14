@@ -1,8 +1,8 @@
 use crate::{
-    hierarchy, inspect_active_references, schedule, ApiToken, AuthError, CreateRecord,
-    DuePublication, HierarchyParent, InvalidReference, Publication, Record, RecordTranslation,
-    ReferenceInspector, RelationReference, Repository, Role, Schedule, ScheduleChange, Session,
-    SingletonExists, SortOptions, UpdateRecord, User,
+    hierarchy, inspect_active_references, schedule, ApiToken, AuditEvent, AuthError, CreateRecord,
+    DuePublication, HierarchyParent, InvalidReference, Publication, Record, RecordRevision,
+    RecordTranslation, ReferenceInspector, RelationReference, Repository, RevisionConflict, Role,
+    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -201,7 +201,19 @@ impl SqliteRepository {
                     PRIMARY KEY (record_id, locale)
                 );
                 CREATE INDEX IF NOT EXISTS idx_record_translations_locale
-                    ON record_translations(locale);",
+                    ON record_translations(locale);
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    actor_id TEXT,
+                    actor_username TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    resource_type TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    details TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp
+                    ON audit_events(timestamp DESC, id DESC);",
             )?;
             conn.execute(
                 "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
@@ -400,12 +412,13 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn update_checked(
+    async fn update_checked_revision(
         &self,
         id: &str,
         record: &UpdateRecord,
         references: Vec<RelationReference>,
         parent: Option<HierarchyParent>,
+        expected_revision: Option<i64>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
@@ -427,12 +440,20 @@ impl Repository for SqliteRepository {
             if !references.is_empty() {
                 check_relation_targets(&transaction, references)?;
             }
-            let (record_type, next_revision): (String, i64) = transaction.query_row(
-                "SELECT type, (SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = ?1)
+            let (record_type, current_revision, next_revision): (String, i64, i64) = transaction.query_row(
+                "SELECT type, revision, (SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = ?1)
                  FROM records WHERE id = ?1",
                 params![&id_clone],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
+            if let Some(expected) = expected_revision {
+                if current_revision != expected {
+                    return Err(Box::new(RevisionConflict {
+                        expected,
+                        actual: current_revision,
+                    }) as Box<dyn Error + Send + Sync>);
+                }
+            }
 
             transaction.execute(
                 "UPDATE records SET data = ?1, updated_at = ?2, revision = ?3 WHERE id = ?4",
@@ -1641,6 +1662,143 @@ impl Repository for SqliteRepository {
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
+
+    async fn list_revisions(
+        &self,
+        record_id: &str,
+    ) -> Result<Vec<RecordRevision>, Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT record_id, revision, data, created_at
+                 FROM record_revisions
+                 WHERE record_id = ?1
+                 ORDER BY revision DESC",
+            )?;
+            let mut rows = stmt.query([&record_id])?;
+            let mut revisions = Vec::new();
+            while let Some(row) = rows.next()? {
+                revisions.push(revision_from_row(row)?);
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(revisions)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_revision(
+        &self,
+        record_id: &str,
+        revision: i64,
+    ) -> Result<Option<RecordRevision>, Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let item = conn
+                .query_row(
+                    "SELECT record_id, revision, data, created_at
+                     FROM record_revisions
+                     WHERE record_id = ?1 AND revision = ?2",
+                    params![&record_id, revision],
+                    revision_from_row,
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(item)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn append_audit_event(
+        &self,
+        event: &AuditEvent,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let event = event.clone();
+        let details_json = serde_json::to_string(&event.details)?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "INSERT INTO audit_events (id, timestamp, actor_id, actor_username, action, resource_type, resource_id, details)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &event.id,
+                    &event.timestamp,
+                    &event.actor_id,
+                    &event.actor_username,
+                    &event.action,
+                    &event.resource_type,
+                    &event.resource_id,
+                    &details_json,
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_audit_events(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<AuditEvent>, Box<dyn Error + Send + Sync>> {
+        let limit = i64::try_from(limit).unwrap_or(100);
+        let offset = i64::try_from(offset).unwrap_or(0);
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp, actor_id, actor_username, action, resource_type, resource_id, details
+                 FROM audit_events
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            let mut rows = stmt.query(params![limit, offset])?;
+            let mut events = Vec::new();
+            while let Some(row) = rows.next()? {
+                let details_str: String = row.get(7)?;
+                let details: Value = serde_json::from_str(&details_str).unwrap_or(Value::Null);
+                events.push(AuditEvent {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    actor_id: row.get(2)?,
+                    actor_username: row.get(3)?,
+                    action: row.get(4)?,
+                    resource_type: row.get(5)?,
+                    resource_id: row.get(6)?,
+                    details,
+                });
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(events)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+}
+
+fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordRevision> {
+    let data_str: String = row.get(2)?;
+    let data: Value = serde_json::from_str(&data_str).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(RecordRevision {
+        record_id: row.get(0)?,
+        revision: row.get(1)?,
+        data,
+        created_at: row.get(3)?,
+    })
 }
 
 fn translation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordTranslation> {

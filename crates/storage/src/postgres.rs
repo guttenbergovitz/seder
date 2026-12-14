@@ -1,8 +1,8 @@
 use crate::{
-    hierarchy, inspect_active_references, schedule, ApiToken, AuthError, CreateRecord,
-    DuePublication, HierarchyParent, InvalidReference, Publication, Record, RecordTranslation,
-    ReferenceInspector, RelationReference, Repository, Role, Schedule, ScheduleChange, Session,
-    SingletonExists, SortOptions, UpdateRecord, User,
+    hierarchy, inspect_active_references, schedule, ApiToken, AuditEvent, AuthError, CreateRecord,
+    DuePublication, HierarchyParent, InvalidReference, Publication, Record, RecordRevision,
+    RecordTranslation, ReferenceInspector, RelationReference, Repository, RevisionConflict, Role,
+    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -241,6 +241,30 @@ impl PostgresRepository {
 
         client
             .execute(
+                "CREATE TABLE IF NOT EXISTS audit_events (
+                    id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    actor_id TEXT,
+                    actor_username TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    resource_type TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    details TEXT NOT NULL
+                )",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp
+                    ON audit_events(timestamp DESC, id DESC)",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
                 r#"
             CREATE TABLE IF NOT EXISTS schema_metadata (
                 key TEXT PRIMARY KEY,
@@ -448,12 +472,13 @@ impl Repository for PostgresRepository {
         }
     }
 
-    async fn update_checked(
+    async fn update_checked_revision(
         &self,
         id: &str,
         record: &UpdateRecord,
         references: Vec<RelationReference>,
         parent: Option<HierarchyParent>,
+        expected_revision: Option<i64>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
@@ -480,10 +505,22 @@ impl Repository for PostgresRepository {
         }
         check_relation_targets(&transaction, references).await?;
         let row = transaction
-            .query_opt("SELECT type FROM records WHERE id = $1 FOR UPDATE", &[&id])
+            .query_opt(
+                "SELECT type, revision FROM records WHERE id = $1 FOR UPDATE",
+                &[&id],
+            )
             .await?
             .ok_or("Document not found")?;
         let record_type: String = row.get(0);
+        let current_revision = i64::from(row.get::<_, i32>(1));
+        if let Some(expected) = expected_revision {
+            if current_revision != expected {
+                return Err(Box::new(RevisionConflict {
+                    expected,
+                    actual: current_revision,
+                }));
+            }
+        }
         let next_revision: i32 = transaction
             .query_one(
                 "SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = $1",
@@ -1553,6 +1590,114 @@ impl Repository for PostgresRepository {
             .await?;
         Ok(changed > 0)
     }
+
+    async fn list_revisions(
+        &self,
+        record_id: &str,
+    ) -> Result<Vec<RecordRevision>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let rows = client
+            .query(
+                "SELECT record_id, revision, data, created_at
+                 FROM record_revisions
+                 WHERE record_id = $1
+                 ORDER BY revision DESC",
+                &[&record_id],
+            )
+            .await?;
+        rows.into_iter().map(revision_from_pg_row).collect()
+    }
+
+    async fn get_revision(
+        &self,
+        record_id: &str,
+        revision: i64,
+    ) -> Result<Option<RecordRevision>, Box<dyn Error + Send + Sync>> {
+        let rev_i32 = i32::try_from(revision).map_err(|_| "revision out of range")?;
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT record_id, revision, data, created_at
+                 FROM record_revisions
+                 WHERE record_id = $1 AND revision = $2",
+                &[&record_id, &rev_i32],
+            )
+            .await?;
+        row.map(revision_from_pg_row).transpose()
+    }
+
+    async fn append_audit_event(
+        &self,
+        event: &AuditEvent,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let details_json = serde_json::to_string(&event.details)?;
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "INSERT INTO audit_events (id, timestamp, actor_id, actor_username, action, resource_type, resource_id, details)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &event.id,
+                    &event.timestamp,
+                    &event.actor_id,
+                    &event.actor_username,
+                    &event.action,
+                    &event.resource_type,
+                    &event.resource_id,
+                    &details_json,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn list_audit_events(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<AuditEvent>, Box<dyn Error + Send + Sync>> {
+        let limit = i64::try_from(limit).unwrap_or(100);
+        let offset = i64::try_from(offset).unwrap_or(0);
+        let client = self.conn.lock().await;
+        let rows = client
+            .query(
+                "SELECT id, timestamp, actor_id, actor_username, action, resource_type, resource_id, details
+                 FROM audit_events
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT $1 OFFSET $2",
+                &[&limit, &offset],
+            )
+            .await?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let details_str: String = row.get(7);
+            let details: Value = serde_json::from_str(&details_str).unwrap_or(Value::Null);
+            events.push(AuditEvent {
+                id: row.get(0),
+                timestamp: row.get(1),
+                actor_id: row.get(2),
+                actor_username: row.get(3),
+                action: row.get(4),
+                resource_type: row.get(5),
+                resource_id: row.get(6),
+                details,
+            });
+        }
+        Ok(events)
+    }
+}
+
+fn revision_from_pg_row(
+    row: tokio_postgres::Row,
+) -> Result<RecordRevision, Box<dyn Error + Send + Sync>> {
+    let data_str: String = row.get(2);
+    let data: Value = serde_json::from_str(&data_str)?;
+    Ok(RecordRevision {
+        record_id: row.get(0),
+        revision: i64::from(row.get::<_, i32>(1)),
+        data,
+        created_at: row.get(3),
+    })
 }
 
 fn translation_from_pg_row(

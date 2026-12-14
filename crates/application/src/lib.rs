@@ -22,8 +22,8 @@ use std::{
     sync::Arc,
 };
 pub use storage::{
-    Action, ApiToken, AuthError, Publication, PublicationStatus, RecordTranslation, Role, Schedule,
-    ScheduleChange, Session, User,
+    Action, ApiToken, AuditEvent, AuthError, Publication, PublicationStatus, RecordRevision,
+    RecordTranslation, RevisionConflict, Role, Schedule, ScheduleChange, Session, User,
 };
 use storage::{
     CreateRecord, HierarchyCycle, HierarchyParent, InboundReference, InvalidReference, Record,
@@ -34,6 +34,7 @@ use storage::{
 pub enum ApplicationError {
     Validation(Vec<FieldError>),
     PublicationConflict,
+    RevisionConflict { expected: i64, actual: i64 },
     ScheduleConflict,
     InvalidSchedule(&'static str),
     InvalidRelation(String),
@@ -48,6 +49,7 @@ impl fmt::Display for ApplicationError {
         match self {
             Self::Validation(errors) => write!(formatter, "record validation failed: {errors:?}"),
             Self::PublicationConflict => formatter.write_str("The draft changed before it could be published. Review the current draft and try again."),
+            Self::RevisionConflict { .. } => formatter.write_str("This record was modified by another editor while you were working. Reload and review the latest version before saving again."),
             Self::ScheduleConflict => formatter.write_str("The draft or its schedule changed. Review the current state and try again."),
             Self::InvalidSchedule(message) => formatter.write_str(message),
             Self::InvalidRelation(message) => formatter.write_str(message),
@@ -341,6 +343,15 @@ impl ContentService {
     }
 
     pub async fn update_draft(&self, id: &str, data: Value) -> Result<Record, ApplicationError> {
+        self.update_draft_checked(id, data, None).await
+    }
+
+    pub async fn update_draft_checked(
+        &self,
+        id: &str,
+        data: Value,
+        expected_revision: Option<i64>,
+    ) -> Result<Record, ApplicationError> {
         let current = self
             .repository
             .read(id)
@@ -393,9 +404,102 @@ impl ContentService {
                 target_id: target_id.to_owned(),
             });
         self.repository
-            .update_checked(id, &UpdateRecord { data }, references, parent)
+            .update_checked_revision(
+                id,
+                &UpdateRecord { data },
+                references,
+                parent,
+                expected_revision,
+            )
             .await
             .map_err(record_write_error)
+    }
+
+    /// Lists stored revisions of `id` in reverse chronological order (ADR 0009, ADR 0072).
+    pub async fn list_revisions(&self, id: &str) -> Result<Vec<RecordRevision>, ApplicationError> {
+        self.repository
+            .list_revisions(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// Restores historical `revision` as a new draft revision without rewriting history (ADR 0009).
+    pub async fn restore_revision(
+        &self,
+        id: &str,
+        revision: i64,
+    ) -> Result<Record, ApplicationError> {
+        let Some(snapshot) = self
+            .repository
+            .get_revision(id, revision)
+            .await
+            .map_err(ApplicationError::Storage)?
+        else {
+            return Err(ApplicationError::NotFound(format!(
+                "revision {revision} for record '{id}' was not found"
+            )));
+        };
+        self.update_draft(id, snapshot.data).await
+    }
+
+    /// Checks whether `role` may perform `action` on `record_type`, honouring optional
+    /// per-type `permissions` overrides before falling back to global role rules (ADR 0072).
+    pub fn can_perform(&self, record_type: &str, role: Role, action: Action) -> bool {
+        let action_key = match action {
+            Action::Create => "create",
+            Action::Read => "read",
+            Action::Update => "update",
+            Action::Delete => "delete",
+            Action::Publish => "publish",
+        };
+        if let Some(allowed) = self
+            .registry
+            .get_type(record_type)
+            .and_then(|definition| definition.permissions.as_ref())
+            .and_then(|permissions| permissions.allows(action_key, role.as_str()))
+        {
+            return allowed;
+        }
+        role.can(action)
+    }
+
+    /// Appends an audit event best-effort (ADR 0072).
+    pub async fn record_audit(
+        &self,
+        actor_id: Option<&str>,
+        actor_username: &str,
+        action: &str,
+        resource_type: &str,
+        resource_id: &str,
+        details: Value,
+    ) {
+        static AUDIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = AUDIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = publication_clock().unwrap_or(0);
+        let id = format!("{now:010}-{seq:08x}");
+        let event = AuditEvent {
+            id,
+            timestamp: now.to_string(),
+            actor_id: actor_id.map(str::to_owned),
+            actor_username: actor_username.to_owned(),
+            action: action.to_owned(),
+            resource_type: resource_type.to_owned(),
+            resource_id: resource_id.to_owned(),
+            details,
+        };
+        let _ = self.repository.append_audit_event(&event).await;
+    }
+
+    /// Lists recent audit events in reverse chronological order.
+    pub async fn list_audit_events(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<AuditEvent>, ApplicationError> {
+        self.repository
+            .list_audit_events(limit, offset)
+            .await
+            .map_err(ApplicationError::Storage)
     }
 
     pub async fn publish(&self, id: &str) -> Result<bool, ApplicationError> {
@@ -1525,6 +1629,12 @@ fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
             path: String::new(),
             message: error.to_string(),
         }]);
+    }
+    if let Some(error) = error.downcast_ref::<RevisionConflict>() {
+        return ApplicationError::RevisionConflict {
+            expected: error.expected,
+            actual: error.actual,
+        };
     }
     if let Some(error) = error.downcast_ref::<InvalidReference>() {
         return ApplicationError::InvalidRelation(error.to_string());

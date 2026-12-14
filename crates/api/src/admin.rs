@@ -208,6 +208,8 @@ struct MutationForm {
     /// `publish` when the editor's publish button submitted the form.
     #[serde(rename = "__intent", default)]
     intent: String,
+    #[serde(rename = "__expected_revision", default)]
+    expected_revision: Option<String>,
     #[serde(flatten)]
     fields: HashMap<String, String>,
 }
@@ -259,6 +261,11 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route("/records/{id}/schedule", post(schedule::change))
         .route("/records/{id}/unpublish", post(unpublish_record))
         .route("/records/{id}/discard", post(discard_record))
+        .route(
+            "/records/{id}/revisions/{revision}/restore",
+            post(restore_record_revision),
+        )
+        .route("/settings/audit", get(audit_log_page))
         .route_layer(middleware::from_fn_with_state(
             state.service.repository().clone(),
             require_authentication,
@@ -1309,8 +1316,40 @@ async fn update_record(
         }
     }
 
-    match state.service.update_draft(&id, data).await {
-        Ok(record) => finish_write(&state, &session, &record, &form.intent).await,
+    let expected_revision = form
+        .expected_revision
+        .as_deref()
+        .and_then(|raw| raw.trim().parse::<i64>().ok());
+    if !state
+        .service
+        .can_perform(&current.record_type, session.role, Action::Update)
+        || (form.intent == "publish"
+            && !state
+                .service
+                .can_perform(&current.record_type, session.role, Action::Publish))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state
+        .service
+        .update_draft_checked(&id, data, expected_revision)
+        .await
+    {
+        Ok(record) => {
+            let actor = actor_name(&state, &session).await;
+            state
+                .service
+                .record_audit(
+                    Some(&session.user_id),
+                    &actor,
+                    "update",
+                    &record.record_type,
+                    &record.id,
+                    serde_json::json!({ "revision": record.revision }),
+                )
+                .await;
+            finish_write(&state, &session, &record, &form.intent).await
+        }
         Err(error) => {
             render_write_error(
                 &state,
@@ -1380,6 +1419,7 @@ fn editor_error_messages(error: &ApplicationError) -> Option<Vec<String>> {
         }
         ApplicationError::InvalidRelation(message) => Some(vec![message.clone()]),
         ApplicationError::PublicationConflict => Some(vec![error.to_string()]),
+        ApplicationError::RevisionConflict { .. } => Some(vec![error.to_string()]),
         _ => None,
     }
 }
@@ -1484,14 +1524,139 @@ async fn publish_record(
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !session.role.can(Action::Publish) || !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let record_type = match state.service.preview(&id).await {
+        Ok(Some(record)) => record.record_type,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    if !state
+        .service
+        .can_perform(&record_type, session.role, Action::Publish)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     match state.service.publish(&id).await {
-        Ok(true) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
+        Ok(true) => {
+            let actor = actor_name(&state, &session).await;
+            state
+                .service
+                .record_audit(
+                    Some(&session.user_id),
+                    &actor,
+                    "publish",
+                    &record_type,
+                    &id,
+                    serde_json::json!({}),
+                )
+                .await;
+            Redirect::to(&format!("/admin/records/{id}/edit")).into_response()
+        }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => record_action_error(&state, &id, &session.csrf_token, error).await,
     }
+}
+
+async fn restore_record_revision(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path((id, revision)): Path<(String, i64)>,
+    Form(form): Form<MutationForm>,
+) -> Response {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let record_type = match state.service.preview(&id).await {
+        Ok(Some(record)) => record.record_type,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    if !state
+        .service
+        .can_perform(&record_type, session.role, Action::Update)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.service.restore_revision(&id, revision).await {
+        Ok(restored) => {
+            let actor = actor_name(&state, &session).await;
+            state
+                .service
+                .record_audit(
+                    Some(&session.user_id),
+                    &actor,
+                    "restore",
+                    &record_type,
+                    &id,
+                    serde_json::json!({ "restored_from": revision, "revision": restored.revision }),
+                )
+                .await;
+            Redirect::to(&format!("/admin/records/{id}/edit?notice=saved")).into_response()
+        }
+        Err(error) => record_action_error(&state, &id, &session.csrf_token, error).await,
+    }
+}
+
+async fn actor_name(state: &AppState, session: &AuthenticatedSession) -> String {
+    state
+        .service
+        .repository()
+        .get_user_by_id(&session.user_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|user| user.username)
+        .unwrap_or_else(|| session.user_id.clone())
+}
+
+async fn audit_log_page(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+) -> Response {
+    if !session.role.can_manage_users() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let events = match state.service.list_audit_events(100, 0).await {
+        Ok(events) => events,
+        Err(error) => return internal_error(error),
+    };
+    let mut rows = String::new();
+    for event in &events {
+        let time = schema::value::rfc3339_from_unix(&event.timestamp)
+            .unwrap_or_else(|| event.timestamp.clone());
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td><strong>{}</strong></td><td>{}</td><td><code>{}/{}</code></td></tr>",
+            escape_html(&time),
+            escape_html(&event.actor_username),
+            ui::badge(&event.action, ui::BadgeTone::Neutral),
+            escape_html(&event.resource_type),
+            escape_html(&event.resource_id),
+        ));
+    }
+    let body = if rows.is_empty() {
+        String::from(
+            "<div class='page-header'><div class='page-heading'><h1>Audit log</h1></div></div><p class='field-note'>No audit events recorded yet.</p>",
+        )
+    } else {
+        format!(
+            "<div class='page-header'><div class='page-heading'><h1>Audit log</h1></div></div>{}",
+            ui::data_table(
+                "records-table",
+                &["Time", "Actor", "Action", "Resource"],
+                &rows
+            ),
+        )
+    };
+    Html(admin_page(
+        &state.registry,
+        Some("/settings/audit"),
+        "Audit log",
+        &body,
+        &session.csrf_token,
+    ))
+    .into_response()
 }
 
 async fn record_action_error(
