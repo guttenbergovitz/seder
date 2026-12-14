@@ -2,7 +2,7 @@
 
 use super::{
     csrf_valid, editor_error_messages, internal_error,
-    ui::{escape_html, icon, Icon},
+    ui::{button, escape_html, icon, ButtonVariant, Icon},
     AppState, AuthenticatedSession,
 };
 use application::{ApplicationError, MediaOriginal};
@@ -23,9 +23,10 @@ pub(super) const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024 + 64 * 1024;
 
 pub(super) fn upload_form(csrf: &str) -> String {
     format!(
-        "<form class='media-upload' method='post' action='/admin/media/upload' enctype='multipart/form-data'><input type='hidden' name='csrf_token' value='{}'><label class='button button-primary'>{}<span>Upload file</span><input class='sr-only' type='file' name='file' required accept='image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml,application/pdf' data-media-file></label><noscript><button class='button button-secondary' type='submit'>Send</button></noscript></form>",
+        "<form class='media-upload' method='post' action='/admin/media/upload' enctype='multipart/form-data'><input type='hidden' name='csrf_token' value='{}'><label class='button button-primary'>{}<span>Upload file</span><input class='sr-only' type='file' name='file' required accept='image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml,application/pdf' data-media-file></label><noscript>{}</noscript></form>",
         escape_html(csrf),
-        icon(Icon::Plus)
+        icon(Icon::Plus),
+        button(ButtonVariant::Secondary, "Send", None, true, false),
     )
 }
 

@@ -1,8 +1,11 @@
 use super::{Control, Story};
 use crate::admin::{
-    relation_datalist_id, render_block_editor, render_collection_editor, render_field,
+    relation_datalist_id, render_block_editor, render_collection_editor, render_editor_field,
     render_publish_panel,
-    ui::{button, icon, json_tree, panel_header, validation_alert, ButtonVariant, Icon},
+    ui::{
+        button, icon, icon_action, json_tree, panel_start, validation_alert, ButtonVariant, Icon,
+    },
+    EditorField,
 };
 use schema::{BlockVariant, BlockVariants, Field, FieldMap, FieldOptions};
 use serde_json::{json, Value};
@@ -80,8 +83,8 @@ fn atoms() -> Vec<Story> {
             Control::new("Variant", "class", &[("button-primary", "Primary"), ("button-secondary", "Secondary"), ("button-danger", "Danger")]),
             Control::new("Size", "class", &[("", "Default"), ("button-small", "Small"), ("button--large", "Large")]),
             Control::new("Label", "label", &[]), DISABLED),
-        story!("icon-button", "Icon button", "A compact action with an accessible text label.", "Shared CSS",
-            format!("<button class='icon-button' type='button' aria-label='Preview' title='Preview'>{}</button>", icon(Icon::Eye)), DISABLED),
+        story!("icon-button", "Icon button", "A compact action with an accessible text label.", "Shared renderer",
+            icon_action(Icon::Eye, "Preview", "", ""), DISABLED),
         story!("link", "Link", "Navigate to another section or resource.", "Shared CSS",
             "<a class='ui-link' href='#button'>Read about buttons</a>"),
         story!("icon", "Icon", "The shared vector symbols used in labels and controls.", "Shared renderer",
@@ -163,15 +166,16 @@ fn molecules() -> Vec<Story> {
             format!("<div class='ui-cluster' role='group' aria-label='Draft actions'>{}{}</div>",
                 button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), false, false),
                 button(ButtonVariant::Secondary, "Preview", Some(Icon::Eye), false, false)), GAP),
-        story!("field", "Field with help", "Associate a visible label and supporting text with a control.", "HTML composition",
-            "<div class='field'><label class='field-label' for='display-name'>Display name</label><input id='display-name' type='text' aria-describedby='display-name-help' value='Editorial team' data-sample><small id='display-name-help' class='ui-help'>This name appears on published articles.</small></div>", REQUIRED, DISABLED),
+        story!("field", "Field feedback", "Show help and server validation next to their control.", "Shared renderer",
+            field_feedback_markup(),
+            Control::new("State", "variant", &[("help", "Help"), ("invalid", "Validation error")])),
         story!("radio-group", "Radio group", "Give a set of radio choices one shared question.", "Native fieldset",
             "<fieldset class='ui-choice-group' data-sample><legend>Visibility</legend><label class='ui-choice'><input type='radio' name='visibility' checked> Public</label><label class='ui-choice'><input type='radio' name='visibility'> Private</label></fieldset>", DISABLED),
         story!("alert", "Validation alert", "Collect form errors in one place while the entered values remain available.", "Shared renderer",
             validation_alert(&["Title is required.", "Choose one category."])),
-        story!("card", "Card", "Group related information in a bordered surface.", "Shared heading",
-            format!("<section class='panel' aria-labelledby='sample-card-title'>{}<div class='ui-panel-body'><p>Local notes from the editorial team.</p><span class='badge'>Draft</span></div></section>",
-                panel_header("sample-card-title", "Field notes", Some("Article"))),
+        story!("card", "Card", "Group related information in a bordered surface.", "Shared renderer",
+            format!("{}<div class='ui-panel-body'><p>Local notes from the editorial team.</p><span class='badge'>Draft</span></div></section>",
+                panel_start("sample-card-title", "Field notes", Some("Article"))),
             Control::new("Elevation", "class", &[("", "Raised"), ("panel--flat", "Flat")])),
         story!("details", "Details & accordion", "Progressively reveal related content.", "Native details",
             "<div class='ui-stack'><details class='ui-details' name='examples'><summary>Content</summary><p>Fields for this record type.</p></details><details class='ui-details' name='examples'><summary>Publication</summary><p>Preview and publish settings.</p></details></div>", GAP),
@@ -241,9 +245,9 @@ fn layouts() -> Vec<Story> {
 }
 
 fn templates() -> Vec<Story> {
-    let header = panel_header("sample-template-title", "Content", None);
+    let panel = panel_start("sample-template-title", "Content", None);
     vec![story!("editor-layout", "Editor layout", "Compose an editor from a content panel and a separate publishing region.", "Layout composition",
-        format!("<div class='ui-sidebar ui-sidebar--end'><aside class='ui-box ui-box--raised'><h3>Publishing</h3></aside><section class='panel' aria-labelledby='sample-template-title'>{header}<div class='ui-panel-body'>Main form region</div></section></div>"), GAP)]
+        format!("<div class='ui-sidebar ui-sidebar--end'><aside class='ui-box ui-box--raised'><h3>Publishing</h3></aside>{panel}<div class='ui-panel-body'>Main form region</div></section></div>"), GAP)]
 }
 
 fn pages() -> Vec<Story> {
@@ -253,9 +257,31 @@ fn pages() -> Vec<Story> {
         Some(&Value::from("Maritime history")),
     );
     vec![story!("record-editor", "Record editor", "A vocabulary term uses the same content fields and publishing region as other records.", "Shared renderer composition",
-        format!("<div class='ui-sidebar ui-sidebar--end'><aside class='ui-box ui-box--raised'><h3>Publishing</h3><span class='badge'>Draft</span></aside><section class='panel'>{}<div class='ui-panel-body'>{field}{}</div></section></div>",
-            panel_header("sample-editor-title", "Edit topic", None),
+        format!("<div class='ui-sidebar ui-sidebar--end'><aside class='ui-box ui-box--raised'><h3>Publishing</h3><span class='badge'>Draft</span></aside>{}<div class='ui-panel-body'>{field}{}</div></section></div>",
+            panel_start("sample-editor-title", "Edit topic", None),
             button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), false, false)))]
+}
+
+fn field_feedback_markup() -> String {
+    use super::super::ui::{labelled_field, FieldFeedback};
+
+    let mut markup = String::new();
+    for (state, value, errors, hidden) in [
+        ("help", "Editorial team", &[][..], ""),
+        ("invalid", "", &["Enter a display name."][..], " hidden"),
+    ] {
+        let id = format!("display-name-{state}");
+        let feedback = FieldFeedback::new(
+            &id,
+            Some("This name appears on published articles."),
+            errors.iter().copied(),
+        );
+        markup.push_str(&format!(
+            "<div data-variant='{state}'{hidden}>{}<input id='{id}' type='text' value='{value}'{}>{}</div></div>",
+            labelled_field(&id, "Display name", "", ""), feedback.attributes, feedback.markup,
+        ));
+    }
+    markup
 }
 
 fn text_field() -> Field {
@@ -270,7 +296,7 @@ fn text_field() -> Field {
 
 fn field_markup(name: &str, field: &Field, value: Option<&Value>) -> String {
     let mut markup = String::new();
-    render_field(&mut markup, name, name, field, value);
+    render_editor_field(&mut markup, name, field, value, None, &[]);
     markup
 }
 
@@ -280,8 +306,7 @@ fn collection_markup() -> String {
     let mut markup = String::new();
     render_collection_editor(
         &mut markup,
-        "sections",
-        "Sections",
+        &EditorField::with_feedback("sections", "Sections", None, &[], false),
         &fields,
         3,
         Some(&entries),
@@ -309,8 +334,7 @@ fn collection_markup_grid() -> String {
     let mut markup = String::new();
     render_collection_editor(
         &mut markup,
-        "stops",
-        "Stops",
+        &EditorField::with_feedback("stops", "Stops", None, &[], false),
         &fields,
         5,
         Some(&entries),
@@ -360,8 +384,7 @@ fn block_markup() -> String {
     );
     render_block_editor(
         &mut markup,
-        "body_blocks",
-        "Body blocks",
+        &EditorField::with_feedback("body_blocks", "Body blocks", None, &[], false),
         &blocks,
         3,
         Some(&entries),
@@ -392,7 +415,7 @@ fn relation_markup() -> String {
         "<datalist id='{}'><option value='maritime-history'>Maritime history</option><option value='architecture'>Architecture</option><option value='ecology'>Ecology</option></datalist>",
         list_id
     );
-    render_field(&mut markup, "topics", "topics", &field, Some(&records));
+    render_editor_field(&mut markup, "topics", &field, Some(&records), None, &[]);
     markup
 }
 

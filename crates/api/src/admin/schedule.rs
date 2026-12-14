@@ -1,5 +1,6 @@
 use super::{
-    csrf_valid, display_timestamp, editor_response_with_schedule, internal_error, ui::escape_html,
+    csrf_valid, display_timestamp, editor_response_with_schedule, internal_error,
+    ui::{action, escape_html, labelled_field, ButtonVariant},
     AppState, AuthenticatedSession,
 };
 use application::{
@@ -196,7 +197,15 @@ pub(super) fn render(
             escape_html(error)
         );
     }
-    let _ = write!(panel, "<button type='button' class='button button-secondary' data-schedule-trigger data-open-dialog='{dialog}' aria-haspopup='dialog'>{title}</button><p class='field-note' data-schedule-save-first hidden>Save your changes before changing the schedule.</p></section>");
+    panel.push_str(&action(
+        ButtonVariant::Secondary,
+        title,
+        None,
+        false,
+        "",
+        &format!(" data-schedule-trigger data-open-dialog='{dialog}' aria-haspopup='dialog'"),
+    ));
+    panel.push_str("<p class='field-note' data-schedule-save-first hidden>Save your changes before changing the schedule.</p></section>");
     let mut html = format!(
         "<dialog class='ui-dialog schedule-dialog' id='{dialog}' aria-labelledby='{dialog}-title'{}><form class='ui-dialog__body ui-stack' method='post' data-publication-action action='/admin/records/{id}/schedule'><input type='hidden' name='csrf_token' value='{}'><input type='hidden' name='revision' value='{}'><input type='hidden' name='version' value='{}'><div><h3 id='{dialog}-title'>{title}</h3><p class='field-note'>Publication uses saved revision {}. Saving another draft leaves this schedule unchanged.</p></div>",
         if feedback.is_some() { " data-reopen-schedule" } else { "" },
@@ -234,20 +243,51 @@ pub(super) fn render(
                 .and_then(|time| datetime_to_input(&time))
                 .unwrap_or_default(),
         };
-        let _ = write!(html, "<label class='field'><span class='field-label'>{label}</span><input type='datetime-local' step='1' name='{name}' value='{}'></label>", escape_html(&value));
+        let field_id = format!("{dialog}-{name}");
+        html.push_str(&labelled_field(&field_id, label, "", ""));
+        let _ = write!(
+            html,
+            "<input type='datetime-local' id='{field_id}' step='1' name='{name}' value='{}'></div>",
+            escape_html(&value)
+        );
     }
     if state.status != PublicationStatus::Draft {
         html.push_str("<p class='field-note'>Leave the publish time blank to schedule only expiry of the current public version.</p>");
     }
-    html.push_str("<div class='dialog-actions'><button type='button' class='button button-secondary' data-close-dialog>Close</button>");
+    html.push_str("<div class='dialog-actions'>");
+    html.push_str(&action(
+        ButtonVariant::Secondary,
+        "Close",
+        None,
+        false,
+        "",
+        " data-close-dialog",
+    ));
     if active {
-        html.push_str("<button type='submit' name='intent' value='cancel' formnovalidate class='button button-danger'>Cancel schedule</button>");
+        html.push_str(&action(
+            ButtonVariant::Danger,
+            "Cancel schedule",
+            None,
+            true,
+            "",
+            " name='intent' value='cancel' formnovalidate",
+        ));
     }
-    html.push_str("<button type='submit' name='intent' value='save' class='button button-primary'>Save schedule</button></div></form></dialog>");
+    html.push_str(&action(
+        ButtonVariant::Primary,
+        "Save schedule",
+        None,
+        true,
+        "",
+        " name='intent' value='save'",
+    ));
+    html.push_str("</div></form></dialog>");
     if active {
         let _ = write!(
             html,
-            "<dialog class='ui-dialog' id='schedule-replace-{id}' aria-labelledby='schedule-replace-{id}-title' data-schedule-replace><div class='ui-dialog__body ui-stack'><h3 id='schedule-replace-{id}-title'>Publish immediately?</h3><p>Publishing immediately cancels the scheduled publication and expiry.</p><div class='dialog-actions'><button type='button' class='button button-secondary' data-close-dialog>Keep schedule</button><button type='button' class='button button-primary' data-confirm-immediate>Publish immediately</button></div></div></dialog>"
+            "<dialog class='ui-dialog' id='schedule-replace-{id}' aria-labelledby='schedule-replace-{id}-title' data-schedule-replace><div class='ui-dialog__body ui-stack'><h3 id='schedule-replace-{id}-title'>Publish immediately?</h3><p>Publishing immediately cancels the scheduled publication and expiry.</p><div class='dialog-actions'>{}{}</div></div></dialog>",
+            action(ButtonVariant::Secondary, "Keep schedule", None, false, "", " data-close-dialog"),
+            action(ButtonVariant::Primary, "Publish immediately", None, false, "", " data-confirm-immediate"),
         );
     }
     html

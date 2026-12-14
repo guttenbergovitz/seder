@@ -106,10 +106,11 @@ internationalised domains. See [ADR
 0036](documentation/adr/0036-validated-text-and-multiple-choices.md).
 
 The development build includes a [component
-catalogue](documentation/design-system/catalogue.md) with 50 examples,
+catalogue](documentation/design-system/catalogue.md) with 52 examples,
 variant controls and copyable HTML. Compose enables the opt-in route.
-Some admin views still use page-specific markup. The remaining migration
-is tracked in `seder-aze.21`.
+The editor shares buttons, icon actions, panels and ordered-list controls
+with the catalogue. Inline validation and help are linked to their controls
+in top-level fields, SEO fields and nested collection and block fields.
 
 ## Verification state
 
@@ -135,7 +136,11 @@ Chrome verification covered draft save, preview, publication and public
 rendering, invalid form values, mobile light and dark themes, and slug
 generation and regeneration without JavaScript. The catalogue was checked
 at 390 and 1440 CSS pixels in both themes, including variant controls,
-copying HTML and reordering sample items.
+copying HTML and reordering sample items. The collection editor passed
+keyboard reordering, inline validation and recovery in both themes at
+390, 768, 1024 and 1440 CSS pixels. A stylesheet loaded after the base assets
+overrode tokens for primary actions, icon actions, the publishing panel and
+inline errors in both themes.
 The multiple select was checked in Chrome at 390 CSS pixels in dark mode
 and 1440 in light mode, including saving, clearing all choices, retaining
 values after a validation error, and reordering the component specimen and
@@ -187,12 +192,18 @@ fallback under ADR 0044.
 
 ## Remaining work
 
+GraphQL is implemented. REST content delivery and the transition from the
+existing public HTML routes are planned under
+[ADR 0057](documentation/adr/0057-headless-content-delivery.md).
+The built-in theme serves the admin. A future preview may display a draft
+rendered by the consuming application.
+
 | Area | Remaining scope |
 | --- | --- |
 | Editorial fields | Mastodon embeds and a location field. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
-| Themes and schema | Migration files for renames and conversions, installable themes, typed queries, unique slugs and public routing. |
-| Administration and distribution | Complete adoption of shared admin primitives, persisted users and roles, durable sessions, audit history, and project initialisation. |
+| Content delivery and schema | REST, slug lookup and uniqueness, and migration files for renames and conversions. |
+| Administration and distribution | Persisted users and roles, durable sessions, audit history, and project initialisation. |
 
 The Publishing panel keeps the saved state visible while edits are in
 progress. Publishing includes validated form changes. Discard changes and

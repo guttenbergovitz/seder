@@ -162,9 +162,11 @@ only the formatting the field's `cells` allow, header cells follow the
 field's `header` option, adding rows and columns stops at the field's
 limits, and the caption input appears only with `caption: true`.
 
-Field labels come from `admin.label` or the schema key, and `admin.help`
-appears below the control, linked with `aria-describedby`; in collection
-grids the help is kept for assistive technology only. Hidden fields are not
+Field labels come from `admin.label` or the schema key. The shared field
+renderer links `admin.help` and field-specific server validation to the
+control or group. Collection rows retain their values and order on
+validation failure. In the wide collection grid, help stays available to
+assistive technology and errors remain visible. Hidden fields are not
 rendered, read-only fields show their value as text, and saving keeps the
 stored value of both ([ADR 0054](../adr/0054-field-labels-help-and-editor-visibility.md)).
 

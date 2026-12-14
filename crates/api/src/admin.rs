@@ -31,7 +31,8 @@ use std::{
     time::{Duration, Instant},
 };
 use ui::{
-    admin_page, document, escape_html, icon, panel_header, theme_toggle, validation_alert, Icon,
+    action, admin_page, document, escape_html, icon, icon_action, labelled_field, panel_start,
+    theme_toggle, validation_alert, ButtonVariant, FieldFeedback, Icon,
 };
 
 #[derive(Clone)]
@@ -381,10 +382,12 @@ fn render_login(error: Option<&str>) -> String {
         )
     });
     let body = format!(
-        "<main class='login-page'><div class='login-theme'>{}</div><section class='login-card'><a class='brand login-brand' href='/admin/login'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><p class='eyebrow'>Your editorial workspace</p><h1>Welcome back.</h1><p class='login-intro'>Sign in to shape something worth reading.</p>{}<form method='post'><label class='field'><span class='field-label'>Username</span><input type='text' name='username' autocomplete='username' required autofocus></label><label class='field'><span class='field-label'>Password</span><input type='password' name='password' autocomplete='current-password' required></label><button class='button button-primary' type='submit'>Sign in {}</button></form><p class='login-footer'>CONTENT, THOUGHTFULLY KEPT.</p></section></main>",
+        "<main class='login-page'><div class='login-theme'>{}</div><section class='login-card'><a class='brand login-brand' href='/admin/login'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><p class='eyebrow'>Your editorial workspace</p><h1>Welcome back.</h1><p class='login-intro'>Sign in to shape something worth reading.</p>{}<form method='post'>{}<input id='username' type='text' name='username' autocomplete='username' required autofocus></div>{}<input id='password' type='password' name='password' autocomplete='current-password' required></div>{}</form><p class='login-footer'>CONTENT, THOUGHTFULLY KEPT.</p></section></main>",
         theme_toggle(),
         error,
-        icon(Icon::ChevronRight)
+        labelled_field("username", "Username", "", ""),
+        labelled_field("password", "Password", "", ""),
+        ui::button(ButtonVariant::Primary, "Sign in", Some(Icon::ChevronRight), true, false)
     );
     document("Sign in", &body)
 }
@@ -773,7 +776,7 @@ async fn record_list(
         )
     };
     let mut content = format!(
-        "<div class='page-header'><div class='page-heading'><p class='eyebrow'>{kind}</p><h1>{name}</h1><p>{intro}</p></div><div class='page-actions'>{}</div></div><section class='panel' aria-labelledby='records-title'>{}",
+        "<div class='page-header'><div class='page-heading'><p class='eyebrow'>{kind}</p><h1>{name}</h1><p>{intro}</p></div><div class='page-actions'>{}</div></div>",
         if record_type == MEDIA_TYPE {
             media::upload_form(&session.csrf_token)
         } else {
@@ -782,23 +785,25 @@ async fn record_list(
                 icon(Icon::Plus)
             )
         },
-        panel_header(
-            "records-title",
-            &format!("All {}", definition.name),
-            Some(&format!("{record_count} {}", if record_count == 1 { "entry" } else { "entries" }))
-        )
     );
     if let Some(message) = query
         .get("upload_error")
         .filter(|_| record_type == MEDIA_TYPE)
     {
-        content.insert_str(
-            content
-                .find("<section class='panel'")
-                .unwrap_or(content.len()),
-            &validation_alert(&[message.as_str()]),
-        );
+        content.push_str(&validation_alert(&[message]));
     }
+    content.push_str(&panel_start(
+        "records-title",
+        &format!("All {}", definition.name),
+        Some(&format!(
+            "{record_count} {}",
+            if record_count == 1 {
+                "entry"
+            } else {
+                "entries"
+            }
+        )),
+    ));
     if records.is_empty() {
         content.push_str(&format!(
             "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
@@ -1340,9 +1345,12 @@ fn api_preview_dialog(view: &application::ResolvedRecord) -> String {
         Value::from(record.id.as_str())
     );
     format!(
-        "<dialog class='ui-dialog json-dialog' id='api-preview' aria-labelledby='api-preview-heading'><div class='json-dialog__header'><div><h2 id='api-preview-heading'>Draft preview</h2><p class='field-note'>GraphQL response for the last saved draft.</p></div><button class='icon-button' type='button' data-close-dialog aria-label='Close preview' autofocus>{}</button></div><div class='json-dialog__tools'><span class='ui-cluster u-gap-small'>{} API response</span><div class='json-dialog__actions'><button class='button button-secondary button-small' type='button' data-json-fold='close'>Collapse all</button><button class='button button-secondary button-small' type='button' data-json-fold='open'>Expand all</button><button class='button button-secondary button-small' type='button' data-json-copy>Copy JSON</button></div></div><details class='json-query'><summary>GraphQL query</summary><pre>{}</pre></details>{}<div class='json-dialog__footer'><a class='ui-link' href='/admin/records/{}/preview' target='_blank' rel='noopener'>Open draft page (new tab)</a></div><script type='application/json' data-json-source>{}</script></dialog>",
-        icon(Icon::Close),
+        "<dialog class='ui-dialog json-dialog' id='api-preview' aria-labelledby='api-preview-heading'><div class='json-dialog__header'><div><h2 id='api-preview-heading'>Draft preview</h2><p class='field-note'>GraphQL response for the last saved draft.</p></div>{}</div><div class='json-dialog__tools'><span class='ui-cluster u-gap-small'>{} API response</span><div class='json-dialog__actions'>{}{}{}</div></div><details class='json-query'><summary>GraphQL query</summary><pre>{}</pre></details>{}<div class='json-dialog__footer'><a class='ui-link' href='/admin/records/{}/preview' target='_blank' rel='noopener'>Open draft page (new tab)</a></div><script type='application/json' data-json-source>{}</script></dialog>",
+        icon_action(Icon::Close, "Close preview", "", " data-close-dialog autofocus"),
         icon(Icon::Code),
+        action(ButtonVariant::Secondary, "Collapse all", None, false, " button-small", " data-json-fold='close'"),
+        action(ButtonVariant::Secondary, "Expand all", None, false, " button-small", " data-json-fold='open'"),
+        action(ButtonVariant::Secondary, "Copy JSON", None, false, " button-small", " data-json-copy"),
         escape_html(&query),
         ui::json_tree(&response, 6),
         escape_html(&record.id),
@@ -1508,8 +1516,8 @@ fn render_editor(
             ),
         );
         content.push_str(&format!(
-            "<button class='button button-secondary' type='button' data-editor-preview data-open-dialog='api-preview' aria-haspopup='dialog' hidden>{}<span>Preview</span></button><noscript><a class='button button-secondary' href='/admin/records/{}/preview'>Open draft page</a></noscript>",
-            icon(Icon::Eye),
+            "{}<noscript><a class='button button-secondary' href='/admin/records/{}/preview'>Open draft page</a></noscript>",
+            action(ButtonVariant::Secondary, "Preview", Some(Icon::Eye), false, "", " data-editor-preview data-open-dialog='api-preview' aria-haspopup='dialog' hidden"),
             escape_html(id),
         ));
     }
@@ -1568,7 +1576,7 @@ fn render_editor(
             .iter()
             .position(|(label, fields)| {
                 errors.iter().any(|message| {
-                    let Some((path, _)) = message.split_once(':') else {
+                    let Some((path, _)) = editor_field_error(message) else {
                         return false;
                     };
                     if has_seo && *label == "SEO" && (path == "seo" || path.starts_with("seo.")) {
@@ -1630,6 +1638,7 @@ fn render_editor(
                 field,
                 data.and_then(|data| data.get(name)),
                 derived.get(name),
+                errors,
             );
         }
         content.push_str("</section>");
@@ -1648,6 +1657,7 @@ fn render_editor(
                 field,
                 data.and_then(|data| data.get(name)),
                 derived.get(name),
+                errors,
             );
         }
         content.push_str("</section>");
@@ -1667,11 +1677,13 @@ fn render_editor_field(
     field: &Field,
     current: Option<&Value>,
     derived: Option<&Value>,
+    errors: &[String],
 ) {
     let label = display_label(name, field);
-    with_help(page, name, field, |page| match field {
+    let control = EditorField::new(name, &label, field, errors);
+    match field {
         _ if field.admin().is_some_and(|admin| admin.readonly) => {
-            render_readonly_field(page, &label, field, current.or(derived));
+            render_readonly_field(page, &control, field, current.or(derived));
         }
         Field::Collection {
             fields,
@@ -1680,8 +1692,7 @@ fn render_editor_field(
             ..
         } => render_collection_editor(
             page,
-            name,
-            &label,
+            &control,
             fields,
             limit.unwrap_or(MAX_COLLECTION_ITEMS),
             current,
@@ -1689,18 +1700,16 @@ fn render_editor_field(
         ),
         Field::Block { blocks, limit, .. } => render_block_editor(
             page,
-            name,
-            &label,
+            &control,
             blocks,
             limit.unwrap_or(MAX_COLLECTION_ITEMS),
             current,
         ),
-        _ => render_field_with_fallback(page, name, &label, field, current, derived),
-    });
+        _ => render_field_with_fallback(page, &control, field, current, derived),
+    }
 }
 
-/// The editor label: `admin.label`, or one derived from the key (ADR 0054).
-/// The result is escaped HTML.
+/// The editor label, escaped for HTML (ADR 0054).
 fn display_label(key: &str, field: &Field) -> String {
     field
         .admin()
@@ -1708,64 +1717,98 @@ fn display_label(key: &str, field: &Field) -> String {
         .map_or_else(|| field_label(key), escape_html)
 }
 
-/// Renders a field followed by its `admin.help`. The help is linked to the
-/// field's first control or group with `aria-describedby`.
-fn with_help(page: &mut String, input_name: &str, field: &Field, render: impl FnOnce(&mut String)) {
-    let Some(help) = field.admin().and_then(|admin| admin.help.as_deref()) else {
-        render(page);
-        return;
-    };
-    let mut fragment = String::new();
-    render(&mut fragment);
-    let id = escape_html(&format!("{input_name}-help"));
-    let control = [
-        "<fieldset",
-        "<textarea",
-        "<select",
-        "<input type='text'",
-        "<input type='checkbox'",
-        "<input class",
-        "<input name",
-        "role='group'",
-        "<p class='readonly-value'",
-        "<pre class='readonly-value'",
-    ]
-    .iter()
-    .filter_map(|tag| fragment.find(tag).map(|at| at + tag.len()))
-    .min();
-    if let Some(at) = control {
-        fragment.insert_str(at, &format!(" aria-describedby='{id}'"));
+struct EditorField<'a> {
+    name: &'a str,
+    label: &'a str,
+    errors: &'a [String],
+    feedback: FieldFeedback,
+}
+
+impl<'a> EditorField<'a> {
+    fn new(name: &'a str, label: &'a str, field: &Field, errors: &'a [String]) -> Self {
+        let help = field.admin().and_then(|admin| admin.help.as_deref());
+        let include_children = !matches!(
+            field,
+            Field::Collection { .. } | Field::Block { .. } | Field::Relation { multiple: true, .. }
+        );
+        Self::with_feedback(name, label, help, errors, include_children)
     }
-    page.push_str(&fragment);
-    page.push_str(&format!(
-        "<p class='field-note field-help' id='{id}'>{}</p>",
-        escape_html(help)
-    ));
+
+    fn with_feedback(
+        name: &'a str,
+        label: &'a str,
+        help: Option<&str>,
+        errors: &'a [String],
+        include_children: bool,
+    ) -> Self {
+        Self {
+            name,
+            label,
+            errors,
+            feedback: FieldFeedback::new(
+                &escape_html(name),
+                help,
+                field_errors(errors, name, include_children),
+            ),
+        }
+    }
+}
+
+fn field_errors<'a>(
+    errors: &'a [String],
+    name: &'a str,
+    include_children: bool,
+) -> impl Iterator<Item = &'a str> {
+    errors.iter().filter_map(move |error| {
+        let (path, message) = editor_field_error(error)?;
+        // Schema errors use bracketed indexes while form names use dots.
+        let path = path.replace('[', ".").replace(']', "");
+        (path == name
+            || (include_children
+                && path
+                    .strip_prefix(name)
+                    .is_some_and(|suffix| suffix.starts_with('.'))))
+        .then_some(message)
+    })
+}
+
+fn editor_field_error(error: &str) -> Option<(&str, &str)> {
+    // Storage reference errors retain the path in their display message.
+    if let Some((path, _)) = error
+        .strip_prefix("field '")
+        .and_then(|error| error.split_once("' references "))
+    {
+        return Some((path, error));
+    }
+    error.split_once(": ")
 }
 
 /// A read-only field: its value as text, without a control (ADR 0054).
-fn render_readonly_field(page: &mut String, label: &str, field: &Field, value: Option<&Value>) {
-    let text = match (field, value) {
-        (_, None | Some(Value::Null)) => None,
+fn render_readonly_field(
+    page: &mut String,
+    control: &EditorField<'_>,
+    field: &Field,
+    value: Option<&Value>,
+) {
+    let (tag, text) = match (field, value) {
+        (_, None | Some(Value::Null)) => {
+            ("p", "<span class='field-note'>Not set</span>".to_string())
+        }
         (Field::Select { options, .. }, Some(Value::String(key))) => {
-            Some(options.get(key).unwrap_or(key).clone())
+            ("p", escape_html(options.get(key).unwrap_or(key)))
         }
-        (_, Some(Value::Bool(true))) => Some("Yes".to_string()),
-        (_, Some(Value::Bool(false))) => Some("No".to_string()),
-        (_, Some(Value::String(text))) => Some(text.clone()),
-        (_, Some(Value::Number(number))) => Some(number.to_string()),
-        (_, Some(value)) => {
-            let json = serde_json::to_string_pretty(value).unwrap_or_default();
-            page.push_str(&format!(
-                "<div class='field field-readonly'><span class='field-label'>{label}</span><pre class='readonly-value'>{}</pre></div>",
-                escape_html(&json)
-            ));
-            return;
-        }
+        (_, Some(Value::Bool(true))) => ("p", "Yes".to_string()),
+        (_, Some(Value::Bool(false))) => ("p", "No".to_string()),
+        (_, Some(Value::String(text))) => ("p", escape_html(text)),
+        (_, Some(Value::Number(number))) => ("p", number.to_string()),
+        (_, Some(value)) => (
+            "pre",
+            escape_html(&serde_json::to_string_pretty(value).unwrap_or_default()),
+        ),
     };
     page.push_str(&format!(
-        "<div class='field field-readonly'><span class='field-label'>{label}</span><p class='readonly-value'>{}</p></div>",
-        text.map_or_else(|| "<span class='field-note'>Not set</span>".to_string(), |text| escape_html(&text))
+        "<div class='field field-readonly'><span class='field-label'>{}</span><{tag} class='readonly-value'{}>{text}</{tag}>{}</div>",
+        control.label, control.feedback.attributes, control.feedback.markup,
     ));
 }
 
@@ -1806,9 +1849,9 @@ fn render_publish_panel(
         ""
     };
     let mut html = format!(
-        "<aside id='publishing' class='ui-box ui-stack publish-card' aria-labelledby='publishing-title' data-publish-panel data-status='{key}'><div class='ui-stack u-gap-small'><h2 id='publishing-title'>Publishing</h2><span class='badge {tone}'>{label}</span><div role='status' data-editor-dirty></div></div><div class='ui-stack u-gap-small publish-actions'><button class='button button-secondary' type='submit' form='editor-form' name='__intent' value='save' data-save-draft>{}<span>Save draft</span></button><button class='button button-primary' type='submit' form='editor-form' name='__intent' value='publish' data-publish{publish_hidden}{allow_clean_publish}>{}<span>{publish}</span></button></div>",
-        icon(Icon::Save),
-        icon(Icon::Check),
+        "<aside id='publishing' class='ui-box ui-stack publish-card' aria-labelledby='publishing-title' data-publish-panel data-status='{key}'><div class='ui-stack u-gap-small'><h2 id='publishing-title'>Publishing</h2><span class='badge {tone}'>{label}</span><div role='status' data-editor-dirty></div></div><div class='ui-stack u-gap-small publish-actions'>{}{}</div>",
+        action(ButtonVariant::Secondary, "Save draft", Some(Icon::Save), true, "", " form='editor-form' name='__intent' value='save' data-save-draft"),
+        action(ButtonVariant::Primary, publish, Some(Icon::Check), true, "", &format!(" form='editor-form' name='__intent' value='publish' data-publish{publish_hidden}{allow_clean_publish}")),
     );
     if let Some(state) = publication {
         let latest = state
@@ -1859,11 +1902,18 @@ fn render_publish_panel(
     html.push_str("<details class='ui-details publish-management'><summary>Manage publication</summary><div class='ui-stack u-gap-small'>");
     let csrf = escape_html(csrf_token);
     let mut confirm = |action: &str, label: &str, message: &str| {
-        html.push_str(&format!(
-            "<button class='button button-secondary' type='button' data-open-dialog='confirm-{action}' aria-haspopup='dialog'>{label}</button>"
+        html.push_str(&ui::action(
+            ButtonVariant::Secondary,
+            label,
+            None,
+            false,
+            "",
+            &format!(" data-open-dialog='confirm-{action}' aria-haspopup='dialog'"),
         ));
         dialogs.push_str(&format!(
-            "<dialog class='ui-dialog' id='confirm-{action}' aria-labelledby='confirm-{action}-heading'><form class='ui-dialog__body' method='post' data-publication-action action='/admin/records/{id}/{action}'><input type='hidden' name='csrf_token' value='{csrf}'><h3 id='confirm-{action}-heading'>{label}?</h3><p>{message}</p><p data-dirty-confirmation hidden>Unsaved edits on this screen will also be lost.</p><div class='dialog-actions'><button class='button button-secondary' type='button' data-close-dialog>Cancel</button><button class='button button-danger' type='submit'>{label}</button></div></form></dialog>"
+            "<dialog class='ui-dialog' id='confirm-{action}' aria-labelledby='confirm-{action}-heading'><form class='ui-dialog__body' method='post' data-publication-action action='/admin/records/{id}/{action}'><input type='hidden' name='csrf_token' value='{csrf}'><h3 id='confirm-{action}-heading'>{label}?</h3><p>{message}</p><p data-dirty-confirmation hidden>Unsaved edits on this screen will also be lost.</p><div class='dialog-actions'>{}{}</div></form></dialog>",
+            ui::action(ButtonVariant::Secondary, "Cancel", None, false, "", " data-close-dialog"),
+            ui::button(ButtonVariant::Danger, label, None, true, false),
         ));
     };
     if status == Some(PublicationStatus::Changed) {
@@ -1901,6 +1951,7 @@ fn render_scalar_input(
     field: &Field,
     current: Option<&Value>,
     hint: Option<&str>,
+    feedback: &str,
 ) {
     let default = match field {
         Field::Slug { default, .. }
@@ -1989,7 +2040,7 @@ fn render_scalar_input(
         attributes.push_str(&format!(" placeholder='{}'", escape_html(hint)));
     }
     let input = format!(
-        "<input type='{input_type}' name='{input_name}' value='{}'{attributes}>",
+        "<input type='{input_type}' id='{input_name}' name='{input_name}' value='{}'{attributes}{feedback}>",
         escape_html(text)
     );
     if let Field::Slug {
@@ -1998,8 +2049,15 @@ fn render_scalar_input(
     {
         // The script reveals the button once it has found the source field.
         page.push_str(&format!(
-            "<span class='slug-input'>{input}<button class='button button-secondary' type='button' data-slug-generate hidden>Generate from {}</button></span>",
-            field_label(source).to_lowercase()
+            "<span class='slug-input'>{input}{}</span>",
+            action(
+                ButtonVariant::Secondary,
+                &format!("Generate from {}", source.replace('_', " ")),
+                None,
+                false,
+                "",
+                " data-slug-generate hidden"
+            ),
         ));
     } else {
         page.push_str(&input);
@@ -2030,8 +2088,7 @@ fn display_timestamp(value: &str) -> String {
 
 fn render_collection_editor(
     page: &mut String,
-    name: &str,
-    label: &str,
+    control: &EditorField<'_>,
     fields: &FieldMap,
     limit: usize,
     current: Option<&Value>,
@@ -2040,12 +2097,8 @@ fn render_collection_editor(
 ) {
     let items = current.and_then(Value::as_array);
     let count = items.map_or(0, Vec::len);
-    let grid_class = if grid {
-        format!(" collection-table' style='--grid-columns: {}", fields.len())
-    } else {
-        String::new()
-    };
-    begin_ordered_editor(page, name, label, Some(limit), count, &grid_class);
+    let grid_style = grid.then(|| format!(" style='--grid-columns: {}'", fields.len()));
+    begin_ordered_editor(page, control, Some(limit), count, grid_style.as_deref());
     if grid {
         // Each cell keeps its own label for assistive technology; the
         // header row is visual only.
@@ -2058,37 +2111,44 @@ fn render_collection_editor(
     page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
-            render_collection_item(page, name, fields, &index.to_string(), Some(item));
+            render_collection_item(
+                page,
+                control.name,
+                fields,
+                &index.to_string(),
+                Some(item),
+                control.errors,
+            );
         }
     }
     page.push_str("</ol><template>");
-    render_collection_item(page, name, fields, "__INDEX__", None);
+    render_collection_item(page, control.name, fields, "__INDEX__", None, &[]);
     page.push_str("</template>");
-    end_ordered_editor(page, count >= limit, "Add item");
+    end_ordered_editor(page, control, count >= limit, "Add item");
 }
 
 fn render_block_editor(
     page: &mut String,
-    name: &str,
-    label: &str,
+    control: &EditorField<'_>,
     blocks: &BlockVariants,
     limit: usize,
     current: Option<&Value>,
 ) {
     let items = current.and_then(Value::as_array);
     let count = items.map_or(0, Vec::len);
-    begin_ordered_editor(page, name, label, Some(limit), count, "");
+    begin_ordered_editor(page, control, Some(limit), count, None);
     page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
             let key = item.get("type").and_then(Value::as_str).unwrap_or_default();
             render_block_item(
                 page,
-                name,
+                control.name,
                 &index.to_string(),
                 key,
                 blocks.get(key),
                 Some(item),
+                control.errors,
             );
         }
     }
@@ -2106,31 +2166,39 @@ fn render_block_editor(
             "<template data-block-template='{}'>",
             escape_html(key)
         ));
-        render_block_item(page, name, "__INDEX__", key, Some(variant), None);
+        render_block_item(
+            page,
+            control.name,
+            "__INDEX__",
+            key,
+            Some(variant),
+            None,
+            &[],
+        );
         page.push_str("</template>");
     }
-    end_ordered_editor(page, count >= limit, "Add block");
+    end_ordered_editor(page, control, count >= limit, "Add block");
 }
 
 fn render_relation_editor(
     page: &mut String,
-    name: &str,
-    label: &str,
+    control: &EditorField<'_>,
     source: ReferenceSource<'_>,
     required: bool,
     current: Option<&Value>,
 ) {
     let items = current.and_then(Value::as_array);
-    begin_ordered_editor(page, name, label, None, items.map_or(0, Vec::len), "");
+    begin_ordered_editor(page, control, None, items.map_or(0, Vec::len), None);
     page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
             render_relation_item(
                 page,
-                name,
+                control.name,
                 &index.to_string(),
                 source,
                 item.as_str().unwrap_or_default(),
+                control.errors,
             );
         }
     }
@@ -2142,11 +2210,11 @@ fn render_relation_editor(
     };
     page.push_str(&format!(
         "</ol><input type='hidden' name='{}.__relations' value='{state}' data-relation-state><template>",
-        escape_html(name)
+        escape_html(control.name)
     ));
-    render_relation_item(page, name, "__INDEX__", source, "");
+    render_relation_item(page, control.name, "__INDEX__", source, "", &[]);
     page.push_str("</template>");
-    end_ordered_editor(page, false, "Add reference");
+    end_ordered_editor(page, control, false, "Add reference");
 }
 
 fn render_relation_item(
@@ -2155,17 +2223,37 @@ fn render_relation_item(
     index: &str,
     source: ReferenceSource<'_>,
     id: &str,
+    errors: &[String],
 ) {
     let prefix = format!("{name}.{index}");
     begin_ordered_item(page, &prefix, index, "");
-    page.push_str("<label class='field'><span class='field-label'>Record</span>");
-    render_reference_input(
+    render_labelled_reference(
         page,
-        &escape_html(&format!("{prefix}.__record")),
+        &format!("{prefix}.__record"),
+        &prefix,
+        "Record",
         source,
         id,
+        errors,
     );
-    page.push_str("</label></li>");
+    page.push_str("</li>");
+}
+
+fn render_labelled_reference(
+    page: &mut String,
+    name: &str,
+    path: &str,
+    label: &str,
+    source: ReferenceSource<'_>,
+    id: &str,
+    errors: &[String],
+) {
+    let name = escape_html(name);
+    let feedback = FieldFeedback::new(&name, None, field_errors(errors, path, true));
+    page.push_str(&labelled_field(&name, label, "", ""));
+    render_reference_input(page, &name, source, id, &feedback.attributes);
+    page.push_str(&feedback.markup);
+    page.push_str("</div>");
 }
 
 fn render_reference_input(
@@ -2173,13 +2261,14 @@ fn render_reference_input(
     escaped_name: &str,
     source: ReferenceSource<'_>,
     id: &str,
+    feedback: &str,
 ) {
     // Without the script this stays an ID input backed by the datalist.
     let filter = source.filter_json().map_or_else(String::new, |json| {
         format!(" data-reference-filter='{}'", escape_html(&json))
     });
     page.push_str(&format!(
-        "<span class='reference-picker' data-reference-picker data-reference-type='{}'{filter}><input type='text' name='{escaped_name}' value='{}' list='{}' autocomplete='off' data-reference-value></span>",
+        "<span class='reference-picker' data-reference-picker data-reference-type='{}'{filter}><input type='text' id='{escaped_name}' name='{escaped_name}' value='{}' list='{}' autocomplete='off' data-reference-value{feedback}></span>",
         escape_html(source.target),
         escape_html(id),
         source.datalist_id()
@@ -2188,26 +2277,41 @@ fn render_reference_input(
 
 fn begin_ordered_editor(
     page: &mut String,
-    name: &str,
-    label: &str,
+    control: &EditorField<'_>,
     limit: Option<usize>,
     count: usize,
-    // Appended inside the class attribute; only trusted literals.
-    class: &str,
+    grid_style: Option<&str>,
 ) {
-    let input_name = escape_html(name);
+    let class = if grid_style.is_some() {
+        " collection-table"
+    } else {
+        ""
+    };
+    let grid_style = grid_style.unwrap_or_default();
+    let input_name = escape_html(control.name);
     let limit = limit.map_or_else(String::new, |limit| format!(" data-limit='{limit}'"));
     page.push_str(&format!(
-        "<fieldset class='collection-field{class}' data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'><legend><span class='field-label'>{label}</span></legend>"
+        "<fieldset class='collection-field{class}'{grid_style} data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'{}><legend><span class='field-label'>{}</span></legend>",
+        control.feedback.attributes, control.label,
     ));
 }
 
-fn end_ordered_editor(page: &mut String, disabled: bool, label: &str) {
-    page.push_str(&format!(
-        "<button class='button button-secondary button-small' type='button' data-collection-action='add'{}>{} {label}</button></fieldset>",
-        if disabled { " disabled" } else { "" },
-        icon(Icon::Plus)
+fn end_ordered_editor(page: &mut String, control: &EditorField<'_>, disabled: bool, label: &str) {
+    let attributes = if disabled {
+        " data-collection-action='add' disabled"
+    } else {
+        " data-collection-action='add'"
+    };
+    page.push_str(&action(
+        ButtonVariant::Secondary,
+        label,
+        Some(Icon::Plus),
+        false,
+        " button-small",
+        attributes,
     ));
+    page.push_str(&control.feedback.markup);
+    page.push_str("</fieldset>");
 }
 
 fn render_collection_item(
@@ -2216,10 +2320,11 @@ fn render_collection_item(
     fields: &FieldMap,
     index: &str,
     current: Option<&Value>,
+    errors: &[String],
 ) {
     let prefix = format!("{collection_name}.{index}");
     begin_ordered_item(page, &prefix, index, "");
-    render_ordered_item_fields(page, &prefix, fields, current);
+    render_ordered_item_fields(page, &prefix, fields, current, errors);
     page.push_str("</li>");
 }
 
@@ -2230,6 +2335,7 @@ fn render_block_item(
     key: &str,
     variant: Option<&BlockVariant>,
     item: Option<&Value>,
+    errors: &[String],
 ) {
     let prefix = format!("{name}.{index}");
     let label = if variant.is_some() {
@@ -2246,21 +2352,23 @@ fn render_block_item(
     match variant {
         Some(BlockVariant::Inline { fields }) => {
             let data = item.and_then(|item| item.get("data"));
-            render_ordered_item_fields(page, &format!("{prefix}.data"), fields, data);
+            render_ordered_item_fields(page, &format!("{prefix}.data"), fields, data, errors);
         }
         Some(BlockVariant::Reference { component }) => {
             let id = item
                 .and_then(|item| item.get("ref"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            page.push_str("<label class='field'><span class='field-label'>Component</span>");
-            render_reference_input(
+            let name = format!("{prefix}.ref");
+            render_labelled_reference(
                 page,
-                &escape_html(&format!("{prefix}.ref")),
+                &name,
+                &name,
+                "Component",
                 ReferenceSource::plain(component),
                 id,
+                errors,
             );
-            page.push_str("</label>");
         }
         None => {}
     }
@@ -2274,10 +2382,10 @@ fn begin_ordered_item(page: &mut String, prefix: &str, index: &str, label_suffix
         .map(|index| format!("Item {}", index + 1))
         .unwrap_or_else(|_| "New item".to_string());
     page.push_str(&format!(
-        "<li class='collection-item' data-collection-item data-collection-index='{index}'><div class='collection-item-header'><strong><span data-collection-label>{item_label}</span>{label_suffix}</strong><div class='collection-controls'><button class='icon-button' type='button' data-collection-action='up' aria-label='Move item up' title='Move up'>{}</button><button class='icon-button' type='button' data-collection-action='down' aria-label='Move item down' title='Move down'>{}</button><button class='icon-button collection-remove' type='button' data-collection-action='remove' aria-label='Remove item' title='Remove item'>{}</button></div></div><input type='hidden' name='{escaped_prefix}.__present' value='true'>",
-        icon(Icon::ArrowUp),
-        icon(Icon::ArrowDown),
-        icon(Icon::Trash)
+        "<li class='collection-item' data-collection-item data-collection-index='{index}'><div class='collection-item-header'><strong><span data-collection-label>{item_label}</span>{label_suffix}</strong><div class='collection-controls'>{}{}{}</div></div><input type='hidden' name='{escaped_prefix}.__present' value='true'>",
+        icon_action(Icon::ArrowUp, "Move item up", "", " data-collection-action='up'"),
+        icon_action(Icon::ArrowDown, "Move item down", "", " data-collection-action='down'"),
+        icon_action(Icon::Trash, "Remove item", " collection-remove", " data-collection-action='remove'"),
     ));
 }
 
@@ -2286,34 +2394,26 @@ fn render_ordered_item_fields(
     prefix: &str,
     fields: &FieldMap,
     current: Option<&Value>,
+    errors: &[String],
 ) {
     for (name, field) in fields {
         let value = current.and_then(|object| object.get(name));
-        render_field(page, &format!("{prefix}.{name}"), name, field, value);
+        let label = display_label(name, field);
+        let input = format!("{prefix}.{name}");
+        let control = EditorField::new(&input, &label, field, errors);
+        render_field_with_fallback(page, &control, field, value, None);
     }
-}
-
-fn render_field(
-    page: &mut String,
-    input_name: &str,
-    label: &str,
-    field: &Field,
-    current: Option<&Value>,
-) {
-    let label = display_label(label, field);
-    with_help(page, input_name, field, |page| {
-        render_field_with_fallback(page, input_name, &label, field, current, None);
-    });
 }
 
 fn render_field_with_fallback(
     page: &mut String,
-    input_name: &str,
-    label: &str,
+    control: &EditorField<'_>,
     field: &Field,
     current: Option<&Value>,
     derived: Option<&Value>,
 ) {
+    let label = control.label;
+    let feedback = &control.feedback.attributes;
     let inherits = field.fallback().is_some();
     let current = current.filter(|value| !inherits || !schema::fallback::is_blank(value));
     let hint = derived.map(|value| match (field, value) {
@@ -2333,32 +2433,24 @@ fn render_field_with_fallback(
     {
         render_relation_editor(
             page,
-            input_name,
-            label,
+            control,
             ReferenceSource::from_relation(to, filter),
             *required,
             current,
         );
         return;
     }
-    let input_name = escape_html(input_name);
+    let input_name = escape_html(control.name);
     if matches!(field, Field::Richtext { .. }) {
-        render_rich_text_editor(page, &input_name, label, field.is_required(), current, None);
+        render_rich_text_editor(page, control, field.is_required(), current, None);
         return;
     }
     if matches!(field, Field::Video { .. }) {
-        render_video_editor(page, &input_name, label, field.is_required(), current);
+        render_video_editor(page, control, field.is_required(), current);
         return;
     }
     if let Field::Table(table) = field {
-        render_rich_text_editor(
-            page,
-            &input_name,
-            label,
-            table.required,
-            current,
-            Some(table),
-        );
+        render_rich_text_editor(page, control, table.required, current, Some(table));
         return;
     }
     if let Field::Select {
@@ -2372,8 +2464,7 @@ fn render_field_with_fallback(
     {
         render_multiple_select(
             page,
-            &input_name,
-            label,
+            control,
             current.or(default.as_ref()),
             options,
             *required,
@@ -2386,20 +2477,21 @@ fn render_field_with_fallback(
     } else {
         ""
     };
-    page.push_str(&format!(
-        "<label class='field{}'><span class='field-label'>{}{}{}</span>",
-        if matches!(field, Field::Boolean { .. }) && !inherits {
-            " field-boolean"
-        } else {
-            ""
-        },
-        label,
-        required,
-        if matches!(field, Field::Datetime { .. }) {
-            " <small class='field-note'>(UTC)</small>"
-        } else {
-            ""
-        }
+    let classes = if matches!(field, Field::Boolean { .. }) && !inherits {
+        " field-boolean"
+    } else {
+        ""
+    };
+    let timezone = if matches!(field, Field::Datetime { .. }) {
+        " <small class='field-note'>(UTC)</small>"
+    } else {
+        ""
+    };
+    page.push_str(&labelled_field(
+        &input_name,
+        &format!("{label}{required}{timezone}"),
+        classes,
+        "",
     ));
     match field {
         Field::Textarea {
@@ -2419,7 +2511,7 @@ fn render_field_with_fallback(
                 .map(|hint| format!(" placeholder='{}'", escape_html(hint)))
                 .unwrap_or_default();
             page.push_str(&format!(
-                "<textarea name='{input_name}'{max_length}{placeholder}>{}</textarea>",
+                "<textarea id='{input_name}' name='{input_name}'{max_length}{placeholder}{feedback}>{}</textarea>",
                 escape_html(text)
             ));
         }
@@ -2431,7 +2523,7 @@ fn render_field_with_fallback(
         } => {
             render_select_input(
                 page,
-                &input_name,
+                control,
                 current,
                 options,
                 default
@@ -2448,7 +2540,7 @@ fn render_field_with_fallback(
         }
         Field::Boolean { .. } if inherits => {
             page.push_str(&format!(
-                "<select name='{input_name}'><option value=''>Use fallback</option>"
+                "<select id='{input_name}' name='{input_name}'{feedback}><option value=''>Use fallback</option>"
             ));
             for (value, label) in [(true, "Yes"), (false, "No")] {
                 page.push_str(&format!(
@@ -2468,7 +2560,7 @@ fn render_field_with_fallback(
                 .or(*default)
                 .unwrap_or(false);
             page.push_str(&format!(
-                "<input type='hidden' name='{input_name}_present' value='true'><input type='checkbox' name='{input_name}' value='true'{}>",
+                "<input type='hidden' name='{input_name}_present' value='true'><input type='checkbox' id='{input_name}' name='{input_name}' value='true'{}{feedback}>",
                 if checked { " checked" } else { "" }
             ));
         }
@@ -2481,7 +2573,7 @@ fn render_field_with_fallback(
                 })
                 .unwrap_or_default();
             page.push_str(&format!(
-                "<textarea class='code-input' name='{input_name}'>{}</textarea>",
+                "<textarea class='code-input' id='{input_name}' name='{input_name}'{feedback}>{}</textarea>",
                 escape_html(&text)
             ));
         }
@@ -2492,12 +2584,13 @@ fn render_field_with_fallback(
                 &input_name,
                 ReferenceSource::from_relation(to, filter),
                 id,
+                feedback,
             );
         }
         Field::Collection { .. } | Field::Block { .. } => {
             page.push_str("Nested repeatable fields are not supported.")
         }
-        _ => render_scalar_input(page, &input_name, field, current, hint.as_deref()),
+        _ => render_scalar_input(page, &input_name, field, current, hint.as_deref(), feedback),
     }
     if let Some(hint) = hint.filter(|_| {
         matches!(
@@ -2513,7 +2606,8 @@ fn render_field_with_fallback(
             escape_html(&hint)
         ));
     }
-    page.push_str("</label>");
+    page.push_str(&control.feedback.markup);
+    page.push_str("</div>");
 }
 
 /// A video field (ADR 0056). The textarea holds the stored JSON or a bare
@@ -2521,11 +2615,12 @@ fn render_field_with_fallback(
 /// link input, preview card and caption.
 fn render_video_editor(
     page: &mut String,
-    escaped_name: &str,
-    label: &str,
+    control: &EditorField<'_>,
     required: bool,
     current: Option<&Value>,
 ) {
+    let name = escape_html(control.name);
+    let label = control.label;
     let required = if required {
         "<span class='required-mark' aria-label='required'>*</span>"
     } else {
@@ -2536,10 +2631,19 @@ fn render_video_editor(
         Some(Value::String(link)) => link.clone(),
         Some(value) => value.to_string(),
     };
-    page.push_str(&format!(
-        "<div class='field video-field' data-video-field><label class='field-label' for='{escaped_name}-video'>{label}{required}</label><textarea class='code-input' id='{escaped_name}-video' name='{escaped_name}' placeholder='https://www.youtube.com/watch?v=…'>{}</textarea><p class='field-note'>YouTube, Vimeo or Dailymotion link.</p></div>",
-        escape_html(&text)
+    let id = format!("{name}-video");
+    page.push_str(&labelled_field(
+        &id,
+        &format!("{label}{required}"),
+        " video-field",
+        " data-video-field",
     ));
+    page.push_str(&format!(
+        "<textarea class='code-input' id='{id}' name='{name}' placeholder='https://www.youtube.com/watch?v=…'{}>{}</textarea><p class='field-note' data-video-fallback>YouTube, Vimeo or Dailymotion link.</p>",
+        control.feedback.attributes, escape_html(&text)
+    ));
+    page.push_str(&control.feedback.markup);
+    page.push_str("</div>");
 }
 
 const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
@@ -2566,18 +2670,21 @@ const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
     ],
 ];
 
-const RICH_TEXT_ASSET: &str = "<script type='module' src='/admin/assets/richtext.js?v=9'></script>";
+const RICH_TEXT_ASSET: &str =
+    "<script type='module' src='/admin/assets/richtext.js?v=10'></script>";
 
 fn render_rich_text_editor(
     page: &mut String,
-    input_name: &str,
-    label: &str,
+    control: &EditorField<'_>,
     required: bool,
     current: Option<&Value>,
     // A `table` field edits one table with these options (ADR 0053).
     table: Option<&schema::TableField>,
 ) {
     use std::fmt::Write as _;
+    let input_name = escape_html(control.name);
+    let label = control.label;
+    let feedback = &control.feedback.attributes;
     let label_id = format!("{input_name}-label");
     let valid = |value: &Value| match table {
         Some(table) => schema::rich_text::validate_table(value, "", table.rules()).is_ok(),
@@ -2654,26 +2761,120 @@ fn render_rich_text_editor(
         }
         page.push_str("</span>");
     }
+    let small_action = |variant, label, attributes| {
+        action(variant, label, None, false, " button-small", attributes)
+    };
+    page.push_str("</div><div class='rich-link' data-rich-link hidden><input type='text' inputmode='url' placeholder='https://example.com, /path or #section' aria-label='Link address' data-rich-link-input>");
+    page.push_str(&small_action(
+        ButtonVariant::Primary,
+        "Apply",
+        " data-rich-link-apply",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Remove",
+        " data-rich-link-remove",
+    ));
+    page.push_str("</div><div class='rich-image' data-rich-image role='group' aria-label='Image' hidden><input type='search' placeholder='Search images' aria-label='Search images' data-rich-image-search><div class='rich-image__results' data-rich-image-results></div><div class='rich-image__text'><label><span>Alternative text</span><input type='text' maxlength='1000' data-rich-image-alt placeholder='Leave empty to use the media item&#x27;s alternative text'></label><label><span>Caption</span><input type='text' maxlength='500' data-rich-image-caption></label></div><div class='rich-image__actions'>");
+    page.push_str(&small_action(
+        ButtonVariant::Primary,
+        "Insert image",
+        " data-rich-image-apply disabled",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Remove image",
+        " data-rich-image-remove hidden",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Cancel",
+        " data-rich-image-cancel",
+    ));
+    page.push_str("</div></div><div class='rich-image' data-rich-embed role='group' aria-label='Embed' hidden><input type='url' placeholder='YouTube, Vimeo, X, Bluesky, Google Maps or OpenStreetMap link' aria-label='Embed link' data-rich-embed-url><p class='field-note video-field__status' data-rich-embed-status aria-live='polite'></p><div class='video-card' data-rich-embed-preview hidden></div><div class='rich-image__text'><label><span>Caption</span><input type='text' maxlength='500' data-rich-embed-caption></label></div><div class='rich-image__actions'>");
+    page.push_str(&small_action(
+        ButtonVariant::Primary,
+        "Insert embed",
+        " data-rich-embed-apply disabled",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Remove embed",
+        " data-rich-embed-remove hidden",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Cancel",
+        " data-rich-embed-cancel",
+    ));
+    page.push_str("</div></div><div class='rich-table' data-rich-table role='group' aria-label='Table' hidden>");
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Add row",
+        " data-rich-table-command='addRowAfter'",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Delete row",
+        " data-rich-table-command='deleteRow'",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Add column",
+        " data-rich-table-command='addColumnAfter'",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Delete column",
+        " data-rich-table-command='deleteColumn'",
+    ));
+    page.push_str(&small_action(ButtonVariant::Secondary, "Merge cells", " data-rich-table-command='mergeCells' title='Select cells by dragging or with Shift and the arrow keys'"));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Split cell",
+        " data-rich-table-command='splitCell'",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Header row",
+        " data-rich-table-command='toggleHeaderRow' aria-pressed='false'",
+    ));
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Header column",
+        " data-rich-table-command='toggleHeaderColumn' aria-pressed='false'",
+    ));
+    page.push_str("<input type='text' maxlength='500' placeholder='Caption' aria-label='Table caption' data-rich-table-caption>");
+    page.push_str(&small_action(
+        ButtonVariant::Secondary,
+        "Delete table",
+        " data-rich-table-command='deleteTable'",
+    ));
+    page.push_str("</div>");
     // The textarea is the no-script JSON fallback; the module hides it once mounted.
     let _ = write!(
         page,
-        "</div><div class='rich-link' data-rich-link hidden><input type='text' inputmode='url' placeholder='https://example.com, /path or #section' aria-label='Link address' data-rich-link-input><button class='button button-primary button-small' type='button' data-rich-link-apply>Apply</button><button class='button button-secondary button-small' type='button' data-rich-link-remove>Remove</button></div><div class='rich-image' data-rich-image role='group' aria-label='Image' hidden><input type='search' placeholder='Search images' aria-label='Search images' data-rich-image-search><div class='rich-image__results' data-rich-image-results></div><div class='rich-image__text'><label><span>Alternative text</span><input type='text' maxlength='1000' data-rich-image-alt placeholder='Leave empty to use the media item&#x27;s alternative text'></label><label><span>Caption</span><input type='text' maxlength='500' data-rich-image-caption></label></div><div class='rich-image__actions'><button class='button button-primary button-small' type='button' data-rich-image-apply disabled>Insert image</button><button class='button button-secondary button-small' type='button' data-rich-image-remove hidden>Remove image</button><button class='button button-secondary button-small' type='button' data-rich-image-cancel>Cancel</button></div></div><div class='rich-image' data-rich-embed role='group' aria-label='Embed' hidden><input type='url' placeholder='YouTube, Vimeo, X, Bluesky, Google Maps or OpenStreetMap link' aria-label='Embed link' data-rich-embed-url><p class='field-note video-field__status' data-rich-embed-status aria-live='polite'></p><div class='video-card' data-rich-embed-preview hidden></div><div class='rich-image__text'><label><span>Caption</span><input type='text' maxlength='500' data-rich-embed-caption></label></div><div class='rich-image__actions'><button class='button button-primary button-small' type='button' data-rich-embed-apply disabled>Insert embed</button><button class='button button-secondary button-small' type='button' data-rich-embed-remove hidden>Remove embed</button><button class='button button-secondary button-small' type='button' data-rich-embed-cancel>Cancel</button></div></div><div class='rich-table' data-rich-table role='group' aria-label='Table' hidden><button class='button button-secondary button-small' type='button' data-rich-table-command='addRowAfter'>Add row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteRow'>Delete row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='addColumnAfter'>Add column</button><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteColumn'>Delete column</button><button class='button button-secondary button-small' type='button' data-rich-table-command='mergeCells' title='Select cells by dragging or with Shift and the arrow keys'>Merge cells</button><button class='button button-secondary button-small' type='button' data-rich-table-command='splitCell'>Split cell</button><button class='button button-secondary button-small' type='button' data-rich-table-command='toggleHeaderRow' aria-pressed='false'>Header row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='toggleHeaderColumn' aria-pressed='false'>Header column</button><input type='text' maxlength='500' placeholder='Caption' aria-label='Table caption' data-rich-table-caption><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteTable'>Delete table</button></div><div class='rich-surface' id='{input_name}-surface' data-rich-surface></div><div class='rich-status' data-rich-status aria-live='polite'></div><textarea class='code-input' name='{input_name}' aria-labelledby='{label_id}'>{}</textarea></div></div>",
+        "<div class='rich-surface' id='{input_name}-surface' data-rich-surface></div><div class='rich-status' data-rich-status aria-live='polite'></div><textarea class='code-input' name='{input_name}' aria-labelledby='{label_id}'{feedback}>{}</textarea></div>",
         escape_html(&current.map(|value| value.as_str().map_or_else(|| value.to_string(), str::to_owned)).unwrap_or_default())
     );
+    page.push_str(&control.feedback.markup);
+    page.push_str("</div>");
 }
 
 fn render_multiple_select(
     page: &mut String,
-    input_name: &str,
-    label: &str,
+    control: &EditorField<'_>,
     current: Option<&Value>,
     options: &schema::FieldOptions,
     required: bool,
     limit: usize,
 ) {
+    let input_name = escape_html(control.name);
+    let label = control.label;
     let min = usize::from(required);
     page.push_str(&format!(
-        "<fieldset class='collection-field' data-multiple-select><legend><span class='field-label'>{label}</span></legend><p class='field-note'>Choose {min} to {limit} options. Selected options are saved in list order.</p><ol class='collection-list'>"
+        "<fieldset class='collection-field' data-multiple-select{}><legend><span class='field-label'>{label}</span></legend><p class='field-note'>Choose {min} to {limit} options. Selected options are saved in list order.</p><ol class='collection-list'>",
+        control.feedback.attributes
     ));
 
     let mut ordered = Vec::with_capacity(options.len());
@@ -2690,37 +2891,41 @@ fn render_multiple_select(
     let selected_count = ordered.len();
     ordered.extend(options.iter().filter(|(key, _)| !seen.contains(key)));
     for (index, (key, label)) in ordered.into_iter().enumerate() {
-        let label = escape_html(label);
         let checked = if index < selected_count {
             " checked"
         } else {
             ""
         };
         page.push_str(&format!(
-            "<li class='collection-item-header'><label class='ui-choice'><input type='checkbox' name='{input_name}.__choice.{index}' value='{}'{checked}> {label}</label><div class='collection-controls' data-choice-controls><button class='icon-button' type='button' data-choice-move='up' aria-label='Move {label} up'>{}</button><button class='icon-button' type='button' data-choice-move='down' aria-label='Move {label} down'>{}</button></div></li>",
-            escape_html(key), icon(Icon::ArrowUp), icon(Icon::ArrowDown)
+            "<li class='collection-item-header'><label class='ui-choice'><input type='checkbox' name='{input_name}.__choice.{index}' value='{}'{checked}> {}</label><div class='collection-controls' data-choice-controls>{}{}</div></li>",
+            escape_html(key), escape_html(label),
+            icon_action(Icon::ArrowUp, &format!("Move {label} up"), "", " data-choice-move='up'"),
+            icon_action(Icon::ArrowDown, &format!("Move {label} down"), "", " data-choice-move='down'"),
         ));
     }
     page.push_str(&format!(
-        "</ol><input type='hidden' name='{input_name}.__choices' value='true'></fieldset>"
+        "</ol><input type='hidden' name='{input_name}.__choices' value='true'>{}</fieldset>",
+        control.feedback.markup,
     ));
 }
 
 fn render_select_input(
     page: &mut String,
-    input_name: &str,
+    control: &EditorField<'_>,
     current: Option<&Value>,
     options: &schema::FieldOptions,
     default: Option<&str>,
     required: bool,
     empty_label: &str,
 ) {
+    let input_name = escape_html(control.name);
+    let feedback = &control.feedback.attributes;
     let selected = current
         .and_then(Value::as_str)
         .or(default)
         .unwrap_or_default();
     page.push_str(&format!(
-        "<select name='{input_name}'{}>",
+        "<select id='{input_name}' name='{input_name}'{feedback}{}>",
         if required { " required" } else { "" }
     ));
     page.push_str(&format!(
@@ -2842,9 +3047,16 @@ fn parse_collection_input(
 ) -> Vec<Value> {
     ordered_item_indices(name, fields)
         .into_iter()
-        .map(|index| {
+        .enumerate()
+        .map(|(position, index)| {
             let prefix = format!("{name}.{index}");
-            parse_ordered_item(&prefix, &prefix, definition, fields, errors)
+            parse_ordered_item(
+                &prefix,
+                &format!("{name}[{position}]"),
+                definition,
+                fields,
+                errors,
+            )
         })
         .collect()
 }
@@ -3503,15 +3715,16 @@ taxonomies:
         // A wrapping label forwards clicks in the editor to the first toolbar button.
         let mut page = String::new();
         let value = serde_json::json!({"type": "doc", "content": [{"type": "paragraph"}]});
-        render_field(
+        render_editor_field(
             &mut page,
-            "body",
             "body",
             &Field::Richtext {
                 required: false,
                 admin: None,
             },
             Some(&value),
+            None,
+            &[],
         );
         // Only the image panel's own inputs may have labels; nothing wraps the surface.
         let before_panel = page.split("data-rich-image ").next().unwrap_or_default();
@@ -3575,7 +3788,7 @@ taxonomies:
         assert_eq!(data["status"], "live");
 
         let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
-        assert!(page.contains("<textarea name='summary' maxlength='80'>"));
+        assert!(page.contains("<textarea id='summary' name='summary' maxlength='80'>"));
         assert!(page.contains("value='live' selected>Live &amp; public"));
     }
 
@@ -3608,26 +3821,44 @@ taxonomies:
 
         let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
         assert!(page.contains("data-slug-source='title'"));
-        assert!(page.contains("data-slug-generate hidden>Generate from title<"));
+        assert!(page.contains("data-slug-generate hidden><span>Generate from title</span>"));
         assert!(page.contains("maxlength='80'"));
-        assert!(page.contains("type='date' name='publication_date'"));
-        assert!(page.contains("type='datetime-local' name='published_at'"));
+        assert!(page.contains("type='date' id='publication_date' name='publication_date'"));
+        assert!(page.contains("type='datetime-local' id='published_at' name='published_at'"));
         assert!(page.contains("value='2026-12-13T10:15:00'"));
-        assert!(page.contains("type='number' name='rating' value='4.5' step='any' min='0' max='5'"));
+        assert!(page.contains(
+            "type='number' id='rating' name='rating' value='4.5' step='any' min='0' max='5'"
+        ));
         assert!(page.contains("(UTC)"));
-        assert!(page.contains("type='date' name='sections.0.publication_date'"));
+        assert!(page.contains(
+            "type='date' id='sections.0.publication_date' name='sections.0.publication_date'"
+        ));
 
         let invalid = HashMap::from([
             ("published_at".to_string(), "not-a-date".to_string()),
             ("rating".to_string(), "not-a-number".to_string()),
+            ("sections.4.__present".to_string(), "true".to_string()),
+            ("sections.4.rating".to_string(), "not-a-score".to_string()),
         ]);
         let (data, errors) = record_data(&registry, "articles", &invalid);
-        assert_eq!(errors.len(), 2);
+        assert_eq!(errors.len(), 3);
         assert_eq!(data["published_at"], "not-a-date");
         assert_eq!(data["rating"], "not-a-number");
-        let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
-        assert!(page.contains("type='text' name='published_at' value='not-a-date'"));
-        assert!(page.contains("type='text' name='rating' value='not-a-number'"));
+        assert_eq!(data["sections"][0]["rating"], "not-a-score");
+        let page = render_editor(
+            &registry,
+            "articles",
+            Some(&data),
+            None,
+            "csrf",
+            &errors,
+            "",
+        );
+        assert!(
+            page.contains("type='text' id='published_at' name='published_at' value='not-a-date'")
+        );
+        assert!(page.contains("type='text' id='rating' name='rating' value='not-a-number'"));
+        assert!(page.contains("name='sections.0.rating' value='not-a-score' aria-invalid='true' aria-describedby='sections.0.rating-error'"));
     }
 
     #[test]

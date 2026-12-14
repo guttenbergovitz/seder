@@ -137,13 +137,13 @@ function renameOrderedInputs(scope, from, to) {
   scope.querySelectorAll('[data-field-name]').forEach(group => {
     group.dataset.fieldName = rename(group.dataset.fieldName);
   });
-  // Field help is linked by an ID derived from the input name.
-  scope.querySelectorAll('[id]').forEach(element => {
-    element.id = rename(element.id);
-  });
-  scope.querySelectorAll('[aria-describedby]').forEach(element => {
-    element.setAttribute('aria-describedby', rename(element.getAttribute('aria-describedby')));
-  });
+  // Keep the labels and descriptions attached when a template is cloned or renumbered.
+  for (const attribute of ['id', 'for', 'aria-labelledby', 'aria-describedby', 'aria-controls']) {
+    scope.querySelectorAll(`[${attribute}]`).forEach(element => {
+      const references = element.getAttribute(attribute).split(/\s+/).map(rename);
+      element.setAttribute(attribute, references.join(' '));
+    });
+  }
   scope.querySelectorAll('template').forEach(template => {
     renameOrderedInputs(template.content, from, to);
   });
@@ -210,6 +210,12 @@ document.querySelectorAll('form').forEach(form => form.addEventListener('submit'
 const referenceLabels = JSON.parse(document.querySelector('[data-reference-labels]')?.textContent || '{}');
 let referenceCount = 0;
 
+function copyFieldFeedback(from, to) {
+  for (const attribute of ['aria-describedby', 'aria-invalid']) {
+    if (from.hasAttribute(attribute)) to.setAttribute(attribute, from.getAttribute(attribute));
+  }
+}
+
 // Turns an ID input into a combobox that searches records by label (ADR 0042).
 function enhanceReference(picker) {
   if (picker.dataset.ready !== undefined) return;
@@ -247,6 +253,9 @@ function enhanceReference(picker) {
   preview.hidden = true;
   preview.addEventListener('error', () => { preview.hidden = true; });
   if (isMedia) picker.classList.add('reference-picker--media');
+  search.id = value.id;
+  value.removeAttribute('id');
+  copyFieldFeedback(value, search);
   const hadFocus = document.activeElement === value;
   value.type = 'hidden';
   value.removeAttribute('list');
@@ -719,6 +728,7 @@ function enhanceVideo(root) {
   const input = Object.assign(document.createElement('input'), {
     type: 'url', id, value: link, placeholder: store.placeholder, autocomplete: 'off',
   });
+  copyFieldFeedback(store, input);
   const status = Object.assign(document.createElement('p'), { className: 'field-note video-field__status' });
   status.setAttribute('aria-live', 'polite');
   const card = Object.assign(document.createElement('div'), { className: 'video-card' });
@@ -726,7 +736,7 @@ function enhanceVideo(root) {
   captionLabel.innerHTML = '<span class="field-label">Caption</span>';
   const caption = Object.assign(document.createElement('input'), { type: 'text', maxLength: 500, value: value?.caption ?? '' });
   captionLabel.append(caption);
-  root.querySelector('.field-note:not(.video-field__status)')?.remove();
+  root.querySelector('[data-video-fallback]')?.remove();
   store.hidden = true;
   store.after(input, status, card, captionLabel);
 

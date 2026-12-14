@@ -153,8 +153,10 @@ Labels are 12px DM Sans at 650 weight and sit 8px above the control. Standard
 controls have a 45px minimum height, 9px radius, strong border and raised
 surface. Input text is 14px and uses the strong text token.
 
-Required markers use the danger token and remain associated with the label. Do
-not use placeholder text as the only label.
+Required markers use the danger token and remain associated with the label. A
+field wrapper links the label to the control by ID. Grouped inputs use a
+fieldset and legend. Links between controls and their help or error text
+follow the item when it is added or reordered.
 
 ### Focus and input types
 
@@ -235,8 +237,12 @@ and remains readable.
 - Keep messages specific and actionable.
 - Do not use an error alert for neutral empty states or ordinary status.
 
-Field-level help and richer inline error placement may be added later, but must
-follow the same colour and typography rules.
+Place field-specific messages beneath the affected control or fieldset.
+Use `aria-invalid` on the control or group and link the messages and any help
+with `aria-describedby`, listing the error first. The inline error surface
+uses `--danger-soft`, the border uses `--danger`, and the message uses
+`--text-strong`. The form summary remains visible for general errors and for
+finding errors in other parts of the form.
 
 ## Login
 

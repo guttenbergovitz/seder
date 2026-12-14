@@ -18,6 +18,10 @@ the catalogue's light or dark preference independently of the admin. Copy HTML
 copies the current specimen markup. Include the relevant shared styles and
 scripts when reusing an example.
 
+The Field feedback example shows help and a validation error using the same
+field renderer as the editor. The Editable collection example supports adding,
+removing and reordering fixture rows with the keyboard.
+
 ## Update an example
 
 1. Reuse an existing renderer or primitive when it fits. The

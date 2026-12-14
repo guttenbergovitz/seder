@@ -319,6 +319,9 @@ function mount(root) {
       attributes: {
         class: 'rich-content', role: 'textbox', 'aria-multiline': 'true',
         'aria-labelledby': root.getAttribute('aria-labelledby'),
+        ...Object.fromEntries(['aria-describedby', 'aria-invalid']
+          .filter(attribute => textarea.hasAttribute(attribute))
+          .map(attribute => [attribute, textarea.getAttribute(attribute)])),
       },
     },
     onUpdate: ({ editor }) => sync(editor),

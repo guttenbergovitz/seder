@@ -152,6 +152,8 @@ test('opens the tab with a server validation error and keeps submitted fields', 
   await page.getByRole('button', { name: 'Save draft' }).click();
   await expect(page.getByRole('alert')).toContainText('priority');
   await expect(page.getByRole('tab', { name: 'Metadata' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByLabel('Priority')).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.getByLabel('Priority')).toHaveAccessibleDescription(/required/);
   await expect(page.getByLabel('Category')).toHaveValue('Reference');
   await page.getByRole('tab', { name: 'Content' }).click();
   await expect(page.locator('input[name=title]')).toHaveValue('Guide in progress');
@@ -785,7 +787,6 @@ for (const [colorScheme, width] of [['light', 1440], ['dark', 390]]) {
   });
 }
 
-
 for (const [theme, width] of [['light', 1440], ['dark', 390]]) {
   test(`filters record-backed editor options in the ${theme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: theme });
@@ -827,3 +828,88 @@ for (const [theme, width] of [['light', 1440], ['dark', 390]]) {
     expect((await response.json()).data.getDocument.data.reviewer).toBe(accepted);
   });
 }
+
+for (const colorScheme of ['light', 'dark']) {
+  test(`recovers reordered collection fields in the ${colorScheme} theme`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme });
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+    await page.locator('input[name=title]').fill('Shared field feedback');
+    const grid = page.locator('[data-field-name=stops]');
+    const add = grid.getByRole('button', { name: 'Add item' });
+    await add.press('Enter');
+    const ports = grid.getByRole('textbox', { name: /^Port/ });
+    await expect(ports.first()).toBeFocused();
+    await ports.first().fill('Hel');
+    await add.press('Enter');
+    const invalidPort = 'Harbour name that is longer than forty characters';
+    await ports.last().fill(invalidPort);
+    const move = grid.getByRole('button', { name: 'Move item up' }).last();
+    await move.press('Enter');
+    await expect(grid.getByRole('button', { name: 'Move item up' }).first()).toBeFocused();
+    await expect(ports.last()).toHaveValue('Hel');
+    await page.getByRole('button', { name: 'Save draft' }).press('Enter');
+
+    await expect(ports.first()).toHaveAttribute('aria-invalid', 'true');
+    await expect(ports.first()).toHaveAccessibleDescription(/max_length 40 exceeded.*Harbour name as printed on tickets/);
+    await expect(ports.first()).toHaveValue(invalidPort);
+    await expect(ports.last()).toHaveAccessibleDescription('Harbour name as printed on tickets.');
+    await expect(ports.last()).toHaveValue('Hel');
+
+    for (const width of [390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await page.locator('html').evaluate(root => root.scrollWidth)).toBeLessThanOrEqual(width);
+      await expect(grid.locator('.field__errors')).toBeVisible();
+    }
+
+    const save = page.getByRole('button', { name: 'Save draft' });
+    await page.addStyleTag({ content: `:root[data-theme] {
+      --accent-action: #336699;
+      --danger-soft: #ffdddd;
+      --surface: #eeeecc;
+      --muted: #669933;
+    }` });
+    await expect(page.getByRole('button', { name: 'Publish now' })).toHaveCSS('background-color', 'rgb(51, 102, 153)');
+    await expect(grid.locator('.field__errors')).toHaveCSS('background-color', 'rgb(255, 221, 221)');
+    await expect(page.getByRole('complementary', { name: 'Publishing' })).toHaveCSS('background-color', 'rgb(238, 238, 204)');
+    await expect(grid.getByRole('button', { name: 'Move item up' }).first()).toHaveCSS('color', 'rgb(102, 153, 51)');
+    await ports.first().fill('Gdynia');
+    await save.press('Enter');
+    await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+    await expect(ports.first()).toHaveValue('Gdynia');
+    await expect(ports.last()).toHaveValue('Hel');
+    await expect(grid.locator('.field__errors')).toHaveCount(0);
+  });
+}
+
+test('shows shared field feedback in the standalone catalogue', async ({ browser }) => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 900 }, permissions: ['clipboard-read', 'clipboard-write'] });
+  const writes = [];
+  page.on('request', request => {
+    if (request.method() !== 'GET') writes.push(request.method());
+  });
+  const baseURL = test.info().project.use.baseURL;
+  await page.goto(`${baseURL}/design-system#field`);
+  const story = page.locator('#field');
+  const displayName = story.getByRole('textbox', { name: 'Display name' });
+  await expect(displayName).toHaveAccessibleDescription('This name appears on published articles.');
+  await story.getByLabel('State').selectOption('invalid');
+  await expect(displayName).toHaveAttribute('aria-invalid', 'true');
+  await expect(displayName).toHaveAccessibleDescription('Enter a display name. This name appears on published articles.');
+  const theme = await page.locator('html').getAttribute('data-theme');
+  await page.getByRole('button', { name: 'Toggle colour theme' }).click();
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme', theme);
+  await expect(displayName).toBeVisible();
+  await story.getByRole('button', { name: 'Compact' }).click();
+  await story.getByRole('button', { name: 'Copy HTML' }).click();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied).toContain('aria-describedby="display-name-invalid-error display-name-invalid-help"');
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${baseURL}/design-system#collection-editor`);
+  const list = page.locator('#collection-editor');
+  await list.getByRole('button', { name: 'Move item up' }).last().press('Enter');
+  await expect(list.getByRole('textbox', { name: 'Heading' }).first()).toHaveValue('Reading notes');
+  expect(writes).toEqual([]);
+  await page.close();
+});

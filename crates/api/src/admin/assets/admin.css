@@ -2562,21 +2562,32 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   }
 }
 
-/* Field help and read-only values (ADR 0054). */
-.field:has(+ .field-help),
-.collection-field:has(+ .field-help) {
-  margin-bottom: 6px;
-}
-
-.field-help {
-  margin: 0 0 21px;
+/* Field feedback and read-only values. */
+.field-help,
+.field__errors {
+  margin: 6px 0 0;
   font-family: inherit;
   font-size: 13px;
   line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.field__errors {
+  padding: 6px 9px;
+  border-inline-start: 2px solid var(--danger);
+  border-radius: var(--radius-control);
+  background: var(--danger-soft);
+  color: var(--text-strong);
+  list-style: none;
+}
+
+.field [aria-invalid='true'],
+.collection-field[aria-invalid='true'] > legend {
+  border-color: var(--danger);
 }
 
 /* Grid cells keep their help for assistive technology only. */
-.collection-table .collection-item > .field-help {
+.collection-table .collection-item > .field > .field-help {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -2603,7 +2614,7 @@ pre.readonly-value {
 }
 
 @container (max-width: 560px) {
-  .collection-table .collection-item > .field-help {
+  .collection-table .collection-item > .field > .field-help {
     position: static;
     width: auto;
     height: auto;

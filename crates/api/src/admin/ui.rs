@@ -54,7 +54,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=22'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=18' defer></script><script src='/admin/assets/components.js?v=2' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=23'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=19' defer></script><script src='/admin/assets/components.js?v=2' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -199,6 +199,7 @@ pub fn theme_toggle() -> String {
 pub enum ButtonVariant {
     Primary,
     Secondary,
+    Danger,
 }
 
 pub fn button(
@@ -208,40 +209,129 @@ pub fn button(
     submit: bool,
     disabled: bool,
 ) -> String {
-    let kind = if submit { "submit" } else { "button" };
-    let attributes = if disabled { " disabled" } else { "" };
-    button_markup(variant, label, symbol, kind, attributes)
+    action(
+        variant,
+        label,
+        symbol,
+        submit,
+        "",
+        if disabled { " disabled" } else { "" },
+    )
 }
 
 pub(super) fn form_action(variant: ButtonVariant, label: &str, intent: &str) -> String {
-    button_markup(
+    action(
         variant,
         label,
         None,
-        "submit",
+        true,
+        "",
         &format!(" name='intent' value='{}'", escape_html(intent)),
     )
 }
 
-fn button_markup(
+/// Additional classes and attributes are trusted markup supplied by the caller.
+pub fn action(
     variant: ButtonVariant,
     label: &str,
     symbol: Option<Icon>,
-    kind: &str,
+    submit: bool,
+    classes: &str,
     attributes: &str,
 ) -> String {
     let variant = match variant {
         ButtonVariant::Primary => "primary",
         ButtonVariant::Secondary => "secondary",
+        ButtonVariant::Danger => "danger",
     };
+    let kind = if submit { "submit" } else { "button" };
     let symbol = symbol.map(icon).unwrap_or_default();
     let label = escape_html(label);
     format!(
-        "<button class='button button-{variant}' type='{kind}'{attributes}>{symbol}<span>{label}</span></button>"
+        "<button class='button button-{variant}{classes}' type='{kind}'{attributes}>{symbol}<span>{label}</span></button>"
     )
 }
 
-pub fn panel_header(id: &str, title: &str, metadata: Option<&str>) -> String {
+pub fn icon_action(symbol: Icon, label: &str, classes: &str, attributes: &str) -> String {
+    let label = escape_html(label);
+    format!(
+        "<button class='icon-button{classes}' type='button' aria-label='{label}' title='{label}'{attributes}>{}</button>",
+        icon(symbol)
+    )
+}
+
+/// The ID, caption and extension attributes must already be escaped for HTML.
+pub fn labelled_field(id: &str, caption: &str, classes: &str, attributes: &str) -> String {
+    format!("<div class='field{classes}'{attributes}><label class='field-label' for='{id}'>{caption}</label>")
+}
+
+pub struct FieldFeedback {
+    pub attributes: String,
+    pub markup: String,
+}
+
+impl FieldFeedback {
+    pub fn new<'a>(
+        id: &str,
+        help: Option<&str>,
+        errors: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self::with_descriptions(id, help, errors, &[])
+    }
+
+    pub fn with_descriptions<'a>(
+        id: &str,
+        help: Option<&str>,
+        errors: impl IntoIterator<Item = &'a str>,
+        descriptions: &[&str],
+    ) -> Self {
+        use std::fmt::Write as _;
+
+        let mut attributes = String::new();
+        let mut markup = String::new();
+        let mut errors = errors.into_iter().peekable();
+        let invalid = errors.peek().is_some();
+        let error_id = invalid.then(|| format!("{id}-error"));
+        let help_id = help.map(|_| format!("{id}-help"));
+        if invalid {
+            attributes.push_str(" aria-invalid='true'");
+        }
+        let descriptions = error_id
+            .iter()
+            .chain(help_id.iter())
+            .map(String::as_str)
+            .chain(descriptions.iter().copied())
+            .collect::<Vec<_>>();
+        if !descriptions.is_empty() {
+            let _ = write!(attributes, " aria-describedby='{}'", descriptions.join(" "));
+        }
+        if invalid {
+            let _ = write!(markup, "<ul class='field__errors' id='{id}-error'>");
+            for error in errors {
+                let _ = write!(markup, "<li>{}</li>", escape_html(error));
+            }
+            markup.push_str("</ul>");
+        }
+        if let Some(help) = help {
+            let _ = write!(
+                markup,
+                "<p class='field-note field-help' id='{id}-help'>{}</p>",
+                escape_html(help)
+            );
+        }
+        Self { attributes, markup }
+    }
+}
+
+pub fn panel_start(id: &str, title: &str, metadata: Option<&str>) -> String {
+    format!(
+        "<section class='panel' aria-labelledby='{}'>{}",
+        escape_html(id),
+        panel_header(id, title, metadata),
+    )
+}
+
+fn panel_header(id: &str, title: &str, metadata: Option<&str>) -> String {
     let metadata = metadata
         .map(|value| format!("<span>{}</span>", escape_html(value)))
         .unwrap_or_default();

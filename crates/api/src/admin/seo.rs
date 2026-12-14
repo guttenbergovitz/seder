@@ -1,4 +1,7 @@
-use super::ui::escape_html;
+use super::{
+    field_errors,
+    ui::{escape_html, labelled_field, FieldFeedback},
+};
 use schema::seo::{Key, Resolved};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -61,7 +64,7 @@ pub(super) fn render(
         .and_then(Value::as_object);
     html.push_str("<div class='ui-stack'>");
     for (key, label, count) in SEARCH_FIELDS {
-        render_text(html, key, label, count, overrides, resolved);
+        render_text(html, key, label, count, overrides, resolved, errors);
     }
     let invalid = |keys: &[Key]| {
         errors.iter().any(|message| {
@@ -81,6 +84,7 @@ pub(super) fn render(
         None,
         overrides,
         resolved,
+        errors,
     );
     for (key, label) in [
         (Key::Noindex, "Prevent indexing"),
@@ -95,14 +99,26 @@ pub(super) fn render(
         let explicit = overrides
             .and_then(|data| data.get(name))
             .and_then(Value::as_bool);
+        let id = format!("seo-{name}");
+        let path = format!("seo.{name}");
+        let hint = format!("{id}-hint");
+        let feedback = FieldFeedback::with_descriptions(
+            &id,
+            None,
+            field_errors(errors, &path, false),
+            &[&hint],
+        );
+        html.push_str(&labelled_field(&id, label, "", ""));
         let _ = write!(
             html,
-            "<div class='field'><label class='field-label' for='seo-{name}'>{label}</label><select id='seo-{name}' name='seo.{name}' data-seo-input='{name}' aria-describedby='seo-{name}-hint'><option value=''{}>Use default</option><option value='true'{}>Yes</option><option value='false'{}>No</option></select><small class='field-note' id='seo-{name}-hint' data-seo-inherited='{name}'{}>Inherited: {}</small></div>",
+            "<select id='{id}' name='{path}' data-seo-input='{name}'{}><option value=''{}>Use default</option><option value='true'{}>Yes</option><option value='false'{}>No</option></select><small class='field-note' id='{hint}' data-seo-inherited='{name}'{}>Inherited: {}</small>{}</div>",
+            feedback.attributes,
             if explicit.is_none() {" selected"} else {""},
             if explicit == Some(true) {" selected"} else {""},
             if explicit == Some(false) {" selected"} else {""},
             if explicit.is_some() {" hidden"} else {""},
             if inherited {"Yes"} else {"No"},
+            feedback.markup,
         );
     }
     let _ = write!(
@@ -111,7 +127,7 @@ pub(super) fn render(
         if invalid(&[Key::OgTitle, Key::OgDescription]) { " open" } else { "" },
     );
     for (key, label, count) in SOCIAL_FIELDS {
-        render_text(html, key, label, count, overrides, resolved);
+        render_text(html, key, label, count, overrides, resolved, errors);
     }
     html.push_str("</div></details></div>");
 }
@@ -127,6 +143,7 @@ fn render_text(
     guidance: Option<usize>,
     overrides: Option<&Map<String, Value>>,
     resolved: &Resolved,
+    errors: &[String],
 ) {
     let name = key.name();
     let value = overrides
@@ -136,15 +153,26 @@ fn render_text(
     let inherited = resolved_text(resolved, key).unwrap_or_default();
     let overridden = !value.trim().is_empty();
     let placeholder = if overridden { "" } else { inherited };
+    let id = format!("seo-{name}");
+    let path = format!("seo.{name}");
+    let hint = format!("{id}-hint");
+    let count = format!("{id}-count");
+    let mut descriptions = vec![hint.as_str()];
+    if guidance.is_some() {
+        descriptions.push(&count);
+    }
+    let feedback = FieldFeedback::with_descriptions(
+        &id,
+        None,
+        field_errors(errors, &path, false),
+        &descriptions,
+    );
     let attributes = format!(
-        "id='seo-{name}' name='seo.{name}' data-seo-input='{name}' placeholder='{}' aria-describedby='seo-{name}-hint{}'",
+        "id='{id}' name='{path}' data-seo-input='{name}' placeholder='{}'{}",
         escape_html(placeholder),
-        if guidance.is_some() { format!(" seo-{name}-count") } else { String::new() },
+        feedback.attributes,
     );
-    let _ = write!(
-        html,
-        "<div class='field'><label class='field-label' for='seo-{name}'>{label}</label>"
-    );
+    html.push_str(&labelled_field(&id, label, "", ""));
     if matches!(key, Key::Description | Key::OgDescription) {
         let _ = write!(
             html,
@@ -175,5 +203,7 @@ fn render_text(
             "<small class='field-note seo-counter' id='seo-{name}-count' data-seo-counter='{name}' data-guidance='{guidance}'>{count} / {guidance} characters</small>",
         );
     }
-    html.push_str("</div></div>");
+    html.push_str("</div>");
+    html.push_str(&feedback.markup);
+    html.push_str("</div>");
 }
