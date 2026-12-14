@@ -6,6 +6,24 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-14
+
+### Added
+
+- REST content delivery API under `/api/v1` (ADR 0069), sharing querying,
+  validation, role authorisation and publication visibility with GraphQL
+  and the admin:
+  - Public published reads: `GET /api/v1/content/{type}` (with `limit`,
+    `offset`, `locale`, `sort`, `references_id`, `filter` and typed
+    `predicates`), `GET /api/v1/content/{type}/{id}` and
+    `GET /api/v1/singletons/{type}`.
+  - Authenticated draft reads (`?draft=true`) and write endpoints
+    (`POST`, `PUT`, `POST /publish`, `POST /unpublish`, `DELETE`) using
+    persisted user API bearer tokens (ADR 0066) and ADR 0017 roles.
+  - RFC 9457 Problem Details (`application/problem+json`) error responses
+    with structured validation field errors.
+- Reference documentation in `documentation/reference/rest-api.md`.
+
 ## [0.16.0] - 2026-12-14
 
 ### Added
