@@ -61,9 +61,21 @@ on the public page. See [ADR 0033](documentation/adr/0033-typed-block-field.md).
 
 Reusable component types have their own records and publication lifecycle.
 Reference blocks resolve current components in preview and published
-components on public pages. The example CTA is shared across hosts, with
-locale-specific policies planned under ADR 0037. See
+components on public pages, following each component type's own localisation
+policy. See
 [ADR 0038](documentation/adr/0038-reusable-content-components.md).
+
+Instance locale configuration (`locales`) and per-content-type localisation
+policies (`shared`, `fields` overlay mode under
+[ADR 0008](documentation/adr/0008-localisation.md) and
+[ADR 0013](documentation/adr/0013-localisation-storage.md), and `document`
+edition mode under
+[ADR 0037](documentation/adr/0037-localisation-policy-per-content-type.md))
+are implemented across `schema`, `storage` (`record_translations` in SQLite
+and PostgreSQL), `application`, REST (`/api/v1`), GraphQL and the admin
+editor's locale switcher. Editorial and public fallback chains (`none`,
+`default`, `chain`), explicit empty overrides, independent block ordering,
+locale-aware publication and `alternates` (`hreflang`) metadata are supported.
 
 The registry validates relation targets across record kinds and nested fields.
 Relation fields and component block references use a combobox that searches

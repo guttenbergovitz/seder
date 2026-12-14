@@ -1,7 +1,8 @@
 # ADR 0037: Localisation policy per content type
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-13
+- **Accepted:** 2026-12-14
 
 ## Context
 
@@ -45,24 +46,63 @@ contains its own block list and can add, remove or reorder entries. Resolution
 selects one complete document in that mode. Inline blocks follow their
 owning field's policy. A referenced component uses the policy of its own type.
 
-Set fallback in the type definition. The proposed choices are `none`,
-`default` for the default locale, and `chain` for the configured locale
-chain. In field mode the choice applies to a missing localised field value.
-In document mode it applies to a missing edition. An explicitly empty value
-that passes validation remains a value. The editor identifies inherited
-values and writes them only when the editor explicitly supplies a translation.
+Set fallback in the type definition under `localisation`:
 
-Configure fallback for a missing public edition separately. Public reads use
-published values only. With public fallback disabled, a missing or
-unpublished requested edition is unavailable even when the editor can see a
-fallback for reference.
+```yaml
+locales:
+  default: en
+  supported: [en, pl, de, pt, pt-BR]
+  fallbacks:
+    pt-BR: [pt, en]
+    pl: [en]
+
+collections:
+  pages:
+    name: Pages
+    singular_name: Page
+    localisation:
+      mode: document        # shared (default) | fields | document
+      fallback: chain       # none | default | chain (editorial fallback; default: chain)
+      public_fallback: none # none | default | chain (public delivery fallback; default: none)
+```
+
+In `fields` mode, top-level fields that translate declare `localized: true`
+(relations, `file`, `image`, and nested sub-fields cannot declare `localized: true`;
+structural fields `set`, `collection`, and `block` localise as whole values).
+An explicitly empty value (`""`, `[]`) that passes validation remains a value
+and overrides fallback; a missing key or `null` inherits from the fallback
+chain. The editor identifies inherited values and writes them only when the
+editor explicitly supplies a translation.
+
+Configure fallback for a missing public edition separately via
+`public_fallback`. Public reads use published values only. With public fallback
+set to `none`, a missing or unpublished requested edition is unavailable even
+when the editor can see a fallback for reference.
+
+### Storage and publication snapshots
+
+Non-default locale data is stored in `record_translations` keyed by
+`(record_id, locale)` with its own `data`, `revision`, `published_revision`,
+`published_data`, and `updated_at`:
+
+- In `shared` mode, no translation rows are stored.
+- In `fields` mode, `records.data` holds shared fields and default-locale
+  values; `record_translations.data` stores the overlay JSON of localised
+  fields only (ADR 0013), and `published_data` stores the published overlay
+  snapshot for that locale.
+- In `document` mode, `records.data` holds the default-locale edition;
+  `record_translations.data` stores a complete edition document for that
+  locale with independent validation and publication state.
+- Deleting a record deletes its translation rows and checks inbound references
+  across both base records and translation rows.
 
 ## Consequences
 
 - A multilingual page can maintain independent editions. A shared CTA can
   still translate only its label and keep its destination shared.
-- Locale selection reports the requested and resolved locale. Public
-  fallback, completeness and explicit empty values can be tested independently.
-- Document mode extends ADR 0008. The implementation must settle edition
-  storage, publication snapshots and migrations without changing the existing
+- Locale selection reports the requested locale, resolved locale, and
+  available published alternates (for canonical URLs and `hreflang` links).
+  Public fallback, completeness and explicit empty values are tested
+  independently.
+- Document mode extends ADR 0008 and shares `record_translations` with the
   field overlay contract in ADR 0013.

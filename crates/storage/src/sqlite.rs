@@ -1,8 +1,8 @@
 use crate::{
     hierarchy, inspect_active_references, schedule, ApiToken, AuthError, CreateRecord,
-    DuePublication, HierarchyParent, InvalidReference, Publication, Record, ReferenceInspector,
-    RelationReference, Repository, Role, Schedule, ScheduleChange, Session, SingletonExists,
-    SortOptions, UpdateRecord, User,
+    DuePublication, HierarchyParent, InvalidReference, Publication, Record, RecordTranslation,
+    ReferenceInspector, RelationReference, Repository, Role, Schedule, ScheduleChange, Session,
+    SingletonExists, SortOptions, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -117,6 +117,24 @@ fn check_inbound_references(
             row.get::<_, Option<String>>(3)?.as_deref(),
         )?;
     }
+    let mut t_stmt = connection.prepare(
+        "SELECT t.record_id, r.type, t.data, t.published_data
+         FROM record_translations t
+         JOIN records r ON r.id = t.record_id
+         WHERE t.record_id <> ?1
+         ORDER BY t.record_id, t.locale",
+    )?;
+    let mut t_rows = t_stmt.query([id])?;
+    while let Some(row) = t_rows.next()? {
+        inspect_active_references(
+            inspector,
+            &target_type,
+            &row.get::<_, String>(0)?,
+            &row.get::<_, String>(1)?,
+            &row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?.as_deref(),
+        )?;
+    }
     Ok(())
 }
 
@@ -171,7 +189,19 @@ impl SqliteRepository {
                     data TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (record_id, revision)
-                );",
+                );
+                CREATE TABLE IF NOT EXISTS record_translations (
+                    record_id TEXT NOT NULL,
+                    locale TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    published_revision INTEGER,
+                    published_data TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (record_id, locale)
+                );
+                CREATE INDEX IF NOT EXISTS idx_record_translations_locale
+                    ON record_translations(locale);",
             )?;
             conn.execute(
                 "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
@@ -465,6 +495,10 @@ impl Repository for SqliteRepository {
             if let Some(inspector) = inspector {
                 check_inbound_references(&transaction, &id, &inspector)?;
             }
+            transaction.execute(
+                "DELETE FROM record_translations WHERE record_id = ?1",
+                params![&id],
+            )?;
             transaction.execute(
                 "DELETE FROM record_revisions WHERE record_id = ?1",
                 params![&id],
@@ -1421,6 +1455,219 @@ impl Repository for SqliteRepository {
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
+
+    async fn list_translations(
+        &self,
+        record_id: &str,
+    ) -> Result<Vec<RecordTranslation>, Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
+                 FROM record_translations
+                 WHERE record_id = ?1
+                 ORDER BY locale",
+            )?;
+            let mut rows = stmt.query([&record_id])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(translation_from_row(row)?);
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(items)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+    ) -> Result<Option<RecordTranslation>, Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let locale = locale.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let item = conn
+                .query_row(
+                    "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
+                     FROM record_translations
+                     WHERE record_id = ?1 AND locale = ?2",
+                    params![&record_id, &locale],
+                    translation_from_row,
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(item)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn upsert_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+        data: &Value,
+        references: Vec<RelationReference>,
+    ) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let locale = locale.to_string();
+        let data_json = serde_json::to_string(data)?;
+        let now = Self::now()?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists: bool = transaction
+                .query_row(
+                    "SELECT 1 FROM records WHERE id = ?1",
+                    [&record_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                return Err(format!("Record {record_id} not found").into());
+            }
+            check_relation_targets(&transaction, references)?;
+            transaction.execute(
+                "INSERT INTO record_translations (record_id, locale, data, revision, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(record_id, locale) DO UPDATE SET
+                   data = excluded.data,
+                   revision = record_translations.revision + 1,
+                   updated_at = excluded.updated_at",
+                params![&record_id, &locale, &data_json, &now],
+            )?;
+            let translation = transaction.query_row(
+                "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
+                 FROM record_translations
+                 WHERE record_id = ?1 AND locale = ?2",
+                params![&record_id, &locale],
+                translation_from_row,
+            )?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(translation)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn publish_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let locale = locale.to_string();
+        let now = Self::now()?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_relation_targets(&transaction, references)?;
+            let affected = transaction.execute(
+                "UPDATE record_translations
+                 SET published_revision = revision,
+                     published_data = data,
+                     updated_at = ?3
+                 WHERE record_id = ?1 AND locale = ?2",
+                params![&record_id, &locale, &now],
+            )?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn unpublish_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let locale = locale.to_string();
+        let now = Self::now()?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let affected = conn.execute(
+                "UPDATE record_translations
+                 SET published_revision = NULL,
+                     published_data = NULL,
+                     updated_at = ?3
+                 WHERE record_id = ?1 AND locale = ?2",
+                params![&record_id, &locale, &now],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn delete_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let locale = locale.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let affected = conn.execute(
+                "DELETE FROM record_translations WHERE record_id = ?1 AND locale = ?2",
+                params![&record_id, &locale],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+}
+
+fn translation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordTranslation> {
+    let data_str: String = row.get(2)?;
+    let data: Value = serde_json::from_str(&data_str).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let published_data_str: Option<String> = row.get(5)?;
+    let published_data = match published_data_str {
+        Some(text) => Some(serde_json::from_str(&text).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                5,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?),
+        None => None,
+    };
+    Ok(RecordTranslation {
+        record_id: row.get(0)?,
+        locale: row.get(1)?,
+        data,
+        revision: row.get(3)?,
+        published_revision: row.get(4)?,
+        published_data,
+        updated_at: row.get(6)?,
+    })
 }
 
 fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
@@ -1747,5 +1994,60 @@ mod tests {
     async fn auth_users_sessions_and_tokens_lifecycle() {
         let repo = test_repo().await;
         crate::verify_auth_lifecycle(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn translations_lifecycle_and_delete_cascade() {
+        let repo = test_repo().await;
+        let base = repo
+            .create(&CreateRecord {
+                record_type: "articles".to_string(),
+                data: json!({"title": "Hello"}),
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
+
+        let pl = repo
+            .upsert_translation(&base.id, "pl", &json!({"title": "Cześć"}), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(pl.revision, 1);
+        assert_eq!(pl.publication_status(), crate::PublicationStatus::Draft);
+        assert!(pl.published_data.is_none());
+
+        assert!(repo
+            .publish_translation(&base.id, "pl", Vec::new())
+            .await
+            .unwrap());
+        let pl_pub = repo.get_translation(&base.id, "pl").await.unwrap().unwrap();
+        assert_eq!(
+            pl_pub.publication_status(),
+            crate::PublicationStatus::Published
+        );
+        assert_eq!(pl_pub.published_data.unwrap()["title"], "Cześć");
+
+        let pl_v2 = repo
+            .upsert_translation(&base.id, "pl", &json!({"title": "Hej"}), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(pl_v2.revision, 2);
+        assert_eq!(
+            pl_v2.publication_status(),
+            crate::PublicationStatus::Changed
+        );
+        assert_eq!(pl_v2.published_data.unwrap()["title"], "Cześć");
+
+        assert!(repo.unpublish_translation(&base.id, "pl").await.unwrap());
+        let pl_unpub = repo.get_translation(&base.id, "pl").await.unwrap().unwrap();
+        assert_eq!(
+            pl_unpub.publication_status(),
+            crate::PublicationStatus::Draft
+        );
+        assert!(pl_unpub.published_data.is_none());
+
+        assert!(repo.delete(&base.id).await.unwrap());
+        assert!(repo.list_translations(&base.id).await.unwrap().is_empty());
     }
 }

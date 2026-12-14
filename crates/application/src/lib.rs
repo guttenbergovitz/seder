@@ -1,6 +1,9 @@
 pub mod embed;
+pub mod localisation;
 pub mod media;
 pub mod query;
+
+pub use localisation::{LocaleAlternate, LocaleCompleteness};
 
 use media::{MediaKind, MediaStore};
 use minijinja::Environment;
@@ -19,8 +22,8 @@ use std::{
     sync::Arc,
 };
 pub use storage::{
-    Action, ApiToken, AuthError, Publication, PublicationStatus, Role, Schedule, ScheduleChange,
-    Session, User,
+    Action, ApiToken, AuthError, Publication, PublicationStatus, RecordTranslation, Role, Schedule,
+    ScheduleChange, Session, User,
 };
 use storage::{
     CreateRecord, HierarchyCycle, HierarchyParent, InboundReference, InvalidReference, Record,
@@ -84,6 +87,10 @@ pub struct ResolvedRecord {
     pub record: Record,
     pub derived_fields: Vec<String>,
     pub seo_overridden_fields: Vec<&'static str>,
+    pub requested_locale: Option<String>,
+    pub resolved_locale: Option<String>,
+    pub field_locales: BTreeMap<String, String>,
+    pub alternates: Vec<LocaleAlternate>,
 }
 
 /// A record offered to an editor who is choosing a reference.
@@ -455,6 +462,27 @@ impl ContentService {
                     "content type '{record_type}' has no top-level slug field"
                 ))
             })?;
+        let uses_policy_localisation = self.registry.locales.is_some()
+            && definition.localisation_policy().mode
+                != schema::localisation::LocalisationMode::Shared;
+        if uses_policy_localisation {
+            let records = self
+                .repository
+                .list(record_type, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for record in records {
+                if let Some(resolved) = self
+                    .public_record_view_localized(&record.id, locale)
+                    .await?
+                {
+                    if resolved.record.data.get(slug_field).and_then(Value::as_str) == Some(slug) {
+                        return Ok(Some(resolved));
+                    }
+                }
+            }
+            return Ok(None);
+        }
         let mut offset = 0;
         const PAGE: usize = 200;
         loop {
@@ -903,6 +931,10 @@ impl ContentService {
             record,
             derived_fields,
             seo_overridden_fields,
+            requested_locale: None,
+            resolved_locale: None,
+            field_locales: BTreeMap::new(),
+            alternates: Vec::new(),
         }
     }
 
@@ -971,12 +1003,14 @@ impl ContentService {
                         let id = item.get("ref").and_then(Value::as_str).unwrap_or_default();
                         if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(id) {
                             let target = match mode {
-                                RenderMode::Draft => self.repository.read(id).await?,
-                                RenderMode::Published => self.repository.read_published(id).await?,
-                            };
-                            let target = match target {
-                                Some(target) => Some(self.resolve_record(target).await?.record),
-                                None => None,
+                                RenderMode::Draft => self
+                                    .preview_record_view_localized(id, record.locale.as_deref())
+                                    .await?
+                                    .map(|resolved| resolved.record),
+                                RenderMode::Published => self
+                                    .public_record_view_localized(id, record.locale.as_deref())
+                                    .await?
+                                    .map(|resolved| resolved.record),
                             };
                             entry.insert(target);
                         }
@@ -1179,41 +1213,73 @@ impl ContentService {
             },
             None => None,
         };
-        let mut records = self
-            .repository
-            .list_published(record_type, 10_000, 0)
-            .await
-            .map_err(ApplicationError::Storage)?;
-        if let Some(locale) = query.locale {
-            records.retain(|record| record.locale.as_deref() == Some(locale));
-        }
-        if let Some(target) = target {
-            records.retain(|source| {
-                record_references(&self.registry, record_type, &source.data)
-                    .iter()
-                    .any(|reference| {
-                        reference.target_id == target.id
-                            && reference.target_type == target.record_type
-                    })
-            });
-        }
-        let ids: Vec<_> = records
-            .iter()
-            .filter(|record| self.uses_publication_fallback(record))
-            .map(|record| record.id.clone())
-            .collect();
-        let publications = if ids.is_empty() {
-            HashMap::new()
+        let uses_policy_localisation = self.registry.locales.is_some()
+            && definition.localisation_policy().mode
+                != schema::localisation::LocalisationMode::Shared;
+        let mut records: Vec<ResolvedRecord> = if uses_policy_localisation {
+            let all_records = self
+                .repository
+                .list(record_type, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            let mut resolved_list = Vec::new();
+            for record in all_records {
+                if let Some(resolved) = self
+                    .public_record_view_localized(&record.id, query.locale)
+                    .await?
+                {
+                    if let Some(target) = &target {
+                        let has_ref =
+                            record_references(&self.registry, record_type, &resolved.record.data)
+                                .iter()
+                                .any(|reference| {
+                                    reference.target_id == target.id
+                                        && reference.target_type == target.record_type
+                                });
+                        if !has_ref {
+                            continue;
+                        }
+                    }
+                    resolved_list.push(resolved);
+                }
+            }
+            resolved_list
         } else {
-            self.publication(&ids).await?
+            let mut raw = self
+                .repository
+                .list_published(record_type, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            if let Some(locale) = query.locale {
+                raw.retain(|record| record.locale.as_deref() == Some(locale));
+            }
+            if let Some(target) = target {
+                raw.retain(|source| {
+                    record_references(&self.registry, record_type, &source.data)
+                        .iter()
+                        .any(|reference| {
+                            reference.target_id == target.id
+                                && reference.target_type == target.record_type
+                        })
+                });
+            }
+            let ids: Vec<_> = raw
+                .iter()
+                .filter(|record| self.uses_publication_fallback(record))
+                .map(|record| record.id.clone())
+                .collect();
+            let publications = if ids.is_empty() {
+                HashMap::new()
+            } else {
+                self.publication(&ids).await?
+            };
+            raw.into_iter()
+                .map(|record| {
+                    let publication = publications.get(&record.id);
+                    self.resolve_with_publication(record, publication)
+                })
+                .collect()
         };
-        let mut records: Vec<_> = records
-            .into_iter()
-            .map(|record| {
-                let publication = publications.get(&record.id);
-                self.resolve_with_publication(record, publication)
-            })
-            .collect();
         records.retain(|record| {
             let data = &record.record.data;
             legacy_filter.is_none_or(|fields| {

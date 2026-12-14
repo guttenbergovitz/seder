@@ -111,6 +111,7 @@ fn editor_registry(registry: &Registry) -> Registry {
         match field {
             Field::File(asset) | Field::Image(asset) => Field::Relation {
                 required: asset.required,
+                localized: asset.localized,
                 admin: asset.admin.clone(),
                 to: if matches!(field, Field::Image(_)) {
                     format!("{MEDIA_TYPE}:image")
@@ -122,31 +123,37 @@ fn editor_registry(registry: &Registry) -> Registry {
             },
             Field::Set {
                 required,
+                localized,
                 admin,
                 fields,
             } => Field::Set {
                 required: *required,
+                localized: *localized,
                 admin: admin.clone(),
                 fields: convert(fields),
             },
             Field::Collection {
                 required,
+                localized,
                 admin,
                 fields,
                 limit,
             } => Field::Collection {
                 required: *required,
+                localized: *localized,
                 admin: admin.clone(),
                 fields: convert(fields),
                 limit: *limit,
             },
             Field::Block {
                 required,
+                localized,
                 admin,
                 blocks,
                 limit,
             } => Field::Block {
                 required: *required,
+                localized: *localized,
                 admin: admin.clone(),
                 blocks: blocks
                     .iter()
@@ -1098,16 +1105,68 @@ async fn create_record(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct EditLocaleQuery {
+    locale: Option<String>,
+}
+
 async fn edit_record(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(id): Path<String>,
+    Query(query): Query<EditLocaleQuery>,
 ) -> Response {
     let record = match state.service.preview(&id).await {
         Ok(Some(record)) => record,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
+    let completeness = match state.service.translation_completeness(&id).await {
+        Ok(list) => list,
+        Err(error) => return internal_error(error),
+    };
+    if let Some(locales) = state.service.locales() {
+        let policy = state
+            .registry
+            .get_type(&record.record_type)
+            .map(schema::RecordType::localisation_policy)
+            .unwrap_or_default();
+        if policy.mode != schema::localisation::LocalisationMode::Shared {
+            let active = match query.locale.as_deref() {
+                Some(loc) if locales.is_supported(loc) => loc.to_owned(),
+                Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+                None => locales.default.clone(),
+            };
+            let is_default = active == locales.default;
+            let data = if is_default {
+                record.data
+            } else {
+                match state
+                    .service
+                    .preview_record_view_localized(&id, Some(&active))
+                    .await
+                {
+                    Ok(Some(resolved)) => resolved.record.data,
+                    Ok(None) => record.data,
+                    Err(error) => return internal_error(error),
+                }
+            };
+            return editor::editor_response_with_locale(
+                &state,
+                &record.record_type,
+                Some(&data),
+                Some(&record.id),
+                &session.csrf_token,
+                &[],
+                Some(editor::EditorLocaleContext {
+                    active_locale: active,
+                    is_default,
+                    completeness,
+                }),
+            )
+            .await;
+        }
+    }
     editor_response(
         &state,
         &record.record_type,
@@ -1123,6 +1182,7 @@ async fn update_record(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(id): Path<String>,
+    Query(query): Query<EditLocaleQuery>,
     Form(form): Form<MutationForm>,
 ) -> Response {
     if !session.role.can(Action::Update)
@@ -1154,6 +1214,101 @@ async fn update_record(
         )
         .await;
     }
+
+    if let (Some(locales), Some(requested_locale)) =
+        (state.service.locales(), query.locale.as_deref())
+    {
+        if requested_locale != locales.default && locales.is_supported(requested_locale) {
+            if let Some(definition) = state.registry.get_type(&current.record_type) {
+                let policy = definition.localisation_policy();
+                if policy.mode != schema::localisation::LocalisationMode::Shared {
+                    let payload = if policy.mode == schema::localisation::LocalisationMode::Fields {
+                        let existing_overlay = state
+                            .service
+                            .repository()
+                            .get_translation(&id, requested_locale)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|t| t.data.as_object().cloned())
+                            .unwrap_or_default();
+                        let baseline = state
+                            .service
+                            .preview_record_view_localized(&id, Some(requested_locale))
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|r| r.record.data.as_object().cloned())
+                            .unwrap_or_default();
+                        let mut overlay = serde_json::Map::new();
+                        if let Some(submitted) = data.as_object() {
+                            for (field_name, field_def) in &definition.fields {
+                                if !field_def.is_localized() {
+                                    continue;
+                                }
+                                if let Some(val) = submitted.get(field_name) {
+                                    let was_translated = existing_overlay.contains_key(field_name);
+                                    let changed_from_baseline =
+                                        baseline.get(field_name) != Some(val);
+                                    if was_translated || changed_from_baseline {
+                                        overlay.insert(field_name.clone(), val.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Value::Object(overlay)
+                    } else {
+                        data
+                    };
+
+                    return match state
+                        .service
+                        .save_translation(&id, requested_locale, payload)
+                        .await
+                    {
+                        Ok(_) => {
+                            let notice = if form.intent == "publish" {
+                                if let Err(error) = state
+                                    .service
+                                    .publish_translation(&id, requested_locale)
+                                    .await
+                                {
+                                    return render_write_error(
+                                        &state,
+                                        &current.record_type,
+                                        Some(&id),
+                                        &form.fields,
+                                        &session.csrf_token,
+                                        error,
+                                    )
+                                    .await;
+                                }
+                                "published"
+                            } else {
+                                "saved"
+                            };
+                            Redirect::to(&format!(
+                                "/admin/records/{id}/edit?locale={requested_locale}&notice={notice}"
+                            ))
+                            .into_response()
+                        }
+                        Err(error) => {
+                            render_write_error(
+                                &state,
+                                &current.record_type,
+                                Some(&id),
+                                &form.fields,
+                                &session.csrf_token,
+                                error,
+                            )
+                            .await
+                        }
+                    };
+                }
+            }
+        }
+    }
+
     match state.service.update_draft(&id, data).await {
         Ok(record) => finish_write(&state, &session, &record, &form.intent).await,
         Err(error) => {
@@ -1824,6 +1979,7 @@ taxonomies:
             "body",
             &Field::Richtext {
                 required: false,
+                localized: false,
                 admin: None,
             },
             Some(&value),

@@ -102,14 +102,14 @@ fn atoms() -> Vec<Story> {
             Control::new("Type", "type", &[("text", "Text"), ("email", "Email"), ("search", "Search"), ("url", "URL"), ("tel", "Telephone"), ("password", "Password"), ("number", "Number"), ("date", "Date"), ("datetime-local", "Datetime"), ("time", "Time"), ("file", "File"), ("color", "Colour")]),
             DISABLED, REQUIRED),
         story!("textarea", "Textarea", "Edit longer text in a multiline control.", "Shared renderer",
-            field_markup("notes", &Field::Textarea { required: false, admin: None, fallback: None, max_length: Some(500), default: None }, Some(&Value::from("Notes from the workshop."))),
+            field_markup("notes", &Field::Textarea { required: false, localized: false, admin: None, fallback: None, max_length: Some(500), default: None }, Some(&Value::from("Notes from the workshop."))),
             DISABLED, REQUIRED),
         story!("rich-text", "Rich text", "Edit structured text with a limited set of formatting.", "Shared renderer",
-            field_markup("body", &Field::Richtext { required: false, admin: None }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
+            field_markup("body", &Field::Richtext { required: false, localized: false, admin: None }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
             DISABLED, REQUIRED),
         story!("table", "Table", "Edit one table with the header, size and cell kinds the field allows.", "Shared renderer",
             field_markup("prices", &Field::Table(schema::TableField {
-                required: false, admin: None,
+                required: false, localized: false, admin: None,
                 cells: vec![schema::TableCellKind::Text, schema::TableCellKind::Link],
                 header: schema::rich_text::HeaderCells::Row,
                 max_rows: Some(10), max_columns: Some(3), caption: true,
@@ -123,7 +123,7 @@ fn atoms() -> Vec<Story> {
             DISABLED, REQUIRED),
         story!("select", "Select", "Choose from a declared set of options.", "Shared renderer",
             field_markup("category", &Field::Select {
-                required: false, admin: None,
+                required: false, localized: false, admin: None,
                 fallback: None,
                 options: FieldOptions::from([("news".into(), "News".into()), ("guide".into(), "Guide".into())]),
                 default: Some("guide".into()),
@@ -132,7 +132,7 @@ fn atoms() -> Vec<Story> {
             }, None), DISABLED, REQUIRED),
         story!("multiple-select", "Multiple select", "Choose and reorder values from a declared set of options.", "Shared renderer",
             field_markup("topics", &Field::Select {
-                required: false, admin: None,
+                required: false, localized: false, admin: None,
                 fallback: None,
                 options: FieldOptions::from([("news".into(), "News".into()), ("guide".into(), "Guide".into()), ("notes".into(), "Notes".into())]),
                 default: Some(json!(["guide", "news"])),
@@ -287,6 +287,7 @@ fn field_feedback_markup() -> String {
 fn text_field() -> Field {
     Field::Text {
         required: true,
+        localized: false,
         admin: None,
         fallback: None,
         max_length: Some(100),
@@ -322,6 +323,7 @@ fn collection_markup_grid() -> String {
             "minutes".into(),
             Field::Integer {
                 required: false,
+                localized: false,
                 admin: None,
                 fallback: None,
                 min: Some(0),
@@ -346,6 +348,7 @@ fn collection_markup_grid() -> String {
 fn block_markup() -> String {
     let content = || Field::Textarea {
         required: true,
+        localized: false,
         admin: None,
         fallback: None,
         max_length: None,
@@ -401,6 +404,7 @@ fn relation_markup() -> String {
     let list_id = source.datalist_id();
     let field = Field::Relation {
         required: false,
+        localized: false,
         admin: Some(schema::FieldAdmin {
             label: Some("Topics".into()),
             tab: Some("Classification".into()),

@@ -95,6 +95,28 @@ pub struct UpdateRecord {
     pub data: Value,
 }
 
+/// A stored non-default locale overlay (ADR 0013) or complete edition (ADR 0037).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordTranslation {
+    pub record_id: String,
+    pub locale: String,
+    pub data: Value,
+    pub revision: i64,
+    pub published_revision: Option<i64>,
+    pub published_data: Option<Value>,
+    pub updated_at: String,
+}
+
+impl RecordTranslation {
+    pub fn publication_status(&self) -> PublicationStatus {
+        match self.published_revision {
+            None => PublicationStatus::Draft,
+            Some(published) if published == self.revision => PublicationStatus::Published,
+            Some(_) => PublicationStatus::Changed,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct RelationReference {
     pub path: String,
@@ -397,6 +419,38 @@ pub trait Repository: Send + Sync {
         &self,
         id: &str,
         revoked_at: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn list_translations(
+        &self,
+        record_id: &str,
+    ) -> Result<Vec<RecordTranslation>, Box<dyn Error + Send + Sync>>;
+    async fn get_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+    ) -> Result<Option<RecordTranslation>, Box<dyn Error + Send + Sync>>;
+    async fn upsert_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+        data: &Value,
+        references: Vec<RelationReference>,
+    ) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>>;
+    async fn publish_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn unpublish_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn delete_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
 }
 

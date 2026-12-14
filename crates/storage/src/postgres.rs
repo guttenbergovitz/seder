@@ -1,8 +1,8 @@
 use crate::{
     hierarchy, inspect_active_references, schedule, ApiToken, AuthError, CreateRecord,
-    DuePublication, HierarchyParent, InvalidReference, Publication, Record, ReferenceInspector,
-    RelationReference, Repository, Role, Schedule, ScheduleChange, Session, SingletonExists,
-    SortOptions, UpdateRecord, User,
+    DuePublication, HierarchyParent, InvalidReference, Publication, Record, RecordTranslation,
+    ReferenceInspector, RelationReference, Repository, Role, Schedule, ScheduleChange, Session,
+    SingletonExists, SortOptions, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -102,10 +102,33 @@ async fn check_inbound_references(
             )?;
         }
         let Some(last) = records.last() else {
-            return Ok(());
+            break;
         };
         cursor = Some(last.get(0));
     }
+    let t_rows = transaction
+        .query(
+            "SELECT t.record_id, r.type, t.data, t.published_data
+             FROM record_translations t
+             JOIN records r ON r.id = t.record_id
+             WHERE t.record_id <> $1
+             ORDER BY t.record_id, t.locale",
+            &[&id],
+        )
+        .await?;
+    for row in t_rows {
+        let draft: String = row.get(2);
+        let published: Option<String> = row.get(3);
+        inspect_active_references(
+            inspector,
+            &target_type,
+            &row.get::<_, String>(0),
+            &row.get::<_, String>(1),
+            &draft,
+            published.as_deref(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Advisory lock key serialising schema initialisation ("seder" in ASCII).
@@ -188,6 +211,30 @@ impl PostgresRepository {
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (record_id, revision)
                 )",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS record_translations (
+                    record_id TEXT NOT NULL,
+                    locale TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    revision BIGINT NOT NULL DEFAULT 1,
+                    published_revision BIGINT,
+                    published_data TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (record_id, locale)
+                )",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_record_translations_locale
+                    ON record_translations(locale)",
                 &[],
             )
             .await?;
@@ -508,6 +555,12 @@ impl Repository for PostgresRepository {
                 .query_opt("SELECT id FROM records WHERE id = $1 FOR UPDATE", &[&id])
                 .await?;
         }
+        transaction
+            .execute(
+                "DELETE FROM record_translations WHERE record_id = $1",
+                &[&id],
+            )
+            .await?;
         transaction
             .execute("DELETE FROM record_revisions WHERE record_id = $1", &[&id])
             .await?;
@@ -1364,6 +1417,162 @@ impl Repository for PostgresRepository {
             .await?;
         Ok(changed > 0)
     }
+
+    async fn list_translations(
+        &self,
+        record_id: &str,
+    ) -> Result<Vec<RecordTranslation>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let rows = client
+            .query(
+                "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
+                 FROM record_translations
+                 WHERE record_id = $1
+                 ORDER BY locale",
+                &[&record_id],
+            )
+            .await?;
+        rows.into_iter().map(translation_from_pg_row).collect()
+    }
+
+    async fn get_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+    ) -> Result<Option<RecordTranslation>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
+                 FROM record_translations
+                 WHERE record_id = $1 AND locale = $2",
+                &[&record_id, &locale],
+            )
+            .await?;
+        row.map(translation_from_pg_row).transpose()
+    }
+
+    async fn upsert_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+        data: &Value,
+        references: Vec<RelationReference>,
+    ) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>> {
+        let data_json = serde_json::to_string(data)?;
+        let now = Self::now()?;
+        let mut client = self.conn.lock().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let exists = transaction
+            .query_opt("SELECT 1 FROM records WHERE id = $1", &[&record_id])
+            .await?
+            .is_some();
+        if !exists {
+            return Err(format!("Record {record_id} not found").into());
+        }
+        check_relation_targets(&transaction, references).await?;
+        let row = transaction
+            .query_one(
+                "INSERT INTO record_translations (record_id, locale, data, revision, updated_at)
+                 VALUES ($1, $2, $3, 1, $4)
+                 ON CONFLICT(record_id, locale) DO UPDATE SET
+                   data = EXCLUDED.data,
+                   revision = record_translations.revision + 1,
+                   updated_at = EXCLUDED.updated_at
+                 RETURNING record_id, locale, data, revision, published_revision, published_data, updated_at",
+                &[&record_id, &locale, &data_json, &now],
+            )
+            .await?;
+        transaction.commit().await?;
+        translation_from_pg_row(row)
+    }
+
+    async fn publish_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let now = Self::now()?;
+        let mut client = self.conn.lock().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        check_relation_targets(&transaction, references).await?;
+        let changed = transaction
+            .execute(
+                "UPDATE record_translations
+                 SET published_revision = revision,
+                     published_data = data,
+                     updated_at = $3
+                 WHERE record_id = $1 AND locale = $2",
+                &[&record_id, &locale, &now],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(changed > 0)
+    }
+
+    async fn unpublish_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let now = Self::now()?;
+        let client = self.conn.lock().await;
+        let changed = client
+            .execute(
+                "UPDATE record_translations
+                 SET published_revision = NULL,
+                     published_data = NULL,
+                     updated_at = $3
+                 WHERE record_id = $1 AND locale = $2",
+                &[&record_id, &locale, &now],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    async fn delete_translation(
+        &self,
+        record_id: &str,
+        locale: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let changed = client
+            .execute(
+                "DELETE FROM record_translations WHERE record_id = $1 AND locale = $2",
+                &[&record_id, &locale],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+}
+
+fn translation_from_pg_row(
+    row: tokio_postgres::Row,
+) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>> {
+    let data_str: String = row.get(2);
+    let data: Value = serde_json::from_str(&data_str)?;
+    let published_data_str: Option<String> = row.get(5);
+    let published_data = published_data_str
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?;
+    Ok(RecordTranslation {
+        record_id: row.get(0),
+        locale: row.get(1),
+        data,
+        revision: row.get(3),
+        published_revision: row.get(4),
+        published_data,
+        updated_at: row.get(6),
+    })
 }
 
 fn user_from_pg_row(row: tokio_postgres::Row) -> Result<User, Box<dyn Error + Send + Sync>> {

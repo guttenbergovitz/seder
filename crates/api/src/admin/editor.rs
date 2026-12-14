@@ -7,7 +7,7 @@ use super::{
     },
     AppState, RICH_TEXT_ASSET,
 };
-use application::{ApplicationError, Publication};
+use application::{ApplicationError, LocaleCompleteness, Publication, PublicationStatus};
 use axum::{
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
@@ -17,6 +17,12 @@ use schema::{
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+
+pub(super) struct EditorLocaleContext {
+    pub(super) active_locale: String,
+    pub(super) is_default: bool,
+    pub(super) completeness: Vec<LocaleCompleteness>,
+}
 
 pub(super) async fn editor_response(
     state: &AppState,
@@ -38,6 +44,28 @@ pub(super) async fn editor_response(
     .await
 }
 
+pub(super) async fn editor_response_with_locale(
+    state: &AppState,
+    record_type: &str,
+    data: Option<&Value>,
+    record_id: Option<&str>,
+    csrf_token: &str,
+    errors: &[String],
+    locale_ctx: Option<EditorLocaleContext>,
+) -> Response {
+    editor_response_inner(
+        state,
+        record_type,
+        data,
+        record_id,
+        csrf_token,
+        errors,
+        None,
+        locale_ctx,
+    )
+    .await
+}
+
 pub(super) async fn editor_response_with_schedule(
     state: &AppState,
     record_type: &str,
@@ -46,6 +74,30 @@ pub(super) async fn editor_response_with_schedule(
     csrf_token: &str,
     errors: &[String],
     schedule_feedback: Option<&schedule::Feedback<'_>>,
+) -> Response {
+    editor_response_inner(
+        state,
+        record_type,
+        data,
+        record_id,
+        csrf_token,
+        errors,
+        schedule_feedback,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn editor_response_inner(
+    state: &AppState,
+    record_type: &str,
+    data: Option<&Value>,
+    record_id: Option<&str>,
+    csrf_token: &str,
+    errors: &[String],
+    schedule_feedback: Option<&schedule::Feedback<'_>>,
+    locale_ctx: Option<EditorLocaleContext>,
 ) -> Response {
     let mut datalists = match relation_datalists(state, record_type).await {
         Ok(datalists) => datalists,
@@ -99,6 +151,7 @@ pub(super) async fn editor_response_with_schedule(
                 id,
                 publication: publication.as_ref(),
                 schedule_feedback,
+                locale: locale_ctx.as_ref(),
             }),
             csrf_token,
             errors,
@@ -259,6 +312,7 @@ pub(super) struct EditorRecord<'a> {
     pub(super) id: &'a str,
     pub(super) publication: Option<&'a Publication>,
     pub(super) schedule_feedback: Option<&'a schedule::Feedback<'a>>,
+    pub(super) locale: Option<&'a EditorLocaleContext>,
 }
 
 pub(super) fn render_editor(
@@ -272,6 +326,7 @@ pub(super) fn render_editor(
 ) -> String {
     let record_id = record.as_ref().map(|record| record.id);
     let publication = record.as_ref().and_then(|record| record.publication);
+    let locale_ctx = record.as_ref().and_then(|record| record.locale);
     let schedule_feedback = record.and_then(|record| record.schedule_feedback);
     let Some(definition) = editable_type(registry, record_type) else {
         return document(
@@ -312,6 +367,52 @@ pub(super) fn render_editor(
         ));
     }
     content.push_str("<a class='button button-secondary publish-jump' href='#publishing'>Publishing</a></div></div><div data-editor-notice role='status'></div>");
+    if let (Some(id), Some(ctx)) = (record_id, locale_ctx) {
+        if !ctx.completeness.is_empty() {
+            content.push_str("<nav class='locale-switcher' aria-label='Locales' style='display:flex;flex-wrap:wrap;gap:0.5rem;margin-bottom:1rem;align-items:center'>");
+            for item in &ctx.completeness {
+                let is_active = item.locale == ctx.active_locale;
+                let href = if item.is_default {
+                    format!("/admin/records/{}/edit", escape_html(id))
+                } else {
+                    format!(
+                        "/admin/records/{}/edit?locale={}",
+                        escape_html(id),
+                        escape_html(&item.locale)
+                    )
+                };
+                let (tone, status_label) = if !item.has_translation {
+                    (ui::BadgeTone::Neutral, "Missing")
+                } else {
+                    match item.publication_status {
+                        PublicationStatus::Published => (ui::BadgeTone::Success, "Published"),
+                        PublicationStatus::Changed => (ui::BadgeTone::Accent, "Changed"),
+                        PublicationStatus::Draft => (ui::BadgeTone::Neutral, "Draft"),
+                    }
+                };
+                let variant = if is_active {
+                    "button button-primary"
+                } else {
+                    "button button-secondary"
+                };
+                let progress = format!(
+                    "{}/{}",
+                    item.translated_fields, item.total_localisable_fields
+                );
+                content.push_str(&format!(
+                    "<a class='{variant}' href='{href}'{}>{} {} <small>{progress}</small></a>",
+                    if is_active {
+                        " aria-current='page'"
+                    } else {
+                        ""
+                    },
+                    escape_html(&item.locale),
+                    ui::badge(status_label, tone),
+                ));
+            }
+            content.push_str("</nav>");
+        }
+    }
     if let (MEDIA_TYPE, Some(id), Some(data)) = (record_type, record_id, data) {
         content.push_str(&media::preview(id, data));
     }
@@ -321,7 +422,12 @@ pub(super) fn render_editor(
     }
     let form_action = record_id.map_or_else(
         || format!("/admin/{record_type}"),
-        |id| format!("/admin/records/{id}/edit"),
+        |id| match locale_ctx {
+            Some(ctx) if !ctx.is_default => {
+                format!("/admin/records/{id}/edit?locale={}", ctx.active_locale)
+            }
+            _ => format!("/admin/records/{id}/edit"),
+        },
     );
     content.push_str(&format!(
         "<form method='post' action='{}' class='editor-grid' id='editor-form' data-editor-form{}><input type='hidden' name='csrf_token' value='{}'>",

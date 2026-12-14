@@ -47,6 +47,9 @@ fn grid_cell(field: &Field) -> bool {
 
 pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
     let mut errors = Vec::new();
+    if let Some(locales) = &registry.locales {
+        crate::localisation::validate_locales(locales, &mut errors);
+    }
     for (kind, types) in [
         ("collections", &registry.collections),
         ("singletons", &registry.singletons),
@@ -121,6 +124,7 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
         crate::label::validate(record_type, definition, &mut errors);
         crate::fallback::validate(record_type, definition, &mut errors);
         crate::seo::validate_preset(record_type, definition, &mut errors);
+        crate::localisation::validate_type_policy(registry, record_type, definition, &mut errors);
         for (field_name, field) in &definition.fields {
             validate_field_definition(
                 registry,

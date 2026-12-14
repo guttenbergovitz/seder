@@ -119,46 +119,32 @@ impl QueryRoot {
         &self,
         ctx: &Context<'_>,
         #[graphql(name = "type")] type_key: String,
+        locale: Option<String>,
     ) -> Result<Option<Document>> {
         let registry = ctx.data::<Arc<Registry>>()?;
         if !registry.singletons.contains_key(&type_key) {
             return Err(format!("Unknown singleton type '{type_key}'").into());
         }
         let service = ctx.data::<Arc<ContentService>>()?;
-        let record = service
-            .public_records(&type_key)
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .next();
-        match record {
-            Some(record) => Ok(Some(
-                service
-                    .resolve_record(record)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .into(),
-            )),
-            None => Ok(None),
-        }
-    }
-
-    async fn get_document(&self, ctx: &Context<'_>, id: String) -> Result<Option<Document>> {
-        let service = ctx.data::<Arc<ContentService>>()?;
-        let record = service
-            .public_record(&id)
+        let resolved = service
+            .public_singleton_view_localized(&type_key, locale.as_deref())
             .await
             .map_err(|error| error.to_string())?;
-        match record {
-            Some(record) => Ok(Some(
-                service
-                    .resolve_record(record)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .into(),
-            )),
-            None => Ok(None),
-        }
+        Ok(resolved.map(Document::from))
+    }
+
+    async fn get_document(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        locale: Option<String>,
+    ) -> Result<Option<Document>> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let resolved = service
+            .public_record_view_localized(&id, locale.as_deref())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(resolved.map(Document::from))
     }
 
     /// Returns the published document matching `(type, slug, locale)` (ADR 0070).
@@ -404,6 +390,80 @@ impl MutationRoot {
             .await
             .map_err(|error| error.to_string().into())
     }
+
+    /// Saves a non-default locale overlay (`fields` mode) or edition (`document` mode).
+    async fn save_translation(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        locale: String,
+        data: Value,
+        publish: Option<bool>,
+    ) -> Result<Document> {
+        require_action(ctx, Action::Update)?;
+        if publish.unwrap_or(false) {
+            require_action(ctx, Action::Publish)?;
+        }
+        let service = ctx.data::<Arc<ContentService>>()?;
+        service
+            .save_translation(&id, &locale, data)
+            .await
+            .map_err(|error| error.to_string())?;
+        if publish.unwrap_or(false) {
+            service
+                .publish_translation(&id, &locale)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let resolved = service
+            .preview_record_view_localized(&id, Some(&locale))
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Document '{id}' not found"))?;
+        Ok(resolved.into())
+    }
+
+    async fn publish_translation(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        locale: String,
+    ) -> Result<bool> {
+        require_action(ctx, Action::Publish)?;
+        let service = ctx.data::<Arc<ContentService>>()?;
+        service
+            .publish_translation(&id, &locale)
+            .await
+            .map_err(|error| error.to_string().into())
+    }
+
+    async fn unpublish_translation(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        locale: String,
+    ) -> Result<bool> {
+        require_action(ctx, Action::Publish)?;
+        let service = ctx.data::<Arc<ContentService>>()?;
+        service
+            .unpublish_translation(&id, &locale)
+            .await
+            .map_err(|error| error.to_string().into())
+    }
+
+    async fn delete_translation(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        locale: String,
+    ) -> Result<bool> {
+        require_action(ctx, Action::Delete)?;
+        let service = ctx.data::<Arc<ContentService>>()?;
+        service
+            .delete_translation(&id, &locale)
+            .await
+            .map_err(|error| error.to_string().into())
+    }
 }
 
 /// A grid position: the source cell at `table.content[row].content[cell]`.
@@ -429,6 +489,13 @@ fn schedule_timestamp(time: Option<i64>) -> Option<String> {
 }
 
 #[derive(SimpleObject)]
+pub struct DocumentAlternate {
+    pub locale: String,
+    pub slug: Option<String>,
+    pub is_default: bool,
+}
+
+#[derive(SimpleObject)]
 #[graphql(complex)]
 pub struct Document {
     pub id: String,
@@ -441,6 +508,10 @@ pub struct Document {
     pub updated_at: String,
     pub locale: Option<String>,
     pub base_id: Option<String>,
+    pub requested_locale: Option<String>,
+    pub resolved_locale: Option<String>,
+    pub field_locales: Value,
+    pub alternates: Vec<DocumentAlternate>,
 }
 
 #[ComplexObject]
@@ -506,8 +577,18 @@ impl From<ResolvedRecord> for Document {
             record,
             derived_fields,
             seo_overridden_fields,
+            requested_locale,
+            resolved_locale,
+            field_locales,
+            alternates,
         }: ResolvedRecord,
     ) -> Self {
+        let field_locales = Value::Object(
+            field_locales
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
+                .collect(),
+        );
         Self {
             id: record.id,
             record_type: record.record_type,
@@ -518,6 +599,17 @@ impl From<ResolvedRecord> for Document {
             updated_at: record.updated_at,
             locale: record.locale,
             base_id: record.base_id,
+            requested_locale,
+            resolved_locale,
+            field_locales,
+            alternates: alternates
+                .into_iter()
+                .map(|item| DocumentAlternate {
+                    locale: item.locale,
+                    slug: item.slug,
+                    is_default: item.is_default,
+                })
+                .collect(),
         }
     }
 }

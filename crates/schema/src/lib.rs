@@ -6,6 +6,7 @@ pub mod embed;
 pub mod evolution;
 pub mod fallback;
 pub mod label;
+pub mod localisation;
 pub mod rich_text;
 pub mod seo;
 pub mod validate;
@@ -15,6 +16,8 @@ pub mod video;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locales: Option<localisation::LocalesConfig>,
     #[serde(default)]
     pub collections: IndexMap<String, RecordType>,
     #[serde(default)]
@@ -66,6 +69,7 @@ impl Registry {
                     TAXONOMY_PARENT.to_owned(),
                     Field::Relation {
                         required: false,
+                        localized: false,
                         admin: None,
                         to: key.clone(),
                         multiple: false,
@@ -93,6 +97,7 @@ impl Registry {
                             .entry(key.clone())
                             .or_insert_with(|| Field::Relation {
                                 required: false,
+                                localized: false,
                                 admin: Some(FieldAdmin {
                                     tab: Some("Classification".to_owned()),
                                     label: Some(name.clone()),
@@ -149,11 +154,18 @@ pub struct RecordType {
     /// A field name or `{field}` pattern for record pickers (ADR 0042).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Per-content-type localisation policy (ADR 0037).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub localisation: Option<localisation::LocalisationPolicy>,
 }
 
 impl RecordType {
     pub fn seo_preset(&self) -> Option<&seo::Preset> {
         self.seo.as_ref().filter(|preset| preset.is_enabled())
+    }
+
+    pub fn localisation_policy(&self) -> localisation::LocalisationPolicy {
+        self.localisation.unwrap_or_default()
     }
 }
 
@@ -164,6 +176,8 @@ pub enum Field {
     Text {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +190,8 @@ pub enum Field {
     Textarea {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,12 +204,16 @@ pub enum Field {
     Richtext {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
     },
     Slug {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default)]
@@ -206,6 +226,8 @@ pub enum Field {
     Date {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +238,8 @@ pub enum Field {
     Datetime {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +250,8 @@ pub enum Field {
     Email {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +262,8 @@ pub enum Field {
     Url {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,6 +274,8 @@ pub enum Field {
     Number {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,6 +290,8 @@ pub enum Field {
     Select {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +307,8 @@ pub enum Field {
     Integer {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +323,8 @@ pub enum Field {
     Boolean {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +335,8 @@ pub enum Field {
     Set {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         fields: IndexMap<String, Field>,
@@ -306,6 +344,8 @@ pub enum Field {
     Collection {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         fields: IndexMap<String, Field>,
@@ -315,6 +355,8 @@ pub enum Field {
     Block {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         blocks: BlockVariants,
@@ -324,6 +366,8 @@ pub enum Field {
     Relation {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         to: String,
@@ -342,6 +386,8 @@ pub enum Field {
     Video {
         #[serde(default)]
         required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
     },
@@ -362,6 +408,8 @@ pub enum TableCellKind {
 pub struct TableField {
     #[serde(default)]
     pub required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub localized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<FieldAdmin>,
     #[serde(default = "TableField::default_cells")]
@@ -405,6 +453,8 @@ impl TableField {
 pub struct AssetField {
     #[serde(default)]
     pub required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub localized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<FieldAdmin>,
     #[serde(default)]
@@ -528,6 +578,31 @@ impl Field {
                 .map(Value::Number),
             Field::Boolean { default, .. } => default.map(Value::Bool),
             _ => None,
+        }
+    }
+
+    /// Whether this field stores per-locale overlay values in `fields` mode (ADR 0008).
+    pub fn is_localized(&self) -> bool {
+        match self {
+            Self::Text { localized, .. }
+            | Self::Textarea { localized, .. }
+            | Self::Richtext { localized, .. }
+            | Self::Slug { localized, .. }
+            | Self::Date { localized, .. }
+            | Self::Datetime { localized, .. }
+            | Self::Email { localized, .. }
+            | Self::Url { localized, .. }
+            | Self::Number { localized, .. }
+            | Self::Select { localized, .. }
+            | Self::Integer { localized, .. }
+            | Self::Boolean { localized, .. }
+            | Self::Set { localized, .. }
+            | Self::Collection { localized, .. }
+            | Self::Block { localized, .. }
+            | Self::Relation { localized, .. }
+            | Self::Video { localized, .. } => *localized,
+            Self::File(asset) | Self::Image(asset) => asset.localized,
+            Self::Table(table) => table.localized,
         }
     }
 

@@ -64,9 +64,14 @@ Response (`200 OK`):
 
 `GET /api/v1/content/{type}/{id}`
 
-Returns the published snapshot (`200 OK`) or `404 Not Found`. Append
+Returns the published snapshot (`200 OK`) or `404 Not Found`. Accepts optional
+`?locale=` (resolved under the type's localisation policy in
+[ADR 0037](../adr/0037-localisation-policy-per-content-type.md)) and
 `?draft=true` with a valid bearer token to read the current draft snapshot
-(`Cache-Control: private, no-store`).
+(`Cache-Control: private, no-store`). When localisation is configured for the
+content type, responses include `requested_locale`, `resolved_locale`,
+`field_locales` (in `fields` mode) and `alternates` (published locale variants
+for canonical URLs and `hreflang`).
 
 ### Read a record by slug
 
@@ -82,8 +87,16 @@ field.
 
 `GET /api/v1/singletons/{type}`
 
-Returns the published singleton (`200 OK`) or `404 Not Found`. Append
-`?draft=true` with a valid bearer token to read the draft singleton.
+Returns the published singleton (`200 OK`) or `404 Not Found`. Accepts optional
+`?locale=` and `?draft=true` with a valid bearer token to read the draft
+singleton.
+
+### Translations (localised content types)
+
+- `PUT /api/v1/content/{type}/{id}/translations/{locale}` — body `{"data": {...}, "publish": false}` → `200 OK` (saves a field overlay in `fields` mode or complete edition in `document` mode)
+- `POST /api/v1/content/{type}/{id}/translations/{locale}/publish` → `204 No Content`
+- `POST /api/v1/content/{type}/{id}/translations/{locale}/unpublish` → `204 No Content`
+- `DELETE /api/v1/content/{type}/{id}/translations/{locale}` → `204 No Content`
 
 ### Create, update, publish, unpublish and delete
 

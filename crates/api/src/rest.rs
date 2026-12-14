@@ -9,7 +9,7 @@ use axum::{
     extract::{Path, Query},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,27 @@ pub fn router() -> Router {
             "/content/{record_type}/{id}/unpublish",
             post(unpublish_content),
         )
+        .route(
+            "/content/{record_type}/{id}/translations/{locale}",
+            put(save_translation).delete(delete_translation),
+        )
+        .route(
+            "/content/{record_type}/{id}/translations/{locale}/publish",
+            post(publish_translation),
+        )
+        .route(
+            "/content/{record_type}/{id}/translations/{locale}/unpublish",
+            post(unpublish_translation),
+        )
         .route("/singletons/{record_type}", get(get_singleton))
+}
+
+#[derive(Serialize)]
+struct RestAlternate {
+    locale: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slug: Option<String>,
+    is_default: bool,
 }
 
 #[derive(Serialize)]
@@ -51,6 +71,14 @@ struct RestRecord {
     locale: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_locale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_locale: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    field_locales: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    alternates: Vec<RestAlternate>,
 }
 
 impl From<ResolvedRecord> for RestRecord {
@@ -65,6 +93,18 @@ impl From<ResolvedRecord> for RestRecord {
             updated_at: view.record.updated_at,
             locale: view.record.locale,
             base_id: view.record.base_id,
+            requested_locale: view.requested_locale,
+            resolved_locale: view.resolved_locale,
+            field_locales: view.field_locales,
+            alternates: view
+                .alternates
+                .into_iter()
+                .map(|item| RestAlternate {
+                    locale: item.locale,
+                    slug: item.slug,
+                    is_default: item.is_default,
+                })
+                .collect(),
         }
     }
 }
@@ -91,6 +131,7 @@ struct PredicateInput {
 struct ReadQuery {
     #[serde(default)]
     draft: bool,
+    locale: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -413,20 +454,12 @@ async fn get_content(
         if let Err(denied) = authenticate_user(&state, &headers, Action::Read).await {
             return *denied;
         }
-        let record = match state.service.preview(&id).await {
-            Ok(Some(record)) if record.record_type == record_type => record,
-            Ok(_) => {
-                return problem(
-                    StatusCode::NOT_FOUND,
-                    "Not found",
-                    format!("Record '{id}' was not found in '{record_type}'."),
-                    None,
-                )
-            }
-            Err(error) => return map_app_error(error),
-        };
-        return match state.service.resolve_record(record).await {
-            Ok(resolved) => {
+        return match state
+            .service
+            .preview_record_view_localized(&id, query.locale.as_deref())
+            .await
+        {
+            Ok(Some(resolved)) if resolved.record.record_type == record_type => {
                 let mut response =
                     (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
                 response.headers_mut().insert(
@@ -435,23 +468,29 @@ async fn get_content(
                 );
                 response
             }
+            Ok(_) => problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            ),
             Err(error) => map_app_error(error),
         };
     }
-    let record = match state.service.public_record(&id).await {
-        Ok(Some(record)) if record.record_type == record_type => record,
-        Ok(_) => {
-            return problem(
-                StatusCode::NOT_FOUND,
-                "Not found",
-                format!("Published record '{id}' was not found in '{record_type}'."),
-                None,
-            )
+    match state
+        .service
+        .public_record_view_localized(&id, query.locale.as_deref())
+        .await
+    {
+        Ok(Some(resolved)) if resolved.record.record_type == record_type => {
+            (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
         }
-        Err(error) => return map_app_error(error),
-    };
-    match state.service.resolve_record(record).await {
-        Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Ok(_) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Published record '{id}' was not found in '{record_type}'."),
+            None,
+        ),
         Err(error) => map_app_error(error),
     }
 }
@@ -488,8 +527,12 @@ async fn get_singleton(
             },
             Err(error) => return map_app_error(ApplicationError::Storage(error)),
         };
-        return match state.service.resolve_record(draft).await {
-            Ok(resolved) => {
+        return match state
+            .service
+            .preview_record_view_localized(&draft.id, query.locale.as_deref())
+            .await
+        {
+            Ok(Some(resolved)) => {
                 let mut response =
                     (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
                 response.headers_mut().insert(
@@ -498,25 +541,27 @@ async fn get_singleton(
                 );
                 response
             }
+            Ok(None) => problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Singleton '{record_type}' has no saved draft for the requested locale."),
+                None,
+            ),
             Err(error) => map_app_error(error),
         };
     }
-    let record = match state.service.public_records(&record_type).await {
-        Ok(records) => match records.into_iter().next() {
-            Some(record) => record,
-            None => {
-                return problem(
-                    StatusCode::NOT_FOUND,
-                    "Not found",
-                    format!("Singleton '{record_type}' is not published."),
-                    None,
-                )
-            }
-        },
-        Err(error) => return map_app_error(error),
-    };
-    match state.service.resolve_record(record).await {
-        Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+    match state
+        .service
+        .public_singleton_view_localized(&record_type, query.locale.as_deref())
+        .await
+    {
+        Ok(Some(resolved)) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Ok(None) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Singleton '{record_type}' is not published."),
+            None,
+        ),
         Err(error) => map_app_error(error),
     }
 }
@@ -703,6 +748,160 @@ async fn delete_content(
             StatusCode::NOT_FOUND,
             "Not found",
             format!("Record '{id}' was not found."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn save_translation(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id, locale)): Path<(String, String, String)>,
+    Json(payload): Json<UpdatePayload>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers, Action::Update).await {
+        Ok(user) => user,
+        Err(denied) => return *denied,
+    };
+    if payload.publish && !user.role.can(Action::Publish) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "Your role does not allow publishing content.",
+            None,
+        );
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    if let Err(error) = state
+        .service
+        .save_translation(&id, &locale, payload.data)
+        .await
+    {
+        return map_app_error(error);
+    }
+    if payload.publish {
+        if let Err(error) = state.service.publish_translation(&id, &locale).await {
+            return map_app_error(error);
+        }
+    }
+    match state
+        .service
+        .preview_record_view_localized(&id, Some(&locale))
+        .await
+    {
+        Ok(Some(resolved)) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Ok(None) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Translation '{locale}' for '{id}' was not found."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn publish_translation(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id, locale)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(denied) = authenticate_user(&state, &headers, Action::Publish).await {
+        return *denied;
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    match state.service.publish_translation(&id, &locale).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Translation '{locale}' for '{id}' was not found."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn unpublish_translation(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id, locale)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(denied) = authenticate_user(&state, &headers, Action::Publish).await {
+        return *denied;
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    match state.service.unpublish_translation(&id, &locale).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Translation '{locale}' for '{id}' was not found."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn delete_translation(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id, locale)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(denied) = authenticate_user(&state, &headers, Action::Delete).await {
+        return *denied;
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    match state.service.delete_translation(&id, &locale).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Translation '{locale}' for '{id}' was not found."),
             None,
         ),
         Err(error) => map_app_error(error),
@@ -1245,5 +1444,268 @@ singletons:
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn localisation_rest_and_graphql_policies_work_end_to_end() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+locales:
+  default: en
+  supported: [en, pt, pt-BR, pl]
+  fallbacks:
+    pt-BR: [pt, en]
+    pl: [en]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: chain
+      public_fallback: chain
+    fields:
+      title: {type: text, required: true, localized: true}
+      subtitle: {type: text, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+      views: {type: integer, default: 0}
+  pages:
+    name: Pages
+    singular_name: Page
+    localisation:
+      mode: document
+      fallback: chain
+      public_fallback: none
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+      summary: {type: text}
+singletons:
+  site:
+    name: Site
+    singular_name: Site
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    fields:
+      brand: {type: text, required: true}
+      tagline: {type: text, localized: true}
+"#,
+            )
+            .unwrap(),
+        );
+        schema::validate::validate_registry(&registry).unwrap();
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            registry.clone(),
+            repo.clone(),
+        ));
+        let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .finish();
+        let state = AppState::new(
+            service.clone(),
+            registry,
+            graphql_schema,
+            None,
+            None,
+            PathBuf::from("schema.yaml"),
+            false,
+        );
+
+        let now = "1700000000";
+        let editor = User {
+            id: "u-loc-editor".to_string(),
+            username: "loc-editor".to_string(),
+            password_hash: auth::hash_password("editor-pass-123".to_string())
+                .await
+                .unwrap(),
+            role: Role::Editor,
+            active: true,
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+        };
+        repo.create_user(&editor).await.unwrap();
+        let token = "seder_loc_editor_token".to_string();
+        repo.create_api_token(&storage::ApiToken {
+            id: "tok-loc-editor".to_string(),
+            user_id: editor.id.clone(),
+            name: "editor".to_string(),
+            token_hash: auth::hash_token(&token),
+            created_at: now.to_string(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+        let app = auth_router(state.clone(), false);
+
+        // 1. Create and publish English article.
+        let (status, _, created) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Hello","subtitle":"EN sub","views":7},"publish":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let article_id = created["id"].as_str().unwrap().to_string();
+
+        // 2. Save & publish Portuguese overlay via REST.
+        let (status, _, saved_pt) = send_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/api/v1/content/articles/{article_id}/translations/pt"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Olá","slug":"ola"},"publish":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved_pt["data"]["title"], "Olá");
+        assert_eq!(saved_pt["data"]["subtitle"], "EN sub");
+        assert_eq!(saved_pt["field_locales"]["title"], "pt");
+        assert_eq!(saved_pt["field_locales"]["subtitle"], "en");
+
+        // 3. Public REST read for `pt-BR` falls back through chain `pt-BR -> pt -> en`.
+        let (status, _, pt_br) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/content/articles/{article_id}?locale=pt-BR"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pt_br["data"]["title"], "Olá");
+        assert_eq!(pt_br["data"]["subtitle"], "EN sub");
+        assert_eq!(pt_br["data"]["views"], 7);
+        assert_eq!(pt_br["requested_locale"], "pt-BR");
+
+        // 4. By-slug lookup resolves Portuguese published slug and reports alternates.
+        let (status, _, by_slug) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content/articles/by-slug/ola?locale=pt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(by_slug["id"], article_id);
+        assert_eq!(by_slug["resolved_locale"], "pt");
+        assert_eq!(by_slug["alternates"].as_array().unwrap().len(), 2);
+
+        // 5. Document mode (`pages`, `public_fallback: none`): unpublished `pl` returns 404 publicly,
+        // 200 with `draft=true` (authenticated), and 200 publicly after publishing `pl`.
+        let (status, _, created_page) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/pages")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"About","summary":"EN only"},"publish":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let page_id = created_page["id"].as_str().unwrap().to_string();
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/pages/{page_id}?locale=pl"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, draft_pl) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/content/pages/{page_id}?locale=pl&draft=true"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(draft_pl["resolved_locale"], "en");
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/content/pages/{page_id}/translations/pl"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"data":{"title":"O nas"},"publish":false}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/content/pages/{page_id}/translations/pl/publish"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _, pub_pl) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/pages/{page_id}?locale=pl"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pub_pl["resolved_locale"], "pl");
+        assert_eq!(pub_pl["data"]["title"], "O nas");
+        assert!(pub_pl["data"].get("summary").is_none());
+
+        // 6. GraphQL `getDocument(id, locale)` resolves the published Polish edition.
+        let gql = state
+            .graphql_schema
+            .execute(format!(
+                r#"query {{ getDocument(id: "{page_id}", locale: "pl") {{ id resolvedLocale data alternates {{ locale slug isDefault }} }} }}"#
+            ))
+            .await;
+        assert!(gql.errors.is_empty(), "{:?}", gql.errors);
+        let gql_data = gql.data.into_json().unwrap();
+        assert_eq!(gql_data["getDocument"]["resolvedLocale"], "pl");
+        assert_eq!(gql_data["getDocument"]["data"]["title"], "O nas");
     }
 }
