@@ -185,6 +185,12 @@ Compare validated registry semantics, report incompatible changes, inspect
 affected records, and produce dry-run migration plans. Never silently discard
 content; retain schema history sufficient to explain changes.
 
+`seder-aze.4` implements the comparison, the validation of stored content and
+the `schema-plan` dry run under
+[ADR 0055](adr/0055-semantic-schema-change-checks.md). The database keeps
+the last accepted definition, not a full history. Planned: migration files
+for renames, conversions and `localized` toggles (ADR 0016).
+
 ## Slice 3: themes and content queries
 
 Load installable themes with safe template resolution and deterministic

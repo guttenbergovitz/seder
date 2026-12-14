@@ -2,6 +2,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod evolution;
 pub mod fallback;
 pub mod label;
 pub mod rich_text;
@@ -67,6 +68,16 @@ impl Registry {
             .or_else(|| self.singletons.get(type_key))
             .or_else(|| self.taxonomies.get(type_key))
             .or_else(|| self.components.get(type_key))
+    }
+
+    /// Every record type with its key, in kind and declaration order.
+    pub fn all_types(&self) -> impl Iterator<Item = (&str, &RecordType)> {
+        self.collections
+            .iter()
+            .chain(&self.singletons)
+            .chain(&self.taxonomies)
+            .chain(&self.components)
+            .map(|(key, record_type)| (key.as_str(), record_type))
     }
 }
 

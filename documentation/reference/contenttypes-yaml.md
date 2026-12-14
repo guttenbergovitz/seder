@@ -274,10 +274,10 @@ topics:
   default: [guide, news]
 ```
 
-Changing cardinality changes the stored JSON shape. On schema drift
-acknowledgement, startup checks select value shapes in current documents and
-published snapshots. Migrate incompatible values before accepting the new
-schema. See [ADR 0036](../adr/0036-validated-text-and-multiple-choices.md)
+Changing cardinality changes the stored JSON shape. Startup validates
+current documents and published snapshots against a changed schema and
+refuses incompatible values ([ADR 0055](../adr/0055-semantic-schema-change-checks.md)).
+Migrate them before starting with the new schema. See [ADR 0036](../adr/0036-validated-text-and-multiple-choices.md)
 and the [development guide](../guides/development.md#setup-and-commands).
 
 ### Address fields

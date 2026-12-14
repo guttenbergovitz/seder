@@ -1,0 +1,461 @@
+//! Startup check of `contenttypes.yaml` against stored content (ADR 0055).
+
+use schema::{
+    evolution::{self, Change, ChangeKind},
+    Registry,
+};
+use sha2::{Digest, Sha256};
+use std::{error::Error, fmt::Write as _};
+use storage::Repository;
+
+const HASH_KEY: &str = "schema_hash";
+const DEFINITION_KEY: &str = "schema_definition";
+/// Problems listed in a report; the rest are counted.
+const LISTED_PROBLEMS: usize = 20;
+
+type BoxError = Box<dyn Error + Send + Sync>;
+
+/// A stored value that does not fit the new schema.
+struct Problem {
+    record: String,
+    path: String,
+    message: String,
+}
+
+/// What a schema change does to stored content.
+pub struct Plan {
+    changes: Vec<Change>,
+    /// The stored definition was missing or unreadable, so only data was checked.
+    without_previous: bool,
+    invalid: Vec<Problem>,
+    /// Values of removed fields or types, kept in storage but no longer editable.
+    orphaned: Vec<Problem>,
+}
+
+pub enum Decision {
+    /// The stored schema matches.
+    Unchanged,
+    /// A first start, or a hash from before ADR 0055; recorded without a check.
+    Record,
+    /// Every stored value fits the new schema.
+    Accept(Plan),
+    /// Values of removed fields or types remain; needs acknowledgement.
+    NeedsAcknowledgement(Plan),
+    /// Stored values are invalid under the new schema.
+    Refuse(Plan),
+}
+
+pub struct Evaluation {
+    pub decision: Decision,
+    hash: String,
+    definition: String,
+}
+
+fn sha256(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// Compares the registry with the stored schema and checks stored records.
+/// Nothing is written.
+pub async fn evaluate(
+    repository: &dyn Repository,
+    registry: &Registry,
+    schema_yaml: &str,
+) -> Result<Evaluation, BoxError> {
+    let definition = evolution::normalised(registry)?;
+    let hash = sha256(&definition);
+    let decision = match repository.get_metadata(HASH_KEY).await? {
+        None => Decision::Record,
+        Some(stored) if stored == hash => Decision::Unchanged,
+        // Earlier versions hashed the raw YAML text.
+        Some(stored) if stored == sha256(schema_yaml) => Decision::Record,
+        Some(_) => {
+            let previous = repository
+                .get_metadata(DEFINITION_KEY)
+                .await?
+                .and_then(|json| serde_json::from_str::<Registry>(&json).ok());
+            let plan = plan(repository, registry, previous.as_ref()).await?;
+            if !plan.invalid.is_empty() {
+                Decision::Refuse(plan)
+            } else if !plan.orphaned.is_empty() {
+                Decision::NeedsAcknowledgement(plan)
+            } else {
+                Decision::Accept(plan)
+            }
+        }
+    };
+    Ok(Evaluation {
+        decision,
+        hash,
+        definition,
+    })
+}
+
+/// Applies the startup rules: record the schema when it is safe, otherwise
+/// fail with the report. Returns a report to print for accepted changes.
+pub async fn check(
+    repository: &dyn Repository,
+    registry: &Registry,
+    schema_yaml: &str,
+    acknowledge: bool,
+) -> Result<Option<String>, BoxError> {
+    let evaluation = evaluate(repository, registry, schema_yaml).await?;
+    let report = match &evaluation.decision {
+        Decision::Unchanged => {
+            if repository.get_metadata(DEFINITION_KEY).await?.is_none() {
+                repository
+                    .set_metadata(DEFINITION_KEY, &evaluation.definition)
+                    .await?;
+            }
+            return Ok(None);
+        }
+        Decision::Record => None,
+        Decision::Accept(plan) => Some(report(plan)),
+        Decision::NeedsAcknowledgement(plan) if acknowledge => Some(report(plan)),
+        Decision::NeedsAcknowledgement(plan) => {
+            return Err(format!(
+                "{}Stored values of removed fields or types would no longer be editable. Restore the definitions, or set ACCEPT_SCHEMA_CHANGE=1 to keep the values in storage and continue.",
+                report(plan)
+            )
+            .into())
+        }
+        Decision::Refuse(plan) => {
+            return Err(format!(
+                "{}Stored content does not fit the new schema. Change the schema or the content first; ACCEPT_SCHEMA_CHANGE does not override this.",
+                report(plan)
+            )
+            .into())
+        }
+    };
+    repository
+        .set_metadata(DEFINITION_KEY, &evaluation.definition)
+        .await?;
+    repository.set_metadata(HASH_KEY, &evaluation.hash).await?;
+    Ok(report)
+}
+
+async fn plan(
+    repository: &dyn Repository,
+    registry: &Registry,
+    previous: Option<&Registry>,
+) -> Result<Plan, BoxError> {
+    const PAGE_SIZE: usize = 100;
+    let mut plan = Plan {
+        changes: previous.map_or_else(Vec::new, |previous| evolution::compare(previous, registry)),
+        without_previous: previous.is_none(),
+        invalid: Vec::new(),
+        orphaned: Vec::new(),
+    };
+    let removed_types = plan
+        .changes
+        .iter()
+        .filter(|change| change.kind == ChangeKind::Removed && !change.path.contains('.'))
+        .map(|change| change.path.clone())
+        .collect::<Vec<_>>();
+    let types = registry
+        .all_types()
+        .map(|(key, _)| key.to_string())
+        .chain(removed_types);
+    // ponytail: reads every record once per start after a change; a large
+    // site would want a streaming scan or a background check.
+    for record_type in types {
+        let removed = registry.get_type(&record_type).is_none();
+        for published in [false, true] {
+            let mut offset = 0;
+            loop {
+                let records = if published {
+                    repository
+                        .list_published(&record_type, PAGE_SIZE, offset)
+                        .await?
+                } else {
+                    repository.list(&record_type, PAGE_SIZE, offset).await?
+                };
+                for record in &records {
+                    let label = format!(
+                        "{} '{}' ({record_type})",
+                        if published {
+                            "published snapshot"
+                        } else {
+                            "current document"
+                        },
+                        record.id
+                    );
+                    if removed {
+                        plan.orphaned.push(Problem {
+                            record: label,
+                            path: String::new(),
+                            message: "record type removed".to_string(),
+                        });
+                        continue;
+                    }
+                    let Err(errors) =
+                        schema::validate::validate(&record_type, &record.data, registry)
+                    else {
+                        continue;
+                    };
+                    for error in errors {
+                        let problem = Problem {
+                            record: label.clone(),
+                            path: error.path,
+                            message: error.message,
+                        };
+                        if problem.message == "unknown field" {
+                            plan.orphaned.push(problem);
+                        } else {
+                            plan.invalid.push(problem);
+                        }
+                    }
+                }
+                if records.len() < PAGE_SIZE {
+                    break;
+                }
+                offset += records.len();
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// A plain-text report of a plan, one finding per line.
+pub fn report(plan: &Plan) -> String {
+    let mut out = String::from("Schema change:\n");
+    if plan.without_previous {
+        out.push_str("  The previous definition is not stored; only stored content was checked.\n");
+    }
+    for change in &plan.changes {
+        let kind = match change.kind {
+            ChangeKind::Safe => "safe",
+            ChangeKind::Checked => "checked",
+            ChangeKind::Removed => "removed",
+        };
+        let _ = writeln!(out, "  {kind:<8} {}: {}", change.path, change.message);
+    }
+    for (heading, problems) in [
+        ("Invalid stored values", &plan.invalid),
+        ("Values no longer in the schema", &plan.orphaned),
+    ] {
+        if problems.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "{heading} ({}):", problems.len());
+        for problem in problems.iter().take(LISTED_PROBLEMS) {
+            let at = if problem.path.is_empty() {
+                String::new()
+            } else {
+                format!(" at '{}'", problem.path)
+            };
+            let _ = writeln!(out, "  {}{at}: {}", problem.record, problem.message);
+        }
+        if problems.len() > LISTED_PROBLEMS {
+            let _ = writeln!(out, "  … and {} more", problems.len() - LISTED_PROBLEMS);
+        }
+    }
+    if plan.changes.is_empty() && plan.invalid.is_empty() && plan.orphaned.is_empty() {
+        out.push_str("  No field-level changes; stored content fits.\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use storage::{sqlite::SqliteRepository, CreateRecord, UpdateRecord};
+
+    const BASE: &str = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      legacy_note: {type: text}
+      sections:
+        type: collection
+        fields:
+          topic:
+            type: select
+            options: {news: News}
+"#;
+
+    async fn start(
+        repository: &SqliteRepository,
+        yaml: &str,
+        acknowledge: bool,
+    ) -> Result<Option<String>, BoxError> {
+        let registry = Registry::from_yaml(yaml).unwrap();
+        check(repository, &registry, yaml, acknowledge).await
+    }
+
+    async fn create(repository: &SqliteRepository, data: serde_json::Value) -> String {
+        let record = repository
+            .create(&CreateRecord {
+                record_type: "articles".to_string(),
+                data,
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
+        record.id
+    }
+
+    #[tokio::test]
+    async fn formatting_and_compatible_changes_start_without_acknowledgement() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        assert!(start(&repository, BASE, false).await.unwrap().is_none());
+        create(
+            &repository,
+            json!({"title": "Kept", "sections": [{"topic": "news"}]}),
+        )
+        .await;
+        let commented = format!("# Editorial types\n{BASE}");
+        assert!(start(&repository, &commented, false)
+            .await
+            .unwrap()
+            .is_none());
+
+        let added = BASE.replace(
+            "      title: {type: text}\n",
+            "      title: {type: text, admin: {label: Headline}}\n      summary: {type: textarea}\n",
+        );
+        let report = start(&repository, &added, false).await.unwrap().unwrap();
+        assert!(
+            report.contains("safe     articles.summary: field added"),
+            "{report}"
+        );
+        assert!(
+            report.contains("safe     articles.title: editor presentation changed"),
+            "{report}"
+        );
+        assert!(start(&repository, &added, false).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn hashes_from_before_normalisation_are_replaced_without_a_check() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        repository
+            .set_metadata(HASH_KEY, &sha256(BASE))
+            .await
+            .unwrap();
+        assert!(start(&repository, BASE, false).await.unwrap().is_none());
+        let registry = Registry::from_yaml(BASE).unwrap();
+        assert_eq!(
+            repository.get_metadata(HASH_KEY).await.unwrap(),
+            Some(sha256(&evolution::normalised(&registry).unwrap()))
+        );
+        assert!(repository
+            .get_metadata(DEFINITION_KEY)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn invalid_drafts_and_published_snapshots_refuse_even_when_acknowledged() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        start(&repository, BASE, false).await.unwrap();
+        let stored_hash = repository.get_metadata(HASH_KEY).await.unwrap();
+        let id = create(&repository, json!({"sections": [{"topic": "news"}]})).await;
+        assert!(repository.publish(&id).await.unwrap());
+        let multiple = BASE.replace("type: select", "type: select\n            multiple: true");
+
+        let error = start(&repository, &multiple, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("checked  articles.sections.topic: field definition changed"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!(
+                "current document '{id}' (articles) at 'sections[0].topic'"
+            )),
+            "{error}"
+        );
+        assert!(
+            error.contains("ACCEPT_SCHEMA_CHANGE does not override"),
+            "{error}"
+        );
+        assert_eq!(
+            repository.get_metadata(HASH_KEY).await.unwrap(),
+            stored_hash
+        );
+
+        repository
+            .update(
+                &id,
+                &UpdateRecord {
+                    data: json!({"sections": [{"topic": ["news"]}]}),
+                },
+            )
+            .await
+            .unwrap();
+        let error = start(&repository, &multiple, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("published snapshot"), "{error}");
+        assert!(!error.contains("current document"), "{error}");
+
+        assert!(repository.publish(&id).await.unwrap());
+        assert!(start(&repository, &multiple, false)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn removed_fields_and_types_with_values_need_acknowledgement_and_keep_the_values() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        let with_pages = format!(
+            "{BASE}  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {{type: text}}\n"
+        );
+        start(&repository, &with_pages, false).await.unwrap();
+        let id = create(
+            &repository,
+            json!({"title": "Old", "legacy_note": "Keep me"}),
+        )
+        .await;
+        repository
+            .create(&CreateRecord {
+                record_type: "pages".to_string(),
+                data: json!({"title": "About"}),
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
+        let removed = BASE.replace("      legacy_note: {type: text}\n", "");
+
+        let error = start(&repository, &removed, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("removed  articles.legacy_note: field removed"),
+            "{error}"
+        );
+        assert!(
+            error.contains("removed  pages: record type removed"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!(
+                "current document '{id}' (articles) at 'legacy_note': unknown field"
+            )),
+            "{error}"
+        );
+        assert!(error.contains("(pages): record type removed"), "{error}");
+        assert!(error.contains("ACCEPT_SCHEMA_CHANGE=1"), "{error}");
+
+        let report = start(&repository, &removed, true).await.unwrap().unwrap();
+        assert!(
+            report.contains("Values no longer in the schema (2)"),
+            "{report}"
+        );
+        let record = repository.read(&id).await.unwrap().unwrap();
+        assert_eq!(record.data["legacy_note"], "Keep me");
+    }
+}

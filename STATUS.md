@@ -128,6 +128,10 @@ Top-level fields support named editor tabs and sidebar placement. Fields
 can set editor labels and help, and top-level fields can be hidden or
 read-only in the editor, which keeps their stored values
 ([ADR 0054](documentation/adr/0054-field-labels-help-and-editor-visibility.md)).
+A changed content schema is compared field by field and every stored
+version is validated before start; `task schema:plan` reports the outcome
+without writing (`seder-aze.4`,
+[ADR 0055](documentation/adr/0055-semantic-schema-change-checks.md)).
 The editor submits all fields in one form and reveals a tab with a validation
 error. Scalar fallback values are resolved at read time in GraphQL and themes.
 The editor shows inherited values, and clearing an override restores its
@@ -137,10 +141,10 @@ fallback under ADR 0044.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Record-backed choices, embeds, and field help and visibility. |
+| Editorial fields | Record-backed choices and embeds. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
-| Themes and schema | Safe schema migration planning, installable themes, typed queries, unique slugs and public routing. |
+| Themes and schema | Migration files for renames and conversions, installable themes, typed queries, unique slugs and public routing. |
 | Administration and distribution | Complete adoption of shared admin primitives, persisted users and roles, durable sessions, audit history, and project initialisation. |
 
 The Publishing panel keeps the saved state visible while edits are in

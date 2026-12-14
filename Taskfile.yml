@@ -15,6 +15,11 @@ tasks:
     cmds:
       - docker compose -f docker/docker-compose.yml run --rm --service-ports -e ACCEPT_SCHEMA_CHANGE=1 app
 
+  schema:plan:
+    desc: Report what the next start does with contenttypes.yaml changes, without changing anything
+    cmds:
+      - docker compose -f docker/docker-compose.yml run --rm --no-deps app cargo run --bin api -- schema-plan
+
   format:
     desc: Format Rust source
     cmds: [cargo fmt --all]

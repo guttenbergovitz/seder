@@ -27,6 +27,14 @@ to the product contract.
   nested fields, does not show hidden fields, shows read-only values as
   text, and keeps both when saving (ADR 0054).
 
+- Schema change checks: the stored schema is a normalised registry, so
+  comments and formatting no longer block starts. A changed schema is
+  compared field by field and every current document and published snapshot
+  is validated; compatible changes start without acknowledgement, removed
+  fields with values need `ACCEPT_SCHEMA_CHANGE=1`, and invalid content
+  refuses the start. `task schema:plan` prints the report without writing
+  (ADR 0055).
+
 ### Fixed
 
 - Concurrent first connections to a fresh PostgreSQL database no longer fail
