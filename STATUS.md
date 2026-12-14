@@ -3,7 +3,7 @@
 **Last assessed:** 2026-12-14
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.18.0
+**Release:** 0.19.0
 
 ## Verified implementation
 
@@ -124,7 +124,7 @@ in top-level fields, SEO fields and nested collection and block fields.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 27 API unit tests, 39 GraphQL tests, 18 application tests,
+includes 28 API unit tests, 39 GraphQL tests, 18 application tests,
 55 schema tests and 13 SQLite tests. The default run skips the thirteen
 PostgreSQL tests and one live oEmbed test, which passed separately against
 YouTube, Vimeo, Dailymotion, X and Bluesky. The 31 Playwright tests in

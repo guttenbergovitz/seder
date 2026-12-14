@@ -6,6 +6,22 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-14
+
+### Added
+
+- `ENABLE_PUBLIC_HTML` environment variable (default `1`) allowing headless
+  deployments to disable the legacy public HTML route (`GET /{type}/{id}`)
+  while keeping `/admin`, `/graphql`, `/api/v1` and `/media` active
+  (ADR 0071).
+
+### Deprecated
+
+- Legacy public HTML routes (`GET /{type}/{id}`) and `TEMPLATE_PATH` are
+  deprecated in favour of `/api/v1` and `/graphql`; `GET /{type}/{id}` now
+  emits `Deprecation: true` and `Link: </api/v1>; rel="successor-version"`
+  response headers (ADR 0071).
+
 ## [0.18.0] - 2026-12-14
 
 ### Added
