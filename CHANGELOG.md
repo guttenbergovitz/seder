@@ -6,6 +6,64 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-14
+
+### Added
+
+- Tables in rich text: header rows and columns, captions, and text, link and
+  image cells, edited from a table bar in the admin and rendered as
+  accessible HTML. Cells can be merged across rows and columns with the
+  editor's Merge cells and Split cell commands (ADR 0053).
+- GraphQL `tableGrid` expands a table into a rectangular grid of source
+  cell positions.
+- A `table` field storing one table on the same model, with `cells`,
+  `header`, `max_rows`, `max_columns` and `caption` options. The admin
+  reuses the table editor, writes enforce the options, and the default
+  theme renders every table field (ADR 0053).
+- `admin: {display: table}` edits a collection of single-value fields as
+  grid rows with the same controls and stored value, falling back to cards
+  in narrow editors.
+
+- Field `admin` metadata for `label`, `help`, `hidden` and `readonly`.
+  The editor shows custom labels and accessible help in top-level and
+  nested fields, does not show hidden fields, shows read-only values as
+  text, and keeps both when saving (ADR 0054).
+
+- Schema change checks: the stored schema is a normalised registry, so
+  comments and formatting no longer block starts. A changed schema is
+  compared field by field and every current document and published snapshot
+  is validated; compatible changes start without acknowledgement, removed
+  fields with values need `ACCEPT_SCHEMA_CHANGE=1`, and invalid content
+  refuses the start. `task schema:plan` prints the report without writing
+  (ADR 0055).
+
+### Fixed
+
+- Concurrent first connections to a fresh PostgreSQL database no longer fail
+  while creating the schema; initialisation takes an advisory lock.
+
+### Changed
+
+- The default theme renders every `table` field of a record.
+- `ACCEPT_SCHEMA_CHANGE=1` now only acknowledges removed fields or types
+  that still hold values; it no longer accepts content that fails
+  validation.
+
+### Upgrade notes
+
+- The first start replaces the stored raw-YAML schema hash with the
+  normalised one when `contenttypes.yaml` is unchanged. Start once before
+  changing the schema so that later changes can be compared field by field.
+- Run `task schema:plan` before starting with a changed schema.
+- The PostgreSQL integration suite no longer needs `--test-threads=1`.
+
+### Known limitations
+
+- Renaming a field appears as a removal and an addition; migration files
+  are planned in `seder-aze.29`.
+- A start after a schema change reads every stored record once.
+- Hidden and read-only fields are editor presentation, not access control.
+
 ## [0.12.0] - 2026-12-13
 
 ### Added
@@ -259,6 +317,7 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.13.0]: https://github.com/guttenbergovitz/seder/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/guttenbergovitz/seder/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/guttenbergovitz/seder/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/guttenbergovitz/seder/compare/v0.9.0...v0.10.0

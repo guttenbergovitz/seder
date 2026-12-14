@@ -25,6 +25,10 @@ collections:
         max_length: 1000
       body:
         type: richtext
+      prices:
+        type: table
+        header: column
+        max_rows: 2
       status:
         type: select
         options:
@@ -1040,6 +1044,151 @@ async fn rich_text_keeps_its_structure_and_rejects_malformed_documents_through_g
             .unwrap()
             .starts_with("body"));
     }
+}
+
+#[tokio::test]
+async fn table_fields_keep_their_cells_and_enforce_the_field_rules_through_graphql() {
+    let schema = create_test_schema().await;
+    let row = |header: &str, cell: &str| {
+        format!(
+            r#"{{type: "tableRow", content: [{{type: "tableHeader", content: [{{type: "paragraph", content: [{{type: "text", text: "{header}"}}]}}]}}, {{type: "tableCell", content: [{cell}]}}]}}"#
+        )
+    };
+    let text = r#"{type: "paragraph", content: [{type: "text", text: "10 zł", marks: [{type: "link", attrs: {href: "/fares"}}]}]}"#;
+    let table = format!(r#"{{type: "table", content: [{}]}}"#, row("Adult", text));
+    let response = schema
+        .execute(format!(
+            r#"mutation {{ createDocument(type: "articles", publish: true, data: {{title: "Fares", prices: {table}}}) {{ id data }} }}"#
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let created = response.data.into_json().unwrap();
+    let id = created["createDocument"]["id"].as_str().unwrap();
+    let prices = &created["createDocument"]["data"]["prices"];
+    assert_eq!(
+        prices["content"][0]["content"][1]["content"][0]["content"][0]["text"],
+        "10 zł"
+    );
+    let response = schema
+        .execute(format!(r#"{{ getDocument(id: "{id}") {{ data }} }}"#))
+        .await;
+    assert_eq!(
+        response.data.into_json().unwrap()["getDocument"]["data"]["prices"],
+        *prices
+    );
+
+    let image = r#"{type: "image", attrs: {media: "m1"}}"#;
+    for (bad, message) in [
+        (
+            format!(
+                r#"{{type: "table", content: [{0}, {0}, {0}]}}"#,
+                row("A", text)
+            ),
+            "rows",
+        ),
+        (
+            format!(
+                r#"{{type: "table", attrs: {{caption: "C"}}, content: [{}]}}"#,
+                row("A", text)
+            ),
+            "caption",
+        ),
+        (
+            format!(r#"{{type: "table", content: [{}]}}"#, row("A", image)),
+            "image",
+        ),
+        (
+            format!(
+                r#"{{type: "table", content: [{}]}}"#,
+                row("A", text).replacen("tableHeader", "tableCell", 1)
+            ),
+            "header",
+        ),
+        (
+            format!(r#"{{type: "doc", content: [{}]}}"#, row("A", text)),
+            "node",
+        ),
+    ] {
+        let response = schema
+            .execute(format!(
+                r#"query {{ validateDocument(type: "articles", data: {{title: "Fares", prices: {bad}}}) {{ valid errors {{ path message }} }} }}"#
+            ))
+            .await;
+        let data = response.data.into_json().unwrap();
+        let result = &data["validateDocument"];
+        assert_eq!(result["valid"], false, "{bad}");
+        assert!(
+            result["errors"][0]["path"]
+                .as_str()
+                .unwrap()
+                .starts_with("prices"),
+            "{result}"
+        );
+        assert!(
+            result["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn table_grid_expands_merged_cells_and_rejects_overlaps() {
+    let schema = create_test_schema().await;
+    let cell = |text: &str, attrs: &str| {
+        format!(
+            r#"{{type: "tableCell", {attrs} content: [{{type: "paragraph", content: [{{type: "text", text: "{text}"}}]}}]}}"#
+        )
+    };
+    let table = format!(
+        r#"{{type: "table", content: [{{type: "tableRow", content: [{}, {}]}}, {{type: "tableRow", content: [{}]}}]}}"#,
+        cell("Tall", r#"attrs: {rowspan: 2},"#),
+        cell("b", ""),
+        cell("c", ""),
+    );
+    let response = schema
+        .execute(format!(
+            "{{ tableGrid(table: {table}) {{ row cell origin header }} }}"
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.into_json().unwrap()["tableGrid"],
+        serde_json::json!([
+            [{"row": 0, "cell": 0, "origin": true, "header": false}, {"row": 0, "cell": 1, "origin": true, "header": false}],
+            [{"row": 0, "cell": 0, "origin": false, "header": false}, {"row": 1, "cell": 0, "origin": true, "header": false}]
+        ])
+    );
+    let overlap = format!(
+        r#"{{type: "table", content: [{{type: "tableRow", content: [{}, {}]}}, {{type: "tableRow", content: [{}]}}]}}"#,
+        cell("a", ""),
+        cell("Tall", r#"attrs: {rowspan: 2},"#),
+        cell("Wide", r#"attrs: {colspan: 2},"#),
+    );
+    let response = schema
+        .execute(format!("{{ tableGrid(table: {overlap}) {{ row }} }}"))
+        .await;
+    assert!(
+        response.errors[0].message.contains("overlap"),
+        "{:?}",
+        response.errors
+    );
+
+    // Stored documents keep merged cells through a write.
+    let response = schema
+        .execute(format!(
+            r#"mutation {{ createDocument(type: "articles", data: {{title: "Merged", body: {{type: "doc", content: [{table}]}}}}) {{ data }} }}"#
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let data = response.data.into_json().unwrap();
+    assert_eq!(
+        data["createDocument"]["data"]["body"]["content"][0]["content"][0]["content"][0]["attrs"]
+            ["rowspan"],
+        2
+    );
 }
 
 #[tokio::test]

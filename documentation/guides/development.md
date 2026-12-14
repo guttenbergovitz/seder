@@ -19,7 +19,8 @@ Common commands:
 
 | Command | Purpose |
 | --- | --- |
-| `task dev:force` | Start the local app and acknowledge a reviewed content schema change |
+| `task dev:force` | Start the local app and acknowledge removed fields or types that still hold values |
+| `task schema:plan` | Report what the next start does with a changed content schema, without writing |
 | `task format` | Format the workspace |
 | `task format-check` | Check formatting without changing files |
 | `task test` | Run workspace tests |
@@ -30,24 +31,29 @@ Common commands:
 
 PostgreSQL tests are ignored in the default workspace run and shown as ignored
 by Cargo. Start a test database, set `DATABASE_URL` to its connection string,
-then run `RUST_TEST_THREADS=1 task test-postgres` for a fresh database.
-Serial execution avoids concurrent schema initialisation (Beads issue
-`seder-aze.19`). Connection errors fail the explicitly invoked suite.
+then run `task test-postgres`. The tests run in parallel, also against a
+fresh database. Connection errors fail the explicitly invoked suite.
 
-After intentionally changing `contenttypes.yaml`, Seder may refuse to start
-against a database with an earlier schema hash. Review the YAML change first.
-Stop the existing Compose app, run `task dev:force` once against the same
-development database, then stop that run and return to `task dev`. This
-updates the stored schema hash. Existing record data is left as stored.
+After changing `contenttypes.yaml`, run `task schema:plan` to see what the
+next start does: it lists field-level changes, validates every current
+document and published snapshot against the new schema, and exits with 0
+(start proceeds), 2 (needs acknowledgement) or 1 (start refused). Comments
+and formatting are not changes. A start accepts the change on its own when
+all stored content fits the new schema
+([ADR 0055](../adr/0055-semantic-schema-change-checks.md)).
 
-Acknowledgement checks select value shapes in current documents and
-published snapshots. Before changing cardinality on a populated field,
+If only values of removed fields or records of removed types remain, run
+`task dev:force` once, then return to `task dev`. The values stay in
+storage but are no longer editable; an editor save drops removed fields.
+Any other invalid stored value refuses the start even with
+acknowledgement, and the report names each record, version and path.
+
+Before changing cardinality on a populated field,
 back up the database, stop writers, and explicitly migrate the affected
 values in both versions. For example, changing a single select to multiple
 selection requires converting `"news"` to `["news"]`. For the reverse
 change, decide which value to retain from each array before choosing how to
-represent an empty selection. An incompatible record blocks startup and the
-error identifies its ID, version and field path.
+represent an empty selection.
 
 ## Run the editorial workflow
 

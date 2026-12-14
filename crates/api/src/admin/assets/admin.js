@@ -35,6 +35,13 @@ function renameOrderedInputs(scope, from, to) {
   scope.querySelectorAll('[data-field-name]').forEach(group => {
     group.dataset.fieldName = rename(group.dataset.fieldName);
   });
+  // Field help is linked by an ID derived from the input name.
+  scope.querySelectorAll('[id]').forEach(element => {
+    element.id = rename(element.id);
+  });
+  scope.querySelectorAll('[aria-describedby]').forEach(element => {
+    element.setAttribute('aria-describedby', rename(element.getAttribute('aria-describedby')));
+  });
   scope.querySelectorAll('template').forEach(template => {
     renameOrderedInputs(template.content, from, to);
   });

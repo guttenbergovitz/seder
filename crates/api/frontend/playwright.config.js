@@ -32,6 +32,7 @@ export default defineConfig({
       ADMIN_USERNAME: 'editor',
       ADMIN_PASSWORD: 'local-browser-test',
       COOKIE_SECURE: '0',
+      GRAPHQL_ADMIN_TOKEN: 'local-browser-graphql',
     },
   },
 });

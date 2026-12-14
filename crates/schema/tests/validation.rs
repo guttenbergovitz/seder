@@ -655,3 +655,81 @@ fn publishing_scalar_registry_rejects_invalid_sources_defaults_and_bounds() {
     assert!(errors.iter().any(|error| error.path == "articles.datetime"));
     assert!(errors.iter().any(|error| error.path == "articles.number"));
 }
+
+#[test]
+fn table_field_options_are_checked_in_the_registry() {
+    let yaml = |options: &str| {
+        format!(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      prices: {{type: table{options}}}\n"
+        )
+    };
+    let registry = Registry::from_yaml(&yaml(
+        ", cells: [text, image], header: both, max_rows: 100, max_columns: 20, caption: true",
+    ))
+    .unwrap();
+    assert!(validate_registry(&registry).is_ok());
+    for (options, path) in [
+        (", cells: [link]", "prices.cells"),
+        (", cells: [text, text]", "prices.cells"),
+        (", max_rows: 0", "prices.max_rows"),
+        (", max_columns: 21", "prices.max_columns"),
+    ] {
+        let errors = validate_registry(&Registry::from_yaml(&yaml(options)).unwrap()).unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.path.ends_with(path)),
+            "{options}: {errors:?}"
+        );
+    }
+    for options in [", cells: [file]", ", header: top", ", rows: 3"] {
+        assert!(Registry::from_yaml(&yaml(options)).is_err(), "{options}");
+    }
+}
+
+#[test]
+fn table_display_needs_a_collection_of_single_value_fields() {
+    let yaml = |field: &str| {
+        format!(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      stops: {field}\n"
+        )
+    };
+    let grid = "{type: collection, admin: {display: table}, fields: {port: {type: text}, minutes: {type: integer}, kind: {type: select, options: {a: A}}, next: {type: relation, to: pages}}}";
+    assert!(validate_registry(&Registry::from_yaml(&yaml(grid)).unwrap()).is_ok());
+    for field in [
+        "{type: collection, admin: {display: table}, fields: {body: {type: richtext}}}",
+        "{type: collection, admin: {display: table}, fields: {tags: {type: select, multiple: true, options: {a: A}}}}",
+        "{type: text, admin: {display: table}}",
+    ] {
+        let errors = validate_registry(&Registry::from_yaml(&yaml(field)).unwrap()).unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.path == "pages.stops.admin.display"),
+            "{field}: {errors:?}"
+        );
+    }
+    assert!(Registry::from_yaml(&yaml(
+        "{type: collection, admin: {display: cards}, fields: {port: {type: text}}}"
+    ))
+    .is_err());
+}
+
+#[test]
+fn admin_labels_help_and_visibility_are_checked() {
+    let yaml = |fields: &str| {
+        format!("collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n{fields}")
+    };
+    let valid = yaml(
+        "      code: {type: text, admin: {label: Import code, help: Set by the importer., readonly: true}}\n      token: {type: text, admin: {hidden: true}}\n      rows:\n        type: collection\n        fields:\n          name: {type: text, admin: {label: Name, help: Shown in lists.}}\n",
+    );
+    assert!(validate_registry(&Registry::from_yaml(&valid).unwrap()).is_ok());
+    for (fields, path) in [
+        ("      a: {type: text, admin: {label: \" \"}}\n", "pages.a.admin.label"),
+        (&format!("      a: {{type: text, admin: {{help: {}}}}}\n", "x".repeat(501)), "pages.a.admin.help"),
+        ("      a: {type: text, admin: {hidden: true, readonly: true}}\n", "pages.a.admin.hidden"),
+        (
+            "      rows:\n        type: collection\n        fields:\n          name: {type: text, admin: {readonly: true}}\n",
+            "pages.rows.name.admin.readonly",
+        ),
+    ] {
+        let errors = validate_registry(&Registry::from_yaml(&yaml(fields)).unwrap()).unwrap_err();
+        assert!(errors.iter().any(|error| error.path == path), "{fields}: {errors:?}");
+    }
+}

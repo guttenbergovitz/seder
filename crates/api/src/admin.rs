@@ -752,7 +752,13 @@ async fn update_record(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
-    let (data, input_errors) = record_data(&state.registry, &current.record_type, &form.fields);
+    let (mut data, input_errors) = record_data(&state.registry, &current.record_type, &form.fields);
+    keep_stored_values(
+        &state.registry,
+        &current.record_type,
+        &mut data,
+        &current.data,
+    );
     if !input_errors.is_empty() {
         return editor_response(
             &state,
@@ -780,6 +786,25 @@ async fn update_record(
     }
 }
 
+/// Saving from the editor keeps hidden and read-only values (ADR 0054).
+fn keep_stored_values(registry: &Registry, record_type: &str, data: &mut Value, stored: &Value) {
+    let (Some(definition), Some(object)) = (registry.get_type(record_type), data.as_object_mut())
+    else {
+        return;
+    };
+    for (name, field) in &definition.fields {
+        if field
+            .admin()
+            .is_some_and(schema::FieldAdmin::keeps_stored_value)
+        {
+            match stored.get(name) {
+                Some(value) => object.insert(name.clone(), value.clone()),
+                None => object.remove(name),
+            };
+        }
+    }
+}
+
 async fn render_write_error(
     state: &AppState,
     record_type: &str,
@@ -791,7 +816,13 @@ async fn render_write_error(
     let Some(messages) = editor_error_messages(&error) else {
         return internal_error(error);
     };
-    let (preserved, _) = record_data(&state.registry, record_type, fields);
+    let (mut preserved, _) = record_data(&state.registry, record_type, fields);
+    if let Some(Ok(Some(current))) = match id {
+        Some(id) => Some(state.service.preview(id).await),
+        None => None,
+    } {
+        keep_stored_values(&state.registry, record_type, &mut preserved, &current.data);
+    }
     editor_response(
         state,
         record_type,
@@ -1266,6 +1297,7 @@ fn render_editor(
         .fields
         .iter()
         .filter(|(name, _)| !(is_media && MEDIA_FILE_FIELDS.contains(&name.as_str())))
+        .filter(|(_, field)| !field.admin().is_some_and(|admin| admin.hidden))
         .partition(|(_, field)| {
             field.admin().and_then(|admin| admin.placement) != Some(FieldPlacement::Sidebar)
         });
@@ -1394,23 +1426,105 @@ fn render_editor_field(
     current: Option<&Value>,
     derived: Option<&Value>,
 ) {
-    match field {
-        Field::Collection { fields, limit, .. } => render_collection_editor(
+    let label = display_label(name, field);
+    with_help(page, name, field, |page| match field {
+        _ if field.admin().is_some_and(|admin| admin.readonly) => {
+            render_readonly_field(page, &label, field, current.or(derived));
+        }
+        Field::Collection {
+            fields,
+            limit,
+            admin,
+            ..
+        } => render_collection_editor(
             page,
             name,
+            &label,
             fields,
             limit.unwrap_or(MAX_COLLECTION_ITEMS),
             current,
+            admin.as_ref().and_then(|admin| admin.display).is_some(),
         ),
         Field::Block { blocks, limit, .. } => render_block_editor(
             page,
             name,
+            &label,
             blocks,
             limit.unwrap_or(MAX_COLLECTION_ITEMS),
             current,
         ),
-        _ => render_field_with_fallback(page, name, name, field, current, derived),
+        _ => render_field_with_fallback(page, name, &label, field, current, derived),
+    });
+}
+
+/// The editor label: `admin.label`, or one derived from the key (ADR 0054).
+/// The result is escaped HTML.
+fn display_label(key: &str, field: &Field) -> String {
+    field
+        .admin()
+        .and_then(|admin| admin.label.as_deref())
+        .map_or_else(|| field_label(key), escape_html)
+}
+
+/// Renders a field followed by its `admin.help`. The help is linked to the
+/// field's first control or group with `aria-describedby`.
+fn with_help(page: &mut String, input_name: &str, field: &Field, render: impl FnOnce(&mut String)) {
+    let Some(help) = field.admin().and_then(|admin| admin.help.as_deref()) else {
+        render(page);
+        return;
+    };
+    let mut fragment = String::new();
+    render(&mut fragment);
+    let id = escape_html(&format!("{input_name}-help"));
+    let control = [
+        "<fieldset",
+        "<textarea",
+        "<select",
+        "<input type='text'",
+        "<input type='checkbox'",
+        "<input class",
+        "<input name",
+        "role='group'",
+        "<p class='readonly-value'",
+        "<pre class='readonly-value'",
+    ]
+    .iter()
+    .filter_map(|tag| fragment.find(tag).map(|at| at + tag.len()))
+    .min();
+    if let Some(at) = control {
+        fragment.insert_str(at, &format!(" aria-describedby='{id}'"));
     }
+    page.push_str(&fragment);
+    page.push_str(&format!(
+        "<p class='field-note field-help' id='{id}'>{}</p>",
+        escape_html(help)
+    ));
+}
+
+/// A read-only field: its value as text, without a control (ADR 0054).
+fn render_readonly_field(page: &mut String, label: &str, field: &Field, value: Option<&Value>) {
+    let text = match (field, value) {
+        (_, None | Some(Value::Null)) => None,
+        (Field::Select { options, .. }, Some(Value::String(key))) => {
+            Some(options.get(key).unwrap_or(key).clone())
+        }
+        (_, Some(Value::Bool(true))) => Some("Yes".to_string()),
+        (_, Some(Value::Bool(false))) => Some("No".to_string()),
+        (_, Some(Value::String(text))) => Some(text.clone()),
+        (_, Some(Value::Number(number))) => Some(number.to_string()),
+        (_, Some(value)) => {
+            let json = serde_json::to_string_pretty(value).unwrap_or_default();
+            page.push_str(&format!(
+                "<div class='field field-readonly'><span class='field-label'>{label}</span><pre class='readonly-value'>{}</pre></div>",
+                escape_html(&json)
+            ));
+            return;
+        }
+    };
+    page.push_str(&format!(
+        "<div class='field field-readonly'><span class='field-label'>{label}</span><p class='readonly-value'>{}</p></div>",
+        text.map_or_else(|| "<span class='field-note'>Not set</span>".to_string(), |text| escape_html(&text))
+    ));
 }
 
 /// The Publishing panel's status and state-dependent actions (ADR 0043).
@@ -1675,13 +1789,31 @@ fn display_timestamp(value: &str) -> String {
 fn render_collection_editor(
     page: &mut String,
     name: &str,
+    label: &str,
     fields: &FieldMap,
     limit: usize,
     current: Option<&Value>,
+    // `display: table` lays the same items out as grid rows.
+    grid: bool,
 ) {
     let items = current.and_then(Value::as_array);
     let count = items.map_or(0, Vec::len);
-    begin_ordered_editor(page, name, name, Some(limit), count);
+    let grid_class = if grid {
+        format!(" collection-table' style='--grid-columns: {}", fields.len())
+    } else {
+        String::new()
+    };
+    begin_ordered_editor(page, name, label, Some(limit), count, &grid_class);
+    if grid {
+        // Each cell keeps its own label for assistive technology; the
+        // header row is visual only.
+        page.push_str("<div class='collection-table-head' aria-hidden='true'>");
+        for (name, field) in fields {
+            page.push_str(&format!("<span>{}</span>", display_label(name, field)));
+        }
+        page.push_str("<span></span></div>");
+    }
+    page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
             render_collection_item(page, name, fields, &index.to_string(), Some(item));
@@ -1696,13 +1828,15 @@ fn render_collection_editor(
 fn render_block_editor(
     page: &mut String,
     name: &str,
+    label: &str,
     blocks: &BlockVariants,
     limit: usize,
     current: Option<&Value>,
 ) {
     let items = current.and_then(Value::as_array);
     let count = items.map_or(0, Vec::len);
-    begin_ordered_editor(page, name, name, Some(limit), count);
+    begin_ordered_editor(page, name, label, Some(limit), count, "");
+    page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
             let key = item.get("type").and_then(Value::as_str).unwrap_or_default();
@@ -1745,7 +1879,8 @@ fn render_relation_editor(
     current: Option<&Value>,
 ) {
     let items = current.and_then(Value::as_array);
-    begin_ordered_editor(page, name, label, None, items.map_or(0, Vec::len));
+    begin_ordered_editor(page, name, label, None, items.map_or(0, Vec::len), "");
+    page.push_str("<ol class='collection-list' data-collection-items>");
     if let Some(items) = items {
         for (index, item) in items.iter().enumerate() {
             render_relation_item(
@@ -1801,12 +1936,13 @@ fn begin_ordered_editor(
     label: &str,
     limit: Option<usize>,
     count: usize,
+    // Appended inside the class attribute; only trusted literals.
+    class: &str,
 ) {
     let input_name = escape_html(name);
     let limit = limit.map_or_else(String::new, |limit| format!(" data-limit='{limit}'"));
     page.push_str(&format!(
-        "<fieldset class='collection-field' data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'><legend><span class='field-label'>{}</span></legend><ol class='collection-list' data-collection-items>",
-        field_label(label)
+        "<fieldset class='collection-field{class}' data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'><legend><span class='field-label'>{label}</span></legend>"
     ));
 }
 
@@ -1903,7 +2039,10 @@ fn render_field(
     field: &Field,
     current: Option<&Value>,
 ) {
-    render_field_with_fallback(page, input_name, label, field, current, None);
+    let label = display_label(label, field);
+    with_help(page, input_name, field, |page| {
+        render_field_with_fallback(page, input_name, &label, field, current, None);
+    });
 }
 
 fn render_field_with_fallback(
@@ -1935,7 +2074,18 @@ fn render_field_with_fallback(
     }
     let input_name = escape_html(input_name);
     if matches!(field, Field::Richtext { .. }) {
-        render_rich_text_editor(page, &input_name, label, field.is_required(), current);
+        render_rich_text_editor(page, &input_name, label, field.is_required(), current, None);
+        return;
+    }
+    if let Field::Table(table) = field {
+        render_rich_text_editor(
+            page,
+            &input_name,
+            label,
+            table.required,
+            current,
+            Some(table),
+        );
         return;
     }
     if let Field::Select {
@@ -1970,7 +2120,7 @@ fn render_field_with_fallback(
         } else {
             ""
         },
-        field_label(label),
+        label,
         required,
         if matches!(field, Field::Datetime { .. }) {
             " <small class='field-note'>(UTC)</small>"
@@ -2099,6 +2249,7 @@ const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
         ("orderedList", "Numbered list", "<path d='M10 6h11M10 12h11M10 18h11M4 6h1v4M4 10h2M6 18H4c0-1 2-2 2-3s-1-1.5-2-1'/>"),
         ("blockquote", "Quotation", "<path d='M17 6H3M21 12H8M21 18H8M3 12v6'/>"),
         ("image", "Image from the media library", "<rect x='3' y='3' width='18' height='18' rx='2'/><circle cx='9' cy='9' r='2'/><path d='m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21'/>"),
+        ("table", "Table", "<rect x='3' y='3' width='18' height='18' rx='2'/><path d='M3 9h18M3 15h18M9 3v18M15 3v18'/>"),
     ],
     &[
         ("moveUp", "Move block up (Alt+Up)", "<path d='m5 12 7-7 7 7M12 19V5'/>"),
@@ -2110,7 +2261,7 @@ const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
     ],
 ];
 
-const RICH_TEXT_ASSET: &str = "<script type='module' src='/admin/assets/richtext.js?v=5'></script>";
+const RICH_TEXT_ASSET: &str = "<script type='module' src='/admin/assets/richtext.js?v=8'></script>";
 
 fn render_rich_text_editor(
     page: &mut String,
@@ -2118,15 +2269,45 @@ fn render_rich_text_editor(
     label: &str,
     required: bool,
     current: Option<&Value>,
+    // A `table` field edits one table with these options (ADR 0053).
+    table: Option<&schema::TableField>,
 ) {
     use std::fmt::Write as _;
     let label_id = format!("{input_name}-label");
-    let invalid = if current
-        .is_some_and(|value| !value.is_null() && schema::rich_text::validate(value, "").is_err())
-    {
+    let valid = |value: &Value| match table {
+        Some(table) => schema::rich_text::validate_table(value, "", table.rules()).is_ok(),
+        None => schema::rich_text::validate(value, "").is_ok(),
+    };
+    let invalid = if current.is_some_and(|value| !value.is_null() && !valid(value)) {
         " data-rich-invalid"
     } else {
         ""
+    };
+    let rules = table.map(schema::TableField::rules);
+    let table_mode = rules.map_or_else(String::new, |rules| {
+        let header = match rules.header {
+            Some(schema::rich_text::HeaderCells::None) => "none",
+            Some(schema::rich_text::HeaderCells::Column) => "column",
+            Some(schema::rich_text::HeaderCells::Both) => "both",
+            _ => "row",
+        };
+        format!(
+            " data-table-field data-table-header='{header}' data-table-rows='{}' data-table-columns='{}'{}{}{}",
+            rules.max_rows,
+            rules.max_columns,
+            if rules.links { " data-table-links" } else { "" },
+            if rules.images { " data-table-images" } else { "" },
+            if rules.caption { " data-table-caption" } else { "" },
+        )
+    });
+    let tool_allowed = |command: &str| match rules {
+        None => true,
+        Some(rules) => match command {
+            "bold" | "italic" | "undo" | "redo" => true,
+            "link" => rules.links,
+            "image" => rules.images,
+            _ => false,
+        },
     };
     let required = if required {
         "<span class='required-mark' aria-label='required'>*</span>"
@@ -2135,14 +2316,27 @@ fn render_rich_text_editor(
     };
     let _ = write!(
         page,
-        "<div class='field'><span class='field-label' id='{label_id}'>{}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'{invalid}><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'><select class='rich-style' data-rich-style aria-label='Text style'><option value='paragraph'>Paragraph</option><option value='2'>Heading 2</option><option value='3'>Heading 3</option><option value='4'>Heading 4</option></select>",
-        field_label(label)
+        "<div class='field'><span class='field-label' id='{label_id}'>{}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'{invalid}{table_mode}><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'>",
+        label
     );
+    if table.is_none() {
+        page.push_str("<select class='rich-style' data-rich-style aria-label='Text style'><option value='paragraph'>Paragraph</option><option value='2'>Heading 2</option><option value='3'>Heading 3</option><option value='4'>Heading 4</option></select>");
+    }
+    let mut separator = table.is_none();
     for group in RICH_TEXT_TOOLS {
-        page.push_str(
-            "<span class='rich-separator' aria-hidden='true'></span><span class='rich-group'>",
-        );
-        for (command, title, paths) in *group {
+        let group: Vec<_> = group
+            .iter()
+            .filter(|(command, ..)| tool_allowed(command))
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        if separator {
+            page.push_str("<span class='rich-separator' aria-hidden='true'></span>");
+        }
+        separator = true;
+        page.push_str("<span class='rich-group'>");
+        for (command, title, paths) in group {
             let pressed = if matches!(*command, "undo" | "redo" | "moveUp" | "moveDown") {
                 ""
             } else {
@@ -2158,7 +2352,7 @@ fn render_rich_text_editor(
     // The textarea is the no-script JSON fallback; the module hides it once mounted.
     let _ = write!(
         page,
-        "</div><div class='rich-link' data-rich-link hidden><input type='text' inputmode='url' placeholder='https://example.com, /path or #section' aria-label='Link address' data-rich-link-input><button class='button button-primary button-small' type='button' data-rich-link-apply>Apply</button><button class='button button-secondary button-small' type='button' data-rich-link-remove>Remove</button></div><div class='rich-image' data-rich-image role='group' aria-label='Image' hidden><input type='search' placeholder='Search images' aria-label='Search images' data-rich-image-search><div class='rich-image__results' data-rich-image-results></div><div class='rich-image__text'><label><span>Alternative text</span><input type='text' maxlength='1000' data-rich-image-alt placeholder='Leave empty to use the media item&#x27;s alternative text'></label><label><span>Caption</span><input type='text' maxlength='500' data-rich-image-caption></label></div><div class='rich-image__actions'><button class='button button-primary button-small' type='button' data-rich-image-apply disabled>Insert image</button><button class='button button-secondary button-small' type='button' data-rich-image-remove hidden>Remove image</button><button class='button button-secondary button-small' type='button' data-rich-image-cancel>Cancel</button></div></div><div class='rich-surface' id='{input_name}-surface' data-rich-surface></div><div class='rich-status' data-rich-status aria-live='polite'></div><textarea class='code-input' name='{input_name}' aria-labelledby='{label_id}'>{}</textarea></div></div>",
+        "</div><div class='rich-link' data-rich-link hidden><input type='text' inputmode='url' placeholder='https://example.com, /path or #section' aria-label='Link address' data-rich-link-input><button class='button button-primary button-small' type='button' data-rich-link-apply>Apply</button><button class='button button-secondary button-small' type='button' data-rich-link-remove>Remove</button></div><div class='rich-image' data-rich-image role='group' aria-label='Image' hidden><input type='search' placeholder='Search images' aria-label='Search images' data-rich-image-search><div class='rich-image__results' data-rich-image-results></div><div class='rich-image__text'><label><span>Alternative text</span><input type='text' maxlength='1000' data-rich-image-alt placeholder='Leave empty to use the media item&#x27;s alternative text'></label><label><span>Caption</span><input type='text' maxlength='500' data-rich-image-caption></label></div><div class='rich-image__actions'><button class='button button-primary button-small' type='button' data-rich-image-apply disabled>Insert image</button><button class='button button-secondary button-small' type='button' data-rich-image-remove hidden>Remove image</button><button class='button button-secondary button-small' type='button' data-rich-image-cancel>Cancel</button></div></div><div class='rich-table' data-rich-table role='group' aria-label='Table' hidden><button class='button button-secondary button-small' type='button' data-rich-table-command='addRowAfter'>Add row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteRow'>Delete row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='addColumnAfter'>Add column</button><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteColumn'>Delete column</button><button class='button button-secondary button-small' type='button' data-rich-table-command='mergeCells' title='Select cells by dragging or with Shift and the arrow keys'>Merge cells</button><button class='button button-secondary button-small' type='button' data-rich-table-command='splitCell'>Split cell</button><button class='button button-secondary button-small' type='button' data-rich-table-command='toggleHeaderRow' aria-pressed='false'>Header row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='toggleHeaderColumn' aria-pressed='false'>Header column</button><input type='text' maxlength='500' placeholder='Caption' aria-label='Table caption' data-rich-table-caption><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteTable'>Delete table</button></div><div class='rich-surface' id='{input_name}-surface' data-rich-surface></div><div class='rich-status' data-rich-status aria-live='polite'></div><textarea class='code-input' name='{input_name}' aria-labelledby='{label_id}'>{}</textarea></div></div>",
         escape_html(&current.map(|value| value.as_str().map_or_else(|| value.to_string(), str::to_owned)).unwrap_or_default())
     );
 }
@@ -2172,7 +2366,6 @@ fn render_multiple_select(
     required: bool,
     limit: usize,
 ) {
-    let label = field_label(label);
     let min = usize::from(required);
     page.push_str(&format!(
         "<fieldset class='collection-field' data-multiple-select><legend><span class='field-label'>{label}</span></legend><p class='field-note'>Choose {min} to {limit} options. Selected options are saved in list order.</p><ol class='collection-list'>"
@@ -2261,6 +2454,13 @@ fn record_data(
     for (name, field) in &definition.fields {
         if record_type == MEDIA_TYPE && MEDIA_FILE_FIELDS.contains(&name.as_str()) {
             // The service keeps the uploaded file facts.
+            continue;
+        }
+        if field
+            .admin()
+            .is_some_and(schema::FieldAdmin::keeps_stored_value)
+        {
+            // Hidden and read-only fields are never submitted (ADR 0054).
             continue;
         }
         match field {
@@ -2565,20 +2765,24 @@ fn parse_field_input(
             }
         },
         Field::Boolean { .. } => Some(Value::Bool(value == "true" || value == "on")),
-        Field::Set { .. } | Field::Richtext { .. } | Field::Relation { multiple: true, .. }
+        Field::Set { .. }
+        | Field::Richtext { .. }
+        | Field::Table(_)
+        | Field::Relation { multiple: true, .. }
             if value.is_empty() =>
         {
             None
         }
-        Field::Set { .. } | Field::Richtext { .. } | Field::Relation { multiple: true, .. } => {
-            match serde_json::from_str::<Value>(value) {
-                Ok(value) => Some(value),
-                Err(_) => {
-                    errors.push(format!("{name}: expected valid JSON"));
-                    Some(Value::String(value.to_string()))
-                }
+        Field::Set { .. }
+        | Field::Richtext { .. }
+        | Field::Table(_)
+        | Field::Relation { multiple: true, .. } => match serde_json::from_str::<Value>(value) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                errors.push(format!("{name}: expected valid JSON"));
+                Some(Value::String(value.to_string()))
             }
-        }
+        },
         Field::Relation {
             multiple: false, ..
         } => (!value.trim().is_empty()).then(|| Value::String(value.to_string())),

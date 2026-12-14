@@ -2237,3 +2237,204 @@ html:not([data-choice-ordering]) [data-choice-controls] {
     grid-template-columns: 1fr;
   }
 }
+
+.rich-table {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.rich-table[hidden] {
+  display: none;
+}
+
+.rich-table input {
+  flex: 1 1 160px;
+  min-height: 31px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
+.rich-table .button[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.rich-content .tableWrapper {
+  margin: 0 0 0.85em;
+  overflow-x: auto;
+}
+
+.rich-content table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.rich-content th,
+.rich-content td {
+  position: relative;
+  min-width: 4em;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong, var(--border));
+  vertical-align: top;
+  text-align: start;
+}
+
+.rich-content th {
+  background: var(--surface-muted);
+  font-weight: 650;
+}
+
+.rich-content th > p,
+.rich-content td > p {
+  margin: 0;
+}
+
+.rich-content .selectedCell::after {
+  position: absolute;
+  inset: 0;
+  background: var(--accent-soft);
+  content: '';
+  pointer-events: none;
+}
+
+/* Collections with `admin: {display: table}`: the same items as grid rows. */
+.collection-table {
+  container-type: inline-size;
+}
+
+.collection-table-head,
+.collection-table .collection-item {
+  display: grid;
+  grid-template-columns: repeat(var(--grid-columns), minmax(0, 1fr)) 108px;
+  gap: 8px;
+  align-items: start;
+}
+
+.collection-table-head {
+  padding: 0 9px 6px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.collection-table .collection-list {
+  gap: 6px;
+}
+
+.collection-table .collection-item {
+  padding: 8px 9px;
+}
+
+.collection-table .collection-item-header {
+  order: 1;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.collection-table .collection-item-header strong,
+.collection-table .collection-item > .field > .field-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+.collection-table .collection-item > .field {
+  margin: 0;
+}
+
+.collection-table .collection-item textarea {
+  min-height: 38px;
+}
+
+@container (max-width: 560px) {
+  .collection-table-head {
+    display: none;
+  }
+
+  .collection-table .collection-item {
+    display: block;
+    padding: 19px;
+  }
+
+  .collection-table .collection-item-header {
+    margin-bottom: 18px;
+    padding-bottom: 13px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .collection-table .collection-item-header strong,
+  .collection-table .collection-item > .field > .field-label {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+  }
+
+  .collection-table .collection-item > .field {
+    margin-bottom: 21px;
+  }
+}
+
+/* Field help and read-only values (ADR 0054). */
+.field:has(+ .field-help),
+.collection-field:has(+ .field-help) {
+  margin-bottom: 6px;
+}
+
+.field-help {
+  margin: 0 0 21px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Grid cells keep their help for assistive technology only. */
+.collection-table .collection-item > .field-help {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+.readonly-value {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-control);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+pre.readonly-value {
+  max-height: 240px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+@container (max-width: 560px) {
+  .collection-table .collection-item > .field-help {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+  }
+}

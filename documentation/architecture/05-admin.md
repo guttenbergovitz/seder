@@ -125,8 +125,29 @@ form and its unsaved values in place. Both views use saved content.
 
 Rich text fields use a Tiptap editor limited to the node and mark set in
 [ADR 0041](../adr/0041-text-only-rich-text.md). The toolbar offers a text
-style list, bold, italic, links, lists, quotations, moving the current block
-up or down (also Alt+Up and Alt+Down) and undo. The editor writes the JSON
+style list, bold, italic, links, lists, quotations, library images, tables, moving the current block
+up or down (also Alt+Up and Alt+Down) and undo. Inside a table a bar adds
+and deletes rows and columns, toggles the header row and column, edits the
+caption, merges selected cells, splits a merged cell and deletes the table.
+Cells are selected by dragging or with Shift and the arrow keys; Tab moves
+between cells. Column resizing is not offered
+([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)).
+`table` fields use the same editor on a single table: the toolbar keeps
+only the formatting the field's `cells` allow, header cells follow the
+field's `header` option, adding rows and columns stops at the field's
+limits, and the caption input appears only with `caption: true`.
+
+Field labels come from `admin.label` or the schema key, and `admin.help`
+appears below the control, linked with `aria-describedby`; in collection
+grids the help is kept for assistive technology only. Hidden fields are not
+rendered, read-only fields show their value as text, and saving keeps the
+stored value of both ([ADR 0054](../adr/0054-field-labels-help-and-editor-visibility.md)).
+
+Collections with `admin: {display: table}` render the same items and form
+names as grid rows under a visual header. Each cell keeps its label for
+assistive technology, and below 560 pixels of editor width the rows return
+to the card layout. Without JavaScript existing rows stay editable, as in
+the card editor. The editor writes the JSON
 document to a hidden textarea, which remains the editable fallback without
 JavaScript. The bundle `crates/api/src/admin/assets/richtext.js` is
 committed. Rebuild it with `task admin-assets` after changing

@@ -78,6 +78,9 @@ async fn check_inbound_references(
     }
 }
 
+/// Advisory lock key serialising schema initialisation ("seder" in ASCII).
+const INIT_LOCK: i64 = 0x0073_6564_6572;
+
 impl PostgresRepository {
     pub async fn connect(connection_string: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let (client, connection) = tokio_postgres::connect(connection_string, NoTls).await?;
@@ -89,7 +92,13 @@ impl PostgresRepository {
             }
         });
 
-        // Create table
+        // Concurrent first opens race on the catalogue (`CREATE TABLE IF NOT
+        // EXISTS` is not atomic), so one connection initialises at a time.
+        // The session lock is released below, or with the connection on error.
+        client
+            .execute("SELECT pg_advisory_lock($1)", &[&INIT_LOCK])
+            .await?;
+
         client
             .execute(
                 r#"
@@ -221,6 +230,9 @@ impl PostgresRepository {
                    AND r.first_published_at IS NULL",
                 &[],
             )
+            .await?;
+        client
+            .execute("SELECT pg_advisory_unlock($1)", &[&INIT_LOCK])
             .await?;
 
         Ok(Self {
@@ -843,6 +855,61 @@ mod tests {
             .unwrap_or_else(|error| {
                 panic!("failed to connect to PostgreSQL test database: {error}")
             })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn concurrent_first_opens_initialise_a_fresh_schema_once() {
+        assert!(should_test_postgres());
+        let base = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "host=localhost user=postgres password=postgres dbname=seder_test".to_string()
+        });
+        let schema = format!("seder_init_{}", std::process::id());
+        let (admin, connection) = tokio_postgres::connect(&base, NoTls).await.unwrap();
+        tokio::spawn(connection);
+        admin
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
+            ))
+            .await
+            .unwrap();
+        let fresh = format!("{base} options='-c search_path={schema}'");
+
+        for round in 0..2 {
+            let opens: Vec<_> = (0..8)
+                .map(|_| {
+                    let url = fresh.clone();
+                    tokio::spawn(async move {
+                        PostgresRepository::connect(&url)
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .collect();
+            let mut repositories = Vec::new();
+            for open in opens {
+                let opened = open.await.unwrap();
+                repositories.push(opened.unwrap_or_else(|error| panic!("round {round}: {error}")));
+            }
+            if round == 0 {
+                repositories[0]
+                    .create(&CreateRecord {
+                        record_type: "kept".to_string(),
+                        data: json!({"title": "Survives reopening"}),
+                        locale: None,
+                        base_id: None,
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                let kept = repositories[0].list("kept", 10, 0).await.unwrap();
+                assert_eq!(kept.len(), 1);
+            }
+        }
+        admin
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

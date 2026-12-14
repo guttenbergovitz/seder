@@ -2,6 +2,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod evolution;
 pub mod fallback;
 pub mod label;
 pub mod rich_text;
@@ -67,6 +68,16 @@ impl Registry {
             .or_else(|| self.singletons.get(type_key))
             .or_else(|| self.taxonomies.get(type_key))
             .or_else(|| self.components.get(type_key))
+    }
+
+    /// Every record type with its key, in kind and declaration order.
+    pub fn all_types(&self) -> impl Iterator<Item = (&str, &RecordType)> {
+        self.collections
+            .iter()
+            .chain(&self.singletons)
+            .chain(&self.taxonomies)
+            .chain(&self.components)
+            .map(|(key, record_type)| (key.as_str(), record_type))
     }
 }
 
@@ -270,6 +281,59 @@ pub enum Field {
     File(AssetField),
     /// A reference to a media item whose original is an image (ADR 0050).
     Image(AssetField),
+    /// One table on the rich text table model (ADR 0053).
+    Table(TableField),
+}
+
+/// Content a `table` field cell may hold besides plain paragraphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TableCellKind {
+    Text,
+    Link,
+    Image,
+}
+
+/// Options of a `table` field (ADR 0053).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableField {
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<FieldAdmin>,
+    #[serde(default = "TableField::default_cells")]
+    pub cells: Vec<TableCellKind>,
+    #[serde(default = "TableField::default_header")]
+    pub header: rich_text::HeaderCells,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_columns: Option<usize>,
+    #[serde(default)]
+    pub caption: bool,
+}
+
+impl TableField {
+    fn default_cells() -> Vec<TableCellKind> {
+        vec![TableCellKind::Text, TableCellKind::Link]
+    }
+
+    fn default_header() -> rich_text::HeaderCells {
+        rich_text::HeaderCells::Row
+    }
+
+    /// The validator rules these options describe.
+    pub fn rules(&self) -> rich_text::TableRules {
+        rich_text::TableRules {
+            links: self.cells.contains(&TableCellKind::Link),
+            images: self.cells.contains(&TableCellKind::Image),
+            header: Some(self.header),
+            max_rows: self.max_rows.unwrap_or(rich_text::MAX_TABLE_ROWS),
+            max_columns: self.max_columns.unwrap_or(rich_text::MAX_TABLE_COLUMNS),
+            caption: self.caption,
+        }
+    }
 }
 
 /// Options shared by `file` and `image` fields. Values are media record IDs,
@@ -295,6 +359,35 @@ pub struct FieldAdmin {
     pub placement: Option<FieldPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
+    /// How a `collection` is edited; the stored value is the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<FieldDisplay>,
+    /// Editor label; derived from the key when absent (ADR 0054).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Plain-text editor guidance shown below the control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    /// The editor does not show or submit the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The editor shows the value without a control and does not submit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
+}
+
+impl FieldAdmin {
+    /// Whether the editor leaves the stored value untouched.
+    pub fn keeps_stored_value(&self) -> bool {
+        self.hidden || self.readonly
+    }
+}
+
+/// `table` edits a collection of single-value fields as a grid (ADR 0053).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldDisplay {
+    Table,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -335,6 +428,7 @@ impl Field {
             | Self::Block { admin, .. }
             | Self::Relation { admin, .. } => admin.as_ref(),
             Self::File(asset) | Self::Image(asset) => asset.admin.as_ref(),
+            Self::Table(table) => table.admin.as_ref(),
         }
     }
 
@@ -392,6 +486,7 @@ impl Field {
             Field::Block { required, .. } => *required,
             Field::Relation { required, .. } => *required,
             Field::File(asset) | Field::Image(asset) => asset.required,
+            Field::Table(table) => table.required,
         }
     }
 

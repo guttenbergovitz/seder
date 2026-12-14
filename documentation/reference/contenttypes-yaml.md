@@ -98,6 +98,49 @@ fields:
 Placement is presentation metadata. The fields retain their existing paths in
 stored records and the API.
 
+The `admin` block also sets editor text and visibility
+([ADR 0054](../adr/0054-field-labels-help-and-editor-visibility.md)):
+
+| Key | Fields | Behaviour |
+| --- | --- | --- |
+| `label` | any | Editor label, 1 to 100 characters. Defaults to the key with underscores as spaces and a capital first letter. |
+| `help` | any | Plain-text guidance, up to 500 characters, shown below the control and linked with `aria-describedby`. |
+| `hidden` | top-level | The editor does not show the field. |
+| `readonly` | top-level | The editor shows the value as text without a control. |
+
+The editor never submits hidden or read-only fields: saving keeps the
+stored value, and a new record leaves the field absent so `default` and
+`fallback` apply. Give a required hidden or read-only field a `default` or
+`fallback`, or new records cannot be saved from the editor. GraphQL writes
+are unaffected; these keys are not access control. `hidden` and `readonly`
+cannot be combined.
+
+```yaml
+fields:
+  import_ref:
+    type: text
+    admin: {label: Import reference, help: Set by the nightly import., readonly: true}
+  sync_token: {type: text, admin: {hidden: true}}
+```
+
+A `collection` can set `admin: {display: table}` to edit its items as grid
+rows, one column per field, with the same add, remove and move controls.
+Every nested field must hold a single value: `text`, `textarea`, `slug`,
+`date`, `datetime`, `email`, `url`, `number`, `integer`, `boolean`, a
+single `select` or a single `relation`. The stored value and the API are
+unchanged, and narrow editors fall back to the card layout
+([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)).
+
+```yaml
+fields:
+  stops:
+    type: collection
+    admin: {display: table}
+    fields:
+      port: {type: text, required: true}
+      minutes: {type: integer, min: 0}
+```
+
 ## Read-time field fallbacks
 
 A top-level scalar field can declare `fallback` alongside `type`. A named
@@ -175,7 +218,7 @@ All field variants accept `required`, defaulting to `false`.
 | --- | --- | --- |
 | `text` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` when present. |
 | `textarea` | `max_length: integer?`, `default: string?` | JSON string; checks `max_length` by Unicode scalar value count and renders a multiline editor. |
-| `richtext` | none | ProseMirror JSON document ([ADR 0041](../adr/0041-text-only-rich-text.md)): paragraphs, headings 2 to 4, bulleted and numbered lists, quotations, images from the media library ([ADR 0051](../adr/0051-images-in-rich-text.md)), line breaks and text with bold, italic or link marks. Rejects other nodes, marks, attributes and link targets. Limits: depth 16, 2,048 nodes, 100,000 Unicode scalar values of text. The admin offers a Tiptap editor and falls back to a JSON textarea without scripts. |
+| `richtext` | none | ProseMirror JSON document ([ADR 0041](../adr/0041-text-only-rich-text.md)): paragraphs, headings 2 to 4, bulleted and numbered lists, quotations, images from the media library ([ADR 0051](../adr/0051-images-in-rich-text.md)), tables ([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)), line breaks and text with bold, italic or link marks. Rejects other nodes, marks, attributes and link targets. A `table` holds `tableRow` nodes of `tableCell` or `tableHeader` cells, each with paragraphs and images; `attrs.caption` is optional (up to 500 characters) and cells accept `colspan` (1 to 20) and `rowspan` (1 to 100) to merge cells, and cells must not overlap or extend past the last row. Every row must cover the same number of columns: 1 to 20 columns and 1 to 100 rows. Limits: depth 16, 2,048 nodes, 100,000 Unicode scalar values of text. The admin offers a Tiptap editor and falls back to a JSON textarea without scripts. |
 | `select` | `options: map<string, string>`, `multiple: boolean?`, `limit: integer?`, `default: string or array?` | A declared option key as a JSON string or, with `multiple: true`, an ordered array of unique declared keys. The map values supply editor labels. |
 | `slug` | `max_length: integer?`, `default: string?`, `uses: string?` | JSON string of lowercase ASCII letters and digits separated by single hyphens. The length limit applies after normalisation. |
 | `date` | `default: string?` | JSON string containing a calendar date in strict `YYYY-MM-DD` form. |
@@ -191,6 +234,7 @@ All field variants accept `required`, defaulting to `false`.
 | `relation` | `to: string`, `multiple: boolean?` | A record ID, or an ordered array of IDs with `multiple: true`. The target type must be declared in the registry. Writes check that referenced records exist and match `to`. |
 | `file` | `multiple: boolean?`, `limit: integer?` | A media record ID, or an ordered array of IDs with `multiple: true`. Writes check that each item exists. `limit` (1 to 100, default 100) requires `multiple`. |
 | `image` | `multiple: boolean?`, `limit: integer?` | As `file`, and each referenced media item must have an image original. |
+| `table` | `cells: [text, link, image]?`, `header: none\|row\|column\|both?`, `max_rows: integer?`, `max_columns: integer?`, `caption: boolean?` | One rich text `table` node ([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)). `cells` defaults to `[text, link]` and must include `text`; `link` allows the link mark and `image` allows library images in cells. `header` defaults to `row`: the first row (`row`), first column (`column`), both, or no cells (`none`) are `tableHeader`. `max_rows` (1 to 100, default 100) and `max_columns` (1 to 20, default 20) bound the grid; `caption` (default `false`) allows `attrs.caption`. The admin edits it with the table editor; a table without text or images is saved as no value. |
 
 Server-rendered themes can render a validated document with
 `{{ record.data.body | rich_text }}`. The filter escapes text and attributes
@@ -230,10 +274,10 @@ topics:
   default: [guide, news]
 ```
 
-Changing cardinality changes the stored JSON shape. On schema drift
-acknowledgement, startup checks select value shapes in current documents and
-published snapshots. Migrate incompatible values before accepting the new
-schema. See [ADR 0036](../adr/0036-validated-text-and-multiple-choices.md)
+Changing cardinality changes the stored JSON shape. Startup validates
+current documents and published snapshots against a changed schema and
+refuses incompatible values ([ADR 0055](../adr/0055-semantic-schema-change-checks.md)).
+Migrate them before starting with the new schema. See [ADR 0036](../adr/0036-validated-text-and-multiple-choices.md)
 and the [development guide](../guides/development.md#setup-and-commands).
 
 ### Address fields

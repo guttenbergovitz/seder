@@ -41,6 +41,21 @@ The options fields are all optional:
 
 Omitting `options` preserves those defaults. Reads return published snapshots only. Filtering, sorting, locale and pagination use the shared application service. It validates field names against the registry, reads at most 10,000 published records for an operation, then filters, sorts and paginates them in memory. Locale filtering currently happens after pagination, so a page can contain fewer than `limit` records. This bound is intended for the first editorial slice; a storage-level query plan is future work.
 
+### Table grids
+
+`tableGrid(table: JSON!)` expands a table node from rich text or a `table`
+field into rows of equal length. Each `TableSlot` names its source cell at
+`table.content[row].content[cell]`; a merged cell fills every position it
+covers, with `origin: true` only at its top-left position, and `header`
+marks header cells. Invalid tables return an error with the failing path
+([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)).
+
+```graphql
+query ($table: JSON!) {
+  tableGrid(table: $table) { row cell origin header }
+}
+```
+
 ### Read-time scalar values
 
 The `data` object on a GraphQL document includes resolved scalar

@@ -1106,7 +1106,8 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
             | Field::Boolean { .. }
             | Field::Relation { .. }
             | Field::File(_)
-            | Field::Image(_) => {}
+            | Field::Image(_)
+            | Field::Table(_) => {}
         }
     }
 }
@@ -1203,7 +1204,7 @@ fn collect_references(
         _ => ("", false, false),
     };
     match field {
-        Field::Richtext { .. } => {
+        Field::Richtext { .. } | Field::Table(_) => {
             for (path, id) in schema::rich_text::media_references(value, field_path) {
                 references(
                     RelationReference {
@@ -1354,7 +1355,7 @@ fn render_with_components(
     environment.add_filter(
         "rich_text",
         move |document: minijinja::value::ViaDeserialize<Value>| {
-            schema::rich_text::render_html_with(&document.0, "rich text", &|id| {
+            let resolve = |id: &str| {
                 let asset = images.get(id)?;
                 asset["mime"].as_str()?.starts_with("image/").then(|| {
                     schema::rich_text::ImageSource {
@@ -1369,7 +1370,19 @@ fn render_with_components(
                         height: asset["height"].as_u64(),
                     }
                 })
-            })
+            };
+            // A `table` field value is a bare table node (ADR 0053); its
+            // stricter rules were enforced on write.
+            if document.0.get("type").and_then(Value::as_str) == Some("table") {
+                schema::rich_text::render_table_with(
+                    &document.0,
+                    "table",
+                    schema::rich_text::TableRules::RICH_TEXT,
+                    &resolve,
+                )
+            } else {
+                schema::rich_text::render_html_with(&document.0, "rich text", &resolve)
+            }
             .map(minijinja::value::Value::from_safe_string)
             .map_err(|error| {
                 minijinja::Error::new(
@@ -1789,6 +1802,70 @@ mod tests {
             .await
             .unwrap();
         assert!(preview.contains(&format!("/admin/media/{}/original", image.id)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn table_fields_reference_cell_images_and_render_in_the_default_theme() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      prices: {type: table, cells: [text, image]}\n",
+            )
+            .unwrap(),
+        );
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let root = std::env::temp_dir().join(format!("seder-table-field-{}", std::process::id()));
+        let service = ContentService::new(registry, repository)
+            .with_media_store(MediaStore::new(&root, 1024));
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+        let image = service.upload_media("ferry.png", png).await.unwrap();
+        let pdf = service
+            .upload_media("fares.pdf", b"%PDF-1.7\n")
+            .await
+            .unwrap();
+        let prices = |media: &str| {
+            json!({"type": "table", "content": [{"type": "tableRow", "content": [
+                {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Ferry <fast>"}]}]},
+                {"type": "tableHeader", "content": [{"type": "image", "attrs": {"media": media, "alt": "Ferry"}}]}
+            ]}]})
+        };
+        let Err(ApplicationError::Validation(errors)) = service
+            .create_draft("pages", json!({"title": "x", "prices": prices(&pdf.id)}))
+            .await
+        else {
+            panic!("a PDF was accepted as a table image");
+        };
+        assert_eq!(
+            errors[0].path,
+            "prices.content[0].content[1].content[0].attrs.media"
+        );
+
+        let page = service
+            .create_draft(
+                "pages",
+                json!({"title": "Fares", "prices": prices(&image.id)}),
+            )
+            .await
+            .unwrap();
+        service.publish(&page.id).await.unwrap();
+        assert!(matches!(
+            service.delete_draft(&image.id).await,
+            Err(ApplicationError::RecordReferenced(_))
+        ));
+        let public = service.public_record(&page.id).await.unwrap().unwrap();
+        let template = include_str!("../../../themes/default/templates/record.html");
+        let html = service
+            .render_composition(template, &public, RenderMode::Published)
+            .await
+            .unwrap();
+        assert!(html.contains(&format!(
+            "<table><tbody><tr><th scope=\"col\"><p>Ferry &lt;fast&gt;</p></th><th scope=\"col\"><figure><img src=\"/media/{}/original.png\" alt=\"Ferry\" width=\"3\" height=\"2\" loading=\"lazy\"></figure></th></tr></tbody></table>",
+            image.id
+        )), "{html}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

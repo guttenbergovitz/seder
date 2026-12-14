@@ -63,6 +63,9 @@
             {% for id in record.data.gallery %}{% if assets[id] %}<li>{{ image(assets[id]) }}</li>{% endif %}{% endfor %}
           </ul>
         {% endif %}
+        {% for _, value in record.data | items %}
+          {% if value is mapping and value.type == "table" %}{{ value | rich_text }}{% endif %}
+        {% endfor %}
       </article>
     </main>
   </body>

@@ -17,6 +17,34 @@ pub struct FieldError {
     pub message: String,
 }
 
+const MAX_ADMIN_LABEL: usize = 100;
+const MAX_ADMIN_HELP: usize = 500;
+
+/// Fields a collection grid can show in one cell.
+fn grid_cell(field: &Field) -> bool {
+    matches!(
+        field,
+        Field::Text { .. }
+            | Field::Textarea { .. }
+            | Field::Slug { .. }
+            | Field::Date { .. }
+            | Field::Datetime { .. }
+            | Field::Email { .. }
+            | Field::Url { .. }
+            | Field::Number { .. }
+            | Field::Integer { .. }
+            | Field::Boolean { .. }
+            | Field::Select {
+                multiple: false,
+                ..
+            }
+            | Field::Relation {
+                multiple: false,
+                ..
+            }
+    )
+}
+
 pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
     let mut errors = Vec::new();
     for (key, component) in &registry.components {
@@ -112,6 +140,33 @@ fn validate_field_definition(
     }
 
     if let Some(admin) = field.admin() {
+        let report = |key: &str, message: &str| FieldError {
+            path: format!("{path}.admin.{key}"),
+            message: message.to_string(),
+        };
+        for (key, text, max) in [
+            ("label", &admin.label, MAX_ADMIN_LABEL),
+            ("help", &admin.help, MAX_ADMIN_HELP),
+        ] {
+            if text
+                .as_deref()
+                .is_some_and(|text| text.trim().is_empty() || text.chars().count() > max)
+            {
+                errors.push(report(key, &format!("must be 1 to {max} characters")));
+            }
+        }
+        if admin.hidden && admin.readonly {
+            errors.push(report(
+                "hidden",
+                "a field cannot be both hidden and read-only",
+            ));
+        }
+        if depth != 0 && admin.keeps_stored_value() {
+            errors.push(report(
+                if admin.hidden { "hidden" } else { "readonly" },
+                "only top-level fields can be hidden or read-only",
+            ));
+        }
         let nested = depth != 0 && (admin.placement.is_some() || admin.tab.is_some());
         if nested {
             errors.push(FieldError {
@@ -138,6 +193,24 @@ fn validate_field_definition(
                     message: message.to_string(),
                 });
             }
+        }
+    }
+
+    if field.admin().and_then(|admin| admin.display).is_some() {
+        let message = match field {
+            Field::Collection { fields, .. } => fields
+                .iter()
+                .find(|(_, field)| !grid_cell(field))
+                .map(|(name, _)| {
+                    format!("display: table needs single-value fields; '{name}' is not one")
+                }),
+            _ => Some("only collections have a display".to_string()),
+        };
+        if let Some(message) = message {
+            errors.push(FieldError {
+                path: format!("{path}.admin.display"),
+                message,
+            });
         }
     }
 
@@ -370,6 +443,41 @@ fn validate_field_definition(
                     })
                 }
                 _ => {}
+            }
+            None
+        }
+        Field::Table(table) => {
+            let mut message = None;
+            if !table.cells.contains(&crate::TableCellKind::Text) {
+                message = Some("cells must include text".to_string());
+            } else if table
+                .cells
+                .iter()
+                .enumerate()
+                .any(|(index, kind)| table.cells[..index].contains(kind))
+            {
+                message = Some("cells must not repeat a kind".to_string());
+            }
+            for (key, value, max) in [
+                ("max_rows", table.max_rows, crate::rich_text::MAX_TABLE_ROWS),
+                (
+                    "max_columns",
+                    table.max_columns,
+                    crate::rich_text::MAX_TABLE_COLUMNS,
+                ),
+            ] {
+                if value.is_some_and(|value| !(1..=max).contains(&value)) {
+                    errors.push(FieldError {
+                        path: format!("{path}.{key}"),
+                        message: format!("{key} must be between 1 and {max}"),
+                    });
+                }
+            }
+            if let Some(message) = message {
+                errors.push(FieldError {
+                    path: format!("{path}.cells"),
+                    message,
+                });
             }
             None
         }
@@ -825,6 +933,11 @@ pub(crate) fn validate_field(
                 }
             }
             Field::Relation { multiple, .. } => validate_references(path, val, *multiple, errors),
+            Field::Table(table) => {
+                if let Err(error) = crate::rich_text::validate_table(val, path, table.rules()) {
+                    errors.push(error);
+                }
+            }
         },
     }
 }

@@ -11,6 +11,7 @@
     "@tiptap/core": "3.35.2",
     "@tiptap/extension-link": "3.35.2",
     "@tiptap/extension-list": "3.35.2",
+    "@tiptap/extension-table": "3.35.2",
     "@tiptap/pm": "3.35.2",
     "@tiptap/starter-kit": "3.35.2"
   },

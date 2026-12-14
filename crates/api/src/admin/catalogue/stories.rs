@@ -104,6 +104,20 @@ fn atoms() -> Vec<Story> {
         story!("rich-text", "Rich text", "Edit structured text with a limited set of formatting.", "Shared renderer",
             field_markup("body", &Field::Richtext { required: false, admin: None }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
             DISABLED, REQUIRED),
+        story!("table", "Table", "Edit one table with the header, size and cell kinds the field allows.", "Shared renderer",
+            field_markup("prices", &Field::Table(schema::TableField {
+                required: false, admin: None,
+                cells: vec![schema::TableCellKind::Text, schema::TableCellKind::Link],
+                header: schema::rich_text::HeaderCells::Row,
+                max_rows: Some(10), max_columns: Some(3), caption: true,
+            }), Some(&json!({"type": "table", "attrs": {"caption": "Fares"}, "content": [
+                {"type": "tableRow", "content": [
+                    {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Route"}]}]},
+                    {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Adult"}]}]}]},
+                {"type": "tableRow", "content": [
+                    {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Hel"}]}]},
+                    {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "40 zł"}]}]}]}]}))),
+            DISABLED, REQUIRED),
         story!("select", "Select", "Choose from a declared set of options.", "Shared renderer",
             field_markup("category", &Field::Select {
                 required: false, admin: None,
@@ -184,6 +198,9 @@ fn organisms() -> Vec<Story> {
         story!("collection-editor", "Editable collection", "Add, remove and reorder items with the same controls used in the editor.", "Shared renderer",
             collection_markup(),
             Control::new("Initial items", "list", &[("filled", "Two items"), ("empty", "Empty")])),
+        story!("collection-table", "Collection grid", "Edit a collection of single-value fields as rows with `admin: {display: table}`.", "Shared renderer",
+            collection_markup_grid(),
+            Control::new("Initial items", "list", &[("filled", "Two items"), ("empty", "Empty")])),
         story!("block-editor", "Typed blocks", "Mix inline entries and reusable components in one ordered list.", "Shared renderer",
             block_markup(), Control::new("Initial blocks", "list", &[("filled", "Two blocks"), ("empty", "Empty")])),
         story!("relation-editor", "Ordered references", "Add and reorder related records by label or ID.", "Shared renderer",
@@ -261,7 +278,44 @@ fn collection_markup() -> String {
     let fields = FieldMap::from([("heading".into(), text_field())]);
     let entries = json!([{"heading":"Introduction"},{"heading":"Reading notes"}]);
     let mut markup = String::new();
-    render_collection_editor(&mut markup, "sections", &fields, 3, Some(&entries));
+    render_collection_editor(
+        &mut markup,
+        "sections",
+        "Sections",
+        &fields,
+        3,
+        Some(&entries),
+        false,
+    );
+    markup
+}
+
+fn collection_markup_grid() -> String {
+    let fields = FieldMap::from([
+        ("port".into(), text_field()),
+        (
+            "minutes".into(),
+            Field::Integer {
+                required: false,
+                admin: None,
+                fallback: None,
+                min: Some(0),
+                max: None,
+                default: None,
+            },
+        ),
+    ]);
+    let entries = json!([{"port": "Hel", "minutes": 0}, {"port": "Jastarnia", "minutes": 25}]);
+    let mut markup = String::new();
+    render_collection_editor(
+        &mut markup,
+        "stops",
+        "Stops",
+        &fields,
+        5,
+        Some(&entries),
+        true,
+    );
     markup
 }
 
@@ -304,7 +358,14 @@ fn block_markup() -> String {
         "<datalist id='{}'><option value='signup-cta'>Workshop sign-up</option></datalist>",
         relation_datalist_id("catalogue_ctas")
     );
-    render_block_editor(&mut markup, "body_blocks", &blocks, 3, Some(&entries));
+    render_block_editor(
+        &mut markup,
+        "body_blocks",
+        "Body blocks",
+        &blocks,
+        3,
+        Some(&entries),
+    );
     markup
 }
 

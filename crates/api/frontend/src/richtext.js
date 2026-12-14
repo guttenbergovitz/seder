@@ -2,9 +2,14 @@ import { Editor, Extension, Node as TiptapNode } from '@tiptap/core';
 import { TextSelection } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 import Link from '@tiptap/extension-link';
+import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table';
 
 // Keep only the attributes the server accepts (ADR 0041).
-const ALLOWED = { heading: ['level'], orderedList: ['start'], image: ['media', 'alt', 'caption'] };
+const ALLOWED = {
+  heading: ['level'], orderedList: ['start'], image: ['media', 'alt', 'caption'], table: ['caption'],
+  tableCell: ['colspan', 'rowspan'], tableHeader: ['colspan', 'rowspan'],
+};
+const SPANS = new Set(['colspan', 'rowspan']);
 
 function clean(node) {
   const out = { type: node.type };
@@ -12,8 +17,10 @@ function clean(node) {
   if (keep && node.attrs) {
     const attrs = Object.fromEntries(keep
       .filter(key => node.attrs[key] != null && node.attrs[key] !== '')
+      .filter(key => !SPANS.has(key) || node.attrs[key] !== 1)
       .map(key => [key, node.attrs[key]]));
-    if (node.type !== 'orderedList' || (attrs.start ?? 1) !== 1) out.attrs = attrs;
+    // Spans of 1, a first number of 1 and an empty caption are the server defaults.
+    if (Object.keys(attrs).length && (node.type !== 'orderedList' || (attrs.start ?? 1) !== 1)) out.attrs = attrs;
   }
   if (node.text !== undefined) out.text = node.text;
   if (node.marks?.length) {
@@ -80,6 +87,53 @@ const SederImage = TiptapNode.create({
   },
 });
 
+// Tables follow the prosemirror-tables model (ADR 0053). Cells hold
+// paragraphs and images only and may span rows and columns.
+const SederTable = Table.extend({
+  addAttributes() {
+    return {
+      caption: {
+        default: null,
+        rendered: false,
+        parseHTML: element => element.querySelector('caption')?.textContent || null,
+      },
+    };
+  },
+});
+// A `table` field edits a document holding exactly one table.
+const TableDocument = TiptapNode.create({ name: 'doc', topNode: true, content: 'table' });
+
+// The starting table of a `table` field, with headers where the field requires them.
+function emptyTable({ header, maxRows, maxColumns }) {
+  const rows = Math.min(3, maxRows);
+  const columns = Math.min(3, maxColumns);
+  return {
+    type: 'table',
+    content: Array.from({ length: rows }, (_, row) => ({
+      type: 'tableRow',
+      content: Array.from({ length: columns }, (_, column) => ({
+        type: ((header === 'row' || header === 'both') && row === 0)
+          || ((header === 'column' || header === 'both') && column === 0) ? 'tableHeader' : 'tableCell',
+        content: [{ type: 'paragraph' }],
+      })),
+    })),
+  };
+}
+
+// A table with no text and no images is no value.
+function blankTable(node) {
+  return !JSON.stringify(node).match(/"type":"(text|image)"/);
+}
+
+// The table holding the selection, with its position.
+function currentTable(state) {
+  const { $from } = state.selection;
+  for (let depth = $from.depth; depth > 0; depth--) {
+    if ($from.node(depth).type.name === 'table') return { node: $from.node(depth), pos: $from.before(depth) };
+  }
+  return null;
+}
+
 // Moves the top-level block holding the selection past its neighbour.
 function moveBlock(editor, direction, dryRun = false) {
   const { state, view } = editor;
@@ -113,6 +167,7 @@ const COMMANDS = {
   moveDown: editor => { moveBlock(editor, 1); editor.commands.focus(); },
   bold: editor => editor.chain().focus().toggleBold().run(),
   italic: editor => editor.chain().focus().toggleItalic().run(),
+  table: editor => editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
   bulletList: editor => editor.chain().focus().toggleBulletList().run(),
   orderedList: editor => editor.chain().focus().toggleOrderedList().run(),
   blockquote: editor => editor.chain().focus().toggleBlockquote().run(),
@@ -128,12 +183,21 @@ function mount(root) {
   const textarea = root.querySelector('textarea');
   const surface = root.querySelector('[data-rich-surface]');
   const style = root.querySelector('[data-rich-style]');
+  const field = root.hasAttribute('data-table-field') ? {
+    header: root.dataset.tableHeader,
+    maxRows: Number(root.dataset.tableRows),
+    maxColumns: Number(root.dataset.tableColumns),
+    links: root.hasAttribute('data-table-links'),
+    images: root.hasAttribute('data-table-images'),
+    caption: root.hasAttribute('data-table-caption'),
+  } : null;
   const status = root.querySelector('[data-rich-status]');
   const linkBar = root.querySelector('[data-rich-link]');
   const linkInput = root.querySelector('[data-rich-link-input]');
   const buttons = [...root.querySelectorAll('[data-rich-command]')];
   let content = null;
   try { content = textarea.value.trim() ? JSON.parse(textarea.value) : null; } catch { return; }
+  if (field) content = { type: 'doc', content: [content ?? emptyTable(field)] };
   const label = root.previousElementSibling;
   const id = `seder-rich-${++nextEditor}`;
   label.id = `${id}-label`;
@@ -143,7 +207,9 @@ function mount(root) {
   textarea.setAttribute('aria-labelledby', label.id);
 
   const sync = editor => {
-    textarea.value = JSON.stringify(clean(editor.getJSON()));
+    const doc = clean(editor.getJSON());
+    if (!field) textarea.value = JSON.stringify(doc);
+    else textarea.value = blankTable(doc.content[0]) ? '' : JSON.stringify(doc.content[0]);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
   };
   const refresh = editor => {
@@ -154,22 +220,64 @@ function mount(root) {
       else button.setAttribute('aria-pressed', String(editor.isActive(command)));
     }
     const level = [2, 3, 4].find(level => editor.isActive('heading', { level }));
-    style.value = level ? String(level) : 'paragraph';
+    if (style) style.value = level ? String(level) : 'paragraph';
+    refreshTable(editor);
     const words = editor.getText().trim().split(/\s+/).filter(Boolean).length;
     status.textContent = words === 1 ? '1 word' : `${words} words`;
   };
+
+  // Table bar: shown while the selection is inside a table.
+  const tableBar = root.querySelector('[data-rich-table]');
+  const tableCaption = tableBar.querySelector('[data-rich-table-caption]');
+  const tableButtons = [...tableBar.querySelectorAll('[data-rich-table-command]')];
+  const refreshTable = editor => {
+    const table = currentTable(editor.state);
+    tableBar.hidden = !table;
+    if (!table) return;
+    if (document.activeElement !== tableCaption) tableCaption.value = table.node.attrs.caption ?? '';
+    const rows = table.node.childCount;
+    const columns = table.node.firstChild.childCount;
+    const firstRow = table.node.firstChild;
+    const headerRow = firstRow.childCount > 0 && [...firstRow.children].every(cell => cell.type.name === 'tableHeader');
+    const headerColumn = [...table.node.children].every(row => row.firstChild?.type.name === 'tableHeader');
+    for (const button of tableButtons) {
+      const command = button.dataset.richTableCommand;
+      if (command === 'toggleHeaderRow') button.setAttribute('aria-pressed', String(headerRow));
+      else if (command === 'toggleHeaderColumn') button.setAttribute('aria-pressed', String(headerColumn));
+      else button.disabled = !editor.can()[command]()
+        || (field && command === 'addRowAfter' && rows >= field.maxRows)
+        || (field && command === 'addColumnAfter' && columns >= field.maxColumns)
+        || (field && command === 'deleteRow' && rows <= 1)
+        || (field && command === 'deleteColumn' && columns <= 1);
+    }
+  };
+
+  if (field) {
+    // The field fixes headers and keeps its single table.
+    for (const button of tableButtons) {
+      if (['toggleHeaderRow', 'toggleHeaderColumn', 'deleteTable'].includes(button.dataset.richTableCommand)) button.remove();
+    }
+    tableButtons.splice(0, tableButtons.length, ...tableBar.querySelectorAll('[data-rich-table-command]'));
+    if (!field.caption) tableCaption.remove();
+  }
+  const cellContent = !field || field.images ? '(paragraph | image)+' : 'paragraph+';
 
   const editor = new Editor({
     element: surface,
     content,
     extensions: [
       StarterKit.configure({
+        document: !field,
         code: false, codeBlock: false, horizontalRule: false, strike: false, underline: false,
         link: false, heading: { levels: [2, 3, 4] }, trailingNode: false,
       }),
-      MoveBlock,
-      SederImage,
-      SederLink.configure({ openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: href => typeof href === 'string' && validHref(href) }),
+      ...field ? [TableDocument] : [MoveBlock],
+      ...!field || field.images ? [SederImage] : [],
+      SederTable.configure({ resizable: false, allowTableNodeSelection: false }),
+      TableRow,
+      TableHeader.extend({ content: cellContent }),
+      TableCell.extend({ content: cellContent }),
+      ...!field || field.links ? [SederLink.configure({ openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: href => typeof href === 'string' && validHref(href) })] : [],
     ],
     editorProps: {
       attributes: {
@@ -297,6 +405,20 @@ function mount(root) {
     if (event.key === 'Escape') { event.preventDefault(); closeImage(); }
   });
 
+  for (const button of tableButtons) {
+    button.addEventListener('mousedown', event => event.preventDefault());
+    button.addEventListener('click', () => editor.chain().focus()[button.dataset.richTableCommand]().run());
+  }
+  tableCaption.addEventListener('input', () => {
+    const table = currentTable(editor.state);
+    if (!table) return;
+    const caption = tableCaption.value.trim() || null;
+    editor.view.dispatch(editor.state.tr.setNodeAttribute(table.pos, 'caption', caption));
+  });
+  tableCaption.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === 'Escape') { event.preventDefault(); editor.commands.focus(); }
+  });
+
   editor.on('seder-link', openLink);
   root.querySelector('[data-rich-link-apply]').addEventListener('click', applyLink);
   root.querySelector('[data-rich-link-remove]').addEventListener('click', () => {
@@ -308,7 +430,7 @@ function mount(root) {
     else if (event.key === 'Escape') { event.preventDefault(); closeLink(); }
   });
 
-  style.addEventListener('change', () => {
+  style?.addEventListener('change', () => {
     const chain = editor.chain().focus();
     if (style.value === 'paragraph') chain.setParagraph().run();
     else chain.setHeading({ level: Number(style.value) }).run();

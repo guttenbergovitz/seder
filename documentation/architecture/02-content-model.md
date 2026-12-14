@@ -9,7 +9,7 @@ fields, localisation or lifecycle behaviour below.
 How `contenttypes.yaml` maps to Rust types in the `schema` crate.
 Implements ADR 0004, 0007, 0008/0013, 0016. The crate has no I/O: it parses
 definitions, validates values, splits and merges localisation overlays, and
-computes the schema hash.
+normalises and compares registries for schema change checks (ADR 0055).
 
 ## Definition types
 

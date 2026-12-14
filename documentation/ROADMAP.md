@@ -110,12 +110,13 @@ on the [field comparison](research/field-type-parity.md).
 | Reusable content components | Implemented in `seder-aze.24.13` for shared values. Multiple hosts can place the same separately published component in their block lists. Locale-specific editions and fallback remain in the localisation slice. See [ADR 0038](adr/0038-reusable-content-components.md). |
 | Structured rich text | Implemented in `seder-aze.24.3` as a text-first subset of [ADR 0022](adr/0022-richtext.md), specified in [ADR 0041](adr/0041-text-only-rich-text.md). The APIs deliver the validated ProseMirror JSON tree; an optional helper renders escaped HTML for server-rendered themes. |
 | Publication metadata | Implemented in `seder-aze.24.14` under [ADR 0043](adr/0043-system-publication-metadata.md). Storage records first and latest publication times; the Publishing panel adapts its actions to the status, publishing saves the form first, and GraphQL shows status and times. Scheduling and expiry are implemented in `seder-aze.24.17`. |
-| Field placement and derived defaults | `seder-aze.24.15` implements [ADR 0044](adr/0044-field-placement-and-derived-defaults.md). Editor tabs and the sidebar share a form. Scalar fallbacks resolve in previews, themes and GraphQL, including list filters and sorts. Labels and help share the field-level `admin` block in `seder-aze.24.10`. |
+| Field placement and derived defaults | `seder-aze.24.15` implements [ADR 0044](adr/0044-field-placement-and-derived-defaults.md). Editor tabs and the sidebar share a form. Scalar fallbacks resolve in previews, themes and GraphQL, including list filters and sorts. `seder-aze.24.10` adds labels, help, hidden and read-only presentation to the same `admin` block ([ADR 0054](adr/0054-field-labels-help-and-editor-visibility.md)). |
 | SEO preset | Implemented in `seder-aze.24.16` under [ADR 0045](adr/0045-seo-preset.md). `seo: true` enables the editor tab, read-time defaults and overrides for search and social metadata. Social images follow the media library. |
 | Files, images and galleries | `seder-aze.8.1` provides upload, original delivery, selection and lifecycle under [ADR 0012](adr/0012-media.md). Derivatives come from embedded Murklet under [ADR 0048](adr/0048-image-delivery-through-embedded-murklet.md) and [ADR 0052](adr/0052-media-derivative-urls-and-presets.md), implemented in `seder-aze.8.2`. `seder-aze.24.4` implements `file` and `image` fields with bounded ordered lists ([ADR 0050](adr/0050-file-and-image-fields.md)). `seder-aze.24.5` adds image nodes to rich text ([ADR 0051](adr/0051-images-in-rich-text.md)). |
+| Tables | [ADR 0053](adr/0053-tables-in-rich-text-and-the-table-field.md) shares one cell model between rich text and a `table` field. `seder-aze.24.18` implements rich text tables and `seder-aze.24.19` the `table` field with cell kinds, header and size options; `seder-aze.24.20` adds a grid display for typed `collection` rows; `seder-aze.24.21` enables merged cells and the GraphQL `tableGrid` helper. |
 | Record-backed choices | `seder-aze.24.6` builds on relationship editing and integrity in `seder-aze.6`. Store stable record IDs and resolve labels separately. |
 | Public routing and templates | `seder-aze.24.7` covers slug routing, uniqueness and ID-link compatibility. `seder-aze.24.8` covers template selection from a theme allowlist. Both build on themes and routing in `seder-aze.5`. |
-| External embeds and auxiliary values | `seder-aze.24.9` covers provider policy and structured embed values. `seder-aze.24.10` covers editor labels, help and visibility. `seder-aze.24.11` covers integration-managed JSON and configuration-owned constants, with explicit write semantics for each. |
+| External embeds and auxiliary values | `seder-aze.24.9` covers provider policy and structured embed values. `seder-aze.24.11` covers integration-managed JSON and configuration-owned constants, with explicit write semantics for each. |
 
 Markdown is a separate evaluation in `seder-aze.24.12`. Exact decimal, time
 and geographic types remain research candidates pending a concrete use case.
@@ -183,6 +184,12 @@ without requiring the full localisation UI or overlay storage in advance.
 Compare validated registry semantics, report incompatible changes, inspect
 affected records, and produce dry-run migration plans. Never silently discard
 content; retain schema history sufficient to explain changes.
+
+`seder-aze.4` implements the comparison, the validation of stored content and
+the `schema-plan` dry run under
+[ADR 0055](adr/0055-semantic-schema-change-checks.md). The database keeps
+the last accepted definition, not a full history. Planned: migration files
+for renames, conversions and `localized` toggles (ADR 0016).
 
 ## Slice 3: themes and content queries
 

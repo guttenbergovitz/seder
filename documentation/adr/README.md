@@ -39,7 +39,7 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0013 | Localisation storage: overlay documents | Accepted |
 | 0014 | Private storage for form uploads | Accepted |
 | 0015 | Derivative generation under concurrency | Superseded by 0048 |
-| 0016 | Schema evolution and data migration | Accepted |
+| 0016 | Schema evolution and data migration | Superseded in part by 0055 |
 | 0017 | Authentication and authorisation | Accepted |
 | 0018 | Webhooks | Accepted |
 | 0019 | Full-text search | Accepted |
@@ -76,3 +76,6 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0050 | [File and image fields](0050-file-and-image-fields.md) | Accepted |
 | 0051 | [Images in rich text](0051-images-in-rich-text.md) | Accepted |
 | 0052 | [Media derivative URLs and presets](0052-media-derivative-urls-and-presets.md) | Accepted |
+| 0053 | [Tables in rich text and the table field](0053-tables-in-rich-text-and-the-table-field.md) | Accepted |
+| 0054 | [Field labels, help and editor visibility](0054-field-labels-help-and-editor-visibility.md) | Accepted |
+| 0055 | [Semantic schema change checks](0055-semantic-schema-change-checks.md) | Accepted |

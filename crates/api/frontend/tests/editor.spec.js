@@ -129,7 +129,7 @@ test('saves fields from tabs and the publishing sidebar together', async ({ page
   await metadata.focus();
   await metadata.press('ArrowRight');
   await expect(review).toBeFocused();
-  await page.getByRole('tabpanel', { name: 'Review' }).getByLabel('Internal note').fill('Reviewed');
+  await page.getByRole('tabpanel', { name: 'Review' }).getByLabel("Editor's note").fill('Reviewed');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.emulateMedia({ colorScheme: 'dark' });
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
@@ -141,7 +141,7 @@ test('saves fields from tabs and the publishing sidebar together', async ({ page
   await metadata.click();
   await expect(summary).toHaveValue('Shared structure');
   await review.click();
-  await expect(page.getByRole('tabpanel', { name: 'Review' }).getByLabel('Internal note')).toHaveValue('Reviewed');
+  await expect(page.getByRole('tabpanel', { name: 'Review' }).getByLabel("Editor's note")).toHaveValue('Reviewed');
 });
 
 test('opens the tab with a server validation error and keeps submitted fields', async ({ page }) => {
@@ -407,4 +407,212 @@ test('inserts a library image into rich text with per-use alt text and caption',
   expect(html).toContain('alt="Lighthouse &lt;at&gt; dawn"');
   expect(html).toContain(`/admin/media/${mediaId}/large.webp`);
   expect(html).not.toContain('<figcaption>');
+});
+
+test('edits a rich text table and saves the merge-ready cell model', async ({ page }) => {
+  await page.locator('input[name=title]').fill('Tide table');
+  const editor = page.locator('[data-rich-editor]').first();
+  const bar = editor.getByRole('group', { name: 'Table' });
+  await editor.locator('.rich-content').click();
+  await expect(bar).toBeHidden();
+  await editor.getByRole('button', { name: 'Table', exact: true }).click();
+  await expect(bar).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Header row' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(editor.locator('.rich-content th')).toHaveCount(3);
+
+  await bar.getByRole('button', { name: 'Delete column' }).click();
+  await page.keyboard.type('Port');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('High <tide>');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('Gdańsk');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('06:10 & 18:30');
+  await bar.getByRole('button', { name: 'Add row' }).click();
+  await expect(editor.locator('.rich-content tr')).toHaveCount(4);
+  await editor.locator('.rich-content tr').last().locator('td').first().click();
+  await bar.getByRole('button', { name: 'Delete row' }).click();
+  await editor.locator('.rich-content tr').last().locator('td').first().click();
+  await bar.getByRole('button', { name: 'Delete row' }).click();
+  await expect(editor.locator('.rich-content tr')).toHaveCount(2);
+  await bar.getByLabel('Table caption').fill('Tides "today"');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const saved = JSON.parse(await page.locator('textarea[name=body]').inputValue());
+  const cell = (type, text) => ({ type, content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });
+  expect(saved.content.find(node => node.type === 'table')).toEqual({
+    type: 'table',
+    attrs: { caption: 'Tides "today"' },
+    content: [
+      { type: 'tableRow', content: [cell('tableHeader', 'Port'), cell('tableHeader', 'High <tide>')] },
+      { type: 'tableRow', content: [cell('tableCell', 'Gdańsk'), cell('tableCell', '06:10 & 18:30')] },
+    ],
+  });
+  await editor.locator('.rich-content td').first().click();
+  await expect(bar.getByLabel('Table caption')).toHaveValue('Tides "today"');
+
+  const html = await (await page.request.get(page.url().replace('/edit', '/preview'))).text();
+  expect(html).toContain('<table><caption>Tides &quot;today&quot;</caption><tbody><tr><th scope="col"><p>Port</p></th><th scope="col"><p>High &lt;tide&gt;</p></th></tr><tr><td><p>Gdańsk</p></td><td><p>06:10 &amp; 18:30</p></td></tr></tbody></table>');
+});
+
+test('edits a table field within its header, size and cell rules', async ({ page }) => {
+  await page.locator('input[name=title]').fill('Ferry prices');
+  const editor = page.locator('[data-rich-editor][data-table-field]');
+  const bar = editor.getByRole('group', { name: 'Table' });
+  await expect(editor.getByRole('button', { name: 'Image from the media library' })).toHaveCount(0);
+  await expect(editor.getByRole('button', { name: 'Link (Ctrl+K)' })).toBeVisible();
+  await expect(editor.locator('th')).toHaveCount(5);
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  await expect(page.locator('textarea[name=prices]')).toHaveValue('');
+
+  await editor.locator('th').nth(2).click();
+  await expect(bar.getByRole('button', { name: 'Header row' })).toHaveCount(0);
+  await expect(bar.getByRole('button', { name: 'Add column' })).toBeDisabled();
+  await bar.getByRole('button', { name: 'Delete column' }).click();
+  await editor.locator('th').first().click();
+  await page.keyboard.type('Route');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('Adult');
+  await editor.locator('tr').nth(1).locator('th').click();
+  await page.keyboard.type('Hel');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('40 zł');
+  await editor.locator('tr').last().locator('td').click();
+  await bar.getByRole('button', { name: 'Delete row' }).click();
+  await bar.getByLabel('Table caption').fill('Summer');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const cell = (type, text) => ({ type, content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });
+  expect(JSON.parse(await page.locator('textarea[name=prices]').inputValue())).toEqual({
+    type: 'table',
+    attrs: { caption: 'Summer' },
+    content: [
+      { type: 'tableRow', content: [cell('tableHeader', 'Route'), cell('tableHeader', 'Adult')] },
+      { type: 'tableRow', content: [cell('tableHeader', 'Hel'), cell('tableCell', '40 zł')] },
+    ],
+  });
+  const html = await (await page.request.get(page.url().replace('/edit', '/preview'))).text();
+  expect(html).toContain('<table><caption>Summer</caption><tbody><tr><th scope="col"><p>Route</p></th><th scope="col"><p>Adult</p></th></tr><tr><th scope="row"><p>Hel</p></th><td><p>40 zł</p></td></tr></tbody></table>');
+});
+
+test('edits a collection as a grid and keeps the collection value', async ({ page, browser }) => {
+  await page.locator('input[name=title]').fill('Ferry stops');
+  const grid = page.locator('[data-field-name=stops]');
+  const add = grid.getByRole('button', { name: /Add item/ });
+  for (const [port, minutes] of [['Hel', '0'], ['Jastarnia', '25'], ['Gdynia', '60']]) {
+    await add.click();
+    await grid.getByLabel('Port').last().fill(port);
+    await grid.getByLabel('Minutes').last().fill(minutes);
+  }
+  await grid.getByLabel('Kind').nth(1).selectOption('bus');
+  await grid.getByLabel('Night').last().check();
+  await grid.getByRole('button', { name: 'Move item up' }).last().click();
+  await grid.getByRole('button', { name: 'Remove item' }).first().click();
+  const head = grid.locator('.collection-table-head span');
+  await expect(head.first()).toHaveText('Port');
+  const [label, cell] = [await head.first().boundingBox(), await grid.getByLabel('Port').first().boundingBox()];
+  expect(Math.abs(label.x - cell.x)).toBeLessThan(12);
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  // The preview dialog embeds the GraphQL response for the saved draft.
+  const read = async () => {
+    const html = await (await page.request.get(page.url())).text();
+    const source = html.match(/<script type='application\/json' data-json-source>(.*?)<\/script>/s)[1];
+    return JSON.stringify(JSON.parse(source)).match(/"stops":(\[.*?\])/)[1];
+  };
+  expect(JSON.parse(await read())).toEqual([
+    { port: 'Gdynia', minutes: 60, night: true },
+    { port: 'Jastarnia', minutes: 25, kind: 'bus', night: false },
+  ]);
+
+  // Without scripts the same rows stay editable and save the same value.
+  const context = await browser.newContext({ javaScriptEnabled: false, storageState: await page.context().storageState() });
+  const plain = await context.newPage();
+  await plain.goto(page.url());
+  await plain.locator('[data-field-name=stops]').getByLabel('Port').first().fill('Gdynia Główna');
+  await plain.getByRole('button', { name: 'Save draft' }).click();
+  await expect(plain).toHaveURL(/\?notice=saved$/);
+  await context.close();
+  expect(JSON.parse(await read())[0].port).toBe('Gdynia Główna');
+});
+
+test('merges and splits rich text table cells', async ({ page }) => {
+  await page.locator('input[name=title]').fill('Merged timetable');
+  const editor = page.locator('[data-rich-editor]').first();
+  const bar = editor.getByRole('group', { name: 'Table' });
+  await editor.locator('.rich-content').click();
+  await editor.getByRole('button', { name: 'Table', exact: true }).click();
+  const merge = bar.getByRole('button', { name: 'Merge cells' });
+  const split = bar.getByRole('button', { name: 'Split cell' });
+  await expect(merge).toBeDisabled();
+  await page.keyboard.type('Summer');
+
+  // Drag across the first two header cells to select them.
+  const [from, to] = [await editor.locator('th').nth(0).boundingBox(), await editor.locator('th').nth(1).boundingBox()];
+  await page.mouse.move(from.x + 10, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await expect(merge).toBeEnabled();
+  await merge.click();
+  await expect(editor.locator('th[colspan="2"]')).toHaveCount(1);
+  await expect(split).toBeEnabled();
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const saved = JSON.parse(await page.locator('textarea[name=body]').inputValue());
+  const table = saved.content.find(node => node.type === 'table');
+  expect(table.content[0].content[0]).toMatchObject({ type: 'tableHeader', attrs: { colspan: 2 } });
+  expect(table.content[0].content).toHaveLength(2);
+  const html = await (await page.request.get(page.url().replace('/edit', '/preview'))).text();
+  expect(html).toContain('<th scope="col" colspan="2"><p>Summer</p></th>');
+
+  await editor.locator('th[colspan="2"]').click();
+  await split.click();
+  await expect(editor.locator('th[colspan]')).toHaveCount(0);
+  await expect(editor.locator('tr').first().locator('th')).toHaveCount(3);
+});
+
+test('shows labels and help, and keeps hidden and read-only values when saving', async ({ page }) => {
+  const graphql = async query => (await (await page.request.post('/graphql', {
+    data: { query }, headers: { Authorization: 'Bearer local-browser-graphql' },
+  })).json()).data;
+  const created = await graphql('mutation { createDocument(type: "guides", data: {title: "Tides", priority: 1, import_ref: "CMS-42 <legacy>", sync_token: "s-1"}) { id } }');
+  const id = created.createDocument.id;
+  await page.goto(`/admin/records/${id}/edit`);
+
+  await expect(page.locator('input[name=import_ref]')).toHaveCount(0);
+  await expect(page.getByText('Import reference')).toBeVisible();
+  await expect(page.getByText('CMS-42 <legacy>', { exact: true })).toBeVisible();
+  await page.getByRole('tab', { name: 'Review' }).click();
+  const note = page.getByRole('tabpanel', { name: 'Review' }).getByLabel("Editor's note");
+  await expect(note).toHaveAccessibleDescription('Visible to editors <only>.');
+  await expect(page.locator('[name=sync_token]')).toHaveCount(0);
+  await expect(page.getByText('Sync token')).toHaveCount(0);
+  await note.fill('Checked');
+  await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST' && response.url().includes(id)),
+    page.getByRole('button', { name: 'Save draft' }).click(),
+  ]);
+  await page.getByRole('tab', { name: 'Review' }).click();
+  await expect(page.getByRole('tabpanel', { name: 'Review' }).getByLabel("Editor's note")).toHaveValue('Checked');
+
+  // The preview dialog embeds the GraphQL response for the saved draft.
+  const html = await (await page.request.get(page.url())).text();
+  const data = JSON.stringify(JSON.parse(html.match(/<script type='application\/json' data-json-source>(.*?)<\/script>/s)[1]));
+  expect(data).toContain('"import_ref":"CMS-42 <legacy>"');
+  expect(data).toContain('"sync_token":"s-1"');
+  expect(data).toContain('"internal_note":"Checked"');
+});
+
+test('links nested help to new collection rows', async ({ page }) => {
+  const grid = page.locator('[data-field-name=stops]');
+  await grid.getByRole('button', { name: /Add item/ }).click();
+  await grid.getByRole('button', { name: /Add item/ }).click();
+  await expect(grid.getByLabel('Port').last()).toHaveAccessibleDescription('Harbour name as printed on tickets.');
+  await expect(grid.locator('[id="stops.1.port-help"]')).toHaveCount(1);
 });
