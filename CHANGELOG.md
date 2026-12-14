@@ -6,6 +6,21 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-14
+
+### Added
+
+- A configuration reference listing every setting, a deployment guide for
+  Docker and plain binaries, and README sections on defining content and
+  using the API. `.env.example` now lists every setting.
+
+### Changed
+
+- Seder is dual licensed under the MIT Licence or the Apache License 2.0,
+  at your option.
+- Architecture and reference documents no longer describe media,
+  scheduling and schema change checks as planned.
+
 ## [0.14.0] - 2026-12-14
 
 ### Added
@@ -347,6 +362,7 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.14.1]: https://github.com/guttenbergovitz/seder/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/guttenbergovitz/seder/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/guttenbergovitz/seder/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/guttenbergovitz/seder/compare/v0.11.0...v0.12.0

@@ -249,8 +249,8 @@ format and limits. Number bounds and
 defaults must be finite, and the minimum cannot exceed the maximum.
 Collection `limit` must be between 1
 and 100. Collection fields cannot contain another collection, and all
-structured field nesting is limited to four levels. The field kinds shown in
-the product mandate, such as image and exact decimal, remain on
+structured field nesting is limited to four levels. Field kinds from the
+product mandate that are not listed here, such as exact decimal, remain on
 the roadmap. The `text` and `textarea` `max_length`
 constraints count Unicode scalar values.
 
@@ -435,8 +435,10 @@ messages.
 Registry validation resolves relation types at startup and reports their field
 paths. It validates field declarations and defaults. The application service
 applies defaults on writes and checks relation IDs against storage. GraphQL
-`validateDocument` checks the schema and value only. Source locations, semantic
-registry comparisons and configuration reload recovery remain planned.
+`validateDocument` checks the schema and value only. When the file changes,
+startup compares it with the stored schema and validates stored content
+([ADR 0055](../adr/0055-semantic-schema-change-checks.md)). Source locations
+and configuration reload recovery remain planned.
 
 See [the capability assessment](../product/assessment.md) for verified gaps
 and the [product charter](../product/charter.md) for the target direction.

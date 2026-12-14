@@ -9,10 +9,11 @@ public reads resolve through the published revision pointer. See the
 [capability assessment](../product/assessment.md) and [status](../../STATUS.md)
 for verified behaviour and remaining gaps.
 
-The first admin workflow, bootstrap authentication and public record renderer
-are implemented. Project initialisation, REST/OpenAPI endpoints, media,
-multiple user roles, scheduled publishing, template inheritance and theme
-fallback remain planned. Their direction is captured in the
+The admin workflow with scheduled publication, bootstrap authentication, the
+media library with image variants, schema change checks and the public record
+renderer are implemented. Project initialisation, REST/OpenAPI endpoints,
+multiple user roles, localisation, template inheritance and theme fallback
+remain planned. Their direction is captured in the
 [product charter](../product/charter.md) and [roadmap](../ROADMAP.md).
 
 ## Target architecture
