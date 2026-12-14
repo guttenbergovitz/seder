@@ -1,8 +1,9 @@
 use crate::{
-    hierarchy, inspect_active_references, schedule, ApiToken, AuditEvent, AuthError, CreateRecord,
-    DuePublication, HierarchyParent, InvalidReference, Publication, Record, RecordRevision,
-    RecordTranslation, ReferenceInspector, RelationReference, Repository, RevisionConflict, Role,
-    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, UpdateRecord, User,
+    hierarchy, inspect_active_references, schedule, ApiToken, AppliedMigration, AuditEvent,
+    AuthError, CreateRecord, DuePublication, HierarchyParent, InvalidReference, Publication,
+    Record, RecordRevision, RecordTranslation, ReferenceInspector, RelationReference, Repository,
+    RevisionConflict, Role, Schedule, ScheduleChange, Session, SingletonExists, SortOptions,
+    UpdateRecord, User,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -259,6 +260,17 @@ impl PostgresRepository {
             .execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp
                     ON audit_events(timestamp DESC, id DESC)",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    id TEXT PRIMARY KEY,
+                    checksum TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                )",
                 &[],
             )
             .await?;
@@ -1684,6 +1696,109 @@ impl Repository for PostgresRepository {
             });
         }
         Ok(events)
+    }
+
+    async fn list_applied_migrations(
+        &self,
+    ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let rows = client
+            .query(
+                "SELECT id, checksum, applied_at FROM schema_migrations ORDER BY id ASC",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| AppliedMigration {
+                id: row.get(0),
+                checksum: row.get(1),
+                applied_at: row.get(2),
+            })
+            .collect())
+    }
+
+    async fn record_migration(
+        &self,
+        migration: &AppliedMigration,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES ($1, $2, $3)",
+                &[&migration.id, &migration.checksum, &migration.applied_at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn rewrite_record_snapshots(
+        &self,
+        id: &str,
+        draft: &Value,
+        published: Option<&Value>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let draft_json = serde_json::to_string(draft)?;
+        let published_json = published.map(serde_json::to_string).transpose()?;
+        let now = Self::now()?;
+        let mut client = self.conn.lock().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let row = transaction
+            .query_one(
+                "SELECT revision, published_revision FROM records WHERE id = $1 FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        let revision: i32 = row.get(0);
+        let published_revision: Option<i32> = row.get(1);
+        transaction
+            .execute(
+                "UPDATE records SET data = $1, updated_at = $2 WHERE id = $3",
+                &[&draft_json, &now, &id],
+            )
+            .await?;
+        transaction
+            .execute(
+                "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
+                &[&draft_json, &id, &revision],
+            )
+            .await?;
+        if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+            transaction
+                .execute(
+                    "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
+                    &[&pub_json, &id, &pub_rev],
+                )
+                .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn rewrite_translation_snapshots(
+        &self,
+        record_id: &str,
+        locale: &str,
+        draft: &Value,
+        published: Option<&Value>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let draft_json = serde_json::to_string(draft)?;
+        let published_json = published.map(serde_json::to_string).transpose()?;
+        let now = Self::now()?;
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "UPDATE record_translations
+                 SET data = $1, published_data = COALESCE($2, published_data), updated_at = $3
+                 WHERE record_id = $4 AND locale = $5",
+                &[&draft_json, &published_json, &now, &record_id, &locale],
+            )
+            .await?;
+        Ok(())
     }
 }
 

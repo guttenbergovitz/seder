@@ -145,6 +145,14 @@ impl fmt::Display for RevisionConflict {
 
 impl Error for RevisionConflict {}
 
+/// An applied schema data migration recorded in `schema_migrations` (ADR 0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedMigration {
+    pub id: String,
+    pub checksum: String,
+    pub applied_at: String,
+}
+
 /// An append-only editorial or administrative audit event (ADR 0072).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -522,6 +530,30 @@ pub trait Repository: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<AuditEvent>, Box<dyn Error + Send + Sync>>;
+    async fn list_applied_migrations(
+        &self,
+    ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>>;
+    async fn record_migration(
+        &self,
+        migration: &AppliedMigration,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Rewrites a record's draft data and (when present) its published revision snapshot
+    /// in place during an explicit schema data migration (ADR 0016).
+    async fn rewrite_record_snapshots(
+        &self,
+        id: &str,
+        draft: &Value,
+        published: Option<&Value>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Rewrites a translation row's draft and published overlay snapshots in place
+    /// during an explicit schema data migration (ADR 0016).
+    async fn rewrite_translation_snapshots(
+        &self,
+        record_id: &str,
+        locale: &str,
+        draft: &Value,
+        published: Option<&Value>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(

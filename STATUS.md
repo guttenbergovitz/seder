@@ -90,6 +90,12 @@ scaffolding, `--version`/`--help`, GitHub Actions release binary workflow in
 [deployment.md](documentation/guides/deployment.md)) is in place with no
 required frontend build tooling.
 
+Ordered YAML schema data migrations (`seder migrate [--dir <path>] [--dry-run]`,
+`schema_migrations` table with SHA-256 checksum verification, `rename_field`,
+`convert_field`, and `toggle_localized` across drafts, published snapshots and
+translations) are implemented on top of ADR 0055 startup checks
+([ADR 0016](documentation/adr/0016-schema-evolution.md)).
+
 The registry validates relation targets across record kinds and nested fields.
 Relation fields and component block references use a combobox that searches
 drafts by a record label, set per type as a field or `{field}` pattern, and

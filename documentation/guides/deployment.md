@@ -144,8 +144,18 @@ docker run --rm -v seder-data:/data \
   first; the report lists each record and field.
 
 Back up before any change that removes fields or changes field types.
-Renaming a field is reported as a removal and an addition; migration files
-are not available yet.
+To rename fields, convert field value types, or toggle `localized` without
+orphaning data, add an ordered YAML migration file under `migrations/`
+(or `MIGRATIONS_DIR`) and run:
+
+```sh
+seder migrate --dry-run
+seder migrate
+```
+
+Applied migrations are recorded with SHA-256 checksums in `schema_migrations`,
+and `seder migrate` verifies that the resulting data passes `seder schema-plan`
+([ADR 0016](../adr/0016-schema-evolution.md)).
 
 ## Upgrading Seder
 

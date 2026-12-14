@@ -1,8 +1,9 @@
 use crate::{
-    hierarchy, inspect_active_references, schedule, ApiToken, AuditEvent, AuthError, CreateRecord,
-    DuePublication, HierarchyParent, InvalidReference, Publication, Record, RecordRevision,
-    RecordTranslation, ReferenceInspector, RelationReference, Repository, RevisionConflict, Role,
-    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, UpdateRecord, User,
+    hierarchy, inspect_active_references, schedule, ApiToken, AppliedMigration, AuditEvent,
+    AuthError, CreateRecord, DuePublication, HierarchyParent, InvalidReference, Publication,
+    Record, RecordRevision, RecordTranslation, ReferenceInspector, RelationReference, Repository,
+    RevisionConflict, Role, Schedule, ScheduleChange, Session, SingletonExists, SortOptions,
+    UpdateRecord, User,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -213,7 +214,12 @@ impl SqliteRepository {
                     details TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp
-                    ON audit_events(timestamp DESC, id DESC);",
+                    ON audit_events(timestamp DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    id TEXT PRIMARY KEY,
+                    checksum TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );",
             )?;
             conn.execute(
                 "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
@@ -1782,6 +1788,123 @@ impl Repository for SqliteRepository {
                 });
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(events)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_applied_migrations(
+        &self,
+    ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT id, checksum, applied_at FROM schema_migrations ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(AppliedMigration {
+                    id: row.get(0)?,
+                    checksum: row.get(1)?,
+                    applied_at: row.get(2)?,
+                });
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(items)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn record_migration(
+        &self,
+        migration: &AppliedMigration,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let migration = migration.clone();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES (?1, ?2, ?3)",
+                params![&migration.id, &migration.checksum, &migration.applied_at],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn rewrite_record_snapshots(
+        &self,
+        id: &str,
+        draft: &Value,
+        published: Option<&Value>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let draft_json = serde_json::to_string(draft)?;
+        let published_json = published.map(serde_json::to_string).transpose()?;
+        let now = Self::now()?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (revision, published_revision): (i64, Option<i64>) = transaction.query_row(
+                "SELECT revision, published_revision FROM records WHERE id = ?1",
+                params![&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            transaction.execute(
+                "UPDATE records SET data = ?1, updated_at = ?2 WHERE id = ?3",
+                params![&draft_json, &now, &id],
+            )?;
+            transaction.execute(
+                "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
+                params![&draft_json, &id, revision],
+            )?;
+            if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+                transaction.execute(
+                    "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
+                    params![&pub_json, &id, pub_rev],
+                )?;
+            }
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn rewrite_translation_snapshots(
+        &self,
+        record_id: &str,
+        locale: &str,
+        draft: &Value,
+        published: Option<&Value>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let locale = locale.to_string();
+        let draft_json = serde_json::to_string(draft)?;
+        let published_json = published.map(serde_json::to_string).transpose()?;
+        let now = Self::now()?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "UPDATE record_translations
+                 SET data = ?1, published_data = COALESCE(?2, published_data), updated_at = ?3
+                 WHERE record_id = ?4 AND locale = ?5",
+                params![&draft_json, &published_json, &now, &record_id, &locale],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?

@@ -9,6 +9,7 @@ mod admin;
 mod auth;
 mod graphql;
 mod init;
+mod migrate;
 mod rest;
 mod schema_change;
 mod schema_files;
@@ -28,7 +29,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -83,6 +84,48 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let schema_path = env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
     let schema_yaml = fs::read_to_string(&schema_path)?;
     let registry = Arc::new(schema_files::load(std::path::Path::new(&schema_path), None)?.registry);
+    if args.get(1).map(String::as_str) == Some("migrate") {
+        let mut dir = PathBuf::from(
+            env::var("MIGRATIONS_DIR").unwrap_or_else(|_| "./migrations".to_string()),
+        );
+        let mut dry_run = false;
+        let mut idx = 2;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--dry-run" => dry_run = true,
+                "--dir" => {
+                    idx += 1;
+                    if let Some(path) = args.get(idx) {
+                        dir = PathBuf::from(path);
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        let migrations = migrate::load_migrations(&dir)?;
+        let summary = migrate::run_migrations(
+            repository.as_ref(),
+            &migrations,
+            &registry,
+            &schema_yaml,
+            dry_run,
+        )
+        .await?;
+        let mode = if summary.dry_run {
+            "Dry run"
+        } else {
+            "Applied"
+        };
+        println!(
+            "{mode}: {} migration(s) ({} skipped), {} record(s) and {} translation(s) updated.",
+            summary.applied_ids.len(),
+            summary.skipped_ids.len(),
+            summary.records_updated,
+            summary.translations_updated,
+        );
+        return Ok(());
+    }
     if env::args().nth(1).as_deref() == Some("schema-plan") {
         // Dry run: report what starting with this schema would do (ADR 0055).
         let evaluation =
