@@ -1,0 +1,100 @@
+# REST Content API reference
+
+Seder exposes a resource-oriented JSON API under `/api/v1` over the same
+application services, validation rules, role permissions and publication
+visibility as GraphQL and the admin ([ADR 0057](../adr/0057-headless-content-delivery.md),
+[ADR 0069](../adr/0069-rest-content-api.md)).
+
+## Authentication and authorisation
+
+Public read endpoints serve published snapshots without authentication.
+Authenticated draft reads (`?draft=true`) and all write endpoints require a
+persisted user API bearer token created under `/admin/settings/users`
+([ADR 0066](../adr/0066-persistent-admin-identities.md)):
+
+```http
+Authorization: Bearer seder_<token>
+```
+
+The legacy `GRAPHQL_ADMIN_TOKEN` is not accepted on `/api/v1`. Roles follow
+[ADR 0017](../adr/0017-authentication.md):
+
+| Role | Permitted actions |
+| --- | --- |
+| `admin` | `create`, `read`, `update`, `delete`, `publish` |
+| `editor` | `create`, `read`, `update`, `publish` |
+| `viewer` | `read` (including `?draft=true`) |
+
+## Endpoints
+
+### List published content
+
+`GET /api/v1/content/{type}`
+
+Query parameters:
+
+- `limit` — maximum records to return (default `10`, capped at `100`)
+- `offset` — pagination offset (default `0`)
+- `locale` — filter by record locale
+- `sort` — field name for ascending order, or `-field` for descending order
+- `references_id` — return published records referencing the given ID ([ADR 0059](../adr/0059-inverse-content-references.md))
+- `filter` — JSON equality object (for example `{"featured":true}`)
+- `predicates` — JSON array of typed predicates (`[{"field":"topics","operator":"contains","value":"<id>"}]`, [ADR 0058](../adr/0058-shared-typed-content-queries.md))
+
+Response (`200 OK`):
+
+```json
+{
+  "items": [
+    {
+      "id": "...",
+      "type": "articles",
+      "data": { "title": "Hello" },
+      "derived_fields": [],
+      "seo_overridden_fields": [],
+      "created_at": "...",
+      "updated_at": "..."
+    }
+  ],
+  "meta": { "limit": 10, "offset": 0, "count": 1 }
+}
+```
+
+### Read a record
+
+`GET /api/v1/content/{type}/{id}`
+
+Returns the published snapshot (`200 OK`) or `404 Not Found`. Append
+`?draft=true` with a valid bearer token to read the current draft snapshot
+(`Cache-Control: private, no-store`).
+
+### Read a singleton
+
+`GET /api/v1/singletons/{type}`
+
+Returns the published singleton (`200 OK`) or `404 Not Found`. Append
+`?draft=true` with a valid bearer token to read the draft singleton.
+
+### Create, update, publish, unpublish and delete
+
+- `POST /api/v1/content/{type}` — body `{"data": {...}, "locale": null, "base_id": null, "publish": false}` → `201 Created`
+- `PUT /api/v1/content/{type}/{id}` — body `{"data": {...}, "publish": false}` → `200 OK`
+- `POST /api/v1/content/{type}/{id}/publish` → `200 OK` (`{"id": "...", "published": true}`)
+- `POST /api/v1/content/{type}/{id}/unpublish` → `200 OK` (`{"id": "...", "published": false}`)
+- `DELETE /api/v1/content/{type}/{id}` → `204 No Content` (returns `409 Conflict` when referenced by another record)
+
+## Errors
+
+Error responses use RFC 9457 Problem Details (`Content-Type: application/problem+json`):
+
+```json
+{
+  "type": "about:blank",
+  "title": "Validation failed",
+  "status": 422,
+  "detail": "One or more fields failed validation.",
+  "errors": [
+    { "path": "title", "message": "required" }
+  ]
+}
+```

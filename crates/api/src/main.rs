@@ -8,6 +8,7 @@ use storage::Repository;
 mod admin;
 mod auth;
 mod graphql;
+mod rest;
 mod schema_change;
 mod schema_files;
 use admin::{AdminCredentials, AppState};

@@ -220,8 +220,10 @@ Persisted admin identities, role-based permissions (`admin`, `editor`,
 `viewer`), revocable database sessions, personal API bearer tokens and the
 `reset-admin` recovery command are implemented under
 [ADR 0066](adr/0066-persistent-admin-identities.md) (`seder-aze.42`). The
-REST contract in `seder-aze.31` can now build on that shared identity and
-authorisation foundation.
+REST content API under `/api/v1` is implemented over that shared identity and
+authorisation foundation in `seder-aze.31`
+([ADR 0069](adr/0069-rest-content-api.md),
+[REST API reference](reference/rest-api.md)).
 
 ## Slice 4: relations and taxonomies
 

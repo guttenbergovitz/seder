@@ -260,6 +260,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             "/graphql",
             get(crate::graphql_playground).post(crate::graphql_handler),
         )
+        .nest("/api/v1", crate::rest::router())
         .nest("/admin", login.merge(protected));
     let router = if catalogue_enabled {
         router.route("/design-system", get(catalogue::page))

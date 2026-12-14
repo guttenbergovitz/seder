@@ -1,0 +1,1004 @@
+//! REST content delivery API under `/api/v1` (ADRs 0057, 0066 and 0069).
+
+use crate::{admin::AppState, auth};
+use application::{
+    query::{Direction, Operator, Predicate, PublishedQuery, Sort},
+    Action, ApplicationError, ResolvedRecord, User,
+};
+use axum::{
+    extract::{Path, Query},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub fn router() -> Router {
+    Router::new()
+        .route(
+            "/content/{record_type}",
+            get(list_content).post(create_content),
+        )
+        .route(
+            "/content/{record_type}/{id}",
+            get(get_content).put(update_content).delete(delete_content),
+        )
+        .route("/content/{record_type}/{id}/publish", post(publish_content))
+        .route(
+            "/content/{record_type}/{id}/unpublish",
+            post(unpublish_content),
+        )
+        .route("/singletons/{record_type}", get(get_singleton))
+}
+
+#[derive(Serialize)]
+struct RestRecord {
+    id: String,
+    #[serde(rename = "type")]
+    record_type: String,
+    data: Value,
+    derived_fields: Vec<String>,
+    seo_overridden_fields: Vec<&'static str>,
+    created_at: String,
+    updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_id: Option<String>,
+}
+
+impl From<ResolvedRecord> for RestRecord {
+    fn from(view: ResolvedRecord) -> Self {
+        Self {
+            id: view.record.id,
+            record_type: view.record.record_type,
+            data: view.record.data,
+            derived_fields: view.derived_fields,
+            seo_overridden_fields: view.seo_overridden_fields,
+            created_at: view.record.created_at,
+            updated_at: view.record.updated_at,
+            locale: view.record.locale,
+            base_id: view.record.base_id,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    locale: Option<String>,
+    sort: Option<String>,
+    references_id: Option<String>,
+    filter: Option<String>,
+    predicates: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PredicateInput {
+    field: String,
+    operator: String,
+    value: Value,
+}
+
+#[derive(Default, Deserialize)]
+struct ReadQuery {
+    #[serde(default)]
+    draft: bool,
+}
+
+#[derive(Deserialize)]
+struct CreatePayload {
+    data: Value,
+    locale: Option<String>,
+    base_id: Option<String>,
+    #[serde(default)]
+    publish: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdatePayload {
+    data: Value,
+    #[serde(default)]
+    publish: bool,
+}
+
+fn problem(
+    status: StatusCode,
+    title: &str,
+    detail: impl Into<String>,
+    errors: Option<Value>,
+) -> Response {
+    let mut body = json!({
+        "type": "about:blank",
+        "title": title,
+        "status": status.as_u16(),
+        "detail": detail.into(),
+    });
+    if let (Some(errors), Some(object)) = (errors, body.as_object_mut()) {
+        object.insert("errors".to_string(), errors);
+    }
+    let mut response = (status, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    response
+}
+
+fn map_app_error(error: ApplicationError) -> Response {
+    match error {
+        ApplicationError::Validation(fields) => {
+            let list: Vec<Value> = fields
+                .into_iter()
+                .map(|field| json!({ "path": field.path, "message": field.message }))
+                .collect();
+            problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Validation failed",
+                "One or more fields failed validation.",
+                Some(Value::Array(list)),
+            )
+        }
+        ApplicationError::InvalidRelation(message) => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid relation",
+            message,
+            None,
+        ),
+        ApplicationError::RecordReferenced(inbound) => problem(
+            StatusCode::CONFLICT,
+            "Record is referenced",
+            inbound.to_string(),
+            None,
+        ),
+        ApplicationError::InvalidQuery(message) => {
+            problem(StatusCode::BAD_REQUEST, "Invalid query", message, None)
+        }
+        ApplicationError::NotFound(message) => {
+            problem(StatusCode::NOT_FOUND, "Not found", message, None)
+        }
+        ApplicationError::PublicationConflict => problem(
+            StatusCode::CONFLICT,
+            "Publication conflict",
+            "The record state changed before publication could complete.",
+            None,
+        ),
+        ApplicationError::ScheduleConflict | ApplicationError::InvalidSchedule(_) => problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid schedule",
+            error.to_string(),
+            None,
+        ),
+        ApplicationError::Storage(error) => {
+            eprintln!("REST storage error: {error}");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error",
+                "An unexpected storage error occurred.",
+                None,
+            )
+        }
+    }
+}
+
+/// Authenticates strictly against persisted user API bearer tokens (ADR 0066).
+/// Does not accept the legacy `GRAPHQL_ADMIN_TOKEN`.
+async fn authenticate_user(
+    state: &AppState,
+    headers: &HeaderMap,
+    required: Action,
+) -> Result<User, Box<Response>> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty());
+    let Some(token) = bearer else {
+        return Err(Box::new(problem(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "A valid user API bearer token is required.",
+            None,
+        )));
+    };
+    let user =
+        match auth::authenticate_bearer_token(state.service.repository().as_ref(), token).await {
+            Ok(Some(user)) => user,
+            Ok(None) => {
+                return Err(Box::new(problem(
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized",
+                    "The supplied bearer token is invalid or revoked.",
+                    None,
+                )))
+            }
+            Err(error) => {
+                eprintln!("REST auth error: {error}");
+                return Err(Box::new(problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error",
+                    "Could not verify credentials.",
+                    None,
+                )));
+            }
+        };
+    if !user.role.can(required) {
+        return Err(Box::new(problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!("Role '{}' does not permit this action.", user.role.as_str()),
+            None,
+        )));
+    }
+    Ok(user)
+}
+
+fn known_collection_or_taxonomy(state: &AppState, record_type: &str) -> bool {
+    state.content_registry.collections.contains_key(record_type)
+        || state.content_registry.taxonomies.contains_key(record_type)
+        || state.content_registry.components.contains_key(record_type)
+        || record_type == schema::MEDIA_TYPE
+}
+
+async fn list_content(
+    Extension(state): Extension<AppState>,
+    Path(record_type): Path<String>,
+    Query(query): Query<ListQuery>,
+) -> Response {
+    if !known_collection_or_taxonomy(&state, &record_type) {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Unknown content type '{record_type}'."),
+            None,
+        );
+    }
+    let filter_value = match query.filter.as_deref() {
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid filter",
+                    format!("Invalid filter JSON: {error}"),
+                    None,
+                )
+            }
+        },
+        None => None,
+    };
+    let predicates = match query.predicates.as_deref() {
+        Some(raw) => match serde_json::from_str::<Vec<PredicateInput>>(raw) {
+            Ok(inputs) => {
+                let mut parsed = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    let operator = match input.operator.to_ascii_lowercase().as_str() {
+                        "eq" | "equal" => Operator::Equal,
+                        "contains" => Operator::Contains,
+                        other => {
+                            return problem(
+                                StatusCode::BAD_REQUEST,
+                                "Invalid predicate",
+                                format!("Unsupported predicate operator '{other}'."),
+                                None,
+                            )
+                        }
+                    };
+                    parsed.push(Predicate {
+                        field: input.field,
+                        operator,
+                        value: input.value,
+                    });
+                }
+                parsed
+            }
+            Err(error) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid predicates",
+                    format!("Invalid predicates JSON: {error}"),
+                    None,
+                )
+            }
+        },
+        None => Vec::new(),
+    };
+    let sort = query.sort.as_deref().and_then(|raw| {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(field) = raw.strip_prefix('-') {
+            Some(Sort {
+                field,
+                direction: Direction::Descending,
+            })
+        } else {
+            Some(Sort {
+                field: raw,
+                direction: Direction::Ascending,
+            })
+        }
+    });
+    let limit = query.limit.unwrap_or(10).min(100);
+    let offset = query.offset.unwrap_or(0);
+    match state
+        .service
+        .query_published(
+            &record_type,
+            PublishedQuery {
+                legacy_filter: filter_value.as_ref(),
+                predicates: &predicates,
+                locale: query.locale.as_deref(),
+                references_id: query.references_id.as_deref(),
+                sort,
+                limit,
+                offset,
+            },
+        )
+        .await
+    {
+        Ok(records) => {
+            let items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
+            let count = items.len();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "items": items,
+                    "meta": { "limit": limit, "offset": offset, "count": count }
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn get_content(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id)): Path<(String, String)>,
+    Query(query): Query<ReadQuery>,
+) -> Response {
+    if !known_collection_or_taxonomy(&state, &record_type) {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Unknown content type '{record_type}'."),
+            None,
+        );
+    }
+    if query.draft {
+        if let Err(denied) = authenticate_user(&state, &headers, Action::Read).await {
+            return *denied;
+        }
+        let record = match state.service.preview(&id).await {
+            Ok(Some(record)) if record.record_type == record_type => record,
+            Ok(_) => {
+                return problem(
+                    StatusCode::NOT_FOUND,
+                    "Not found",
+                    format!("Record '{id}' was not found in '{record_type}'."),
+                    None,
+                )
+            }
+            Err(error) => return map_app_error(error),
+        };
+        return match state.service.resolve_record(record).await {
+            Ok(resolved) => {
+                let mut response =
+                    (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+                response
+            }
+            Err(error) => map_app_error(error),
+        };
+    }
+    let record = match state.service.public_record(&id).await {
+        Ok(Some(record)) if record.record_type == record_type => record,
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Published record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    };
+    match state.service.resolve_record(record).await {
+        Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn get_singleton(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path(record_type): Path<String>,
+    Query(query): Query<ReadQuery>,
+) -> Response {
+    if !state.content_registry.singletons.contains_key(&record_type) {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Unknown singleton '{record_type}'."),
+            None,
+        );
+    }
+    if query.draft {
+        if let Err(denied) = authenticate_user(&state, &headers, Action::Read).await {
+            return *denied;
+        }
+        let draft = match state.service.repository().list(&record_type, 1, 0).await {
+            Ok(records) => match records.into_iter().next() {
+                Some(record) => record,
+                None => {
+                    return problem(
+                        StatusCode::NOT_FOUND,
+                        "Not found",
+                        format!("Singleton '{record_type}' has no saved draft."),
+                        None,
+                    )
+                }
+            },
+            Err(error) => return map_app_error(ApplicationError::Storage(error)),
+        };
+        return match state.service.resolve_record(draft).await {
+            Ok(resolved) => {
+                let mut response =
+                    (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+                response
+            }
+            Err(error) => map_app_error(error),
+        };
+    }
+    let record = match state.service.public_records(&record_type).await {
+        Ok(records) => match records.into_iter().next() {
+            Some(record) => record,
+            None => {
+                return problem(
+                    StatusCode::NOT_FOUND,
+                    "Not found",
+                    format!("Singleton '{record_type}' is not published."),
+                    None,
+                )
+            }
+        },
+        Err(error) => return map_app_error(error),
+    };
+    match state.service.resolve_record(record).await {
+        Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn create_content(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path(record_type): Path<String>,
+    Json(payload): Json<CreatePayload>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers, Action::Create).await {
+        Ok(user) => user,
+        Err(denied) => return *denied,
+    };
+    if payload.publish && !user.role.can(Action::Publish) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit publishing records.",
+                user.role.as_str()
+            ),
+            None,
+        );
+    }
+    let record = match state
+        .service
+        .create_draft_localized(&record_type, payload.data, payload.locale, payload.base_id)
+        .await
+    {
+        Ok(record) => record,
+        Err(error) => return map_app_error(error),
+    };
+    if payload.publish {
+        if let Err(error) = state.service.publish_snapshot(&record).await {
+            return map_app_error(error);
+        }
+    }
+    match state.service.resolve_record(record).await {
+        Ok(resolved) => (StatusCode::CREATED, Json(RestRecord::from(resolved))).into_response(),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn update_content(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id)): Path<(String, String)>,
+    Json(payload): Json<UpdatePayload>,
+) -> Response {
+    let user = match authenticate_user(&state, &headers, Action::Update).await {
+        Ok(user) => user,
+        Err(denied) => return *denied,
+    };
+    if payload.publish && !user.role.can(Action::Publish) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit publishing records.",
+                user.role.as_str()
+            ),
+            None,
+        );
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    let record = match state.service.update_draft(&id, payload.data).await {
+        Ok(record) => record,
+        Err(error) => return map_app_error(error),
+    };
+    if payload.publish {
+        if let Err(error) = state.service.publish_snapshot(&record).await {
+            return map_app_error(error);
+        }
+    }
+    match state.service.resolve_record(record).await {
+        Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn publish_content(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id)): Path<(String, String)>,
+) -> Response {
+    if let Err(denied) = authenticate_user(&state, &headers, Action::Publish).await {
+        return *denied;
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    match state.service.publish(&id).await {
+        Ok(true) => (StatusCode::OK, Json(json!({ "id": id, "published": true }))).into_response(),
+        Ok(false) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Record '{id}' was not found."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn unpublish_content(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id)): Path<(String, String)>,
+) -> Response {
+    if let Err(denied) = authenticate_user(&state, &headers, Action::Publish).await {
+        return *denied;
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    match state.service.unpublish(&id).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "id": id, "published": false })),
+        )
+            .into_response(),
+        Ok(false) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Record '{id}' was not found."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn delete_content(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id)): Path<(String, String)>,
+) -> Response {
+    if let Err(denied) = authenticate_user(&state, &headers, Action::Delete).await {
+        return *denied;
+    }
+    match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => {}
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    }
+    match state.service.delete_draft(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Record '{id}' was not found."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::auth_router;
+    use crate::graphql::{MutationRoot, QueryRoot};
+    use async_graphql::{EmptySubscription, Schema};
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use schema::Registry;
+    use std::{path::PathBuf, sync::Arc};
+    use storage::{sqlite::SqliteRepository, Repository, Role, User};
+    use tower::ServiceExt;
+
+    async fn setup() -> (Router, Arc<dyn Repository>, String, String, String) {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true, max_length: 80}
+      topic: {type: relation, to: topics}
+      priority: {type: integer}
+taxonomies:
+  topics:
+    name: Topics
+    singular_name: Topic
+    fields:
+      name: {type: text, required: true}
+singletons:
+  site_settings:
+    name: Site settings
+    singular_name: Site settings
+    fields:
+      site_name: {type: text, required: true}
+"#,
+            )
+            .unwrap(),
+        );
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            Arc::clone(&registry),
+            Arc::clone(&repo),
+        ));
+        let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
+            .finish();
+        let state = AppState::new(
+            service,
+            Arc::clone(&registry),
+            gql,
+            Some("legacy-graphql-secret".to_string()),
+            None,
+            PathBuf::new(),
+            false,
+        );
+        let app = auth_router(state, false);
+
+        let mut tokens = Vec::new();
+        for (id, name, role) in [
+            ("u-admin", "admin", Role::Admin),
+            ("u-editor", "editor", Role::Editor),
+            ("u-viewer", "viewer", Role::Viewer),
+        ] {
+            repo.create_user(&User {
+                id: id.into(),
+                username: name.into(),
+                password_hash: "hash".into(),
+                role,
+                active: true,
+                created_at: "0".into(),
+                updated_at: "0".into(),
+            })
+            .await
+            .unwrap();
+            let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, name)
+                .await
+                .unwrap();
+            tokens.push(raw);
+        }
+        (
+            app,
+            repo,
+            tokens[0].clone(),
+            tokens[1].clone(),
+            tokens[2].clone(),
+        )
+    }
+
+    async fn send_json(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Value) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, headers, body)
+    }
+
+    #[tokio::test]
+    async fn rest_enforces_visibility_roles_validation_and_queries() {
+        let (app, _, admin_tok, editor_tok, viewer_tok) = setup().await;
+
+        // 1. Legacy GRAPHQL_ADMIN_TOKEN is NOT accepted on /api/v1 (ADR 0066).
+        let (status, headers, body) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/topics")
+                .header(header::AUTHORIZATION, "Bearer legacy-graphql-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"data":{"name":"Nope"}}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+        assert_eq!(body["status"], 401);
+
+        // 2. Viewer cannot create content (403 Forbidden).
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/topics")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"data":{"name":"Nope"}}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 3. Editor creates a published topic and a draft article.
+        let (status, _, topic) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/topics")
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"data":{"name":"Rust"},"publish":true}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let topic_id = topic["id"].as_str().unwrap().to_string();
+
+        let (status, _, draft) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"data": {"title": "Draft only", "topic": topic_id, "priority": 2}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let article_id = draft["id"].as_str().unwrap().to_string();
+
+        // 4. Draft is hidden from public reads, visible with ?draft=true for Viewer.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{article_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, headers, draft_read) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{article_id}?draft=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(draft_read["data"]["title"], "Draft only");
+
+        // 5. Validation error returns 422 application/problem+json with structured errors.
+        let (status, headers, invalid) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"data":{}}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+        assert!(invalid["errors"].as_array().is_some_and(|e| !e.is_empty()));
+
+        // 6. Publish article, then query via list + inverse references_id + sort.
+        let (status, _, pub_res) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/content/articles/{article_id}/publish"))
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pub_res["published"], true);
+
+        let (status, _, list) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/content/articles?references_id={topic_id}&sort=-priority&limit=5"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["meta"]["count"], 1);
+        assert_eq!(list["items"][0]["id"], article_id);
+
+        // 7. Editor cannot delete (403); Admin gets 409 Conflict when deleting referenced topic.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/content/topics/{topic_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, conflict) = send_json(
+            &app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/content/topics/{topic_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(conflict["status"], 409);
+
+        // 8. Admin deletes article (204), then deletes unreferenced topic (204).
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/content/articles/{article_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/content/topics/{topic_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // 9. Singleton public endpoint returns 404 until published, then 200.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/singletons/site_settings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/site_settings")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"site_name":"Seder"},"publish":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, _, singleton) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/singletons/site_settings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(singleton["data"]["site_name"], "Seder");
+    }
+}

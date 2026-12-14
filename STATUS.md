@@ -200,8 +200,10 @@ fallback under ADR 0044.
 
 ## Remaining work
 
-GraphQL is implemented. REST content delivery and the transition from the
-existing public HTML routes are planned under
+GraphQL and the REST content API (`/api/v1`,
+[ADR 0069](documentation/adr/0069-rest-content-api.md)) are implemented over
+the shared application services. The transition from the existing public
+HTML routes is planned under
 [ADR 0057](documentation/adr/0057-headless-content-delivery.md).
 The built-in theme serves the admin. A future preview may display a draft
 rendered by the consuming application.
@@ -210,7 +212,7 @@ rendered by the consuming application.
 | --- | --- |
 | Editorial fields | Mastodon embeds and a location field. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
-| Content delivery and schema | REST, slug lookup and uniqueness, and migration files for renames and conversions. |
+| Content delivery and schema | Slug lookup and uniqueness, and migration files for renames and conversions. |
 | Administration and distribution | Audit history and project initialisation. |
 
 The Publishing panel keeps the saved state visible while edits are in

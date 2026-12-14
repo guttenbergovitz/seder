@@ -92,3 +92,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0066 | [Persisted admin identities and role authorisation](0066-persistent-admin-identities.md) | Accepted |
 | 0067 | [Inline media upload and picker in editorial fields](0067-inline-media-upload-and-picker.md) | Accepted |
 | 0068 | [Inline creation and editing of related records](0068-inline-related-record-editing.md) | Accepted |
+| 0069 | [REST content delivery API](0069-rest-content-api.md) | Accepted |
