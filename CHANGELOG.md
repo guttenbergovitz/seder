@@ -6,6 +6,36 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-14
+
+### Added
+
+- A `video` field for YouTube, Vimeo and Dailymotion. Pasting a link in
+  the admin looks up the title, author and thumbnail through oEmbed and
+  shows a preview card with a caption; API writes may send a bare link.
+  Provider HTML is never stored, and the default theme renders a thumbnail
+  link that loads a privacy-enhanced player on click (ADR 0056).
+- Rich text embeds of videos, X and Bluesky posts, and Google Maps and
+  OpenStreetMap links. Posts render as quotations with their text and
+  author, without the provider's script; videos and maps load on click.
+- The admin looks links up through `/admin/video-lookup` and
+  `/admin/embed-lookup`; Seder now makes outbound HTTPS requests to the
+  YouTube, Vimeo, Dailymotion, X and Bluesky oEmbed endpoints.
+
+### Upgrade notes
+
+- Allow outbound HTTPS from the server to those endpoints for metadata
+  lookups; without it, links are still saved, without titles and
+  thumbnails.
+- The default theme includes a small script that loads players and maps on
+  click; custom themes should add their own or link to the video.
+
+### Known limitations
+
+- Mastodon posts and shortened `maps.app.goo.gl` links are not supported.
+- Lookup endpoints have no rate limit beyond admin authentication.
+- Video and post metadata refreshes only when the link is pasted again.
+
 ## [0.13.0] - 2026-12-14
 
 ### Added
@@ -317,6 +347,7 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.14.0]: https://github.com/guttenbergovitz/seder/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/guttenbergovitz/seder/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/guttenbergovitz/seder/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/guttenbergovitz/seder/compare/v0.10.0...v0.11.0

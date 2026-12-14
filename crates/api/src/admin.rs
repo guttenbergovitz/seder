@@ -200,6 +200,8 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
         )
         .route("/media/{id}/{file}", get(media::admin_file))
         .route("/{record_type}/options", get(record_options))
+        .route("/video-lookup", get(video_lookup))
+        .route("/embed-lookup", get(embed_lookup))
         .route("/{record_type}/seo-preview", post(preview_seo))
         .route("/records/{id}/edit", get(edit_record).post(update_record))
         .route("/records/{id}/preview", get(preview_record))
@@ -465,6 +467,56 @@ struct OptionsQuery {
 }
 
 const MAX_OPTION_QUERY_CHARS: usize = 200;
+
+#[derive(Deserialize)]
+struct VideoQuery {
+    url: String,
+}
+
+/// Recognises a pasted video link and fetches its oEmbed metadata for the
+/// editor (ADR 0056). A provider failure still returns the parsed video.
+async fn video_lookup(Query(query): Query<VideoQuery>) -> Response {
+    lookup_response(query.url, |link| {
+        let parsed = schema::video::parse_url(link).map(|video| video.to_value());
+        (application::embed::lookup_video(link), parsed)
+    })
+    .await
+}
+
+/// The same for rich text embeds of videos, posts and maps.
+async fn embed_lookup(Query(query): Query<VideoQuery>) -> Response {
+    lookup_response(query.url, |link| {
+        let parsed = schema::embed::parse_url(link).map(|embed| embed.to_value(link));
+        (application::embed::lookup(link), parsed)
+    })
+    .await
+}
+
+type Lookup = (
+    Result<Value, application::embed::LookupError>,
+    Option<Value>,
+);
+
+async fn lookup_response(link: String, lookup: fn(&str) -> Lookup) -> Response {
+    let result = tokio::task::spawn_blocking(move || lookup(&link)).await;
+    let no_store = [(header::CACHE_CONTROL, "no-store")];
+    match result {
+        Ok((Ok(value), _)) => (no_store, Json(value)).into_response(),
+        Ok((Err(error @ application::embed::LookupError::Unsupported(_)), _)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            no_store,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response(),
+        Ok((Err(error), parsed)) => (
+            StatusCode::BAD_GATEWAY,
+            no_store,
+            Json(serde_json::json!({"error": error.to_string(), "value": parsed})),
+        )
+            .into_response(),
+        Err(error) => internal_error(error),
+    }
+}
 
 async fn record_options(
     State(state): State<AppState>,
@@ -2077,6 +2129,10 @@ fn render_field_with_fallback(
         render_rich_text_editor(page, &input_name, label, field.is_required(), current, None);
         return;
     }
+    if matches!(field, Field::Video { .. }) {
+        render_video_editor(page, &input_name, label, field.is_required(), current);
+        return;
+    }
     if let Field::Table(table) = field {
         render_rich_text_editor(
             page,
@@ -2238,6 +2294,32 @@ fn render_field_with_fallback(
     page.push_str("</label>");
 }
 
+/// A video field (ADR 0056). The textarea holds the stored JSON or a bare
+/// link and stays the editable fallback without scripts; `admin.js` adds the
+/// link input, preview card and caption.
+fn render_video_editor(
+    page: &mut String,
+    escaped_name: &str,
+    label: &str,
+    required: bool,
+    current: Option<&Value>,
+) {
+    let required = if required {
+        "<span class='required-mark' aria-label='required'>*</span>"
+    } else {
+        ""
+    };
+    let text = match current {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(link)) => link.clone(),
+        Some(value) => value.to_string(),
+    };
+    page.push_str(&format!(
+        "<div class='field video-field' data-video-field><label class='field-label' for='{escaped_name}-video'>{label}{required}</label><textarea class='code-input' id='{escaped_name}-video' name='{escaped_name}' placeholder='https://www.youtube.com/watch?v=…'>{}</textarea><p class='field-note'>YouTube, Vimeo or Dailymotion link.</p></div>",
+        escape_html(&text)
+    ));
+}
+
 const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
     &[
         ("bold", "Bold (Ctrl+B)", "<path d='M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8'/>"),
@@ -2250,6 +2332,7 @@ const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
         ("blockquote", "Quotation", "<path d='M17 6H3M21 12H8M21 18H8M3 12v6'/>"),
         ("image", "Image from the media library", "<rect x='3' y='3' width='18' height='18' rx='2'/><circle cx='9' cy='9' r='2'/><path d='m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21'/>"),
         ("table", "Table", "<rect x='3' y='3' width='18' height='18' rx='2'/><path d='M3 9h18M3 15h18M9 3v18M15 3v18'/>"),
+        ("embed", "Embed a video, post or map", "<rect x='2' y='4' width='20' height='16' rx='2'/><path d='m10 9 5 3-5 3z'/>"),
     ],
     &[
         ("moveUp", "Move block up (Alt+Up)", "<path d='m5 12 7-7 7 7M12 19V5'/>"),
@@ -2261,7 +2344,7 @@ const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
     ],
 ];
 
-const RICH_TEXT_ASSET: &str = "<script type='module' src='/admin/assets/richtext.js?v=8'></script>";
+const RICH_TEXT_ASSET: &str = "<script type='module' src='/admin/assets/richtext.js?v=9'></script>";
 
 fn render_rich_text_editor(
     page: &mut String,
@@ -2352,7 +2435,7 @@ fn render_rich_text_editor(
     // The textarea is the no-script JSON fallback; the module hides it once mounted.
     let _ = write!(
         page,
-        "</div><div class='rich-link' data-rich-link hidden><input type='text' inputmode='url' placeholder='https://example.com, /path or #section' aria-label='Link address' data-rich-link-input><button class='button button-primary button-small' type='button' data-rich-link-apply>Apply</button><button class='button button-secondary button-small' type='button' data-rich-link-remove>Remove</button></div><div class='rich-image' data-rich-image role='group' aria-label='Image' hidden><input type='search' placeholder='Search images' aria-label='Search images' data-rich-image-search><div class='rich-image__results' data-rich-image-results></div><div class='rich-image__text'><label><span>Alternative text</span><input type='text' maxlength='1000' data-rich-image-alt placeholder='Leave empty to use the media item&#x27;s alternative text'></label><label><span>Caption</span><input type='text' maxlength='500' data-rich-image-caption></label></div><div class='rich-image__actions'><button class='button button-primary button-small' type='button' data-rich-image-apply disabled>Insert image</button><button class='button button-secondary button-small' type='button' data-rich-image-remove hidden>Remove image</button><button class='button button-secondary button-small' type='button' data-rich-image-cancel>Cancel</button></div></div><div class='rich-table' data-rich-table role='group' aria-label='Table' hidden><button class='button button-secondary button-small' type='button' data-rich-table-command='addRowAfter'>Add row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteRow'>Delete row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='addColumnAfter'>Add column</button><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteColumn'>Delete column</button><button class='button button-secondary button-small' type='button' data-rich-table-command='mergeCells' title='Select cells by dragging or with Shift and the arrow keys'>Merge cells</button><button class='button button-secondary button-small' type='button' data-rich-table-command='splitCell'>Split cell</button><button class='button button-secondary button-small' type='button' data-rich-table-command='toggleHeaderRow' aria-pressed='false'>Header row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='toggleHeaderColumn' aria-pressed='false'>Header column</button><input type='text' maxlength='500' placeholder='Caption' aria-label='Table caption' data-rich-table-caption><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteTable'>Delete table</button></div><div class='rich-surface' id='{input_name}-surface' data-rich-surface></div><div class='rich-status' data-rich-status aria-live='polite'></div><textarea class='code-input' name='{input_name}' aria-labelledby='{label_id}'>{}</textarea></div></div>",
+        "</div><div class='rich-link' data-rich-link hidden><input type='text' inputmode='url' placeholder='https://example.com, /path or #section' aria-label='Link address' data-rich-link-input><button class='button button-primary button-small' type='button' data-rich-link-apply>Apply</button><button class='button button-secondary button-small' type='button' data-rich-link-remove>Remove</button></div><div class='rich-image' data-rich-image role='group' aria-label='Image' hidden><input type='search' placeholder='Search images' aria-label='Search images' data-rich-image-search><div class='rich-image__results' data-rich-image-results></div><div class='rich-image__text'><label><span>Alternative text</span><input type='text' maxlength='1000' data-rich-image-alt placeholder='Leave empty to use the media item&#x27;s alternative text'></label><label><span>Caption</span><input type='text' maxlength='500' data-rich-image-caption></label></div><div class='rich-image__actions'><button class='button button-primary button-small' type='button' data-rich-image-apply disabled>Insert image</button><button class='button button-secondary button-small' type='button' data-rich-image-remove hidden>Remove image</button><button class='button button-secondary button-small' type='button' data-rich-image-cancel>Cancel</button></div></div><div class='rich-image' data-rich-embed role='group' aria-label='Embed' hidden><input type='url' placeholder='YouTube, Vimeo, X, Bluesky, Google Maps or OpenStreetMap link' aria-label='Embed link' data-rich-embed-url><p class='field-note video-field__status' data-rich-embed-status aria-live='polite'></p><div class='video-card' data-rich-embed-preview hidden></div><div class='rich-image__text'><label><span>Caption</span><input type='text' maxlength='500' data-rich-embed-caption></label></div><div class='rich-image__actions'><button class='button button-primary button-small' type='button' data-rich-embed-apply disabled>Insert embed</button><button class='button button-secondary button-small' type='button' data-rich-embed-remove hidden>Remove embed</button><button class='button button-secondary button-small' type='button' data-rich-embed-cancel>Cancel</button></div></div><div class='rich-table' data-rich-table role='group' aria-label='Table' hidden><button class='button button-secondary button-small' type='button' data-rich-table-command='addRowAfter'>Add row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteRow'>Delete row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='addColumnAfter'>Add column</button><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteColumn'>Delete column</button><button class='button button-secondary button-small' type='button' data-rich-table-command='mergeCells' title='Select cells by dragging or with Shift and the arrow keys'>Merge cells</button><button class='button button-secondary button-small' type='button' data-rich-table-command='splitCell'>Split cell</button><button class='button button-secondary button-small' type='button' data-rich-table-command='toggleHeaderRow' aria-pressed='false'>Header row</button><button class='button button-secondary button-small' type='button' data-rich-table-command='toggleHeaderColumn' aria-pressed='false'>Header column</button><input type='text' maxlength='500' placeholder='Caption' aria-label='Table caption' data-rich-table-caption><button class='button button-secondary button-small' type='button' data-rich-table-command='deleteTable'>Delete table</button></div><div class='rich-surface' id='{input_name}-surface' data-rich-surface></div><div class='rich-status' data-rich-status aria-live='polite'></div><textarea class='code-input' name='{input_name}' aria-labelledby='{label_id}'>{}</textarea></div></div>",
         escape_html(&current.map(|value| value.as_str().map_or_else(|| value.to_string(), str::to_owned)).unwrap_or_default())
     );
 }
@@ -2765,6 +2848,23 @@ fn parse_field_input(
             }
         },
         Field::Boolean { .. } => Some(Value::Bool(value == "true" || value == "on")),
+        Field::Video { .. } => {
+            let value = value.trim();
+            if value.is_empty() {
+                None
+            } else if value.starts_with('{') {
+                match serde_json::from_str::<Value>(value) {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        errors.push(format!("{name}: expected a video link"));
+                        Some(Value::String(value.to_string()))
+                    }
+                }
+            } else {
+                // A bare link; the service turns it into a video value.
+                Some(Value::String(value.to_string()))
+            }
+        }
         Field::Set { .. }
         | Field::Richtext { .. }
         | Field::Table(_)

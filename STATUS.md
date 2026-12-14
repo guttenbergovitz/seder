@@ -3,7 +3,7 @@
 **Last assessed:** 2026-12-14
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.13.0
+**Release:** 0.14.0
 
 ## Verified implementation
 
@@ -76,11 +76,12 @@ is tracked in `seder-aze.21`.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 16 API unit tests, 31 GraphQL tests, 14 application tests,
-48 schema tests and 10 SQLite tests. The default run skips the nine
-PostgreSQL tests. The 16 Playwright tests in `crates/api/frontend`
-(ADR 0046) passed in Chromium, covering rich text with library images and
-tables, merged cells, the `table` field, collection grids with and without
+includes 16 API unit tests, 32 GraphQL tests, 17 application tests,
+53 schema tests and 10 SQLite tests. The default run skips the nine
+PostgreSQL tests and one live oEmbed test, which passed separately against
+YouTube, Vimeo, Dailymotion, X and Bluesky. The 18 Playwright tests in
+`crates/api/frontend` (ADR 0046) passed in Chromium, covering rich text
+with library images, tables and map embeds, the `video` field, merged cells, the `table` field, collection grids with and without
 JavaScript, field labels, help and hidden or read-only fields, reference
 search, tabs and the sidebar with and without JavaScript, derived values,
 the SEO preview, scheduling, media upload with the focal point, and cover
@@ -88,7 +89,8 @@ and gallery picking. Schema change checks were also exercised with the
 built binary against a temporary SQLite database. PostgreSQL
 schema initialisation is serialised with an advisory lock, so concurrent
 first connections to a fresh database succeed (`seder-aze.19`); the nine
-PostgreSQL tests passed in parallel against a fresh PostgreSQL 16 database.
+PostgreSQL tests passed in parallel against a fresh PostgreSQL 16 database
+for 0.13.0; 0.14.0 does not change storage and they were not rerun.
 
 Chrome verification covered draft save, preview, publication and public
 rendering, invalid form values, mobile light and dark themes, and slug
@@ -134,6 +136,11 @@ A changed content schema is compared field by field and every stored
 version is validated before start; `task schema:plan` reports the outcome
 without writing (`seder-aze.4`,
 [ADR 0055](documentation/adr/0055-semantic-schema-change-checks.md)).
+`video` fields store YouTube, Vimeo and Dailymotion videos with oEmbed
+metadata looked up in the admin, and render a player that loads on click
+(`seder-aze.24.9`, [ADR 0056](documentation/adr/0056-video-field-and-rich-text-embeds.md)).
+Rich text can embed those videos, X and Bluesky posts as quotations, and
+Google Maps and OpenStreetMap maps that load on click (`seder-aze.24.23`).
 The editor submits all fields in one form and reveals a tab with a validation
 error. Scalar fallback values are resolved at read time in GraphQL and themes.
 The editor shows inherited values, and clearing an override restores its
@@ -143,7 +150,7 @@ fallback under ADR 0044.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Record-backed choices and embeds. |
+| Editorial fields | Record-backed choices, Mastodon embeds and a location field. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Migration files for renames and conversions, installable themes, typed queries, unique slugs and public routing. |

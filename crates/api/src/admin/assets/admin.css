@@ -869,6 +869,7 @@ h3 {
 }
 
 input[type='text'],
+input[type='url'],
 input[type='number'],
 input[type='password'],
 input[type='date'],
@@ -893,6 +894,7 @@ textarea::placeholder {
 }
 
 input[type='text']:focus,
+input[type='url']:focus,
 input[type='number']:focus,
 input[type='password']:focus,
 input[type='date']:focus,
@@ -2437,4 +2439,67 @@ pre.readonly-value {
     clip: auto;
     white-space: normal;
   }
+}
+
+/* Video fields (ADR 0056). */
+.video-field__status:empty {
+  display: none;
+}
+
+.video-card {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+}
+
+.video-card[hidden],
+.video-field__caption[hidden] {
+  display: none;
+}
+
+.video-card img {
+  width: 128px;
+  aspect-ratio: 16 / 9;
+  flex: 0 0 auto;
+  object-fit: cover;
+  border-radius: 4px;
+  background: var(--surface-muted);
+}
+
+.video-card div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.video-card strong {
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
+.video-card span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.video-field__caption {
+  margin-top: 10px;
+}
+
+/* Rich text embeds show a card, not the provider's player (ADR 0056). */
+.rich-content .rich-embed {
+  margin: 0 0 0.85em;
+  cursor: pointer;
+}
+
+.rich-content .rich-embed em,
+[data-rich-embed-preview] em {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 13px;
 }

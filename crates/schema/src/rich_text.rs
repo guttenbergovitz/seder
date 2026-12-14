@@ -213,6 +213,7 @@ impl Kind {
                     | "orderedList"
                     | "image"
                     | "table"
+                    | "embed"
             ),
             Self::TableRoot => node == "table",
             Self::Cell => matches!(node, "paragraph" | "image"),
@@ -278,6 +279,9 @@ impl DocumentWriter<'_> {
                 ));
             }
             return self.image(object, path);
+        }
+        if node == "embed" {
+            return self.embed(object, path);
         }
         if node == "table" {
             let rules = if matches!(expected, Kind::TableRoot) {
@@ -634,6 +638,29 @@ impl DocumentWriter<'_> {
         }
         self.write("</tbody></table>");
         self.table = outer;
+        Ok(())
+    }
+
+    /// A video, post or map: `attrs` is an embed value (ADR 0056).
+    fn embed(&mut self, node: &Map<String, Value>, path: &str) -> Result<(), FieldError> {
+        check_keys(node, path, &["type", "attrs"])?;
+        let attrs_path = format!("{path}.attrs");
+        let attrs = node
+            .get("attrs")
+            .ok_or_else(|| error(&attrs_path, "expected embed attributes"))?;
+        if self.html.is_some() {
+            let html = crate::embed::render_html(attrs, &attrs_path)?;
+            self.write(&html);
+        } else {
+            crate::embed::validate(attrs, &attrs_path)?;
+        }
+        self.text_length += crate::embed::text_length(attrs);
+        if self.text_length > MAX_TEXT_LENGTH {
+            return Err(error(
+                path,
+                format!("rich text exceeds {MAX_TEXT_LENGTH} characters"),
+            ));
+        }
         Ok(())
     }
 
@@ -997,6 +1024,25 @@ mod tests {
             render_html(&value, "body").unwrap(),
             "<table><caption>Prices &quot;2027&quot;</caption><tbody><tr><th scope=\"col\"><p>Plan</p></th><th scope=\"col\"><p>Price &lt;€&gt;</p></th></tr><tr><th scope=\"row\"><p>Basic</p></th><td><p>10 &amp; up</p></td></tr></tbody></table>"
         );
+    }
+
+    #[test]
+    fn embeds_validate_render_and_stay_out_of_table_cells() {
+        let video = json!({"type": "embed", "attrs": {"provider": "vimeo", "url": "https://vimeo.com/76979871", "id": "76979871"}});
+        let post = json!({"type": "embed", "attrs": {"provider": "bluesky", "url": "https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l", "text": "Hi <all>"}});
+        let html = render_html(&doc(json!([video, post])), "body").unwrap();
+        assert!(html.starts_with("<figure class=\"seder-video\"><a class=\"seder-video__link\" href=\"https://vimeo.com/76979871\" data-player=\"https://player.vimeo.com/video/76979871?dnt=1&amp;autoplay=1\""), "{html}");
+        assert!(html.ends_with("<p>Hi &lt;all&gt;</p><footer><a href=\"https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l\">View on Bluesky</a></footer></blockquote></figure>"), "{html}");
+        let error = validate(&doc(json!([{"type": "embed", "attrs": {"provider": "x", "url": "https://x.com/a/status/1", "html": "<script>"}}])), "body").unwrap_err();
+        assert_eq!(error.path, "body.content[0].attrs.html");
+        let in_cell = table(vec![vec![
+            json!({"type": "tableCell", "content": [video_node()]}),
+        ]]);
+        assert!(validate(&doc(json!([in_cell])), "body").is_err());
+    }
+
+    fn video_node() -> Value {
+        json!({"type": "embed", "attrs": {"provider": "youtube", "url": "https://youtu.be/dQw4w9WgXcQ", "id": "dQw4w9WgXcQ"}})
     }
 
     #[test]
