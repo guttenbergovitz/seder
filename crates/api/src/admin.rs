@@ -200,6 +200,7 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
         )
         .route("/media/{id}/{file}", get(media::admin_file))
         .route("/{record_type}/options", get(record_options))
+        .route("/video-lookup", get(video_lookup))
         .route("/{record_type}/seo-preview", post(preview_seo))
         .route("/records/{id}/edit", get(edit_record).post(update_record))
         .route("/records/{id}/preview", get(preview_record))
@@ -465,6 +466,39 @@ struct OptionsQuery {
 }
 
 const MAX_OPTION_QUERY_CHARS: usize = 200;
+
+#[derive(Deserialize)]
+struct VideoQuery {
+    url: String,
+}
+
+/// Recognises a pasted video link and fetches its oEmbed metadata for the
+/// editor (ADR 0056). A provider failure still returns the parsed video.
+async fn video_lookup(Query(query): Query<VideoQuery>) -> Response {
+    let link = query.url;
+    let result = tokio::task::spawn_blocking(move || {
+        let parsed = schema::video::parse_url(&link).map(|video| video.to_value());
+        (application::video::lookup(&link), parsed)
+    })
+    .await;
+    let no_store = [(header::CACHE_CONTROL, "no-store")];
+    match result {
+        Ok((Ok(value), _)) => (no_store, Json(value)).into_response(),
+        Ok((Err(error @ application::video::LookupError::Unsupported), _)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            no_store,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response(),
+        Ok((Err(error), parsed)) => (
+            StatusCode::BAD_GATEWAY,
+            no_store,
+            Json(serde_json::json!({"error": error.to_string(), "value": parsed})),
+        )
+            .into_response(),
+        Err(error) => internal_error(error),
+    }
+}
 
 async fn record_options(
     State(state): State<AppState>,
@@ -2077,6 +2111,10 @@ fn render_field_with_fallback(
         render_rich_text_editor(page, &input_name, label, field.is_required(), current, None);
         return;
     }
+    if matches!(field, Field::Video { .. }) {
+        render_video_editor(page, &input_name, label, field.is_required(), current);
+        return;
+    }
     if let Field::Table(table) = field {
         render_rich_text_editor(
             page,
@@ -2236,6 +2274,32 @@ fn render_field_with_fallback(
         ));
     }
     page.push_str("</label>");
+}
+
+/// A video field (ADR 0056). The textarea holds the stored JSON or a bare
+/// link and stays the editable fallback without scripts; `admin.js` adds the
+/// link input, preview card and caption.
+fn render_video_editor(
+    page: &mut String,
+    escaped_name: &str,
+    label: &str,
+    required: bool,
+    current: Option<&Value>,
+) {
+    let required = if required {
+        "<span class='required-mark' aria-label='required'>*</span>"
+    } else {
+        ""
+    };
+    let text = match current {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(link)) => link.clone(),
+        Some(value) => value.to_string(),
+    };
+    page.push_str(&format!(
+        "<div class='field video-field' data-video-field><label class='field-label' for='{escaped_name}-video'>{label}{required}</label><textarea class='code-input' id='{escaped_name}-video' name='{escaped_name}' placeholder='https://www.youtube.com/watch?v=…'>{}</textarea><p class='field-note'>YouTube, Vimeo or Dailymotion link.</p></div>",
+        escape_html(&text)
+    ));
 }
 
 const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
@@ -2765,6 +2829,23 @@ fn parse_field_input(
             }
         },
         Field::Boolean { .. } => Some(Value::Bool(value == "true" || value == "on")),
+        Field::Video { .. } => {
+            let value = value.trim();
+            if value.is_empty() {
+                None
+            } else if value.starts_with('{') {
+                match serde_json::from_str::<Value>(value) {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        errors.push(format!("{name}: expected a video link"));
+                        Some(Value::String(value.to_string()))
+                    }
+                }
+            } else {
+                // A bare link; the service turns it into a video value.
+                Some(Value::String(value.to_string()))
+            }
+        }
         Field::Set { .. }
         | Field::Richtext { .. }
         | Field::Table(_)

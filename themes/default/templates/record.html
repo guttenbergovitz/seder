@@ -64,9 +64,27 @@
           </ul>
         {% endif %}
         {% for _, value in record.data | items %}
-          {% if value is mapping and value.type == "table" %}{{ value | rich_text }}{% endif %}
+          {% if value is mapping and value.type == "table" %}{{ value | rich_text }}
+          {% elif value is mapping and value.provider and value.id and value.url %}{{ value | video }}{% endif %}
         {% endfor %}
       </article>
     </main>
+    <script>
+      // Videos load their player only when a reader asks for it (ADR 0056).
+      document.addEventListener('click', event => {
+        const link = event.target.closest('a[data-player]');
+        if (!link) return;
+        event.preventDefault();
+        const player = document.createElement('iframe');
+        player.src = link.dataset.player;
+        player.title = link.dataset.title;
+        player.allow = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
+        player.allowFullscreen = true;
+        player.referrerPolicy = 'strict-origin-when-cross-origin';
+        player.style.cssText = `width: 100%; border: 0; aspect-ratio: ${link.style.aspectRatio || '16 / 9'}`;
+        link.replaceWith(player);
+        player.focus();
+      });
+    </script>
   </body>
 </html>

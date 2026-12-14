@@ -595,3 +595,102 @@ document.querySelectorAll('[data-focal-picker]').forEach(picker => {
   });
   inputs.forEach(input => input.addEventListener('input', place));
 });
+
+// Video fields: paste a link, see the provider's title and thumbnail, add a
+// caption (ADR 0056). The textarea keeps the stored JSON or a bare link.
+function enhanceVideo(root) {
+  if (root.dataset.videoReady !== undefined) return;
+  const store = root.querySelector('textarea');
+  const label = root.querySelector('.field-label');
+  let value = null;
+  let link = store.value.trim();
+  if (link.startsWith('{')) {
+    try { value = JSON.parse(link); link = value.url ?? ''; } catch { return; }
+  }
+  root.dataset.videoReady = '';
+  const id = store.id;
+  store.id = `${id}-json`;
+  label.htmlFor = id;
+  const input = Object.assign(document.createElement('input'), {
+    type: 'url', id, value: link, placeholder: store.placeholder, autocomplete: 'off',
+  });
+  const status = Object.assign(document.createElement('p'), { className: 'field-note video-field__status' });
+  status.setAttribute('aria-live', 'polite');
+  const card = Object.assign(document.createElement('div'), { className: 'video-card' });
+  const captionLabel = Object.assign(document.createElement('label'), { className: 'field video-field__caption' });
+  captionLabel.innerHTML = '<span class="field-label">Caption</span>';
+  const caption = Object.assign(document.createElement('input'), { type: 'text', maxLength: 500, value: value?.caption ?? '' });
+  captionLabel.append(caption);
+  root.querySelector('.field-note:not(.video-field__status)')?.remove();
+  store.hidden = true;
+  store.after(input, status, card, captionLabel);
+
+  const write = () => {
+    if (value) {
+      const text = caption.value.trim();
+      if (text) value.caption = text; else delete value.caption;
+      store.value = JSON.stringify(value);
+    } else {
+      store.value = input.value.trim();
+    }
+    store.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const show = () => {
+    card.replaceChildren();
+    card.hidden = !value;
+    captionLabel.hidden = !value;
+    if (!value) return;
+    if (value.thumbnail) {
+      card.append(Object.assign(document.createElement('img'), { src: value.thumbnail, alt: '', loading: 'lazy' }));
+    }
+    const text = document.createElement('div');
+    text.append(Object.assign(document.createElement('strong'), { textContent: value.title || 'Untitled video' }));
+    const provider = { youtube: 'YouTube', vimeo: 'Vimeo', dailymotion: 'Dailymotion' }[value.provider];
+    text.append(Object.assign(document.createElement('span'), {
+      textContent: [value.author, provider].filter(Boolean).join(' · '),
+    }));
+    card.append(text);
+  };
+  let request = 0;
+  const look = async () => {
+    const current = ++request;
+    const pasted = input.value.trim();
+    if (!pasted) { value = null; status.textContent = ''; show(); write(); return; }
+    if (value && pasted === value.url) return;
+    status.textContent = 'Looking up the video…';
+    let reply = null;
+    let ok = false;
+    try {
+      const response = await fetch(`/admin/video-lookup?url=${encodeURIComponent(pasted)}`, { headers: { Accept: 'application/json' } });
+      ok = response.ok;
+      reply = await response.json();
+    } catch {}
+    if (current !== request) return;
+    if (ok) {
+      value = reply;
+      status.textContent = '';
+    } else {
+      value = reply?.value ?? null;
+      status.textContent = reply?.error ?? 'The video could not be looked up.';
+    }
+    if (value && caption.value.trim()) value.caption = caption.value.trim();
+    show();
+    write();
+  };
+  let timer;
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(look, 400); });
+  input.addEventListener('change', () => { clearTimeout(timer); look(); });
+  caption.addEventListener('input', write);
+  show();
+}
+
+document.querySelectorAll('[data-video-field]').forEach(enhanceVideo);
+new MutationObserver(records => {
+  for (const record of records) {
+    for (const node of record.addedNodes) {
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      if (node.matches('[data-video-field]')) enhanceVideo(node);
+      node.querySelectorAll('[data-video-field]').forEach(enhanceVideo);
+    }
+  }
+}).observe(document.body, { childList: true, subtree: true });

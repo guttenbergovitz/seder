@@ -11,6 +11,7 @@ collections:
       cover: {type: image, admin: {placement: sidebar}}
       gallery: {type: image, multiple: true, limit: 3}
       prices: {type: table, header: both, max_columns: 3, caption: true}
+      clip: {type: video, admin: {label: Video}}
       stops:
         type: collection
         admin: {display: table}

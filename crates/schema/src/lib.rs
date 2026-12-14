@@ -9,6 +9,7 @@ pub mod rich_text;
 pub mod seo;
 pub mod validate;
 pub mod value;
+pub mod video;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -283,6 +284,13 @@ pub enum Field {
     Image(AssetField),
     /// One table on the rich text table model (ADR 0053).
     Table(TableField),
+    /// A video from an allowlisted provider with oEmbed metadata (ADR 0056).
+    Video {
+        #[serde(default)]
+        required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+    },
 }
 
 /// Content a `table` field cell may hold besides plain paragraphs.
@@ -426,7 +434,8 @@ impl Field {
             | Self::Set { admin, .. }
             | Self::Collection { admin, .. }
             | Self::Block { admin, .. }
-            | Self::Relation { admin, .. } => admin.as_ref(),
+            | Self::Relation { admin, .. }
+            | Self::Video { admin, .. } => admin.as_ref(),
             Self::File(asset) | Self::Image(asset) => asset.admin.as_ref(),
             Self::Table(table) => table.admin.as_ref(),
         }
@@ -487,6 +496,7 @@ impl Field {
             Field::Relation { required, .. } => *required,
             Field::File(asset) | Field::Image(asset) => asset.required,
             Field::Table(table) => table.required,
+            Field::Video { required, .. } => *required,
         }
     }
 

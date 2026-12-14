@@ -133,6 +133,7 @@ fn scalar(field: &Field) -> bool {
         field,
         Field::Richtext { .. }
             | Field::Table(_)
+            | Field::Video { .. }
             | Field::Set { .. }
             | Field::Collection { .. }
             | Field::Block { .. }

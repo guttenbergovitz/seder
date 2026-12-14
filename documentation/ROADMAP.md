@@ -116,7 +116,7 @@ on the [field comparison](research/field-type-parity.md).
 | Tables | [ADR 0053](adr/0053-tables-in-rich-text-and-the-table-field.md) shares one cell model between rich text and a `table` field. `seder-aze.24.18` implements rich text tables and `seder-aze.24.19` the `table` field with cell kinds, header and size options; `seder-aze.24.20` adds a grid display for typed `collection` rows; `seder-aze.24.21` enables merged cells and the GraphQL `tableGrid` helper. |
 | Record-backed choices | `seder-aze.24.6` builds on relationship editing and integrity in `seder-aze.6`. Store stable record IDs and resolve labels separately. |
 | Public routing and templates | `seder-aze.24.7` covers slug routing, uniqueness and ID-link compatibility. `seder-aze.24.8` covers template selection from a theme allowlist. Both build on themes and routing in `seder-aze.5`. |
-| External embeds and auxiliary values | `seder-aze.24.9` covers provider policy and structured embed values. `seder-aze.24.11` covers integration-managed JSON and configuration-owned constants, with explicit write semantics for each. |
+| External embeds and auxiliary values | `seder-aze.24.9` implements the `video` field under [ADR 0056](adr/0056-video-field-and-rich-text-embeds.md); embeds of posts and maps in rich text remain proposed there, and a location field with geocoding is planned in `seder-aze.24.22`. `seder-aze.24.11` covers integration-managed JSON and configuration-owned constants, with explicit write semantics for each. |
 
 Markdown is a separate evaluation in `seder-aze.24.12`. Exact decimal, time
 and geographic types remain research candidates pending a concrete use case.

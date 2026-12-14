@@ -6,6 +6,14 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- A `video` field for YouTube, Vimeo and Dailymotion. Pasting a link in
+  the admin looks up the title, author and thumbnail through oEmbed and
+  shows a preview card with a caption; API writes may send a bare link.
+  Provider HTML is never stored, and the default theme renders a thumbnail
+  link that loads a privacy-enhanced player on click (ADR 0056).
+
 ## [0.13.0] - 2026-12-14
 
 ### Added

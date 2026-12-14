@@ -25,6 +25,8 @@ collections:
         max_length: 1000
       body:
         type: richtext
+      clip:
+        type: video
       prices:
         type: table
         header: column
@@ -1189,6 +1191,44 @@ async fn table_grid_expands_merged_cells_and_rejects_overlaps() {
             ["rowspan"],
         2
     );
+}
+
+#[tokio::test]
+async fn video_fields_normalise_links_and_reject_other_providers_and_markup() {
+    let schema = create_test_schema().await;
+    let response = schema
+        .execute(r#"mutation { createDocument(type: "articles", data: {title: "Clip", clip: "https://youtu.be/dQw4w9WgXcQ?si=x"}) { data } }"#)
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.into_json().unwrap()["createDocument"]["data"]["clip"],
+        serde_json::json!({"provider": "youtube", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "id": "dQw4w9WgXcQ"})
+    );
+    for (bad, path) in [
+        (r#""https://example.com/watch?v=dQw4w9WgXcQ""#, "clip"),
+        (
+            r#"{provider: "youtube", url: "https://youtu.be/dQw4w9WgXcQ", id: "dQw4w9WgXcQ", html: "<iframe>"}"#,
+            "clip.html",
+        ),
+        (
+            r#"{provider: "youtube", url: "https://youtu.be/dQw4w9WgXcQ", id: "dQw4w9WgXcQ", thumbnail: "https://tracker.example/p.gif"}"#,
+            "clip.thumbnail",
+        ),
+    ] {
+        let response = schema
+            .execute(format!(
+                r#"mutation {{ createDocument(type: "articles", data: {{title: "Clip", clip: {bad}}}) {{ id }} }}"#
+            ))
+            .await;
+        assert!(
+            response
+                .errors
+                .iter()
+                .any(|error| error.message.contains(path)),
+            "{bad}: {:?}",
+            response.errors
+        );
+    }
 }
 
 #[tokio::test]

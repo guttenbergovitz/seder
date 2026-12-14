@@ -134,6 +134,9 @@ A changed content schema is compared field by field and every stored
 version is validated before start; `task schema:plan` reports the outcome
 without writing (`seder-aze.4`,
 [ADR 0055](documentation/adr/0055-semantic-schema-change-checks.md)).
+`video` fields store YouTube, Vimeo and Dailymotion videos with oEmbed
+metadata looked up in the admin, and render a player that loads on click
+(`seder-aze.24.9`, [ADR 0056](documentation/adr/0056-video-field-and-rich-text-embeds.md)).
 The editor submits all fields in one form and reveals a tab with a validation
 error. Scalar fallback values are resolved at read time in GraphQL and themes.
 The editor shows inherited values, and clearing an override restores its
@@ -143,7 +146,7 @@ fallback under ADR 0044.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Record-backed choices and embeds. |
+| Editorial fields | Record-backed choices, embeds of posts and maps in rich text, and a location field. |
 | Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Migration files for renames and conversions, installable themes, typed queries, unique slugs and public routing. |

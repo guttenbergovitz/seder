@@ -616,3 +616,34 @@ test('links nested help to new collection rows', async ({ page }) => {
   await expect(grid.getByLabel('Port').last()).toHaveAccessibleDescription('Harbour name as printed on tickets.');
   await expect(grid.locator('[id="stops.1.port-help"]')).toHaveCount(1);
 });
+
+test('keeps a pasted video link and renders a click-to-load player', async ({ page }) => {
+  await page.locator('input[name=title]').fill('Ferry video');
+  const field = page.locator('[data-video-field]');
+  const link = field.getByLabel('Video');
+  await expect(page.locator('textarea[name=clip]')).toBeHidden();
+  await field.getByRole('textbox', { name: 'Video' }).fill('https://example.com/watch?v=dQw4w9WgXcQ');
+  await expect(field.locator('.video-field__status')).toHaveText('Use a YouTube, Vimeo or Dailymotion video link.');
+  await link.fill('https://youtu.be/dQw4w9WgXcQ?si=share');
+  await link.press('Tab');
+  // The test server has no network: the lookup fails, the link is kept.
+  await expect(field.locator('.video-card')).toBeVisible();
+  await field.getByLabel('Caption').fill('Departure <08:15>');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+
+  const saved = JSON.parse(await page.locator('textarea[name=clip]').inputValue());
+  expect(saved).toMatchObject({
+    provider: 'youtube', id: 'dQw4w9WgXcQ', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', caption: 'Departure <08:15>',
+  });
+  await expect(field.getByLabel('Video')).toHaveValue('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  await expect(field.getByLabel('Caption')).toHaveValue('Departure <08:15>');
+
+  const html = await (await page.request.get(page.url().replace('/edit', '/preview'))).text();
+  expect(html).toContain('<figcaption>Departure &lt;08:15&gt;</figcaption>');
+  expect(html).toContain('data-player="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1"');
+  expect(html).not.toContain('<iframe');
+  await page.goto(page.url().replace('/edit', '/preview'));
+  await page.getByRole('link', { name: /Play video/ }).click();
+  await expect(page.locator('iframe')).toHaveAttribute('src', 'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1');
+});

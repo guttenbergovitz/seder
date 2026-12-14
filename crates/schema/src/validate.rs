@@ -938,6 +938,11 @@ pub(crate) fn validate_field(
                     errors.push(error);
                 }
             }
+            Field::Video { .. } => {
+                if let Err(error) = crate::video::validate(val, path) {
+                    errors.push(error);
+                }
+            }
         },
     }
 }

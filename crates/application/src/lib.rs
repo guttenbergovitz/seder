@@ -1,4 +1,5 @@
 pub mod media;
+pub mod video;
 
 use media::{MediaKind, MediaStore};
 use minijinja::Environment;
@@ -1067,6 +1068,13 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
                     *value = Value::String(normalised);
                 }
             }
+            // A bare link becomes provider, ID and link; metadata comes
+            // from the editor's oEmbed lookup (ADR 0056).
+            Field::Video { .. } => {
+                if let Some(video) = value.as_str().and_then(schema::video::parse_url) {
+                    *value = video.to_value();
+                }
+            }
             Field::Set { fields, .. } => {
                 if let Some(nested) = value.as_object_mut() {
                     prepare_fields(fields, nested, false);
@@ -1305,7 +1313,8 @@ fn collect_references(
         | Field::Number { .. }
         | Field::Select { .. }
         | Field::Integer { .. }
-        | Field::Boolean { .. } => {}
+        | Field::Boolean { .. }
+        | Field::Video { .. } => {}
     }
 }
 
@@ -1392,6 +1401,17 @@ fn render_with_components(
             })
         },
     );
+    // Click-to-load video markup for `video` field values (ADR 0056).
+    environment.add_filter("video", |value: minijinja::value::ViaDeserialize<Value>| {
+        schema::video::render_html(&value.0, "video")
+            .map(minijinja::value::Value::from_safe_string)
+            .map_err(|error| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    format!("{}: {}", error.path, error.message),
+                )
+            })
+    });
     environment.add_template("record.html", template_source)?;
     let template = environment.get_template("record.html")?;
     let context = minijinja::context! {
