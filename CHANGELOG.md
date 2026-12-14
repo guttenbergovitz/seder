@@ -6,6 +6,29 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-14
+
+### Added
+
+- Persisted admin accounts, roles (`admin`, `editor`, `viewer`), revocable
+  database sessions and personal API bearer tokens in SQLite and PostgreSQL
+  (ADR 0066).
+- Account and personal API token management under `/admin/settings/users`,
+  including password resets and transactional protection against disabling
+  or demoting the last active administrator.
+- Explicit operator recovery command:
+  `RECOVERY_PASSWORD=... api reset-admin <username>`.
+- Role-based authorisation across admin routes and GraphQL mutations using
+  ADR 0017's action model (`create`, `read`, `update`, `delete`, `publish`).
+
+### Changed
+
+- `ADMIN_USERNAME` and `ADMIN_PASSWORD` now bootstrap the initial
+  administrator on an empty user store only; once an account exists, they
+  no longer act as a parallel login or overwrite stored credentials.
+- Browser sessions now persist across restarts and are revoked immediately
+  on logout, password reset or account deactivation.
+
 ## [0.15.0] - 2026-12-14
 
 ### Added
