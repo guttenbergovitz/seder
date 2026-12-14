@@ -33,7 +33,16 @@ The shell is a two-column grid:
 
 The sidebar uses the muted surface and a right border. Its brand sits above
 navigation; session and workspace actions remain at the bottom. Navigation is
-registry-driven, so the composition must tolerate additional content types.
+registry-driven. Content, components, vocabularies, library and settings use
+collapsible groups. Settings contains the schema editor and configured
+singletons. The current item's group opens on navigation, and other groups
+restore their last open or closed state in browser storage. Native disclosure
+controls remain usable by keyboard and without JavaScript. Selecting a content
+type opens a second navigation layer containing its draft records; selecting a
+record opens the full editor workspace. The record layer is restored for the
+current editor record and highlights it, while the back control returns to the
+type list. The selected type is kept in the current browser tab so browser
+history can restore the same layer when returning to the workspace.
 
 The top bar is 76px high with 44px horizontal padding. It contains a quiet
 editorial statement and the theme control. It is not a second navigation menu.
@@ -82,6 +91,9 @@ it changes the task or interaction boundary, not when two elements merely need
 space between them.
 
 ## Responsive breakpoints
+
+On narrow screens the navigation itself is a disclosure above the workspace.
+The group disclosures remain available inside it.
 
 The existing layout uses max-width breakpoints at **1050px**, **800px** and
 **560px**. These are content-driven layout transitions, not device categories.

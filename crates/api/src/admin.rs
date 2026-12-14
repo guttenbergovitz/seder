@@ -2,6 +2,7 @@ mod catalogue;
 mod media;
 mod schedule;
 mod seo;
+pub(crate) mod settings;
 mod ui;
 
 use crate::AppSchema;
@@ -49,6 +50,7 @@ pub struct AdminCredentials {
 pub struct AppState {
     pub service: Arc<application::ContentService>,
     pub registry: Arc<Registry>,
+    pub content_registry: Arc<Registry>,
     pub graphql_schema: AppSchema,
     pub graphql_admin_token: Option<String>,
     pub admin_credentials: Option<AdminCredentials>,
@@ -70,6 +72,7 @@ impl AppState {
         Self {
             service,
             registry: Arc::new(editor_registry(&registry)),
+            content_registry: registry,
             graphql_schema,
             graphql_admin_token,
             admin_credentials,
@@ -77,6 +80,13 @@ impl AppState {
             secure_cookie,
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+    fn replace_schema(&mut self, registry: Arc<Registry>) {
+        let service = Arc::new(self.service.with_registry(registry.clone()));
+        self.graphql_schema = crate::build_schema(registry.clone(), service.clone());
+        self.registry = Arc::new(editor_registry(&registry));
+        self.content_registry = registry;
+        self.service = service;
     }
 }
 
@@ -184,12 +194,19 @@ struct MutationForm {
     fields: HashMap<String, String>,
 }
 
+#[cfg(test)]
 pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
+    let runtime = Arc::new(settings::Runtime::new(state.clone(), None));
+    router(state, runtime, catalogue_enabled)
+}
+
+pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enabled: bool) -> Router {
     let login = Router::new()
         .route("/login", get(login_page).post(login))
         .route("/assets/{*path}", get(admin_asset));
     let protected = Router::new()
         .route("/dashboard", get(dashboard))
+        .route("/settings/content/{record_type}", get(singleton_editor))
         .route("/logout", post(logout))
         .route("/{record_type}", get(record_list).post(create_record))
         .route("/{record_type}/new", get(new_record))
@@ -201,6 +218,7 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
         )
         .route("/media/{id}/{file}", get(media::admin_file))
         .route("/{record_type}/options", get(record_options))
+        .route("/{record_type}/navigation", get(navigation_records))
         .route("/video-lookup", get(video_lookup))
         .route("/embed-lookup", get(embed_lookup))
         .route("/{record_type}/seo-preview", post(preview_seo))
@@ -211,7 +229,7 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
         .route("/records/{id}/unpublish", post(unpublish_record))
         .route("/records/{id}/discard", post(discard_record))
         .route_layer(middleware::from_fn_with_state(
-            state.clone(),
+            state.sessions.clone(),
             require_authentication,
         ));
 
@@ -231,7 +249,19 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
     } else {
         router
     };
-    router.with_state(state)
+    let settings = Router::new()
+        .route(
+            "/admin/settings/schema",
+            get(settings::page).post(settings::apply),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.sessions,
+            require_authentication,
+        ))
+        .with_state(runtime.clone());
+    router
+        .layer(middleware::from_fn_with_state(runtime, settings::snapshot))
+        .merge(settings)
 }
 
 async fn health() -> impl IntoResponse {
@@ -318,14 +348,14 @@ fn static_asset(bytes: &'static [u8], content_type: &'static str) -> Response {
 }
 
 async fn require_authentication(
-    State(state): State<AppState>,
+    State(sessions): State<Arc<Mutex<HashMap<String, AdminSession>>>>,
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
     let Some(token) = cookie_value(request.headers(), "seder_session") else {
         return Redirect::to("/admin/login").into_response();
     };
-    let session = match state.sessions.lock() {
+    let session = match sessions.lock() {
         Ok(sessions) => sessions.get(&token).cloned(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -359,7 +389,7 @@ fn render_login(error: Option<&str>) -> String {
     document("Sign in", &body)
 }
 
-async fn login(State(state): State<AppState>, Form(form): Form<LoginForm>) -> Response {
+async fn login(Extension(state): Extension<AppState>, Form(form): Form<LoginForm>) -> Response {
     let Some(credentials) = state.admin_credentials.clone() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -423,7 +453,7 @@ async fn login(State(state): State<AppState>, Form(form): Form<LoginForm>) -> Re
 }
 
 async fn dashboard(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
 ) -> Html<String> {
     let mut content = "<div class='dashboard-intro'><p class='eyebrow'>Your editorial workspace</p><h1>A little order in a world of content.</h1><p>Choose a content type to edit drafts and publish changes.</p></div>".to_owned();
@@ -530,8 +560,34 @@ async fn lookup_response(link: String, lookup: fn(&str) -> Lookup) -> Response {
     }
 }
 
+async fn navigation_records(
+    Extension(state): Extension<AppState>,
+    Path(record_type): Path<String>,
+) -> Response {
+    if !state.registry.collections.contains_key(&record_type) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let records = match state.service.draft_records(&record_type, 100, 0).await {
+        Ok(records) => records,
+        Err(error) => return internal_error(error),
+    };
+    let items = records
+        .into_iter()
+        .map(|record| {
+            let href = format!("/admin/records/{}/edit", record.id);
+            format!(
+                "<a class='nav-record' href='{}'><span>{}</span><small>{}</small></a>",
+                escape_html(&href),
+                escape_html(&state.service.record_label(&record)),
+                escape_html(&record.id[..record.id.len().min(8)]),
+            )
+        })
+        .collect::<String>();
+    Html(items).into_response()
+}
+
 async fn record_options(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(record_type): Path<String>,
     Query(query): Query<OptionsQuery>,
 ) -> Response {
@@ -593,7 +649,7 @@ async fn record_options(
 }
 
 async fn preview_seo(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(record_type): Path<String>,
     Form(form): Form<MutationForm>,
@@ -644,15 +700,45 @@ fn editable_type<'a>(registry: &'a Registry, key: &str) -> Option<&'a RecordType
         .collections
         .get(key)
         .or_else(|| registry.components.get(key))
+        .or_else(|| registry.singletons.get(key))
         .or_else(|| editable_taxonomy(registry, key))
 }
 
+async fn singleton_editor(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(record_type): Path<String>,
+) -> Response {
+    if !state.registry.singletons.contains_key(&record_type) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.service.draft_records(&record_type, 2, 0).await {
+        Ok(records) if records.len() > 1 => (
+            StatusCode::CONFLICT,
+            "This singleton has multiple records. Resolve the duplicates first.",
+        )
+            .into_response(),
+        Ok(records) => match records.first() {
+            Some(record) => {
+                Redirect::to(&format!("/admin/records/{}/edit", record.id)).into_response()
+            }
+            None => {
+                editor_response(&state, &record_type, None, None, &session.csrf_token, &[]).await
+            }
+        },
+        Err(error) => internal_error(error),
+    }
+}
+
 async fn record_list(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(record_type): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    if state.registry.singletons.contains_key(&record_type) {
+        return Redirect::to(&format!("/admin/settings/content/{record_type}")).into_response();
+    }
     let Some(definition) = editable_type(&state.registry, &record_type) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -769,7 +855,7 @@ async fn record_list(
 }
 
 async fn new_record(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(record_type): Path<String>,
 ) -> Response {
@@ -783,7 +869,7 @@ async fn new_record(
 }
 
 async fn create_record(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(record_type): Path<String>,
     Form(form): Form<MutationForm>,
@@ -820,7 +906,7 @@ async fn create_record(
 }
 
 async fn edit_record(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(id): Path<String>,
 ) -> Response {
@@ -841,7 +927,7 @@ async fn edit_record(
 }
 
 async fn update_record(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
@@ -947,7 +1033,7 @@ fn editor_error_messages(error: &ApplicationError) -> Option<Vec<String>> {
     }
 }
 
-async fn preview_record(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn preview_record(Extension(state): Extension<AppState>, Path(id): Path<String>) -> Response {
     let record = match state.service.preview(&id).await {
         Ok(Some(record)) => record,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
@@ -1005,7 +1091,7 @@ async fn finish_write(
 }
 
 async fn unpublish_record(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
@@ -1023,7 +1109,7 @@ async fn unpublish_record(
 }
 
 async fn discard_record(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
@@ -1042,7 +1128,7 @@ async fn discard_record(
 }
 
 async fn publish_record(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
@@ -1084,7 +1170,7 @@ async fn record_action_error(
 }
 
 async fn logout(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     headers: HeaderMap,
     Extension(session): Extension<AuthenticatedSession>,
     Form(form): Form<MutationForm>,
@@ -1106,7 +1192,7 @@ async fn logout(
 }
 
 async fn public_record(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path((record_type, id)): Path<(String, String)>,
 ) -> Response {
     if state.registry.components.contains_key(&record_type) {
@@ -1403,12 +1489,24 @@ fn render_editor(
     } else {
         format!("New {}", definition.singular_name)
     };
+    let back_path = if registry.singletons.contains_key(record_type) {
+        "/admin/settings/schema".to_string()
+    } else {
+        format!("/admin/{record_type_html}")
+    };
     let mut content = format!(
-        "<a class='back-link' href='/admin/{record_type_html}'>{} {collection_name}</a><div class='page-header'><div class='page-heading'><h1>{}</h1></div><div class='page-actions'>",
+        "<a class='back-link' href='{back_path}'>{} {collection_name}</a><div class='page-header'><div class='page-heading'><h1>{}</h1></div><div class='page-actions'>",
         icon(Icon::ArrowLeft),
         escape_html(&title),
     );
     if let Some(id) = record_id {
+        content.insert_str(
+            0,
+            &format!(
+                "<span hidden data-nav-current-record data-record-type='{record_type_html}' data-record-id='{}'></span>",
+                escape_html(id),
+            ),
+        );
         content.push_str(&format!(
             "<button class='button button-secondary' type='button' data-editor-preview data-open-dialog='api-preview' aria-haspopup='dialog' hidden>{}<span>Preview</span></button><noscript><a class='button button-secondary' href='/admin/records/{}/preview'>Open draft page</a></noscript>",
             icon(Icon::Eye),
@@ -3168,7 +3266,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let page = String::from_utf8(page).unwrap();
         assert!(page.contains("action='/admin/media/upload' enctype='multipart/form-data'"));
-        assert!(page.contains("<p class='nav-label'>Library</p>"));
+        assert!(page.contains("data-nav-group='library'"));
         let csrf = page
             .split_once("name='csrf_token' value='")
             .and_then(|(_, rest)| rest.split_once('\''))
@@ -3394,7 +3492,10 @@ taxonomies:
             editable_type(&registry, "articles").map(|definition| definition.name.as_str()),
             Some("Articles")
         );
-        assert!(editable_type(&registry, "settings").is_none());
+        assert_eq!(
+            editable_type(&registry, "settings").map(|definition| definition.name.as_str()),
+            Some("Settings")
+        );
     }
 
     #[test]

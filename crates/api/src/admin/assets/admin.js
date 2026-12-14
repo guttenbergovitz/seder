@@ -27,6 +27,108 @@ document.addEventListener('click', event => {
   saveTheme(theme);
 });
 
+const navigation = document.querySelector('.admin-navigation');
+const navigationGroups = document.querySelectorAll('[data-nav-group]');
+const wideNavigation = matchMedia('(min-width: 801px)');
+
+navigationGroups.forEach(group => {
+  try {
+    const saved = localStorage.getItem(`seder-nav-${group.dataset.navGroup}`);
+    if (saved !== null && !group.hasAttribute('data-nav-active')) {
+      group.open = saved === 'open';
+    }
+  } catch {}
+  group.querySelector(':scope > summary').addEventListener('click', () => {
+    try {
+      localStorage.setItem(`seder-nav-${group.dataset.navGroup}`, group.open ? 'closed' : 'open');
+    } catch {}
+  });
+});
+
+wideNavigation.addEventListener('change', event => {
+  if (event.matches && navigation) navigation.open = true;
+});
+
+const recordLayer = document.querySelector('[data-nav-layer="records"]');
+const typeLinks = document.querySelectorAll('[data-nav-type]');
+const typeGroup = document.querySelector('[data-nav-group="content"]');
+const layerTitle = recordLayer?.querySelector('[data-nav-layer-title]');
+const recordItems = recordLayer?.querySelector('[data-nav-records]');
+
+const NAV_TYPE_KEY = 'seder-nav-record-type';
+
+async function openRecordLayer(link) {
+  if (!recordLayer || !typeGroup || !layerTitle || !recordItems) return;
+  const type = link.pathname.split('/').filter(Boolean).at(-1);
+  const title = link.querySelector('span')?.textContent?.trim() || type;
+  try {
+    sessionStorage.setItem(NAV_TYPE_KEY, type);
+  } catch {}
+  typeGroup.hidden = true;
+  recordLayer.hidden = false;
+  layerTitle.textContent = title;
+  recordItems.innerHTML = '<p class="nav-record-loading">Loading records…</p>';
+  try {
+    const response = await fetch(`/admin/${encodeURIComponent(type)}/navigation`, {
+      headers: { Accept: 'text/html' },
+      credentials: 'same-origin',
+    });
+    if (!response.ok) throw new Error('Could not load records');
+    recordItems.innerHTML = await response.text();
+    recordItems.querySelectorAll('a').forEach(item => {
+      const currentRecord = document.querySelector('[data-nav-current-record]');
+      const id = item.pathname.split('/').filter(Boolean).at(-2);
+      if (currentRecord?.dataset.recordId === id) item.setAttribute('aria-current', 'page');
+      item.addEventListener('click', event => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        window.location.assign(item.href);
+      });
+    });
+  } catch {
+    recordItems.innerHTML = '<p class="nav-record-loading" role="status">Could not load records.</p>';
+  }
+}
+
+function showTypeLayer() {
+  if (!recordLayer || !typeGroup) return;
+  recordLayer.hidden = true;
+  typeGroup.hidden = false;
+  try {
+    sessionStorage.removeItem(NAV_TYPE_KEY);
+  } catch {}
+}
+
+typeLinks.forEach(link => link.addEventListener('click', event => {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  openRecordLayer(link);
+}));
+
+document.addEventListener('click', event => {
+  const link = event.target.closest('a[href]');
+  if (!link || link.matches('[data-nav-type], .nav-record')) return;
+  try {
+    sessionStorage.removeItem(NAV_TYPE_KEY);
+  } catch {}
+});
+
+recordLayer?.querySelector('[data-nav-back]')?.addEventListener('click', () => {
+  showTypeLayer();
+});
+
+if (typeGroup) {
+  const currentRecord = document.querySelector('[data-nav-current-record]');
+  let rememberedType;
+  try {
+    rememberedType = sessionStorage.getItem(NAV_TYPE_KEY);
+  } catch {}
+  const selectedType = currentRecord?.dataset.recordType || rememberedType;
+  const link = [...typeLinks].find(item => item.pathname.endsWith(`/${selectedType}`));
+  if (link) openRecordLayer(link);
+  else showTypeLayer();
+}
+
 function renameOrderedInputs(scope, from, to) {
   const rename = value => value.startsWith(from) ? to + value.slice(from.length) : value;
   scope.querySelectorAll('[name]').forEach(input => {

@@ -54,7 +54,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=20'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=16' defer></script><script src='/admin/assets/components.js?v=2' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=22'><link rel='stylesheet' href='/admin/assets/components.css'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=18' defer></script><script src='/admin/assets/components.js?v=2' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -66,7 +66,7 @@ pub fn admin_page(
     content: &str,
     csrf_token: &str,
 ) -> String {
-    let mut body = String::from("<div class='admin-shell'><aside class='admin-sidebar'><a class='brand' href='/admin/dashboard'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><nav aria-label='Administration'><p class='nav-label'>Workspace</p>");
+    let mut body = String::from("<div class='admin-shell'><aside class='admin-sidebar'><a class='brand' href='/admin/dashboard'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><details class='admin-navigation' open><summary class='admin-navigation-toggle'>Menu</summary><nav aria-label='Administration'><p class='nav-label'>Workspace</p>");
     body.push_str(&format!(
         "<a class='nav-link{}' href='/admin/dashboard'>{}<span>Overview</span></a>",
         if active == Some("dashboard") {
@@ -92,23 +92,92 @@ pub fn admin_page(
         if definitions.is_empty() {
             continue;
         }
-        body.push_str(&format!("<p class='nav-label'>{heading}</p>"));
+        let group_active = definitions
+            .iter()
+            .any(|(key, _)| active == Some(key.as_str()));
+        body.push_str(&format!(
+            "<details class='nav-group' data-nav-group='{}'{} open><summary>{}<span>{}</span>{}</summary><div class='nav-group-items'>",
+            heading.to_lowercase(),
+            if group_active { " data-nav-active" } else { "" },
+            icon(Icon::Folder),
+            heading,
+            icon(Icon::ChevronRight),
+        ));
         for (key, definition) in definitions {
             body.push_str(&format!(
-                "<a class='nav-link{}' href='/admin/{}'>{}<span>{}</span>{}</a>",
+                "<a class='nav-link{}' href='/admin/{}'{}{}>{}<span>{}</span>{}</a>",
                 if active == Some(key.as_str()) {
                     " active"
                 } else {
                     ""
                 },
                 escape_html(key),
+                if heading == "Content" && key.as_str() != schema::MEDIA_TYPE {
+                    " data-nav-type"
+                } else {
+                    ""
+                },
+                if active == Some(key.as_str()) {
+                    " aria-current='page'"
+                } else {
+                    ""
+                },
                 icon(Icon::File),
                 escape_html(&definition.name),
                 icon(Icon::ChevronRight)
             ));
         }
+        body.push_str("</div></details>");
+        if heading == "Content" {
+            body.push_str(&format!(
+                "<section class='nav-layer' data-nav-layer='records' hidden aria-label='Records'><header><button type='button' data-nav-back aria-label='Back to content types'>{}</button><strong data-nav-layer-title></strong></header><div data-nav-records></div></section>",
+                icon(Icon::ArrowLeft)
+            ));
+        }
     }
-    body.push_str("</nav><div class='sidebar-footer'><div class='workspace-note'><span class='workspace-dot'></span><span>Content workspace</span></div>");
+    let settings_active = active == Some("/settings/schema")
+        || active.is_some_and(|key| registry.singletons.contains_key(key));
+    body.push_str(&format!(
+        "<details class='nav-group' data-nav-group='settings'{} open><summary>{}<span>Settings</span>{}</summary><div class='nav-group-items'>",
+        if settings_active { " data-nav-active" } else { "" },
+        icon(Icon::Layout),
+        icon(Icon::ChevronRight),
+    ));
+    body.push_str(&format!(
+        "<a class='nav-link{}' href='/admin/settings/schema'{}>{}<span>Content schema</span>{}</a>",
+        if active == Some("/settings/schema") {
+            " active"
+        } else {
+            ""
+        },
+        if active == Some("/settings/schema") {
+            " aria-current='page'"
+        } else {
+            ""
+        },
+        icon(Icon::Layout),
+        icon(Icon::ChevronRight),
+    ));
+    for (key, definition) in &registry.singletons {
+        body.push_str(&format!(
+            "<a class='nav-link{}' href='/admin/settings/content/{}'{}>{}<span>{}</span>{}</a>",
+            if active == Some(key.as_str()) {
+                " active"
+            } else {
+                ""
+            },
+            escape_html(key),
+            if active == Some(key.as_str()) {
+                " aria-current='page'"
+            } else {
+                ""
+            },
+            icon(Icon::File),
+            escape_html(&definition.name),
+            icon(Icon::ChevronRight)
+        ));
+    }
+    body.push_str("</div></details></nav></details><div class='sidebar-footer'><div class='workspace-note'><span class='workspace-dot'></span><span>Content workspace</span></div>");
     body.push_str(&format!(
         "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button class='sign-out' type='submit'>{}<span>Sign out</span></button></form></div></aside><div class='admin-workspace'><header class='admin-topbar'><a class='mobile-brand' href='/admin/dashboard'>Seder</a><span class='topbar-note'>A quiet place for thoughtful content.</span>{}</header><main class='admin-main'>{}</main></div></div>",
         escape_html(csrf_token),
@@ -139,16 +208,36 @@ pub fn button(
     submit: bool,
     disabled: bool,
 ) -> String {
+    let kind = if submit { "submit" } else { "button" };
+    let attributes = if disabled { " disabled" } else { "" };
+    button_markup(variant, label, symbol, kind, attributes)
+}
+
+pub(super) fn form_action(variant: ButtonVariant, label: &str, intent: &str) -> String {
+    button_markup(
+        variant,
+        label,
+        None,
+        "submit",
+        &format!(" name='intent' value='{}'", escape_html(intent)),
+    )
+}
+
+fn button_markup(
+    variant: ButtonVariant,
+    label: &str,
+    symbol: Option<Icon>,
+    kind: &str,
+    attributes: &str,
+) -> String {
     let variant = match variant {
         ButtonVariant::Primary => "primary",
         ButtonVariant::Secondary => "secondary",
     };
-    let kind = if submit { "submit" } else { "button" };
-    let disabled = if disabled { " disabled" } else { "" };
     let symbol = symbol.map(icon).unwrap_or_default();
     let label = escape_html(label);
     format!(
-        "<button class='button button-{variant}' type='{kind}'{disabled}>{symbol}<span>{label}</span></button>"
+        "<button class='button button-{variant}' type='{kind}'{attributes}>{symbol}<span>{label}</span></button>"
     )
 }
 

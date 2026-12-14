@@ -182,6 +182,17 @@ fn inspect_active_references(
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct SingletonExists(pub String);
+
+impl std::fmt::Display for SingletonExists {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Singleton '{}' already has a record.", self.0)
+    }
+}
+
+impl std::error::Error for SingletonExists {}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
     async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
@@ -191,6 +202,14 @@ pub trait Repository: Send + Sync {
         &self,
         record: &CreateRecord,
         references: Vec<RelationReference>,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        self.create_checked(record, references, false).await
+    }
+    async fn create_checked(
+        &self,
+        record: &CreateRecord,
+        references: Vec<RelationReference>,
+        singleton: bool,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>>;
     async fn update(
@@ -309,6 +328,11 @@ pub trait Repository: Send + Sync {
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
     async fn get_metadata(&self, key: &str)
         -> Result<Option<String>, Box<dyn Error + Send + Sync>>;
+    async fn set_schema_checkpoint(
+        &self,
+        hash: &str,
+        definition: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn set_metadata(
         &self,
         key: &str,
@@ -327,6 +351,31 @@ pub async fn create_repository(
         let repo = sqlite::SqliteRepository::connect(database_url).await?;
         Ok(Box::new(repo))
     }
+}
+
+#[cfg(test)]
+async fn verify_singleton_creation(first: &dyn Repository, second: &dyn Repository) {
+    let record = CreateRecord {
+        record_type: format!("singleton_{}", std::process::id()),
+        data: serde_json::json!({"name": "Project"}),
+        locale: None,
+        base_id: None,
+    };
+    let (a, b) = tokio::join!(
+        first.create_checked(&record, Vec::new(), true),
+        second.create_checked(&record, Vec::new(), true)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let error = if let Err(error) = a {
+        error
+    } else {
+        b.unwrap_err()
+    };
+    assert!(error.downcast_ref::<SingletonExists>().is_some());
+    assert_eq!(
+        first.list(&record.record_type, 2, 0).await.unwrap().len(),
+        1
+    );
 }
 
 #[cfg(test)]

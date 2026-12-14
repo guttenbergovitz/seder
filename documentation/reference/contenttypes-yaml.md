@@ -4,9 +4,97 @@
 It is a prototype contract, not the full target grammar in the product charter.
 The root [example file](../../contenttypes.yaml) uses this grammar.
 
+## Splitting a schema into files
+
+The file configured by `SCHEMA_PATH` can import other YAML files. For
+example, a project may arrange its schema like this:
+
+```text
+config/
+  schema.yaml
+  collections/
+    articles.yaml
+  taxonomies/
+    topics.yaml
+```
+
+The entry file `config/schema.yaml` selects the files to load:
+
+```yaml
+imports:
+  - collections/articles.yaml
+  - taxonomies/topics.yaml
+```
+
+`config/collections/articles.yaml` declares a collection that references
+the vocabulary in the other file:
+
+```yaml
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    taxonomies: [topics]
+    fields:
+      title: {type: text, required: true}
+```
+
+`config/taxonomies/topics.yaml` declares that vocabulary:
+
+```yaml
+taxonomies:
+  topics:
+    name: Topics
+    singular_name: Topic
+    fields:
+      name: {type: text, required: true}
+```
+
+Run `SCHEMA_PATH=./config/schema.yaml cargo run --locked -p api -- schema-plan`
+to check the complete schema against stored content before starting. Set the
+same `SCHEMA_PATH` when starting the API. A single YAML file without imports
+remains supported.
+
+Each imported file uses the same top-level `collections`, `singletons`,
+`taxonomies` and `components` sections and may declare its own imports.
+Each import is relative to the file containing it, so a nested file can use
+`../taxonomies/topics.yaml`. Imports are processed in listed order before
+the importing file's own definitions. Referenced types can be defined in any
+imported file. Cycles, repeated files, duplicate definitions within a section
+and missing files are reported as errors.
+
+The development editor lists the files in the composed schema. It validates
+the whole model before saving one selected file. See the
+[editor workflow](configuration.md#edit-the-development-schema) and
+[ADR 0064](../adr/0064-modular-schema-files.md).
+
+## Singletons and project settings
+
+Define a singleton for a fieldable document that has at most one record:
+
+```yaml
+singletons:
+  project_settings:
+    name: Project settings
+    singular_name: Project settings
+    fields:
+      name: {type: text, required: true}
+      logo: {type: image}
+      contact_email: {type: email}
+```
+
+The admin sidebar opens its form under Settings. Editors save a draft and
+publish it using the regular publication controls. Query the published
+record with [`getSingleton`](graphql-api.md#published-singleton).
+Singletons currently have one record across all locales and creation does not
+accept locale or base-record metadata. The server refuses to load a schema
+when a singleton type already has multiple records. Resolve duplicates before
+retrying. See [ADR 0065](../adr/0065-singleton-records.md).
+
 ## Loading and registry
 
-The file is parsed with Serde YAML into `schema::Registry`. Unknown fields are
+The API composes the YAML files before parsing them into `schema::Registry`.
+Unknown fields are
 rejected by `deny_unknown_fields` on registry, record type and field enums.
 Top-level `collections`, `singletons`, `taxonomies` and `components` maps
 default to empty.

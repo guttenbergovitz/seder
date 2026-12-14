@@ -29,6 +29,20 @@ session or record dependency. Seder registers its route only when
 0034](../adr/0034-development-component-catalogue.md) for availability and
 [ADR 0035](../adr/0035-shared-admin-ui-primitives.md) for the shared UI boundary.
 
+Registry-driven navigation has collapsible groups and retains their state
+in browser storage. The current item's group opens automatically. On narrow
+screens the entire navigation can also be collapsed.
+
+Settings links to each configured singleton for direct editing and has an
+authenticated content schema page. The opt-in development
+editor validates the configured YAML against stored content and uses the
+existing session CSRF token for form actions. A compatible change replaces
+the admin registry, application service and GraphQL schema together, between
+content requests and scheduled publication runs. See
+[ADR 0063](../adr/0063-development-schema-editor.md). Imported schema files
+can be selected individually and are validated as one model under
+[ADR 0064](../adr/0064-modular-schema-files.md).
+
 MiniJinja renders the public route from a prefetched record using HTML
 autoescaping. Template files are read from disk on each render, which permits
 manual reloads without a Cargo build. Rich text remains escaped.

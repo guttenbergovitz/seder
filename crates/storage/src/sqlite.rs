@@ -1,7 +1,7 @@
 use crate::{
     hierarchy, inspect_active_references, schedule, CreateRecord, DuePublication, HierarchyParent,
     InvalidReference, Publication, Record, ReferenceInspector, RelationReference, Repository,
-    Schedule, ScheduleChange, SortOptions, UpdateRecord,
+    Schedule, ScheduleChange, SingletonExists, SortOptions, UpdateRecord,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -245,10 +245,11 @@ impl SqliteRepository {
 
 #[async_trait]
 impl Repository for SqliteRepository {
-    async fn create_with_references(
+    async fn create_checked(
         &self,
         record: &CreateRecord,
         references: Vec<RelationReference>,
+        singleton: bool,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let id = Self::generate_id()?;
         let now = Self::now()?;
@@ -268,6 +269,16 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if singleton {
+                let exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE type = ?1)",
+                    [&record_type_clone],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    return Err(Box::new(SingletonExists(record_type_clone)) as Box<dyn Error + Send + Sync>);
+                }
+            }
             if !references.is_empty() {
                 check_relation_targets(&transaction, references)?;
             }
@@ -788,6 +799,25 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn set_schema_checkpoint(
+        &self,
+        hash: &str,
+        definition: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let hash = hash.to_owned();
+        let definition = definition.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', ?1), ('schema_definition', ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![hash, definition],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        }).await?
+    }
+
     async fn set_metadata(
         &self,
         key: &str,
@@ -899,6 +929,23 @@ mod tests {
 
     async fn test_repo() -> SqliteRepository {
         SqliteRepository::connect(":memory:").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn singleton_creation_is_atomic_across_connections() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-singleton-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let first = SqliteRepository::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let second = SqliteRepository::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        crate::verify_singleton_creation(&first, &second).await;
+        drop((first, second));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

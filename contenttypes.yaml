@@ -99,3 +99,12 @@ components:
       destination:
         type: url
         required: true
+
+singletons:
+  project_settings:
+    name: Project settings
+    singular_name: Project settings
+    fields:
+      name: {type: text, required: true}
+      logo: {type: image}
+      contact_email: {type: email}

@@ -6,7 +6,7 @@ use application::{
     publication_clock, ApplicationError, Publication, PublicationStatus, Schedule, ScheduleChange,
 };
 use axum::{
-    extract::{Form, Path, State},
+    extract::{Form, Path},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
     Extension,
@@ -79,7 +79,7 @@ impl ScheduleForm {
 }
 
 pub(super) async fn change(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(id): Path<String>,
     Form(form): Form<ScheduleForm>,

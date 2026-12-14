@@ -109,6 +109,15 @@ impl ContentService {
         }
     }
 
+    /// Rebuilds the content service for a new registry over the same stores.
+    pub fn with_registry(&self, registry: Arc<Registry>) -> Self {
+        Self {
+            registry,
+            repository: self.repository.clone(),
+            media: self.media.clone(),
+        }
+    }
+
     /// Enables uploads and original delivery from local storage.
     pub fn with_media_store(mut self, store: MediaStore) -> Self {
         self.media = Some(store);
@@ -256,6 +265,14 @@ impl ContentService {
         locale: Option<String>,
         base_id: Option<String>,
     ) -> Result<Record, ApplicationError> {
+        if self.registry.singletons.contains_key(record_type)
+            && (locale.is_some() || base_id.is_some())
+        {
+            return Err(ApplicationError::Validation(vec![FieldError {
+                path: String::new(),
+                message: "singleton records do not yet support localisation".to_string(),
+            }]));
+        }
         if self.registry.components.contains_key(record_type)
             && (locale.is_some() || base_id.is_some())
         {
@@ -284,7 +301,7 @@ impl ContentService {
         let references = self.validate_shape(record_type, &data)?;
         self.check_image_references(record_type, &data).await?;
         self.repository
-            .create_with_references(
+            .create_checked(
                 &CreateRecord {
                     record_type: record_type.to_string(),
                     data,
@@ -292,6 +309,7 @@ impl ContentService {
                     base_id,
                 },
                 references,
+                self.registry.singletons.contains_key(record_type),
             )
             .await
             .map_err(record_write_error)
@@ -1164,6 +1182,12 @@ fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
     if let Some(error) = error.downcast_ref::<HierarchyCycle>() {
         return ApplicationError::Validation(vec![FieldError {
             path: TAXONOMY_PARENT.to_owned(),
+            message: error.to_string(),
+        }]);
+    }
+    if let Some(error) = error.downcast_ref::<storage::SingletonExists>() {
+        return ApplicationError::Validation(vec![FieldError {
+            path: String::new(),
             message: error.to_string(),
         }]);
     }

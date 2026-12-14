@@ -42,6 +42,25 @@ The options fields are all optional:
 | `order` | `ContentOrder` | none | A field and an explicit `ASC` or `DESC` direction. Use separately from `sortBy` and `sortOrder`. |
 | `referencesId` | `String` | none | A published target ID. Retains source documents with a direct reference to the target. |
 
+### Published singleton
+
+A singleton declared in the content schema can be read by type without knowing
+its record ID:
+
+```graphql
+query {
+  getSingleton(type: "project_settings") {
+    id
+    data
+  }
+}
+```
+
+The result is null until the record is published. Later draft edits do not
+change the result until they are published. An unknown singleton type is an
+error. Singleton creation and publication use the existing authorised content
+mutations. See [ADR 0065](../adr/0065-singleton-records.md).
+
 ### Typed list queries
 
 For a declared list of category references, use `CONTAINS` with the term ID:

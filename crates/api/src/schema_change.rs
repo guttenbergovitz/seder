@@ -51,6 +51,34 @@ pub struct Evaluation {
     definition: String,
 }
 
+pub fn parse_registry(yaml: &str) -> Result<Registry, BoxError> {
+    let registry = Registry::from_yaml(yaml)?;
+    if let Err(errors) = schema::validate::validate_registry(&registry) {
+        let details = errors
+            .into_iter()
+            .map(|error| format!("{}: {}", error.path, error.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!("Invalid content schema:\n{details}").into());
+    }
+    Ok(registry)
+}
+
+impl Evaluation {
+    pub async fn record(&self, repository: &dyn Repository) -> Result<(), BoxError> {
+        repository
+            .set_schema_checkpoint(&self.hash, &self.definition)
+            .await
+    }
+}
+
+pub async fn checkpoint(repository: &dyn Repository, registry: &Registry) -> Result<(), BoxError> {
+    let definition = evolution::normalised(registry)?;
+    repository
+        .set_schema_checkpoint(&sha256(&definition), &definition)
+        .await
+}
+
 fn sha256(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
@@ -62,14 +90,8 @@ pub async fn evaluate(
     registry: &Registry,
     schema_yaml: &str,
 ) -> Result<Evaluation, BoxError> {
-    for (key, taxonomy) in &registry.taxonomies {
-        if taxonomy.hierarchical {
-            repository
-                .check_vocabulary_hierarchy(key, schema::TAXONOMY_PARENT)
-                .await
-                .map_err(|error| format!("taxonomies.{key}.fields.parent: {error}"))?;
-        }
-    }
+    check_singletons(repository, registry).await?;
+    check_hierarchies(repository, registry).await?;
     let definition = evolution::normalised(registry)?;
     let hash = sha256(&definition);
     let decision = match repository.get_metadata(HASH_KEY).await? {
@@ -97,6 +119,62 @@ pub async fn evaluate(
         hash,
         definition,
     })
+}
+
+pub async fn evaluate_reload(
+    repository: &dyn Repository,
+    previous: &Registry,
+    registry: &Registry,
+) -> Result<Evaluation, BoxError> {
+    check_singletons(repository, registry).await?;
+    check_hierarchies(repository, registry).await?;
+    let definition = evolution::normalised(registry)?;
+    let hash = sha256(&definition);
+    let decision = if definition == evolution::normalised(previous)? {
+        Decision::Unchanged
+    } else {
+        let plan = plan(repository, registry, Some(previous)).await?;
+        if !plan.invalid.is_empty() {
+            Decision::Refuse(plan)
+        } else if !plan.orphaned.is_empty() {
+            Decision::NeedsAcknowledgement(plan)
+        } else {
+            Decision::Accept(plan)
+        }
+    };
+    Ok(Evaluation {
+        decision,
+        definition,
+        hash,
+    })
+}
+
+async fn check_singletons(
+    repository: &dyn Repository,
+    registry: &Registry,
+) -> Result<(), BoxError> {
+    for key in registry.singletons.keys() {
+        let records = repository.list(key, 2, 0).await?;
+        if records.len() > 1 {
+            return Err(format!("Singleton '{key}' has multiple records. Resolve the duplicates before loading this schema.").into());
+        }
+    }
+    Ok(())
+}
+
+async fn check_hierarchies(
+    repository: &dyn Repository,
+    registry: &Registry,
+) -> Result<(), BoxError> {
+    for (key, taxonomy) in &registry.taxonomies {
+        if taxonomy.hierarchical {
+            repository
+                .check_vocabulary_hierarchy(key, schema::TAXONOMY_PARENT)
+                .await
+                .map_err(|error| format!("taxonomies.{key}.fields.parent: {error}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Applies the startup rules: record the schema when it is safe, otherwise
@@ -135,10 +213,7 @@ pub async fn check(
             .into())
         }
     };
-    repository
-        .set_metadata(DEFINITION_KEY, &evaluation.definition)
-        .await?;
-    repository.set_metadata(HASH_KEY, &evaluation.hash).await?;
+    evaluation.record(repository).await?;
     Ok(report)
 }
 
@@ -285,6 +360,31 @@ collections:
             type: select
             options: {news: News}
 "#;
+
+    #[tokio::test]
+    async fn duplicate_existing_singletons_refuse_startup_and_reload() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        for name in ["First", "Second"] {
+            repository
+                .create(&CreateRecord {
+                    record_type: "project_settings".to_string(),
+                    data: json!({"name": name}),
+                    locale: None,
+                    base_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        let yaml = "singletons:\n  project_settings:\n    name: Settings\n    singular_name: Settings\n    fields:\n      name: {type: text}\n";
+        let registry = parse_registry(yaml).unwrap();
+        let startup = evaluate(&repository, &registry, yaml).await.err().unwrap();
+        assert!(startup.to_string().contains("multiple records"));
+        let reload = evaluate_reload(&repository, &registry, &registry)
+            .await
+            .err()
+            .unwrap();
+        assert!(reload.to_string().contains("multiple records"));
+    }
 
     async fn start(
         repository: &SqliteRepository,

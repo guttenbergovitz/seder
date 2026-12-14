@@ -1,9 +1,10 @@
 # Configuration reference
 
 Seder is configured with environment variables and a few files. It reads
-them once at start, except the record template, which is read for each
-rendered page. Relative paths resolve against the working directory of the
-process.
+environment variables at start. The record template is read for each rendered
+page. The content schema is loaded at start and can be reloaded explicitly in
+development. Environment variable paths resolve against the working directory of the
+process. Schema imports resolve against the file declaring the import.
 
 ## Environment variables
 
@@ -21,9 +22,33 @@ process.
 | `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Largest accepted upload, from 1 byte to 104857600 (100 MiB). |
 | `MEDIA_PRESETS` | built-in | A TOML file of image variant presets that replaces the defaults (see below). |
 | `ACCEPT_SCHEMA_CHANGE` | unset | `1` acknowledges a schema change that leaves values of removed fields or types in storage ([ADR 0055](../adr/0055-semantic-schema-change-checks.md)). It does not accept invalid content. |
+| `ENABLE_SCHEMA_EDITOR` | unset | `1` enables the YAML editor in authenticated admin Settings. Use with a single development process. |
 | `ENABLE_COMPONENT_CATALOGUE` | unset | `1` serves the admin component catalogue at `/design-system`. Intended for development. |
 
 `TEST_POSTGRES` is read only by the ignored PostgreSQL tests.
+
+## Edit the development schema
+
+With admin credentials set, start the server with
+`ENABLE_SCHEMA_EDITOR=1 cargo run --locked -p api` or
+`ENABLE_SCHEMA_EDITOR=1 task dev`. Sign in and open **Settings** →
+**Content schema**. The editor shows the configured `SCHEMA_PATH` file and its imported files.
+Choose a file to edit. Submitted changes can be up to 256 KiB.
+
+- **Check YAML** validates the editor contents against the current schema
+  and stored records without saving.
+- **Save and reload** checks compatibility, saves the selected file and activates
+  the new schema in admin forms and GraphQL. Open Settings again to review
+  changes saved from another tab or outside Seder. A change to any imported
+  file invalidates an open form.
+- **Reload from disk** discards the editor contents and tries to activate
+  the current entry file and its imports.
+
+Saving uses a temporary file and an atomic rename, so the server needs write
+access to the schema file's parent directory. Rejected changes leave the
+active schema available. Use the start-up workflow for changes that require
+`ACCEPT_SCHEMA_CHANGE`. See [ADR 0063](../adr/0063-development-schema-editor.md) and
+[ADR 0064](../adr/0064-modular-schema-files.md).
 
 ## Image variant presets
 

@@ -85,3 +85,7 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0060 | [Optional vocabulary hierarchy](0060-optional-vocabulary-hierarchy.md) | Accepted |
 | 0061 | [Taxonomy assignments use content relations](0061-taxonomy-assignments-as-relations.md) | Accepted |
 | 0062 | [Filter editorial record choices](0062-filtered-record-choices.md) | Accepted |
+| 0063 | [Opt-in development schema editing](0063-development-schema-editor.md) | Superseded in part by 0064 |
+| 0064 | [Modular content schema files](0064-modular-schema-files.md) | Accepted |
+| 0065 | [Singleton records and project settings](0065-singleton-records.md) | Accepted |
+| 0066 | [Persisted admin identities and role authorisation](0066-persistent-admin-identities.md) | Proposed |

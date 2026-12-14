@@ -34,6 +34,22 @@ creates and edits a draft, previews it, publishes it, opens its public URL,
 and confirms it remains after restart. GraphQL, admin and public rendering
 share application services and publication rules. SQLite is the default.
 
+## Development settings: project content
+
+**State:** implemented. Beads issue `seder-aze.40` records singleton
+cardinality, direct administration and published GraphQL lookup under
+[ADR 0065](adr/0065-singleton-records.md).
+
+## Development settings: content schema
+
+**State:** implemented. Beads issue `seder-aze.37` records the work.
+
+Authenticated Settings offers YAML validation, saving and in-process reload
+when explicitly enabled for development. Admin, GraphQL and scheduled
+publication share the active registry. Explicit YAML imports compose a model
+from multiple files, and Settings edits one selected file at a time. See
+[ADR 0063](adr/0063-development-schema-editor.md).
+
 ## Field-system increment: core editorial fields
 
 **State:** implemented and verified. Beads issues `seder-aze.12` and
@@ -198,6 +214,12 @@ They support scalar equality, membership in lists of reference IDs or
 choices, deterministic ordering and locale-aware pagination. REST content
 delivery and storage-side query planning remain separate work.
 See [ADR 0058](adr/0058-shared-typed-content-queries.md).
+
+Before REST delivery, implement persisted admin identities, role-based
+permissions and revocable sessions as proposed in
+[ADR 0066](adr/0066-persistent-admin-identities.md) (`seder-aze.42`). The REST
+contract in `seder-aze.31` depends on that identity foundation so protected
+content access uses the same authorisation rules as the admin.
 
 ## Slice 4: relations and taxonomies
 

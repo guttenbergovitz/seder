@@ -2236,3 +2236,60 @@ async fn asset_fields_keep_ids_in_data_and_resolve_published_assets() {
     assert!(urls.contains(&format!("/media/{}/original.png", a.id)));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn singleton_reads_only_published_data_and_rejects_duplicate_creation() {
+    let yaml = r#"
+singletons:
+  project_settings:
+    name: Project settings
+    singular_name: Project settings
+    fields:
+      name: {type: text, required: true}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository));
+    let graphql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service.clone())
+        .data(MutationAccess(true))
+        .finish();
+    let query = r#"{ getSingleton(type: "project_settings") { id data } }"#;
+    let response = graphql.execute(query).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert!(response.data.into_json().unwrap()["getSingleton"].is_null());
+    let record = service
+        .create_draft("project_settings", serde_json::json!({"name":"Seder"}))
+        .await
+        .unwrap();
+    let response = graphql.execute(query).await;
+    assert!(response.data.into_json().unwrap()["getSingleton"].is_null());
+    let error = service
+        .create_draft("project_settings", serde_json::json!({"name":"Duplicate"}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("already has a record"));
+    service.publish(&record.id).await.unwrap();
+    let response = graphql.execute(query).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.into_json().unwrap()["getSingleton"]["data"]["name"],
+        "Seder"
+    );
+    service
+        .update_draft(&record.id, serde_json::json!({"name":"New draft"}))
+        .await
+        .unwrap();
+    let response = graphql.execute(query).await;
+    assert_eq!(
+        response.data.into_json().unwrap()["getSingleton"]["data"]["name"],
+        "Seder"
+    );
+    assert!(!graphql
+        .execute(r#"{ getSingleton(type:"unknown") { id } }"#)
+        .await
+        .errors
+        .is_empty());
+}

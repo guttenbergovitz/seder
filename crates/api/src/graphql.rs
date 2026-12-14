@@ -114,6 +114,35 @@ impl QueryRoot {
             }))
     }
 
+    /// Returns the published singleton for a declared type.
+    async fn get_singleton(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "type")] type_key: String,
+    ) -> Result<Option<Document>> {
+        let registry = ctx.data::<Arc<Registry>>()?;
+        if !registry.singletons.contains_key(&type_key) {
+            return Err(format!("Unknown singleton type '{type_key}'").into());
+        }
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let record = service
+            .public_records(&type_key)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .next();
+        match record {
+            Some(record) => Ok(Some(
+                service
+                    .resolve_record(record)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into(),
+            )),
+            None => Ok(None),
+        }
+    }
+
     async fn get_document(&self, ctx: &Context<'_>, id: String) -> Result<Option<Document>> {
         let service = ctx.data::<Arc<ContentService>>()?;
         let record = service

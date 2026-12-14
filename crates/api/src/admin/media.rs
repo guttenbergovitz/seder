@@ -8,7 +8,7 @@ use super::{
 use application::{ApplicationError, MediaOriginal};
 use axum::{
     body::Body,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path},
     http::HeaderMap,
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
@@ -30,7 +30,7 @@ pub(super) fn upload_form(csrf: &str) -> String {
 }
 
 pub(super) async fn upload(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     mut multipart: Multipart,
 ) -> Response {
@@ -88,7 +88,7 @@ pub(super) async fn upload(
 /// `/media/{id}/original.{ext}` or `/media/{id}/{preset}.{ext}` while the
 /// record is published (ADR 0049, ADR 0052).
 pub(super) async fn public_file(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path((id, file)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
@@ -98,7 +98,7 @@ pub(super) async fn public_file(
 /// The same files for editors, including drafts; `original` alone serves
 /// the original in its stored format.
 pub(super) async fn admin_file(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path((id, file)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {

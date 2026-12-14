@@ -1,7 +1,7 @@
 use crate::{
     hierarchy, inspect_active_references, schedule, CreateRecord, DuePublication, HierarchyParent,
     InvalidReference, Publication, Record, ReferenceInspector, RelationReference, Repository,
-    Schedule, ScheduleChange, SortOptions, UpdateRecord,
+    Schedule, ScheduleChange, SingletonExists, SortOptions, UpdateRecord,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -290,10 +290,11 @@ impl PostgresRepository {
 
 #[async_trait]
 impl Repository for PostgresRepository {
-    async fn create_with_references(
+    async fn create_checked(
         &self,
         record: &CreateRecord,
         references: Vec<RelationReference>,
+        singleton: bool,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let id = Self::generate_id()?;
         let now = Self::now()?;
@@ -305,6 +306,21 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        if singleton {
+            transaction
+                .execute("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE", &[])
+                .await?;
+            let exists: bool = transaction
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE type = $1)",
+                    &[&record.record_type],
+                )
+                .await?
+                .get(0);
+            if exists {
+                return Err(Box::new(SingletonExists(record.record_type.clone())));
+            }
+        }
         if !references.is_empty() {
             check_relation_targets(&transaction, references).await?;
         }
@@ -800,6 +816,20 @@ impl Repository for PostgresRepository {
         }
     }
 
+    async fn set_schema_checkpoint(
+        &self,
+        hash: &str,
+        definition: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', $1), ('schema_definition', $2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            &[&hash, &definition],
+        ).await?;
+        Ok(())
+    }
+
     async fn set_metadata(
         &self,
         key: &str,
@@ -925,6 +955,14 @@ mod tests {
             .unwrap_or_else(|error| {
                 panic!("failed to connect to PostgreSQL test database: {error}")
             })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn singleton_creation_is_atomic_across_connections() {
+        let first = test_repo().await;
+        let second = test_repo().await;
+        crate::verify_singleton_creation(&first, &second).await;
     }
 
     #[tokio::test]
@@ -1159,9 +1197,10 @@ mod tests {
         let result = repo.get_metadata("schema_hash").await.unwrap();
         assert_eq!(result, Some("abc123".to_string()));
 
-        // Update metadata
-        repo.set_metadata("schema_hash", "def456").await.unwrap();
-        let result = repo.get_metadata("schema_hash").await.unwrap();
-        assert_eq!(result, Some("def456".to_string()));
+        repo.set_schema_checkpoint("def456", "{}").await.unwrap();
+        let hash = repo.get_metadata("schema_hash").await.unwrap();
+        let definition = repo.get_metadata("schema_definition").await.unwrap();
+        assert_eq!(hash.as_deref(), Some("def456"));
+        assert_eq!(definition.as_deref(), Some("{}"));
     }
 }

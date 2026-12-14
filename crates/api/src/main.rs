@@ -4,7 +4,7 @@ use argon2::{
     Argon2,
 };
 use async_graphql::{EmptySubscription, Schema};
-use axum::{extract::State, http::HeaderMap, response::Html};
+use axum::{http::HeaderMap, response::Html, Extension};
 use schema::Registry;
 use std::{env, error::Error, fs, path::PathBuf, sync::Arc};
 use storage::Repository;
@@ -12,6 +12,7 @@ use storage::Repository;
 mod admin;
 mod graphql;
 mod schema_change;
+mod schema_files;
 use admin::{AdminCredentials, AppState};
 use graphql::{MutationAccess, MutationRoot, QueryRoot};
 
@@ -32,19 +33,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Arc::from(storage::create_repository(&database_url).await?);
     let schema_path = env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
     let schema_yaml = fs::read_to_string(&schema_path)?;
-    let registry = Arc::new(Registry::from_yaml(&schema_yaml)?);
-    if let Err(errors) = schema::validate::validate_registry(&registry) {
-        let details = errors
-            .into_iter()
-            .map(|error| format!("{}: {}", error.path, error.message))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid content schema: {details}"),
-        )
-        .into());
-    }
+    let registry = Arc::new(schema_files::load(std::path::Path::new(&schema_path), None)?.registry);
     if env::args().nth(1).as_deref() == Some("schema-plan") {
         // Dry run: report what starting with this schema would do (ADR 0055).
         let evaluation =
@@ -117,12 +106,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let media_store = application::media::MediaStore::new(media_path, media_max_bytes)
         .with_derivatives(&presets)?;
     let _media_sweep = media_store.spawn_eviction_sweep();
-    let service =
-        Arc::new(ContentService::new(registry.clone(), repository).with_media_store(media_store));
-    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
-        .finish();
+    let service = Arc::new(
+        ContentService::new(registry.clone(), repository.clone()).with_media_store(media_store),
+    );
+    let graphql_schema = build_schema(registry.clone(), service.clone());
 
     let admin_credentials = match (env::var("ADMIN_USERNAME"), env::var("ADMIN_PASSWORD")) {
         (Ok(username), Ok(password)) => {
@@ -151,21 +138,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     };
 
     service.apply_due_schedules(publication_clock()?).await?;
-    let scheduler = service.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            let result = async {
-                scheduler.apply_due_schedules(publication_clock()?).await?;
-                Ok::<_, Box<dyn Error + Send + Sync>>(())
-            }
-            .await;
-            if let Err(error) = result {
-                eprintln!("Publication scheduler: {error}");
-            }
-        }
-    });
-
     let app_state = AppState::new(
         service,
         registry,
@@ -183,15 +155,46 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             .unwrap_or(true),
     );
 
+    let editor = if env::var("ENABLE_SCHEMA_EDITOR").as_deref() == Ok("1") {
+        Some(admin::settings::Editor::new(
+            fs::canonicalize(schema_path)?,
+            repository,
+        ))
+    } else {
+        None
+    };
+    let runtime = Arc::new(admin::settings::Runtime::new(app_state.clone(), editor));
+    let scheduler = runtime.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let result = async { scheduler.run_schedule(publication_clock()?).await }.await;
+            if let Err(error) = result {
+                eprintln!("Publication scheduler: {error}");
+            }
+        }
+    });
+
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
     println!("Seder listening on http://{host}:{port}");
     let catalogue_enabled = env::var("ENABLE_COMPONENT_CATALOGUE").as_deref() == Ok("1");
-    axum::serve(listener, admin::auth_router(app_state, catalogue_enabled)).await?;
+    axum::serve(
+        listener,
+        admin::router(app_state, runtime, catalogue_enabled),
+    )
+    .await?;
     Ok(())
 }
 
+fn build_schema(registry: Arc<Registry>, service: Arc<ContentService>) -> AppSchema {
+    Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service)
+        .finish()
+}
+
 async fn graphql_handler(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     headers: HeaderMap,
     request: async_graphql_axum::GraphQLRequest,
 ) -> async_graphql_axum::GraphQLResponse {

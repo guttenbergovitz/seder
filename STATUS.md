@@ -20,6 +20,21 @@ reopen. The admin provides a responsive, self-hosted light/dark interface with
 local fonts and SVG icons. The capability assessment records the scope and
 remaining gaps.
 
+Admin navigation groups can be expanded or collapsed, with browser-local
+state and a compact disclosure on narrow screens.
+
+Admin Settings includes an opt-in development editor for the configured
+content schema. Administrators can check YAML, save and reload it, or
+reload an external edit from disk. Compatible changes update admin and
+GraphQL in a single process without a restart. Schema files can explicitly
+import other YAML files, which the editor can select and validate together.
+See the
+[configuration reference](documentation/reference/configuration.md#edit-the-development-schema).
+
+Single-record content types can be edited directly under Settings and
+queried by type after publication using GraphQL `getSingleton`. The example
+schema includes project settings. See [ADR 0065](documentation/adr/0065-singleton-records.md).
+
 The schema supports the repeatable `collection` field plus `textarea` and
 `select`. Collections retain order, validate indexed
 nested paths and limits, and have add, remove and move controls. Textareas

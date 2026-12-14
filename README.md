@@ -59,8 +59,9 @@ login. Set `GRAPHQL_ADMIN_TOKEN` to enable GraphQL mutations.
 [`.env.example`](.env.example) lists every setting; Seder reads the process
 environment only, so load a copy with `set -a; . ./.env; set +a` or
 `docker run --env-file .env`. The
-[configuration reference](documentation/reference/configuration.md)
-describes each setting.
+The [configuration reference](documentation/reference/configuration.md)
+describes each setting. The content schema can be
+[split into files](documentation/reference/contenttypes-yaml.md#splitting-a-schema-into-files).
 The [deployment guide](documentation/guides/deployment.md) covers
 production with Docker or a plain binary.
 
