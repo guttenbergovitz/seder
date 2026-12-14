@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-14
+
 ### Added
 
 - Tables in rich text: header rows and columns, captions, and text, link and
@@ -39,6 +41,28 @@ to the product contract.
 
 - Concurrent first connections to a fresh PostgreSQL database no longer fail
   while creating the schema; initialisation takes an advisory lock.
+
+### Changed
+
+- The default theme renders every `table` field of a record.
+- `ACCEPT_SCHEMA_CHANGE=1` now only acknowledges removed fields or types
+  that still hold values; it no longer accepts content that fails
+  validation.
+
+### Upgrade notes
+
+- The first start replaces the stored raw-YAML schema hash with the
+  normalised one when `contenttypes.yaml` is unchanged. Start once before
+  changing the schema so that later changes can be compared field by field.
+- Run `task schema:plan` before starting with a changed schema.
+- The PostgreSQL integration suite no longer needs `--test-threads=1`.
+
+### Known limitations
+
+- Renaming a field appears as a removal and an addition; migration files
+  are planned in `seder-aze.29`.
+- A start after a schema change reads every stored record once.
+- Hidden and read-only fields are editor presentation, not access control.
 
 ## [0.12.0] - 2026-12-13
 
@@ -293,6 +317,7 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.13.0]: https://github.com/guttenbergovitz/seder/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/guttenbergovitz/seder/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/guttenbergovitz/seder/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/guttenbergovitz/seder/compare/v0.9.0...v0.10.0

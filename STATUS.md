@@ -1,9 +1,9 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-13
+**Last assessed:** 2026-12-14
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.12.0
+**Release:** 0.13.0
 
 ## Verified implementation
 
@@ -76,14 +76,16 @@ is tracked in `seder-aze.21`.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 13 API unit tests, 29 GraphQL tests, 13 application tests,
-38 schema tests and 10 SQLite tests. The default run skips the eight
-PostgreSQL tests. They passed for 0.11.0 against PostgreSQL 16; 0.12.0
-does not change storage and they were not rerun. The ten Playwright tests
-in `crates/api/frontend` (ADR 0046) passed in Chromium, covering rich text
-with library images, reference search, tabs and the sidebar with and
-without JavaScript, derived values, the SEO preview, scheduling, media
-upload with the focal point, and cover and gallery picking. PostgreSQL
+includes 16 API unit tests, 31 GraphQL tests, 14 application tests,
+48 schema tests and 10 SQLite tests. The default run skips the nine
+PostgreSQL tests. The 16 Playwright tests in `crates/api/frontend`
+(ADR 0046) passed in Chromium, covering rich text with library images and
+tables, merged cells, the `table` field, collection grids with and without
+JavaScript, field labels, help and hidden or read-only fields, reference
+search, tabs and the sidebar with and without JavaScript, derived values,
+the SEO preview, scheduling, media upload with the focal point, and cover
+and gallery picking. Schema change checks were also exercised with the
+built binary against a temporary SQLite database. PostgreSQL
 schema initialisation is serialised with an advisory lock, so concurrent
 first connections to a fresh database succeed (`seder-aze.19`); the nine
 PostgreSQL tests passed in parallel against a fresh PostgreSQL 16 database.
