@@ -203,7 +203,7 @@ fn organisms() -> Vec<Story> {
             Control::new("Initial items", "list", &[("filled", "Two items"), ("empty", "Empty")])),
         story!("block-editor", "Typed blocks", "Mix inline entries and reusable components in one ordered list.", "Shared renderer",
             block_markup(), Control::new("Initial blocks", "list", &[("filled", "Two blocks"), ("empty", "Empty")])),
-        story!("relation-editor", "Ordered references", "Add and reorder related records by label or ID.", "Shared renderer",
+        story!("relation-editor", "Ordered references", "Add and reorder eligible terms from a vocabulary.", "Shared renderer",
             relation_markup()),
         story!("table", "Record table", "Compare records across consistent columns.", "Shared CSS",
             "<div class='ui-table-scroll'><table class='ui-table'><caption class='sr-only'>Editorial records</caption><thead><tr><th scope='col'>Title</th><th scope='col'>Status</th><th scope='col'>Edited</th></tr></thead><tbody><tr><th scope='row'>Field notes</th><td><span class='badge'>Draft</span></td><td>12 Dec</td></tr><tr><th scope='row'>Studio guide</th><td><span class='badge badge--success'>Published</span></td><td>11 Dec</td></tr></tbody></table></div>",
@@ -248,13 +248,13 @@ fn templates() -> Vec<Story> {
 
 fn pages() -> Vec<Story> {
     let field = field_markup(
-        "headline",
+        "name",
         &text_field(),
-        Some(&Value::from("Studio notes")),
+        Some(&Value::from("Maritime history")),
     );
-    vec![story!("record-editor", "Record editor", "A composed editing page with content fields and a publishing region.", "Shared renderer composition",
+    vec![story!("record-editor", "Record editor", "A vocabulary term uses the same content fields and publishing region as other records.", "Shared renderer composition",
         format!("<div class='ui-sidebar ui-sidebar--end'><aside class='ui-box ui-box--raised'><h3>Publishing</h3><span class='badge'>Draft</span></aside><section class='panel'>{}<div class='ui-panel-body'>{field}{}</div></section></div>",
-            panel_header("sample-editor-title", "Edit article", None),
+            panel_header("sample-editor-title", "Edit topic", None),
             button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), false, false)))]
 }
 
@@ -370,19 +370,29 @@ fn block_markup() -> String {
 }
 
 fn relation_markup() -> String {
-    let target = "catalogue_articles";
+    let target = "catalogue_topics";
+    let filter = [("editorial".to_owned(), Value::Bool(true))]
+        .into_iter()
+        .collect();
+    let source = super::super::ReferenceSource::from_relation(target, &filter);
+    let list_id = source.datalist_id();
     let field = Field::Relation {
         required: false,
-        admin: None,
+        admin: Some(schema::FieldAdmin {
+            label: Some("Topics".into()),
+            tab: Some("Classification".into()),
+            ..schema::FieldAdmin::default()
+        }),
         to: target.into(),
         multiple: true,
+        filter,
     };
-    let records = json!(["field-notes", "studio-guide"]);
+    let records = json!(["maritime-history", "architecture"]);
     let mut markup = format!(
-        "<datalist id='{}'><option value='field-notes'>Field notes</option><option value='studio-guide'>Studio guide</option><option value='review'>Review</option></datalist>",
-        relation_datalist_id(target)
+        "<datalist id='{}'><option value='maritime-history'>Maritime history</option><option value='architecture'>Architecture</option><option value='ecology'>Ecology</option></datalist>",
+        list_id
     );
-    render_field(&mut markup, "related", "related", &field, Some(&records));
+    render_field(&mut markup, "topics", "topics", &field, Some(&records));
     markup
 }
 

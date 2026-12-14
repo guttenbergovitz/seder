@@ -47,6 +47,45 @@ fn grid_cell(field: &Field) -> bool {
 
 pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
     let mut errors = Vec::new();
+    for (kind, types) in [
+        ("collections", &registry.collections),
+        ("singletons", &registry.singletons),
+        ("components", &registry.components),
+        ("taxonomies", &registry.taxonomies),
+    ] {
+        for (key, definition) in types {
+            validate_taxonomy_assignments(
+                registry,
+                &format!("{kind}.{key}"),
+                definition,
+                &mut errors,
+            );
+            if !definition.hierarchical {
+                continue;
+            }
+            if kind != "taxonomies"
+                || registry.collections.contains_key(key)
+                || registry.singletons.contains_key(key)
+                || registry.components.contains_key(key)
+            {
+                errors.push(FieldError {
+                    path: format!("{kind}.{key}.hierarchical"),
+                    message: "hierarchy requires a taxonomy with a unique record type key"
+                        .to_owned(),
+                });
+            } else if !matches!(
+                definition.fields.get(crate::TAXONOMY_PARENT),
+                Some(Field::Relation { required: false, multiple: false, to, .. }) if to == key
+            ) {
+                errors.push(FieldError {
+                    path: format!("taxonomies.{key}.fields.parent"),
+                    message: "parent must be an optional single relation to the same vocabulary"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+
     for (key, component) in &registry.components {
         if key.trim().is_empty()
             || registry.collections.contains_key(key)
@@ -113,6 +152,36 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn validate_taxonomy_assignments(
+    registry: &Registry,
+    path: &str,
+    definition: &crate::RecordType,
+    errors: &mut Vec<FieldError>,
+) {
+    let mut seen = std::collections::HashSet::new();
+    for (index, key) in definition.taxonomies.iter().enumerate() {
+        let message = if !seen.insert(key) {
+            format!("vocabulary '{key}' is listed more than once")
+        } else if !registry.taxonomies.contains_key(key)
+            || registry.collections.contains_key(key)
+            || registry.singletons.contains_key(key)
+            || registry.components.contains_key(key)
+        {
+            format!("'{key}' must name an unambiguous vocabulary")
+        } else if (definition.hierarchical && key == crate::TAXONOMY_PARENT)
+            || !matches!(definition.fields.get(key), Some(Field::Relation { to, .. }) if to == key)
+        {
+            format!("the '{key}' assignment needs a relation field to that vocabulary")
+        } else {
+            continue;
+        };
+        errors.push(FieldError {
+            path: format!("{path}.taxonomies[{index}]"),
+            message,
+        });
     }
 }
 
@@ -481,12 +550,28 @@ fn validate_field_definition(
             }
             None
         }
-        Field::Relation { to, .. } => {
+        Field::Relation { to, filter, .. } => {
             if to.trim().is_empty() || registry.get_type(to).is_none() {
                 errors.push(FieldError {
                     path: path.to_string(),
                     message: format!("unknown relation target type '{to}'"),
                 });
+            }
+            if let Some(target) = registry.get_type(to) {
+                for (field, value) in filter {
+                    if !target
+                        .fields
+                        .get(field)
+                        .is_some_and(|field| scalar_value(field, value))
+                    {
+                        errors.push(FieldError {
+                            path: format!("{path}.filter.{field}"),
+                            message:
+                                "expected a declared scalar target field and a value of its type"
+                                    .to_owned(),
+                        });
+                    }
+                }
             }
             None
         }
@@ -504,6 +589,27 @@ fn validate_field_definition(
                 errors,
             );
         }
+    }
+}
+
+/// Whether a scalar operand has the expected type for a field.
+pub fn scalar_value(field: &Field, value: &Value) -> bool {
+    match field {
+        Field::Boolean { .. } => value.is_boolean(),
+        Field::Integer { .. } => value.is_i64(),
+        Field::Number { .. } => value.is_number(),
+        Field::Text { .. }
+        | Field::Textarea { .. }
+        | Field::Slug { .. }
+        | Field::Date { .. }
+        | Field::Datetime { .. }
+        | Field::Email { .. }
+        | Field::Url { .. } => value.is_string(),
+        Field::Select { multiple, .. } | Field::Relation { multiple, .. } => {
+            !multiple && value.is_string()
+        }
+        Field::File(asset) | Field::Image(asset) => !asset.multiple && value.is_string(),
+        _ => false,
     }
 }
 

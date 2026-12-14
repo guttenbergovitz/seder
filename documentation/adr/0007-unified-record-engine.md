@@ -1,6 +1,6 @@
 # 7. Unified record engine with three kinds
 
-- Status: accepted
+- Status: Accepted in part. Taxonomy assignment storage is superseded by [ADR 0061](0061-taxonomy-assignments-as-relations.md).
 - Date: 2026-07-22
 
 ## Context

@@ -1,5 +1,8 @@
-use application::{ContentService, ResolvedRecord};
-use async_graphql::{ComplexObject, Context, InputObject, Object, Result, SimpleObject};
+use application::{
+    query::{Direction, Operator, Predicate, PublishedQuery, Sort},
+    ContentService, ResolvedRecord,
+};
+use async_graphql::{ComplexObject, Context, Enum, InputObject, Object, Result, SimpleObject};
 use schema::{validate::validate, Registry};
 use serde_json::Value;
 use std::sync::Arc;
@@ -14,6 +17,35 @@ struct ListDocumentsOptions {
     sort_order: Option<String>,
     limit: Option<i32>,
     offset: Option<i32>,
+    predicates: Option<Vec<ContentPredicate>>,
+    order: Option<ContentOrder>,
+    /// Return records that directly reference this published document.
+    references_id: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Enum)]
+enum PredicateOperator {
+    Equal,
+    Contains,
+}
+
+#[derive(InputObject)]
+struct ContentPredicate {
+    field: String,
+    operator: PredicateOperator,
+    value: Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Enum)]
+enum SortDirection {
+    Asc,
+    Desc,
+}
+
+#[derive(InputObject)]
+struct ContentOrder {
+    field: String,
+    direction: SortDirection,
 }
 
 #[Object]
@@ -154,6 +186,9 @@ impl QueryRoot {
             sort_order,
             limit,
             offset,
+            predicates,
+            order,
+            references_id,
         } = options.unwrap_or_default();
 
         let filter_value = filter
@@ -161,25 +196,59 @@ impl QueryRoot {
             .transpose()
             .map_err(|e| format!("Invalid filter JSON: {}", e))?;
 
-        let mut records = service
-            .public_records_filtered(
-                &record_type,
-                filter_value.as_ref(),
-                sort_by.as_deref(),
-                sort_order
+        let sort = if let Some(order) = &order {
+            if sort_by.is_some() || sort_order.is_some() {
+                return Err("order cannot be combined with sortBy or sortOrder".into());
+            }
+            Some(Sort {
+                field: &order.field,
+                direction: match order.direction {
+                    SortDirection::Asc => Direction::Ascending,
+                    SortDirection::Desc => Direction::Descending,
+                },
+            })
+        } else {
+            sort_by.as_deref().map(|field| Sort {
+                field,
+                direction: if sort_order
                     .as_deref()
                     .unwrap_or("asc")
-                    .eq_ignore_ascii_case("asc"),
-                limit.unwrap_or(10).clamp(0, 100) as usize,
-                offset.unwrap_or(0).max(0) as usize,
+                    .eq_ignore_ascii_case("asc")
+                {
+                    Direction::Ascending
+                } else {
+                    Direction::Descending
+                },
+            })
+        };
+        let predicates: Vec<_> = predicates
+            .unwrap_or_default()
+            .into_iter()
+            .map(|input| Predicate {
+                field: input.field,
+                operator: match input.operator {
+                    PredicateOperator::Equal => Operator::Equal,
+                    PredicateOperator::Contains => Operator::Contains,
+                },
+                value: input.value,
+            })
+            .collect();
+
+        let records = service
+            .query_published(
+                &record_type,
+                PublishedQuery {
+                    legacy_filter: filter_value.as_ref(),
+                    predicates: &predicates,
+                    locale: locale.as_deref(),
+                    references_id: references_id.as_deref(),
+                    sort,
+                    limit: limit.unwrap_or(10).clamp(0, 100) as usize,
+                    offset: offset.unwrap_or(0).max(0) as usize,
+                },
             )
             .await
             .map_err(|error| error.to_string())?;
-
-        // Filter by locale if specified
-        if let Some(loc) = locale {
-            records.retain(|r| r.record.locale.as_ref() == Some(&loc));
-        }
 
         Ok(records.into_iter().map(Document::from).collect())
     }

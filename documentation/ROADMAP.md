@@ -114,7 +114,7 @@ on the [field comparison](research/field-type-parity.md).
 | SEO preset | Implemented in `seder-aze.24.16` under [ADR 0045](adr/0045-seo-preset.md). `seo: true` enables the editor tab, read-time defaults and overrides for search and social metadata. Social images follow the media library. |
 | Files, images and galleries | `seder-aze.8.1` provides upload, original delivery, selection and lifecycle under [ADR 0012](adr/0012-media.md). Derivatives come from embedded Murklet under [ADR 0048](adr/0048-image-delivery-through-embedded-murklet.md) and [ADR 0052](adr/0052-media-derivative-urls-and-presets.md), implemented in `seder-aze.8.2`. `seder-aze.24.4` implements `file` and `image` fields with bounded ordered lists ([ADR 0050](adr/0050-file-and-image-fields.md)). `seder-aze.24.5` adds image nodes to rich text ([ADR 0051](adr/0051-images-in-rich-text.md)). |
 | Tables | [ADR 0053](adr/0053-tables-in-rich-text-and-the-table-field.md) shares one cell model between rich text and a `table` field. `seder-aze.24.18` implements rich text tables and `seder-aze.24.19` the `table` field with cell kinds, header and size options; `seder-aze.24.20` adds a grid display for typed `collection` rows; `seder-aze.24.21` enables merged cells and the GraphQL `tableGrid` helper. |
-| Record-backed choices | `seder-aze.24.6` builds on relationship editing and integrity in `seder-aze.6`. Store stable record IDs and resolve labels separately. |
+| Record-backed choices | Implemented in `seder-aze.24.6`. Relation filters restrict the admin picker and are checked by shared writes. Values are stable record IDs. See [ADR 0062](adr/0062-filtered-record-choices.md). |
 | Public routing and templates | `seder-aze.24.7` covers slug routing, uniqueness and ID-link compatibility. `seder-aze.24.8` covers template selection from a theme allowlist. Both build on themes and routing in `seder-aze.5`. |
 | External embeds and auxiliary values | `seder-aze.24.9` implements the `video` field under [ADR 0056](adr/0056-video-field-and-rich-text-embeds.md); `seder-aze.24.23` adds rich text embeds of videos, posts and maps, and a location field with geocoding is planned in `seder-aze.24.22`. `seder-aze.24.11` covers integration-managed JSON and configuration-owned constants, with explicit write semantics for each. |
 
@@ -191,11 +191,13 @@ the `schema-plan` dry run under
 the last accepted definition, not a full history. Planned: migration files
 for renames, conversions and `localized` toggles (ADR 0016).
 
-## Slice 3: themes and content queries
+## Slice 3: content queries and delivery APIs
 
-Load installable themes with safe template resolution and deterministic
-fallback. Provide shared typed filtering, sorting, pagination, routes and
-template content queries.
+Shared typed queries are available through GraphQL (`seder-aze.5`).
+They support scalar equality, membership in lists of reference IDs or
+choices, deterministic ordering and locale-aware pagination. REST content
+delivery and storage-side query planning remain separate work.
+See [ADR 0058](adr/0058-shared-typed-content-queries.md).
 
 ## Slice 4: relations and taxonomies
 
@@ -204,8 +206,15 @@ implemented in `seder-aze.6.1`. See [ADR 0039](adr/0039-declared-relation-target
 Deletion protection for current documents and published snapshots is
 implemented in `seder-aze.6.2`. See [ADR 0040](adr/0040-restrict-deletion-of-referenced-records.md).
 The ordered multiple-reference editor is implemented in `seder-aze.6.3`,
-including nested lists in collections and typed blocks. The remaining
-slice covers inverse queries and hierarchical categories and tags.
+including nested lists in collections and typed blocks. Inverse lookup of
+published references is available in GraphQL (`seder-aze.35`). It can list
+the records using a term through declared references in the published
+snapshot. Vocabularies opt in to parent terms using `hierarchical: true`
+(`seder-aze.36`, [ADR 0060](adr/0060-optional-vocabulary-hierarchy.md)).
+A type's vocabulary declarations supply category and tag assignment fields
+in the editor and API. Editors choose existing terms, and GraphQL can find
+published records referencing a term (`seder-aze.6`,
+[ADR 0061](adr/0061-taxonomy-assignments-as-relations.md)).
 
 ## Slice 5: localisation
 

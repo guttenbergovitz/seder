@@ -239,7 +239,10 @@ function enhanceReference(picker) {
     const current = ++request;
     const query = search.value === label(value.value) ? '' : search.value;
     try {
-      const response = await fetch(`/admin/${encodeURIComponent(picker.dataset.referenceType)}/options?q=${encodeURIComponent(query)}`,
+      const filter = picker.dataset.referenceFilter;
+      const params = new URLSearchParams({ q: query });
+      if (filter) params.set('filter', filter);
+      const response = await fetch(`/admin/${encodeURIComponent(picker.dataset.referenceType)}/options?${params}`,
         { headers: { Accept: 'application/json' } });
       if (!response.ok) throw new Error(response.status);
       const exclude = taken();

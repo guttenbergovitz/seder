@@ -62,6 +62,14 @@ pub async fn evaluate(
     registry: &Registry,
     schema_yaml: &str,
 ) -> Result<Evaluation, BoxError> {
+    for (key, taxonomy) in &registry.taxonomies {
+        if taxonomy.hierarchical {
+            repository
+                .check_vocabulary_hierarchy(key, schema::TAXONOMY_PARENT)
+                .await
+                .map_err(|error| format!("taxonomies.{key}.fields.parent: {error}"))?;
+        }
+    }
     let definition = evolution::normalised(registry)?;
     let hash = sha256(&definition);
     let decision = match repository.get_metadata(HASH_KEY).await? {
@@ -298,6 +306,51 @@ collections:
             .await
             .unwrap();
         record.id
+    }
+
+    #[tokio::test]
+    async fn flat_vocabulary_can_only_enable_hierarchy_when_existing_edges_are_acyclic() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        let flat = r#"
+taxonomies:
+  topics:
+    name: Topics
+    singular_name: Topic
+    hierarchical: false
+    fields:
+      parent: {type: relation, to: topics}
+"#;
+        let record = CreateRecord {
+            record_type: "topics".to_owned(),
+            data: json!({}),
+            locale: None,
+            base_id: None,
+        };
+        let a = repository.create(&record).await.unwrap();
+        let b = repository.create(&record).await.unwrap();
+        for (id, parent) in [(&a.id, &b.id), (&b.id, &a.id)] {
+            repository
+                .update(
+                    id,
+                    &UpdateRecord {
+                        data: json!({"parent": parent}),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        start(&repository, flat, false).await.unwrap();
+        let hierarchy = flat.replace("hierarchical: false", "hierarchical: true");
+        let error = start(&repository, &hierarchy, true).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("taxonomies.topics.fields.parent"));
+        assert!(error.to_string().contains("cycle"));
+        repository
+            .update(&a.id, &UpdateRecord { data: json!({}) })
+            .await
+            .unwrap();
+        start(&repository, &hierarchy, false).await.unwrap();
     }
 
     #[tokio::test]

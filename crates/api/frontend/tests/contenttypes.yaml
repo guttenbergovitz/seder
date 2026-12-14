@@ -3,11 +3,14 @@ collections:
     seo: true
     name: Articles
     singular_name: Article
+    taxonomies: [topics, flat_labels]
     fields:
       title: {type: text, required: true}
       summary: {type: textarea}
       body: {type: richtext}
       related: {type: relation, to: articles}
+      reviewer: {type: relation, to: reviewers, filter: {active: true}}
+      flat_labels: {type: relation, to: flat_labels, admin: {tab: Classification, label: Primary label}}
       cover: {type: image, admin: {placement: sidebar}}
       gallery: {type: image, multiple: true, limit: 3}
       prices: {type: table, header: both, max_columns: 3, caption: true}
@@ -43,3 +46,29 @@ collections:
       edition_date: {type: date, fallback: first_published_at, admin: {placement: sidebar}}
       featured_default: {type: boolean, default: true, admin: {tab: Review}}
       featured: {type: boolean, fallback: featured_default, admin: {tab: Metadata}}
+  reviewers:
+    name: Reviewers
+    singular_name: Reviewer
+    fields:
+      name: {type: text, required: true}
+      active: {type: boolean}
+taxonomies:
+  topics:
+    name: Topics
+    singular_name: Topic
+    hierarchical: true
+    label: name
+    fields:
+      name: {type: text, required: true}
+      description: {type: textarea, required: true, admin: {label: Topic description}}
+  flat_labels:
+    name: Flat labels
+    singular_name: Flat label
+    fields:
+      name: {type: text}
+components:
+  callouts:
+    name: Callouts
+    singular_name: Callout
+    fields:
+      title: {type: text, required: true}

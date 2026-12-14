@@ -1,7 +1,7 @@
 use crate::{
-    inspect_active_references, schedule, CreateRecord, DuePublication, InvalidReference,
-    Publication, Record, ReferenceInspector, RelationReference, Repository, Schedule,
-    ScheduleChange, SortOptions, UpdateRecord,
+    hierarchy, inspect_active_references, schedule, CreateRecord, DuePublication, HierarchyParent,
+    InvalidReference, Publication, Record, ReferenceInspector, RelationReference, Repository,
+    Schedule, ScheduleChange, SortOptions, UpdateRecord,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -19,22 +19,51 @@ async fn check_relation_targets(
     transaction: &Transaction<'_>,
     references: Vec<RelationReference>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Take the writer lock before checking targets so a guarded delete cannot pass between the check and the write.
-    transaction
-        .execute("LOCK TABLE records IN ROW EXCLUSIVE MODE", &[])
-        .await?;
+    // Lock before reading the targets. Filtered writes must also exclude
+    // concurrent target edits until the source write is committed.
+    let lock = if references
+        .iter()
+        .any(|reference| !reference.filter.is_empty())
+    {
+        "LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE"
+    } else {
+        "LOCK TABLE records IN ROW EXCLUSIVE MODE"
+    };
+    transaction.execute(lock, &[]).await?;
     for reference in references {
         let target = transaction
             .query_opt(
-                "SELECT type FROM records WHERE id = $1",
+                "SELECT type, data FROM records WHERE id = $1",
                 &[&reference.target_id],
             )
             .await?;
-        if !target.is_some_and(|row| row.get::<_, String>(0) == reference.target_type) {
+        let Some(target) = target.filter(|row| row.get::<_, &str>(0) == reference.target_type)
+        else {
+            return Err(Box::new(InvalidReference(reference)));
+        };
+        if !reference.filter.is_empty()
+            && !reference.matches_filter(&serde_json::from_str(target.get::<_, &str>(1))?)
+        {
             return Err(Box::new(InvalidReference(reference)));
         }
     }
     Ok(())
+}
+
+fn parent_graph(
+    rows: Vec<tokio_postgres::Row>,
+    field: &str,
+) -> Result<HashMap<String, Vec<String>>, serde_json::Error> {
+    let mut graph = HashMap::new();
+    for row in rows {
+        hierarchy::add_edges(
+            &mut graph,
+            row.get(0),
+            [row.get(1), row.get(2), row.get(3)],
+            field,
+        )?;
+    }
+    Ok(graph)
 }
 
 async fn check_inbound_references(
@@ -325,11 +354,12 @@ impl Repository for PostgresRepository {
         }
     }
 
-    async fn update_with_references(
+    async fn update_checked(
         &self,
         id: &str,
         record: &UpdateRecord,
         references: Vec<RelationReference>,
+        parent: Option<HierarchyParent>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
@@ -340,6 +370,20 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        if let Some(parent) = parent {
+            // Take the table lock before reference checks or row locks.
+            transaction
+                .execute("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE", &[])
+                .await?;
+            let rows = transaction
+                .query(
+                    &format!("{}$1", hierarchy::ACTIVE_EDGES),
+                    &[&parent.vocabulary],
+                )
+                .await?;
+            let graph = parent_graph(rows, parent.field)?;
+            hierarchy::check_cycle(&graph, id, &parent.target_id)?;
+        }
         check_relation_targets(&transaction, references).await?;
         let row = transaction
             .query_opt("SELECT type FROM records WHERE id = $1 FOR UPDATE", &[&id])
@@ -380,6 +424,19 @@ impl Repository for PostgresRepository {
         })
     }
 
+    async fn check_vocabulary_hierarchy(
+        &self,
+        vocabulary: &str,
+        field: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn
+            .query(&format!("{}$1", hierarchy::ACTIVE_EDGES), &[&vocabulary])
+            .await?;
+        hierarchy::check_vocabulary(&parent_graph(rows, field)?)?;
+        Ok(())
+    }
+
     async fn delete_with_reference_check(
         &self,
         id: &str,
@@ -414,14 +471,21 @@ impl Repository for PostgresRepository {
         Ok(affected > 0)
     }
 
-    async fn publish_revision(
+    async fn publish_checked(
         &self,
         id: &str,
         expected: Option<i64>,
+        references: Vec<RelationReference>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
-        let conn = self.conn.lock().await;
-        let changed = conn
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        check_relation_targets(&transaction, references).await?;
+        let changed = transaction
             .execute(
                 &format!(
                     "UPDATE records SET published_revision = revision, last_published_at = $2,
@@ -432,10 +496,16 @@ impl Repository for PostgresRepository {
                 &[&id, &now, &expected],
             )
             .await?;
+        transaction.commit().await?;
         Ok(changed > 0)
     }
 
-    async fn discard_draft(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn discard_checked(
+        &self,
+        id: &str,
+        expected: Option<i64>,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut conn = self.conn.lock().await;
         let transaction = conn
@@ -443,10 +513,7 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        // Match restricted deletion's table-before-row lock order.
-        transaction
-            .execute("LOCK TABLE records IN ROW EXCLUSIVE MODE", &[])
-            .await?;
+        check_relation_targets(&transaction, references).await?;
         let revision = transaction
             .query_opt(
                 "SELECT published_revision FROM records WHERE id = $1 FOR UPDATE",
@@ -457,6 +524,9 @@ impl Repository for PostgresRepository {
         let Some(revision) = revision else {
             return Ok(false);
         };
+        if expected.is_some_and(|expected| expected != i64::from(revision)) {
+            return Ok(false);
+        }
         let changed = transaction
             .execute(
                 "UPDATE records r SET data = v.data, updated_at = $2, revision = v.revision
@@ -910,6 +980,75 @@ mod tests {
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn published_record_choices_recheck_target_filters_in_the_transaction() {
+        let repository = test_repo().await;
+        let target = repository
+            .create(&CreateRecord {
+                record_type: "reviewers".to_owned(),
+                data: serde_json::json!({"active": true}),
+                locale: None,
+                base_id: None,
+            })
+            .await
+            .unwrap();
+        let references = || {
+            vec![RelationReference {
+                path: "reviewer".to_owned(),
+                target_type: "reviewers".to_owned(),
+                target_id: target.id.clone(),
+                filter: [("active".to_owned(), Value::Bool(true))]
+                    .into_iter()
+                    .collect(),
+            }]
+        };
+        let source = repository
+            .create_with_references(
+                &CreateRecord {
+                    record_type: "articles".to_owned(),
+                    data: serde_json::json!({"reviewer": target.id}),
+                    locale: None,
+                    base_id: None,
+                },
+                references(),
+            )
+            .await
+            .unwrap();
+        assert!(repository
+            .publish_checked(&source.id, Some(source.revision), references())
+            .await
+            .unwrap());
+        repository
+            .update(
+                &target.id,
+                &UpdateRecord {
+                    data: serde_json::json!({"active": false}),
+                },
+            )
+            .await
+            .unwrap();
+        let error = repository
+            .publish_checked(&source.id, Some(source.revision), references())
+            .await
+            .unwrap_err();
+        assert!(error.is::<InvalidReference>());
+        let error = repository
+            .discard_checked(&source.id, Some(source.revision), references())
+            .await
+            .unwrap_err();
+        assert!(error.is::<InvalidReference>());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn parent_updates_cannot_create_cycles_across_connections() {
+        let first = test_repo().await;
+        let second = test_repo().await;
+        crate::verify_concurrent_parent_updates(&first, &second).await;
+        crate::verify_scheduled_parent_remains_in_the_graph(&first).await;
     }
 
     #[tokio::test]

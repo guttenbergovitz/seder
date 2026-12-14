@@ -1,7 +1,7 @@
 use crate::{
-    inspect_active_references, schedule, CreateRecord, DuePublication, InvalidReference,
-    Publication, Record, ReferenceInspector, RelationReference, Repository, Schedule,
-    ScheduleChange, SortOptions, UpdateRecord,
+    hierarchy, inspect_active_references, schedule, CreateRecord, DuePublication, HierarchyParent,
+    InvalidReference, Publication, Record, ReferenceInspector, RelationReference, Repository,
+    Schedule, ScheduleChange, SortOptions, UpdateRecord,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -50,16 +50,40 @@ fn check_relation_targets(
     connection: &Connection,
     references: Vec<RelationReference>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut statement = connection.prepare("SELECT type FROM records WHERE id = ?1")?;
+    let mut statement = connection.prepare("SELECT type, data FROM records WHERE id = ?1")?;
     for reference in references {
-        let target: Option<String> = statement
-            .query_row([&reference.target_id], |row| row.get(0))
+        let target: Option<(String, String)> = statement
+            .query_row([&reference.target_id], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
-        if target.as_deref() != Some(&reference.target_type) {
+        let Some((_, data)) = target.filter(|(kind, _)| kind == &reference.target_type) else {
+            return Err(Box::new(InvalidReference(reference)));
+        };
+        if !reference.filter.is_empty() && !reference.matches_filter(&serde_json::from_str(&data)?)
+        {
             return Err(Box::new(InvalidReference(reference)));
         }
     }
     Ok(())
+}
+
+fn parent_graph(
+    connection: &Connection,
+    vocabulary: &str,
+    field: &str,
+) -> Result<HashMap<String, Vec<String>>, Box<dyn Error + Send + Sync>> {
+    let mut graph = HashMap::new();
+    let mut statement = connection.prepare(&format!("{}?1", hierarchy::ACTIVE_EDGES))?;
+    let mut rows = statement.query([vocabulary])?;
+    while let Some(row) = rows.next()? {
+        let snapshots: [Option<String>; 3] = [row.get(1)?, row.get(2)?, row.get(3)?];
+        hierarchy::add_edges(
+            &mut graph,
+            row.get(0)?,
+            snapshots.each_ref().map(Option::as_deref),
+            field,
+        )?;
+    }
+    Ok(graph)
 }
 
 fn check_inbound_references(
@@ -305,11 +329,12 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn update_with_references(
+    async fn update_checked(
         &self,
         id: &str,
         record: &UpdateRecord,
         references: Vec<RelationReference>,
+        parent: Option<HierarchyParent>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
@@ -324,6 +349,10 @@ impl Repository for SqliteRepository {
         let (record_type, revision) = tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(parent) = parent {
+                let graph = parent_graph(&transaction, &parent.vocabulary, parent.field)?;
+                hierarchy::check_cycle(&graph, &id_clone, &parent.target_id)?;
+            }
             if !references.is_empty() {
                 check_relation_targets(&transaction, references)?;
             }
@@ -361,6 +390,24 @@ impl Repository for SqliteRepository {
         })
     }
 
+    async fn check_vocabulary_hierarchy(
+        &self,
+        vocabulary: &str,
+        field: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let vocabulary = vocabulary.to_owned();
+        let field = field.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            hierarchy::check_vocabulary(&parent_graph(&conn, &vocabulary, &field)?)?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await?
+    }
+
     async fn delete_with_reference_check(
         &self,
         id: &str,
@@ -390,19 +437,22 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn publish_revision(
+    async fn publish_checked(
         &self,
         id: &str,
         expected: Option<i64>,
+        references: Vec<RelationReference>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let now = Self::now()?;
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let changed = conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_relation_targets(&transaction, references)?;
+            let changed = transaction.execute(
                 &format!(
                     "UPDATE records SET published_revision = revision, last_published_at = ?2,
                    first_published_at = COALESCE(first_published_at, ?2), {}
@@ -411,13 +461,19 @@ impl Repository for SqliteRepository {
                 ),
                 params![id, now, expected],
             )?;
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
         .await
         .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn discard_draft(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn discard_checked(
+        &self,
+        id: &str,
+        expected: Option<i64>,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let now = Self::now()?;
         let conn = self.conn.clone();
@@ -438,6 +494,10 @@ impl Repository for SqliteRepository {
             let Some((data, revision)) = published else {
                 return Ok(false);
             };
+            if expected.is_some_and(|expected| expected != revision) {
+                return Ok(false);
+            }
+            check_relation_targets(&transaction, references)?;
             transaction.execute(
                 "UPDATE records SET data = ?2, updated_at = ?3, revision = ?4 WHERE id = ?1",
                 params![&id, &data, &now, revision],
@@ -839,6 +899,24 @@ mod tests {
 
     async fn test_repo() -> SqliteRepository {
         SqliteRepository::connect(":memory:").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn parent_updates_cannot_create_cycles_across_connections() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-hierarchy-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let first = SqliteRepository::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let second = SqliteRepository::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        crate::verify_concurrent_parent_updates(&first, &second).await;
+        crate::verify_scheduled_parent_remains_in_the_graph(&first).await;
+        drop((first, second));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

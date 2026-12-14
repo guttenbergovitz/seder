@@ -1,13 +1,15 @@
 pub mod embed;
 pub mod media;
+pub mod query;
 
 use media::{MediaKind, MediaStore};
 use minijinja::Environment;
+use query::{Direction, PublishedQuery};
 use schema::{
     fallback, seo,
     validate::{validate, FieldError, MAX_COLLECTION_ITEMS},
     value::{is_valid_web_url, normalise_datetime, slugify},
-    BlockVariant, Field, FieldMap, Registry, MEDIA_FILE_FIELDS, MEDIA_TYPE,
+    BlockVariant, Field, FieldMap, Registry, MEDIA_FILE_FIELDS, MEDIA_TYPE, TAXONOMY_PARENT,
 };
 use serde_json::{Map, Value};
 use std::{
@@ -17,8 +19,8 @@ use std::{
     sync::Arc,
 };
 use storage::{
-    CreateRecord, InboundReference, InvalidReference, Record, RelationReference, Repository,
-    UpdateRecord,
+    CreateRecord, HierarchyCycle, HierarchyParent, InboundReference, InvalidReference, Record,
+    RelationReference, Repository, UpdateRecord,
 };
 pub use storage::{Publication, PublicationStatus, Schedule, ScheduleChange};
 
@@ -319,8 +321,20 @@ impl ContentService {
         let references = self.validate_shape(&current.record_type, &data)?;
         self.check_image_references(&current.record_type, &data)
             .await?;
+        let parent = self
+            .registry
+            .taxonomies
+            .get(&current.record_type)
+            .filter(|definition| definition.hierarchical)
+            .and_then(|_| data.get(TAXONOMY_PARENT))
+            .and_then(Value::as_str)
+            .map(|target_id| HierarchyParent {
+                vocabulary: current.record_type,
+                field: TAXONOMY_PARENT,
+                target_id: target_id.to_owned(),
+            });
         self.repository
-            .update_with_references(id, &UpdateRecord { data }, references)
+            .update_checked(id, &UpdateRecord { data }, references, parent)
             .await
             .map_err(record_write_error)
     }
@@ -339,23 +353,12 @@ impl ContentService {
     }
 
     pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
-        for reference in self.validate_shape(&record.record_type, &record.data)? {
-            let target = self
-                .repository
-                .read(&reference.target_id)
-                .await
-                .map_err(ApplicationError::Storage)?;
-            if !target.is_some_and(|target| target.record_type == reference.target_type) {
-                return Err(ApplicationError::InvalidRelation(
-                    InvalidReference(reference).to_string(),
-                ));
-            }
-        }
+        let references = self.validate_shape(&record.record_type, &record.data)?;
         if self
             .repository
-            .publish_revision(&record.id, Some(record.revision))
+            .publish_checked(&record.id, Some(record.revision), references)
             .await
-            .map_err(ApplicationError::Storage)?
+            .map_err(record_write_error)?
         {
             Ok(())
         } else {
@@ -375,10 +378,17 @@ impl ContentService {
 
     /// Restores the draft to the published revision.
     pub async fn discard_changes(&self, id: &str) -> Result<bool, ApplicationError> {
+        let Some(published) = self.public_record(id).await? else {
+            return Ok(false);
+        };
+        let references = record_references(&self.registry, &published.record_type, &published.data)
+            .into_iter()
+            .filter(|reference| !reference.filter.is_empty())
+            .collect();
         self.repository
-            .discard_draft(id)
+            .discard_checked(id, Some(published.revision), references)
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(record_write_error)
     }
 
     pub async fn publication(
@@ -760,6 +770,17 @@ impl ContentService {
         query: &str,
         limit: usize,
     ) -> Result<Vec<RecordOption>, ApplicationError> {
+        self.filtered_record_options(record_type, query, limit, &Map::new())
+            .await
+    }
+
+    pub async fn filtered_record_options(
+        &self,
+        record_type: &str,
+        query: &str,
+        limit: usize,
+        filter: &Map<String, Value>,
+    ) -> Result<Vec<RecordOption>, ApplicationError> {
         if self.registry.get_type(record_type).is_none() {
             return Err(ApplicationError::NotFound(format!(
                 "unknown record type '{record_type}'"
@@ -767,10 +788,20 @@ impl ContentService {
         }
         // ponytail: scans at most 10,000 drafts in memory, like GraphQL lists;
         // a storage-level label search replaces this for larger types.
-        let records = self.draft_records(record_type, MAX_OPTION_SCAN, 0).await?;
         let query = query.trim().to_lowercase();
+        let scan = if query.is_empty() && filter.is_empty() {
+            limit
+        } else {
+            MAX_OPTION_SCAN
+        };
+        let records = self.draft_records(record_type, scan, 0).await?;
         Ok(records
             .iter()
+            .filter(|record| {
+                filter
+                    .iter()
+                    .all(|(field, value)| record.data.get(field) == Some(value))
+            })
             .map(|record| RecordOption {
                 label: self.record_label(record),
                 id: record.id.clone(),
@@ -842,14 +873,10 @@ impl ContentService {
         Ok(labels)
     }
 
-    pub async fn public_records_filtered(
+    pub async fn query_published(
         &self,
         record_type: &str,
-        filter: Option<&Value>,
-        sort_by: Option<&str>,
-        ascending: bool,
-        limit: usize,
-        offset: usize,
+        query: PublishedQuery<'_>,
     ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
         let definition = self.registry.get_type(record_type).ok_or_else(|| {
             ApplicationError::Validation(vec![FieldError {
@@ -857,36 +884,32 @@ impl ContentService {
                 message: format!("unknown type '{record_type}'"),
             }])
         })?;
-        let accepts_field = |field: &str| {
-            definition.fields.contains_key(field)
-                || field == "seo" && definition.seo_preset().is_some()
-        };
-        let filter_fields = match filter {
-            Some(value) => Some(value.as_object().ok_or_else(|| {
-                ApplicationError::InvalidQuery("filter must be a JSON object".to_string())
-            })?),
+        let legacy_filter = query.validate(record_type, definition)?;
+        let target = match query.references_id {
+            Some(id) => match self.public_record(id).await? {
+                Some(record) => Some(record),
+                None => return Ok(Vec::new()),
+            },
             None => None,
         };
-        if let Some(fields) = filter_fields {
-            if let Some(unknown) = fields.keys().find(|field| !accepts_field(field)) {
-                return Err(ApplicationError::InvalidQuery(format!(
-                    "filter field '{unknown}' is not defined on '{record_type}'"
-                )));
-            }
-        }
-        if let Some(field) = sort_by {
-            if !accepts_field(field) {
-                return Err(ApplicationError::InvalidQuery(format!(
-                    "sort field '{field}' is not defined on '{record_type}'"
-                )));
-            }
-        }
-
-        let records = self
+        let mut records = self
             .repository
             .list_published(record_type, 10_000, 0)
             .await
             .map_err(ApplicationError::Storage)?;
+        if let Some(locale) = query.locale {
+            records.retain(|record| record.locale.as_deref() == Some(locale));
+        }
+        if let Some(target) = target {
+            records.retain(|source| {
+                record_references(&self.registry, record_type, &source.data)
+                    .iter()
+                    .any(|reference| {
+                        reference.target_id == target.id
+                            && reference.target_type == target.record_type
+                    })
+            });
+        }
         let ids: Vec<_> = records
             .iter()
             .filter(|record| self.uses_publication_fallback(record))
@@ -904,30 +927,40 @@ impl ContentService {
                 self.resolve_with_publication(record, publication)
             })
             .collect();
-        if let Some(fields) = filter_fields {
-            records.retain(|record| {
+        records.retain(|record| {
+            let data = &record.record.data;
+            legacy_filter.is_none_or(|fields| {
                 fields
                     .iter()
-                    .all(|(field, expected)| record.record.data.get(field) == Some(expected))
-            });
-        }
-        if let Some(field) = sort_by {
+                    .all(|(field, expected)| data.get(field) == Some(expected))
+            }) && query
+                .predicates
+                .iter()
+                .all(|predicate| predicate.matches(data))
+        });
+        if let Some(sort) = query.sort {
+            let integer = matches!(
+                definition.fields.get(sort.field),
+                Some(Field::Integer { .. })
+            );
             records.sort_by(|left, right| {
-                let ordering =
-                    compare_json_values(left.record.data.get(field), right.record.data.get(field));
-                let ordering = if ascending {
-                    ordering
-                } else {
-                    ordering.reverse()
+                let left_value = left.record.data.get(sort.field);
+                let right_value = right.record.data.get(sort.field);
+                let ordering = compare_json_values(left_value, right_value, integer);
+                let ordering = match sort.direction {
+                    Direction::Ascending => ordering,
+                    Direction::Descending => ordering.reverse(),
                 };
                 ordering.then_with(|| left.record.id.cmp(&right.record.id))
             });
         } else {
             records.sort_by(|left, right| left.record.id.cmp(&right.record.id));
         }
-        let limit = limit.min(100);
-        let start = offset.min(records.len());
-        Ok(records.into_iter().skip(start).take(limit).collect())
+        Ok(records
+            .into_iter()
+            .skip(query.offset)
+            .take(query.limit.min(100))
+            .collect())
     }
 
     /// Rejects `image` field values that point at media without an image
@@ -1128,6 +1161,12 @@ fn upload_error(message: String) -> ApplicationError {
 }
 
 fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
+    if let Some(error) = error.downcast_ref::<HierarchyCycle>() {
+        return ApplicationError::Validation(vec![FieldError {
+            path: TAXONOMY_PARENT.to_owned(),
+            message: error.to_string(),
+        }]);
+    }
     if let Some(error) = error.downcast_ref::<InvalidReference>() {
         return ApplicationError::InvalidRelation(error.to_string());
     }
@@ -1205,11 +1244,16 @@ fn collect_references(
     value: &Value,
     references: &mut dyn FnMut(RelationReference, bool),
 ) {
-    let (target, multiple, image) = match field {
-        Field::Relation { to, multiple, .. } => (to.as_str(), *multiple, false),
-        Field::File(asset) => (MEDIA_TYPE, asset.multiple, false),
-        Field::Image(asset) => (MEDIA_TYPE, asset.multiple, true),
-        _ => ("", false, false),
+    let (target, multiple, image, filter) = match field {
+        Field::Relation {
+            to,
+            multiple,
+            filter,
+            ..
+        } => (to.as_str(), *multiple, false, Some(filter)),
+        Field::File(asset) => (MEDIA_TYPE, asset.multiple, false, None),
+        Field::Image(asset) => (MEDIA_TYPE, asset.multiple, true, None),
+        _ => ("", false, false, None),
     };
     match field {
         Field::Richtext { .. } | Field::Table(_) => {
@@ -1219,6 +1263,7 @@ fn collect_references(
                         path,
                         target_type: MEDIA_TYPE.to_string(),
                         target_id: id,
+                        filter: Map::new(),
                     },
                     true,
                 );
@@ -1248,6 +1293,7 @@ fn collect_references(
                         path,
                         target_type: target.to_string(),
                         target_id: id.to_string(),
+                        filter: filter.cloned().unwrap_or_default(),
                     },
                     image,
                 );
@@ -1293,6 +1339,7 @@ fn collect_references(
                                         path: format!("{field_path}[{index}].ref"),
                                         target_type: component.clone(),
                                         target_id: id.to_string(),
+                                        filter: Map::new(),
                                     },
                                     false,
                                 );
@@ -1318,12 +1365,21 @@ fn collect_references(
     }
 }
 
-fn compare_json_values(left: Option<&Value>, right: Option<&Value>) -> std::cmp::Ordering {
+fn compare_json_values(
+    left: Option<&Value>,
+    right: Option<&Value>,
+    integer: bool,
+) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (left, right) {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Less,
         (Some(_), None) => Ordering::Greater,
+        (Some(Value::Number(left)), Some(Value::Number(right)))
+            if integer && let Some((left, right)) = left.as_i64().zip(right.as_i64()) =>
+        {
+            left.cmp(&right)
+        }
         (Some(Value::Number(left)), Some(Value::Number(right))) => left
             .as_f64()
             .zip(right.as_f64())
@@ -1427,6 +1483,86 @@ fn render_with_components(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn filtered_choices_are_rechecked_on_scheduled_release_and_restoration() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      active: {type: boolean}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      reviewer: {type: relation, to: authors, filter: {active: true}}
+"#,
+            )
+            .unwrap(),
+        );
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = ContentService::new(registry, repository);
+        let target = service
+            .create_draft("authors", json!({"active": true}))
+            .await
+            .unwrap();
+        let data = json!({"reviewer": target.id});
+        let published = service
+            .create_draft("articles", data.clone())
+            .await
+            .unwrap();
+        service.publish_snapshot(&published).await.unwrap();
+        service
+            .update_draft(&published.id, json!({}))
+            .await
+            .unwrap();
+        let pending = service.create_draft("articles", data).await.unwrap();
+        service
+            .change_schedule(
+                &pending.id,
+                ScheduleChange {
+                    version: 0,
+                    revision: pending.revision,
+                    publish_at: Some(200),
+                    unpublish_at: None,
+                },
+                100,
+            )
+            .await
+            .unwrap();
+
+        service
+            .update_draft(&target.id, json!({"active": false}))
+            .await
+            .unwrap();
+        service.apply_due_schedules(200).await.unwrap();
+        assert!(service.public_record(&pending.id).await.unwrap().is_none());
+        let state = service
+            .publication(std::slice::from_ref(&pending.id))
+            .await
+            .unwrap();
+        assert!(state[&pending.id]
+            .schedule
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("target filter")));
+        assert!(matches!(
+            service.discard_changes(&published.id).await,
+            Err(ApplicationError::InvalidRelation(_))
+        ));
+        assert_eq!(
+            service.preview(&published.id).await.unwrap().unwrap().data,
+            json!({})
+        );
+    }
 
     #[tokio::test]
     async fn stale_saved_revision_cannot_be_published() {
@@ -2192,11 +2328,13 @@ mod tests {
                     path: "sections[0].author".to_string(),
                     target_type: "authors".to_string(),
                     target_id: "author-1".to_string(),
+                    filter: Map::new(),
                 },
                 RelationReference {
                     path: "sections[1].author".to_string(),
                     target_type: "authors".to_string(),
                     target_id: "author-2".to_string(),
+                    filter: Map::new(),
                 },
             ]
         );

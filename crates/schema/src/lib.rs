@@ -28,6 +28,9 @@ pub struct Registry {
 /// Key of the built-in media record type (ADR 0049).
 pub const MEDIA_TYPE: &str = "media";
 
+/// Parent relation of a hierarchical vocabulary.
+pub const TAXONOMY_PARENT: &str = "parent";
+
 /// Media fields that only an upload may set (ADR 0049).
 pub const MEDIA_FILE_FIELDS: [&str; 5] = ["filename", "mime", "bytes", "width", "height"];
 
@@ -56,6 +59,52 @@ impl Registry {
             return Err(<serde_yaml::Error as serde::de::Error>::custom(format!(
                 "record type key '{MEDIA_TYPE}' is reserved for the built-in media library"
             )));
+        }
+        for (key, definition) in &mut registry.taxonomies {
+            if definition.hierarchical && !definition.fields.contains_key(TAXONOMY_PARENT) {
+                definition.fields.insert(
+                    TAXONOMY_PARENT.to_owned(),
+                    Field::Relation {
+                        required: false,
+                        admin: None,
+                        to: key.clone(),
+                        multiple: false,
+                        filter: serde_json::Map::new(),
+                    },
+                );
+            }
+        }
+        let vocabulary_names: IndexMap<_, _> = registry
+            .taxonomies
+            .iter()
+            .map(|(key, definition)| (key.clone(), definition.name.clone()))
+            .collect();
+        for types in [
+            &mut registry.collections,
+            &mut registry.singletons,
+            &mut registry.components,
+            &mut registry.taxonomies,
+        ] {
+            for definition in types.values_mut() {
+                for key in &definition.taxonomies {
+                    if let Some(name) = vocabulary_names.get(key) {
+                        definition
+                            .fields
+                            .entry(key.clone())
+                            .or_insert_with(|| Field::Relation {
+                                required: false,
+                                admin: Some(FieldAdmin {
+                                    tab: Some("Classification".to_owned()),
+                                    label: Some(name.clone()),
+                                    ..FieldAdmin::default()
+                                }),
+                                to: key.clone(),
+                                multiple: true,
+                                filter: serde_json::Map::new(),
+                            });
+                    }
+                }
+            }
         }
         registry.collections.insert(
             MEDIA_TYPE.to_string(),
@@ -93,6 +142,8 @@ pub struct RecordType {
     pub taxonomies: Vec<String>,
     #[serde(default)]
     pub versioning: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hierarchical: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seo: Option<seo::Preset>,
     /// A field name or `{field}` pattern for record pickers (ADR 0042).
@@ -278,6 +329,8 @@ pub enum Field {
         to: String,
         #[serde(default)]
         multiple: bool,
+        #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+        filter: serde_json::Map<String, Value>,
     },
     /// A reference to any media item (ADR 0050).
     File(AssetField),
@@ -361,7 +414,7 @@ pub struct AssetField {
 }
 
 /// Editor placement overrides for a top-level field.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldAdmin {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -30,7 +30,7 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0004 | Content types defined in YAML | Accepted |
 | 0005 | GraphQL-only API | Superseded in part by 0024 |
 | 0006 | API standards and sane defaults | Accepted |
-| 0007 | Unified record engine with three kinds | Accepted |
+| 0007 | Unified record engine with three kinds | Superseded in part by 0061 |
 | 0008 | Localisation model | Accepted |
 | 0009 | Versioning model | Accepted |
 | 0010 | Forms and submissions | Accepted |
@@ -80,3 +80,8 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0054 | [Field labels, help and editor visibility](0054-field-labels-help-and-editor-visibility.md) | Accepted |
 | 0055 | [Semantic schema change checks](0055-semantic-schema-change-checks.md) | Accepted |
 | 0056 | [Video field and rich text embeds](0056-video-field-and-rich-text-embeds.md) | Accepted |
+| 0058 | [Shared typed public content queries](0058-shared-typed-content-queries.md) | Accepted |
+| 0059 | [Query public content by inverse reference](0059-inverse-content-references.md) | Accepted |
+| 0060 | [Optional vocabulary hierarchy](0060-optional-vocabulary-hierarchy.md) | Accepted |
+| 0061 | [Taxonomy assignments use content relations](0061-taxonomy-assignments-as-relations.md) | Accepted |
+| 0062 | [Filter editorial record choices](0062-filtered-record-choices.md) | Accepted |

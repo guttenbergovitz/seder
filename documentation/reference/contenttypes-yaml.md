@@ -73,6 +73,70 @@ Collection, singleton and taxonomy entries currently use the same
 `RecordType`. Component entries use the same structure and require a key
 that is unique across all four maps.
 
+## Vocabularies
+
+Declare each vocabulary under `taxonomies` with its own field definitions.
+Editors create and publish terms under **Vocabularies** in the admin.
+A content type can name the vocabularies it uses through its `taxonomies`
+list.
+
+```yaml
+taxonomies:
+  topics:
+    name: Topics
+    singular_name: Topic
+    label: name
+    fields:
+      name: {type: text, required: true}
+      description: {type: textarea}
+```
+
+Choose keys distinct from other record types and the built-in admin routes.
+
+```yaml
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    taxonomies: [topics]
+    fields:
+      title: {type: text, required: true}
+```
+
+This supplies an optional `topics` field under **Classification**. It stores
+an ordered list of term IDs and uses the existing record picker. To pick
+a single topic or configure the editor label or placement, declare a
+`topics` field explicitly as a relation to `topics`. Explicit fields retain
+their own validation and editor metadata. Ordinary relations still work
+when an assignment needs a different field name. See
+[ADR 0061](../adr/0061-taxonomy-assignments-as-relations.md).
+
+Vocabularies are flat by default. To add an optional parent term, set
+`hierarchical: true` on that vocabulary:
+
+```yaml
+taxonomies:
+  regions:
+    name: Regions
+    singular_name: Region
+    hierarchical: true
+    fields:
+      name: {type: text, required: true}
+      description: {type: textarea}
+```
+
+Seder adds a `parent` picker for terms in the same vocabulary. An omitted or
+null parent makes the term a root. To customise the label or placement,
+declare `parent` explicitly as an optional single relation to the same
+vocabulary. For example, `parent: {type: relation, to: regions}`.
+
+The editor and GraphQL reject a parent that would create a cycle through
+draft, published or pending scheduled revisions. When moving a branch,
+clear and publish any old parent link that would conflict with the new one.
+Startup and the schema dry run reject existing cycles when hierarchy is
+enabled. See
+[ADR 0060](../adr/0060-optional-vocabulary-hierarchy.md).
+
 ## Editor placement
 
 Top-level fields can set `admin.placement` to `main` or `sidebar`.
@@ -412,6 +476,27 @@ Existing duplicates and optional values keep their representation. The same
 control is available inside collection entries and block payloads. Sets are
 edited as JSON.
 See [ADR 0039](../adr/0039-declared-relation-targets.md).
+
+### Filtered record choices
+
+Use a relation's optional `filter` map to limit the choices to records whose
+stored draft data matches every scalar condition:
+
+```yaml
+reviewer:
+  type: relation
+  to: authors
+  filter:
+    active: true
+```
+
+The example requires an `active` Boolean field on `authors`. The editor
+displays the author's record label and stores the record ID. The same rule
+applies to an ordered list when `multiple: true`. Save, publication,
+scheduled publication and restoration of a published revision check the
+target's eligibility. A target that becomes ineligible remains referenced in
+existing published snapshots. See
+[ADR 0062](../adr/0062-filtered-record-choices.md).
 
 ### Media
 

@@ -682,3 +682,148 @@ test('embeds a map in rich text that loads on click', async ({ page }) => {
   await page.getByRole('link', { name: /Show map: 54.4469, 18.5717 \(OpenStreetMap\)/ }).click();
   await expect(page.locator('iframe')).toHaveAttribute('src', /^https:\/\/www\.openstreetmap\.org\/export\/embed\.html\?bbox=/);
 });
+
+for (const [colorScheme, width] of [['light', 1440], ['dark', 390]]) {
+  test(`edits and publishes a vocabulary term in the ${colorScheme} theme`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto('/admin/dashboard');
+    await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+    await expect(page.getByRole('heading', { name: 'Vocabularies' })).toBeVisible();
+    const componentForm = await page.request.get('/admin/callouts/new');
+    expect(componentForm.ok()).toBe(true);
+    expect(await componentForm.text()).toContain('New Callout');
+
+    const topicsLink = page.getByRole('navigation', { name: 'Administration' }).getByRole('link', { name: 'Topics' });
+    await topicsLink.press('Enter');
+    await expect(page).toHaveURL(/\/admin\/topics$/);
+    await expect(topicsLink).toHaveClass(/active/);
+    await page.getByRole('link', { name: 'New Topic' }).first().press('Enter');
+
+    const parentPicker = page.locator('[data-reference-type=topics]');
+    await expect(parentPicker.getByRole('combobox')).toBeVisible();
+    const rootName = `Research (${colorScheme})`;
+    const rootResponse = await page.request.post('/graphql', {
+      headers: { Authorization: 'Bearer local-browser-graphql' },
+      data: {
+        query: 'mutation ($data: JSON!) { createDocument(type: "topics", data: $data) { id } }',
+        variables: { data: { name: rootName, description: 'Parent term' } },
+      },
+    });
+    const root = (await rootResponse.json()).data.createDocument.id;
+    await parentPicker.getByRole('combobox').fill(rootName);
+    await parentPicker.getByRole('option', { name: /^Research/ }).click();
+    const topicName = `Maritime history (${colorScheme})`;
+    const initialDescription = 'Ships, harbours and their communities.';
+    const savedDescription = 'Ships, harbours and the people who worked there.';
+    await page.locator('[name=name]').fill(topicName);
+    await page.getByLabel('Topic description').fill(initialDescription);
+    await page.getByRole('button', { name: 'Save draft' }).press('Enter');
+    await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+    const topicId = new URL(page.url()).pathname.split('/')[3];
+
+    const getDocument = async id => {
+      const response = await page.request.post('/graphql', {
+        data: {
+          query: 'query ($id: String!) { getDocument(id: $id) { type data } }',
+          variables: { id },
+        },
+      });
+      const result = await response.json();
+      expect(result.errors).toBeUndefined();
+      return result.data.getDocument;
+    };
+    expect(await getDocument(topicId)).toBeNull();
+
+    await topicsLink.press('Enter');
+    const topicRow = page.getByRole('row').filter({ hasText: topicName });
+    await expect(topicRow.locator('td').nth(1)).toHaveText('Draft');
+    await topicRow.getByRole('link', { name: `Edit ${topicName}`, exact: true }).press('Enter');
+    await expect(page.getByLabel('Topic description')).toHaveValue(initialDescription);
+    await page.getByLabel('Topic description').fill(savedDescription);
+    await page.getByRole('button', { name: 'Publish now' }).press('Enter');
+    await expect(page.getByRole('complementary', { name: 'Publishing' }).getByText('Published', { exact: true })).toBeVisible();
+    expect(await getDocument(topicId)).toEqual({
+      type: 'topics',
+      data: { name: topicName, description: savedDescription, parent: root },
+    });
+    expect(await page.locator('html').evaluate(root => root.scrollWidth)).toBeLessThanOrEqual(width);
+
+    await page.goto('/admin/flat_labels/new');
+    await expect(page.getByRole('heading', { name: 'New Flat label' })).toBeVisible();
+    await expect(page.locator('[name=parent]')).toHaveCount(0);
+
+    await page.goto('/admin/articles/new');
+    await page.locator('[name=title]').fill(`A vocabulary example (${colorScheme})`);
+    await page.getByRole('tab', { name: 'Classification' }).press('Enter');
+    const topics = page.locator('[data-field-name=topics]');
+    await expect(topics.getByText('Topics', { exact: true })).toBeVisible();
+    for (const [label, expected] of [[topicName, /^Maritime history/], [rootName, /^Research/]]) {
+      await topics.getByRole('button', { name: 'Add reference' }).press('Enter');
+      const picker = topics.locator('[data-reference-type=topics]').last();
+      await picker.getByRole('combobox').fill(label);
+      await picker.getByRole('option', { name: expected }).click();
+    }
+    await topics.getByRole('button', { name: 'Move item up' }).last().press('Enter');
+    await expect(page.locator('[data-reference-type=flat_labels]').getByRole('combobox')).toBeVisible();
+    await page.getByRole('button', { name: 'Publish now' }).press('Enter');
+    await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+    expect((await getDocument(new URL(page.url()).pathname.split('/')[3])).data.topics).toEqual([root, topicId]);
+
+    await page.getByRole('tab', { name: 'Classification' }).press('Enter');
+    await topics.getByRole('button', { name: 'Remove item' }).last().press('Enter');
+    await expect(topics.getByRole('combobox')).toHaveCount(1);
+    const editPath = new URL(page.url()).pathname;
+    const [publishResponse] = await Promise.all([
+      page.waitForResponse(response => response.request().method() === 'POST'
+        && new URL(response.url()).pathname === editPath),
+      page.getByRole('button', { name: 'Publish changes' }).press('Enter'),
+    ]);
+    expect(publishResponse.status()).toBe(303);
+    await expect(page.getByRole('complementary', { name: 'Publishing' }).getByText('Published', { exact: true })).toBeVisible();
+    expect((await getDocument(new URL(page.url()).pathname.split('/')[3])).data.topics).toEqual([root]);
+  });
+}
+
+
+for (const [theme, width] of [['light', 1440], ['dark', 390]]) {
+  test(`filters record-backed editor options in the ${theme} theme`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await page.setViewportSize({ width, height: 900 });
+    const createReviewer = async (name, active) => {
+      const response = await page.request.post('/graphql', {
+        headers: { Authorization: 'Bearer local-browser-graphql' },
+        data: {
+          query: 'mutation ($data: JSON!) { createDocument(type: "reviewers", data: $data) { id } }',
+          variables: { data: { name, active } },
+        },
+      });
+      const result = await response.json();
+      expect(result.errors).toBeUndefined();
+      return result.data.createDocument.id;
+    };
+    const accepted = await createReviewer(`Choice ${theme} eligible`, true);
+    const rejected = await createReviewer(`Choice ${theme} unavailable`, false);
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    await page.locator('[name=title]').fill(`A reviewed article (${theme})`);
+    const picker = page.locator('[data-reference-type=reviewers]');
+    const markup = await (await page.request.get('/admin/articles/new')).text();
+    const [, list] = markup.match(/data-reference-type='reviewers'[^>]*><input[^>]*list='([^']+)'/);
+    await expect(page.locator(`[id="${list}"] [value="${accepted}"]`)).toHaveCount(1);
+    await expect(page.locator(`[id="${list}"] [value="${rejected}"]`)).toHaveCount(0);
+    await picker.getByRole('combobox').fill(`Choice ${theme}`);
+    const options = picker.getByRole('option');
+    await expect(options).toHaveCount(1);
+    await expect(options.first()).toContainText('eligible');
+    await picker.getByRole('combobox').press('Enter');
+    await expect(picker.locator('[data-reference-value]')).toHaveValue(accepted);
+    await page.getByRole('button', { name: 'Publish now' }).press('Enter');
+    await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+    const id = new URL(page.url()).pathname.split('/')[3];
+    const response = await page.request.post('/graphql', {
+      data: { query: 'query ($id: String!) { getDocument(id: $id) { data } }', variables: { id } },
+    });
+    expect((await response.json()).data.getDocument.data.reviewer).toBe(accepted);
+  });
+}

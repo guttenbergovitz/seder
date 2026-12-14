@@ -3,9 +3,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, error::Error, fmt};
 
+mod hierarchy;
 pub mod postgres;
 mod schedule;
 pub mod sqlite;
+pub use hierarchy::{HierarchyCycle, HierarchyParent};
 pub use schedule::{DuePublication, Schedule, ScheduleChange};
 
 #[derive(Debug, Clone)]
@@ -96,6 +98,15 @@ pub struct RelationReference {
     pub path: String,
     pub target_type: String,
     pub target_id: String,
+    pub filter: serde_json::Map<String, Value>,
+}
+
+impl RelationReference {
+    pub fn matches_filter(&self, data: &Value) -> bool {
+        self.filter
+            .iter()
+            .all(|(field, expected)| data.get(field) == Some(expected))
+    }
 }
 
 #[derive(Debug)]
@@ -104,6 +115,12 @@ pub struct InvalidReference(pub RelationReference);
 impl fmt::Display for InvalidReference {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let reference = &self.0;
+        if !reference.filter.is_empty() {
+            return write!(
+                formatter, "field '{}' references '{}', which is missing, has the wrong type or does not match the target filter",
+                reference.path, reference.target_id,
+            );
+        }
         write!(
             formatter,
             "field '{}' references '{}', which is missing or not a '{}' record",
@@ -188,7 +205,21 @@ pub trait Repository: Send + Sync {
         id: &str,
         record: &UpdateRecord,
         references: Vec<RelationReference>,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        self.update_checked(id, record, references, None).await
+    }
+    async fn update_checked(
+        &self,
+        id: &str,
+        record: &UpdateRecord,
+        references: Vec<RelationReference>,
+        parent: Option<HierarchyParent>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
+    async fn check_vocabulary_hierarchy(
+        &self,
+        vocabulary: &str,
+        field: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn delete(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
         self.delete_with_reference_check(id, None).await
     }
@@ -204,10 +235,26 @@ pub trait Repository: Send + Sync {
         &self,
         id: &str,
         expected: Option<i64>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        self.publish_checked(id, expected, Vec::new()).await
+    }
+    async fn publish_checked(
+        &self,
+        id: &str,
+        expected: Option<i64>,
+        references: Vec<RelationReference>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Replaces the draft with a new revision holding the published data.
     /// Returns `false` when the record is missing or not published.
-    async fn discard_draft(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn discard_draft(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        self.discard_checked(id, None, Vec::new()).await
+    }
+    async fn discard_checked(
+        &self,
+        id: &str,
+        expected: Option<i64>,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Publication state for each existing record among `ids`.
     async fn publication(
         &self,
@@ -283,6 +330,117 @@ pub async fn create_repository(
 }
 
 #[cfg(test)]
+async fn verify_concurrent_parent_updates(first: &dyn Repository, second: &dyn Repository) {
+    let record = CreateRecord {
+        record_type: "topics".to_owned(),
+        data: serde_json::json!({}),
+        locale: None,
+        base_id: None,
+    };
+    let a = first.create(&record).await.unwrap();
+    let b = first.create(&record).await.unwrap();
+    let update = |id: &str| UpdateRecord {
+        data: serde_json::json!({"parent": id}),
+    };
+    let parent = |id: &str| HierarchyParent {
+        vocabulary: record.record_type.clone(),
+        field: "parent",
+        target_id: id.to_owned(),
+    };
+    let a_update = update(&b.id);
+    let b_update = update(&a.id);
+    let (a_result, b_result) = tokio::join!(
+        first.update_checked(&a.id, &a_update, Vec::new(), Some(parent(&b.id))),
+        second.update_checked(&b.id, &b_update, Vec::new(), Some(parent(&a.id))),
+    );
+    let error = match (a_result, b_result) {
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+        (a, b) => panic!("expected exactly one write to succeed: {a:?}, {b:?}"),
+    };
+    assert!(error.is::<HierarchyCycle>(), "{error}");
+}
+
+#[cfg(test)]
+async fn verify_scheduled_parent_remains_in_the_graph(repository: &dyn Repository) {
+    let source = CreateRecord {
+        record_type: "scheduled_topics".to_owned(),
+        data: serde_json::json!({}),
+        locale: None,
+        base_id: None,
+    };
+    let a = repository.create(&source).await.unwrap();
+    let b = repository.create(&source).await.unwrap();
+    let parent = |id: &str| HierarchyParent {
+        vocabulary: source.record_type.clone(),
+        field: "parent",
+        target_id: id.to_owned(),
+    };
+    let b_update = repository
+        .update_checked(
+            &b.id,
+            &UpdateRecord {
+                data: serde_json::json!({"parent": a.id}),
+            },
+            Vec::new(),
+            Some(parent(&a.id)),
+        )
+        .await
+        .unwrap();
+    assert!(repository
+        .change_schedule(
+            &b.id,
+            ScheduleChange {
+                version: 0,
+                revision: b_update.revision,
+                publish_at: Some(60),
+                unpublish_at: None,
+            },
+            Vec::new()
+        )
+        .await
+        .unwrap());
+    let b_update = repository
+        .update(
+            &b.id,
+            &UpdateRecord {
+                data: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let a_update = UpdateRecord {
+        data: serde_json::json!({"parent": b.id}),
+    };
+    let error = repository
+        .update_checked(&a.id, &a_update, Vec::new(), Some(parent(&b.id)))
+        .await
+        .unwrap_err();
+    assert!(error.is::<HierarchyCycle>(), "{error}");
+
+    assert!(repository
+        .change_schedule(
+            &b.id,
+            ScheduleChange {
+                version: 1,
+                revision: b_update.revision,
+                publish_at: None,
+                unpublish_at: None,
+            },
+            Vec::new()
+        )
+        .await
+        .unwrap());
+    repository
+        .update_checked(&a.id, &a_update, Vec::new(), Some(parent(&b.id)))
+        .await
+        .unwrap();
+    repository
+        .check_vocabulary_hierarchy(&source.record_type, "parent")
+        .await
+        .unwrap();
+}
+
+#[cfg(test)]
 async fn verify_reference_guard_across_connections(
     writer: &dyn Repository,
     deleter: &dyn Repository,
@@ -313,6 +471,7 @@ async fn verify_reference_guard_across_connections(
             path: "related".to_string(),
             target_type: "race_targets".to_string(),
             target_id: target.to_string(),
+            filter: serde_json::Map::new(),
         }]
     }
 

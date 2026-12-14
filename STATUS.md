@@ -50,6 +50,30 @@ save stable IDs and use the same write-time target checks. See
 [ADR 0039](documentation/adr/0039-declared-relation-targets.md) and
 [ADR 0042](documentation/adr/0042-record-labels-and-reference-pickers.md).
 
+The development branch exposes typed scalar and list-membership predicates
+through GraphQL. The shared list service applies locale and field conditions
+before deterministic ordering and pagination over published snapshots.
+Existing JSON equality filters remain available. See the
+[GraphQL reference](documentation/reference/graphql-api.md#typed-list-queries).
+The same query can list published records that directly reference a
+published term or document, including nested references. See
+[ADR 0059](documentation/adr/0059-inverse-content-references.md).
+
+The development branch exposes vocabularies in the admin. A taxonomy can
+opt in to a same-vocabulary parent picker with `hierarchical: true`.
+Parent changes are checked against the draft, published and scheduled
+graph within the storage transaction. Flat vocabularies use their declared
+fields. See [ADR 0060](documentation/adr/0060-optional-vocabulary-hierarchy.md).
+
+A content type's `taxonomies` list supplies category and tag fields for
+assigning existing terms. Assignments share the relation picker, revision
+storage and GraphQL contract. Explicit fields can choose single or multiple
+terms ([ADR 0061](documentation/adr/0061-taxonomy-assignments-as-relations.md)).
+
+Relation fields can filter editorial choices by scalar target values.
+The admin and GraphQL retain stable IDs and check the same rule on save and
+publication ([ADR 0062](documentation/adr/0062-filtered-record-choices.md)).
+
 GraphQL deletion reports the referring record and field when a current
 document or published snapshot still targets it. SQLite and PostgreSQL
 coordinate reference checks and writes across database connections. See
@@ -76,10 +100,10 @@ is tracked in `seder-aze.21`.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 16 API unit tests, 32 GraphQL tests, 17 application tests,
-53 schema tests and 10 SQLite tests. The default run skips the nine
+includes 18 API unit tests, 38 GraphQL tests, 18 application tests,
+55 schema tests and 11 SQLite tests. The default run skips the eleven
 PostgreSQL tests and one live oEmbed test, which passed separately against
-YouTube, Vimeo, Dailymotion, X and Bluesky. The 18 Playwright tests in
+YouTube, Vimeo, Dailymotion, X and Bluesky. The 22 Playwright tests in
 `crates/api/frontend` (ADR 0046) passed in Chromium, covering rich text
 with library images, tables and map embeds, the `video` field, merged cells, the `table` field, collection grids with and without
 JavaScript, field labels, help and hidden or read-only fields, reference
@@ -150,8 +174,7 @@ fallback under ADR 0044.
 
 | Area | Remaining scope |
 | --- | --- |
-| Editorial fields | Record-backed choices, Mastodon embeds and a location field. |
-| Relations and taxonomy | Inverse queries, hierarchical terms and category or tag assignment. |
+| Editorial fields | Mastodon embeds and a location field. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Themes and schema | Migration files for renames and conversions, installable themes, typed queries, unique slugs and public routing. |
 | Administration and distribution | Complete adoption of shared admin primitives, persisted users and roles, durable sessions, audit history, and project initialisation. |

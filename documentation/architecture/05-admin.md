@@ -56,10 +56,21 @@ record suggestions from the configured type. The authenticated editor can
 show drafts and accepts explicit IDs. Multiple relations use the shared
 ordered editor. The server reports invalid entries by index and returns the
 submitted IDs in their original order.
-Richer field kinds, singletons,
-taxonomy editing, field help text,
-media selection, revision history, concurrent edit detection, user roles and
-audit history remain future work.
+The Vocabularies group lists types declared under `taxonomies`. Terms use
+the same custom-field forms, drafts, publishing controls and reference
+pickers as collection records. A vocabulary configured with `hierarchical:
+true` shows an optional parent picker. Flat vocabularies use their configured
+fields. Effective parent changes use the transactional graph check in
+[ADR 0060](../adr/0060-optional-vocabulary-hierarchy.md). Singletons, revision history, concurrent edit
+detection, user roles and audit history remain future work.
+A type's `taxonomies` list supplies assignment fields under Classification.
+Editors add, reorder and remove terms through the existing relation picker.
+An explicitly declared matching field supplies its own cardinality and
+editor presentation ([ADR 0061](../adr/0061-taxonomy-assignments-as-relations.md)).
+Relations with a configured filter only suggest eligible targets. The native
+ID input uses a filtered datalist, and the combobox sends the same filter to
+the admin search. Server writes independently enforce the declared rules
+([ADR 0062](../adr/0062-filtered-record-choices.md)).
 
 Relation fields and component block references use a combobox that
 searches drafts of the target type by label through

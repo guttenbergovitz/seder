@@ -24,7 +24,7 @@ use schema::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -100,6 +100,7 @@ fn editor_registry(registry: &Registry) -> Registry {
                     MEDIA_TYPE.to_string()
                 },
                 multiple: asset.multiple,
+                filter: Map::new(),
             },
             Field::Set {
                 required,
@@ -427,8 +428,18 @@ async fn dashboard(
 ) -> Html<String> {
     let mut content = "<div class='dashboard-intro'><p class='eyebrow'>Your editorial workspace</p><h1>A little order in a world of content.</h1><p>Choose a content type to edit drafts and publish changes.</p></div>".to_owned();
     for (heading, definitions) in [
-        ("Content collections", &state.registry.collections),
-        ("Reusable components", &state.registry.components),
+        (
+            "Content collections",
+            state.registry.collections.iter().collect(),
+        ),
+        (
+            "Reusable components",
+            state.registry.components.iter().collect(),
+        ),
+        (
+            "Vocabularies",
+            editable_taxonomies(&state.registry).collect::<Vec<_>>(),
+        ),
     ] {
         if definitions.is_empty() {
             continue;
@@ -464,6 +475,7 @@ struct OptionsQuery {
     #[serde(default)]
     q: String,
     limit: Option<usize>,
+    filter: Option<String>,
 }
 
 const MAX_OPTION_QUERY_CHARS: usize = 200;
@@ -533,7 +545,20 @@ async fn record_options(
     // ponytail: filtering after the limit can return fewer images than asked;
     // a kind filter in the service query is the upgrade.
     let scan = if images_only { 50 } else { limit };
-    match state.service.record_options(target, &search, scan).await {
+    let filter = match query
+        .filter
+        .as_deref()
+        .map(serde_json::from_str::<Map<String, Value>>)
+        .transpose()
+    {
+        Ok(filter) => filter.unwrap_or_default(),
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match state
+        .service
+        .filtered_record_options(target, &search, scan, &filter)
+        .await
+    {
         Ok(options) => {
             let options: Vec<Value> = options
                 .into_iter()
@@ -595,11 +620,31 @@ async fn preview_seo(
     }
 }
 
+fn editable_taxonomy<'a>(registry: &'a Registry, key: &str) -> Option<&'a RecordType> {
+    // Older schemas can reuse keys across record kinds. The editor must share
+    // the registry's lookup precedence and keep the existing admin routes.
+    if registry.collections.contains_key(key)
+        || registry.singletons.contains_key(key)
+        || matches!(key, "assets" | "dashboard" | "login" | "logout")
+    {
+        return None;
+    }
+    registry.taxonomies.get(key)
+}
+
+fn editable_taxonomies(registry: &Registry) -> impl Iterator<Item = (&String, &RecordType)> {
+    registry
+        .taxonomies
+        .iter()
+        .filter(|(key, _)| editable_taxonomy(registry, key).is_some())
+}
+
 fn editable_type<'a>(registry: &'a Registry, key: &str) -> Option<&'a RecordType> {
     registry
         .collections
         .get(key)
         .or_else(|| registry.components.get(key))
+        .or_else(|| editable_taxonomy(registry, key))
 }
 
 async fn record_list(
@@ -625,14 +670,19 @@ async fn record_list(
             "Library",
             "Upload images and documents once and use them across your content.".to_string(),
         )
-    } else if state.registry.components.contains_key(&record_type) {
+    } else if editable_taxonomy(&state.registry, &record_type).is_some() {
         (
-            "Reusable components",
-            format!("Write, review and publish {name_lower} from one quiet workspace."),
+            "Vocabulary",
+            "Manage the terms editors can reference in content.".to_string(),
         )
     } else {
+        let kind = if state.registry.components.contains_key(&record_type) {
+            "Reusable components"
+        } else {
+            "Content collection"
+        };
         (
-            "Content collection",
+            kind,
             format!("Write, review and publish {name_lower} from one quiet workspace."),
         )
     };
@@ -987,7 +1037,7 @@ async fn discard_record(
         }
         // Not published: nothing to return to.
         Ok(false) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
-        Err(error) => internal_error(error),
+        Err(error) => record_action_error(&state, &id, &session.csrf_token, error).await,
     }
 }
 
@@ -1003,26 +1053,33 @@ async fn publish_record(
     match state.service.publish(&id).await {
         Ok(true) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(error) => {
-            let Some(messages) = editor_error_messages(&error) else {
-                return internal_error(error);
-            };
-            match state.service.preview(&id).await {
-                Ok(Some(record)) => {
-                    editor_response(
-                        &state,
-                        &record.record_type,
-                        Some(&record.data),
-                        Some(&id),
-                        &session.csrf_token,
-                        &messages,
-                    )
-                    .await
-                }
-                Ok(None) => StatusCode::NOT_FOUND.into_response(),
-                Err(error) => internal_error(error),
-            }
+        Err(error) => record_action_error(&state, &id, &session.csrf_token, error).await,
+    }
+}
+
+async fn record_action_error(
+    state: &AppState,
+    id: &str,
+    csrf_token: &str,
+    error: ApplicationError,
+) -> Response {
+    let Some(messages) = editor_error_messages(&error) else {
+        return internal_error(error);
+    };
+    match state.service.preview(id).await {
+        Ok(Some(record)) => {
+            editor_response(
+                state,
+                &record.record_type,
+                Some(&record.data),
+                Some(id),
+                csrf_token,
+                &messages,
+            )
+            .await
         }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => internal_error(error),
     }
 }
 
@@ -1207,11 +1264,49 @@ fn api_preview_dialog(view: &application::ResolvedRecord) -> String {
     )
 }
 
-fn collect_relation_targets<'a>(fields: &'a FieldMap, targets: &mut BTreeSet<&'a str>) {
+#[derive(Clone, Copy)]
+struct ReferenceSource<'a> {
+    target: &'a str,
+    filter: Option<&'a Map<String, Value>>,
+}
+
+impl<'a> ReferenceSource<'a> {
+    fn plain(target: &'a str) -> Self {
+        Self {
+            target,
+            filter: None,
+        }
+    }
+
+    fn from_relation(target: &'a str, filter: &'a Map<String, Value>) -> Self {
+        Self {
+            target,
+            filter: (!filter.is_empty()).then_some(filter),
+        }
+    }
+
+    fn filter_json(self) -> Option<String> {
+        self.filter
+            .map(|filter| Value::Object(filter.clone()).to_string())
+    }
+
+    fn datalist_id(self) -> String {
+        match self.filter_json() {
+            Some(filter) => relation_datalist_id(&format!("{}\n{filter}", self.target)),
+            None => relation_datalist_id(self.target),
+        }
+    }
+}
+
+fn collect_relation_targets<'a>(
+    fields: &'a FieldMap,
+    targets: &mut BTreeMap<String, ReferenceSource<'a>>,
+) {
     for field in fields.values() {
         match field {
-            Field::Relation { to, .. } => {
-                targets.insert(to);
+            Field::Relation { to, filter, .. } => {
+                let source = ReferenceSource::from_relation(to, filter);
+                targets.insert(source.datalist_id(), source);
             }
             Field::Collection { fields, .. } => collect_relation_targets(fields, targets),
             Field::Block { blocks, .. } => {
@@ -1221,7 +1316,8 @@ fn collect_relation_targets<'a>(fields: &'a FieldMap, targets: &mut BTreeSet<&'a
                             collect_relation_targets(fields, targets)
                         }
                         BlockVariant::Reference { component } => {
-                            targets.insert(component);
+                            let source = ReferenceSource::plain(component);
+                            targets.insert(source.datalist_id(), source);
                         }
                     }
                 }
@@ -1247,31 +1343,27 @@ async fn relation_datalists(
     state: &AppState,
     record_type: &str,
 ) -> Result<String, ApplicationError> {
-    let mut targets = BTreeSet::new();
+    let mut targets = BTreeMap::new();
     if let Some(definition) = editable_type(&state.registry, record_type) {
         collect_relation_targets(&definition.fields, &mut targets);
     }
     let mut html = String::new();
-    for target in targets {
-        let source = target.strip_suffix(":image").unwrap_or(target);
-        let records = state.service.draft_records(source, 100, 0).await?;
-        html.push_str(&format!("<datalist id='{}'>", relation_datalist_id(target)));
-        for record in records {
-            let label = ["title", "name"]
-                .into_iter()
-                .find_map(|key| {
-                    record
-                        .data
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|label| !label.is_empty())
-                })
-                .unwrap_or(&record.id);
+    for (id, source) in targets {
+        let target = source
+            .target
+            .strip_suffix(":image")
+            .unwrap_or(source.target);
+        html.push_str(&format!("<datalist id='{id}'>"));
+        let empty = Map::new();
+        for option in state
+            .service
+            .filtered_record_options(target, "", 100, source.filter.unwrap_or(&empty))
+            .await?
+        {
             html.push_str(&format!(
                 "<option value='{}'>{}</option>",
-                escape_html(&record.id),
-                escape_html(label)
+                escape_html(&option.id),
+                escape_html(&option.label)
             ));
         }
         html.push_str("</datalist>");
@@ -1926,7 +2018,7 @@ fn render_relation_editor(
     page: &mut String,
     name: &str,
     label: &str,
-    target: &str,
+    source: ReferenceSource<'_>,
     required: bool,
     current: Option<&Value>,
 ) {
@@ -1939,7 +2031,7 @@ fn render_relation_editor(
                 page,
                 name,
                 &index.to_string(),
-                target,
+                source,
                 item.as_str().unwrap_or_default(),
             );
         }
@@ -1954,31 +2046,45 @@ fn render_relation_editor(
         "</ol><input type='hidden' name='{}.__relations' value='{state}' data-relation-state><template>",
         escape_html(name)
     ));
-    render_relation_item(page, name, "__INDEX__", target, "");
+    render_relation_item(page, name, "__INDEX__", source, "");
     page.push_str("</template>");
     end_ordered_editor(page, false, "Add reference");
 }
 
-fn render_relation_item(page: &mut String, name: &str, index: &str, target: &str, id: &str) {
+fn render_relation_item(
+    page: &mut String,
+    name: &str,
+    index: &str,
+    source: ReferenceSource<'_>,
+    id: &str,
+) {
     let prefix = format!("{name}.{index}");
     begin_ordered_item(page, &prefix, index, "");
     page.push_str("<label class='field'><span class='field-label'>Record</span>");
     render_reference_input(
         page,
         &escape_html(&format!("{prefix}.__record")),
-        target,
+        source,
         id,
     );
     page.push_str("</label></li>");
 }
 
-fn render_reference_input(page: &mut String, escaped_name: &str, target: &str, id: &str) {
+fn render_reference_input(
+    page: &mut String,
+    escaped_name: &str,
+    source: ReferenceSource<'_>,
+    id: &str,
+) {
     // Without the script this stays an ID input backed by the datalist.
+    let filter = source.filter_json().map_or_else(String::new, |json| {
+        format!(" data-reference-filter='{}'", escape_html(&json))
+    });
     page.push_str(&format!(
-        "<span class='reference-picker' data-reference-picker data-reference-type='{}'><input type='text' name='{escaped_name}' value='{}' list='{}' autocomplete='off' data-reference-value></span>",
-        escape_html(target),
+        "<span class='reference-picker' data-reference-picker data-reference-type='{}'{filter}><input type='text' name='{escaped_name}' value='{}' list='{}' autocomplete='off' data-reference-value></span>",
+        escape_html(source.target),
         escape_html(id),
-        relation_datalist_id(target)
+        source.datalist_id()
     ));
 }
 
@@ -2050,7 +2156,12 @@ fn render_block_item(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             page.push_str("<label class='field'><span class='field-label'>Component</span>");
-            render_reference_input(page, &escape_html(&format!("{prefix}.ref")), component, id);
+            render_reference_input(
+                page,
+                &escape_html(&format!("{prefix}.ref")),
+                ReferenceSource::plain(component),
+                id,
+            );
             page.push_str("</label>");
         }
         None => {}
@@ -2118,10 +2229,18 @@ fn render_field_with_fallback(
         to,
         multiple: true,
         required,
+        filter,
         ..
     } = field
     {
-        render_relation_editor(page, input_name, label, to, *required, current);
+        render_relation_editor(
+            page,
+            input_name,
+            label,
+            ReferenceSource::from_relation(to, filter),
+            *required,
+            current,
+        );
         return;
     }
     let input_name = escape_html(input_name);
@@ -2268,9 +2387,14 @@ fn render_field_with_fallback(
                 escape_html(&text)
             ));
         }
-        Field::Relation { to, .. } => {
+        Field::Relation { to, filter, .. } => {
             let id = current.and_then(Value::as_str).unwrap_or_default();
-            render_reference_input(page, &input_name, to, id);
+            render_reference_input(
+                page,
+                &input_name,
+                ReferenceSource::from_relation(to, filter),
+                id,
+            );
         }
         Field::Collection { .. } | Field::Block { .. } => {
             page.push_str("Nested repeatable fields are not supported.")
@@ -3242,6 +3366,35 @@ mod tests {
             StatusCode::SEE_OTHER
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vocabularies_keep_existing_type_and_route_precedence() {
+        let registry = Registry::from_yaml(
+            r#"
+collections:
+  articles: {name: Articles, singular_name: Article, fields: {}}
+singletons:
+  settings: {name: Settings, singular_name: Settings, fields: {}}
+taxonomies:
+  articles: {name: Article terms, singular_name: Article term, fields: {}}
+  settings: {name: Settings terms, singular_name: Settings term, fields: {}}
+  dashboard: {name: Dashboard terms, singular_name: Dashboard term, fields: {}}
+  assets: {name: Assets, singular_name: Asset, fields: {}}
+  topics: {name: Topics, singular_name: Topic, fields: {}}
+"#,
+        )
+        .unwrap();
+
+        let keys: Vec<_> = editable_taxonomies(&registry)
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(keys, ["topics"]);
+        assert_eq!(
+            editable_type(&registry, "articles").map(|definition| definition.name.as_str()),
+            Some("Articles")
+        );
+        assert!(editable_type(&registry, "settings").is_none());
     }
 
     #[test]

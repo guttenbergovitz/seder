@@ -15,6 +15,7 @@ collections:
   articles:
     name: Articles
     singular_name: Article
+    taxonomies: [categories, labels]
     fields:
       title:
         type: text
@@ -69,6 +70,16 @@ collections:
         limit: 2
         options: {news: News, guide: Guide}
         default: [guide, news]
+      reviewer:
+        type: relation
+        to: reviewers
+        filter: {active: true}
+      primary_category:
+        type: relation
+        to: categories
+      labels:
+        type: relation
+        to: labels
       body_blocks:
         type: block
         blocks:
@@ -80,8 +91,28 @@ collections:
             fields:
               content: {type: textarea, required: true}
               source: {type: relation, to: articles}
+              category: {type: relation, to: categories}
           cta:
             component: calls_to_action
+  reviewers:
+    name: Reviewers
+    singular_name: Reviewer
+    fields:
+      name: {type: text, required: true}
+      active: {type: boolean}
+taxonomies:
+  categories:
+    name: Categories
+    singular_name: Category
+    hierarchical: true
+    fields:
+      name: {type: text, required: true}
+  labels:
+    name: Labels
+    singular_name: Label
+    fields:
+      name: {type: text, required: true}
+      parent: {type: text}
 components:
   calls_to_action:
     name: Calls to action
@@ -721,8 +752,554 @@ async fn test_graphql_list_options_introspection() {
     fields.sort_unstable();
     assert_eq!(
         fields,
-        ["filter", "limit", "locale", "offset", "sortBy", "sortOrder"]
+        [
+            "filter",
+            "limit",
+            "locale",
+            "offset",
+            "order",
+            "predicates",
+            "referencesId",
+            "sortBy",
+            "sortOrder"
+        ]
     );
+}
+
+#[tokio::test]
+async fn typed_query_filters_published_references_and_pages_within_locale() {
+    let schema = create_test_schema().await;
+    let term = schema
+        .execute(
+            r#"
+        mutation { createDocument(type: "categories", data: {name: "Botany"}) { id } }
+    "#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let term_id = term["createDocument"]["id"].as_str().unwrap();
+    let mut tied_ids = Vec::new();
+    for (title, locale, views, publish, contains_term) in [
+        ("other locale", "en", 90, true, true),
+        ("unpublished", "pl", 80, false, true),
+        ("other category", "pl", 70, true, false),
+        ("first by views", "pl", 60, true, true),
+        ("one tie", "pl", 50, true, true),
+        ("other tie", "pl", 50, true, true),
+    ] {
+        let categories = if contains_term {
+            vec![term_id]
+        } else {
+            Vec::new()
+        };
+        let request = Request::new(r#"
+            mutation ($locale: String!, $publish: Boolean!, $data: JSON!) {
+                createDocument(type: "articles", locale: $locale, publish: $publish, data: $data) { id }
+            }
+        "#).variables(Variables::from_json(serde_json::json!({
+            "locale": locale,
+            "publish": publish,
+            "data": {"title": title, "views": views, "categories": categories}
+        })));
+        let data = schema
+            .execute(request)
+            .await
+            .into_result()
+            .unwrap()
+            .data
+            .into_json()
+            .unwrap();
+        if views == 50 {
+            tied_ids.push(data["createDocument"]["id"].as_str().unwrap().to_owned());
+        }
+    }
+    tied_ids.sort_unstable();
+    let request = Request::new(
+        r#"
+        query ($term: JSON!) {
+            first: listDocuments(type: "articles", options: {
+                predicates: [{field: "categories", operator: CONTAINS, value: $term}]
+                locale: "pl", order: {field: "views", direction: DESC}, limit: 1
+            }) { data }
+            next: listDocuments(type: "articles", options: {
+                predicates: [
+                    {field: "categories", operator: CONTAINS, value: $term}
+                    {field: "views", operator: EQUAL, value: 50}
+                ]
+                locale: "pl", order: {field: "views", direction: DESC}, offset: 1, limit: 1
+            }) { id }
+        }
+    "#,
+    )
+    .variables(Variables::from_json(serde_json::json!({"term": term_id})));
+    let data = schema
+        .execute(request)
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(data["first"][0]["data"]["title"], "first by views");
+    assert_eq!(data["next"], serde_json::json!([{"id": tied_ids[1]}]));
+}
+
+#[tokio::test]
+async fn typed_query_rejects_unknown_fields_and_invalid_operands() {
+    let schema = create_test_schema().await;
+    for (options, expected) in [
+        (
+            r#"{predicates: [{field: "missing", operator: EQUAL, value: true}]}"#,
+            "predicate field 'missing'",
+        ),
+        (
+            r#"{predicates: [{field: "views", operator: EQUAL, value: "50"}]}"#,
+            "EQUAL requires",
+        ),
+        (
+            r#"{predicates: [{field: "title", operator: CONTAINS, value: "fern"}]}"#,
+            "CONTAINS requires",
+        ),
+        (
+            r#"{order: {field: "missing", direction: ASC}}"#,
+            "sort field 'missing'",
+        ),
+        (
+            r#"{order: {field: "views", direction: ASC}, sortBy: "views"}"#,
+            "order cannot be combined",
+        ),
+    ] {
+        let response = schema
+            .execute(format!(
+                "{{ listDocuments(type: \"articles\", options: {options}) {{ id }} }}"
+            ))
+            .await;
+        assert_eq!(response.errors.len(), 1);
+        assert!(
+            response.errors[0].message.contains(expected),
+            "{:?}",
+            response.errors
+        );
+    }
+}
+
+#[tokio::test]
+async fn taxonomy_parents_are_optional_and_reject_cycles_across_active_revisions() {
+    use serde_json::json;
+
+    let schema = create_test_schema().await;
+    let records = schema.execute(r#"
+        mutation {
+            a: createDocument(type: "categories", data: {name: "A"}) { id data }
+            b: createDocument(type: "categories", data: {name: "B"}) { id data }
+            flat: createDocument(type: "labels", data: {name: "General", parent: "ordinary text"}) { id data }
+        }
+    "#).await.into_result().unwrap().data.into_json().unwrap();
+    let a = records["a"]["id"].as_str().unwrap();
+    let b = records["b"]["id"].as_str().unwrap();
+    let flat = records["flat"]["id"].as_str().unwrap();
+    assert_eq!(records["flat"]["data"]["parent"], "ordinary text");
+    assert!(records["a"]["data"].get("parent").is_none());
+
+    let update = |id: &str, data: serde_json::Value, publish: bool| {
+        Request::new(
+            r#"
+        mutation ($id: String!, $data: JSON!, $publish: Boolean!) {
+            updateDocument(id: $id, data: $data, publish: $publish) { data }
+        }
+    "#,
+        )
+        .variables(Variables::from_json(
+            json!({"id": id, "data": data, "publish": publish}),
+        ))
+    };
+    for (parent, expected) in [(a, "cycle"), (flat, "missing or not a 'categories' record")] {
+        let response = schema
+            .execute(update(a, json!({"name": "A", "parent": parent}), false))
+            .await;
+        assert_eq!(response.errors.len(), 1);
+        assert!(
+            response.errors[0].message.contains(expected),
+            "{:?}",
+            response.errors
+        );
+    }
+
+    schema
+        .execute(update(b, json!({"name": "B", "parent": a}), true))
+        .await
+        .into_result()
+        .unwrap();
+    schema
+        .execute(update(b, json!({"name": "B"}), false))
+        .await
+        .into_result()
+        .unwrap();
+    for publish in [false, true] {
+        let response = schema
+            .execute(update(a, json!({"name": "A", "parent": b}), publish))
+            .await;
+        assert_eq!(response.errors.len(), 1);
+        assert!(response.errors[0].message.contains("cycle"));
+    }
+
+    schema
+        .execute(update(b, json!({"name": "B"}), true))
+        .await
+        .into_result()
+        .unwrap();
+    let updated = schema
+        .execute(update(a, json!({"name": "A", "parent": b}), true))
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(updated["updateDocument"]["data"]["parent"], b);
+}
+
+#[tokio::test]
+async fn filtered_choices_keep_ids_and_check_eligibility_on_save_and_publish() {
+    use serde_json::json;
+
+    let schema = create_test_schema().await;
+    let reviewers = schema
+        .execute(
+            r#"
+        mutation {
+            active: createDocument(type: "reviewers", data: {name: "Ada", active: true}) { id }
+            inactive: createDocument(type: "reviewers", data: {name: "Grace", active: false}) { id }
+        }
+    "#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let active = &reviewers["active"]["id"];
+    let inactive = &reviewers["inactive"]["id"];
+    let create = |reviewer: &serde_json::Value| {
+        Request::new(
+            r#"
+        mutation ($data: JSON!) {
+            createDocument(type: "articles", publish: false, data: $data) { id data }
+        }
+    "#,
+        )
+        .variables(Variables::from_json(
+            json!({"data": {"title": "Field notes", "reviewer": reviewer}}),
+        ))
+    };
+    let rejected = schema.execute(create(inactive)).await;
+    assert!(rejected.errors[0].message.contains("target filter"));
+    let source = schema
+        .execute(create(active))
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(&source["createDocument"]["data"]["reviewer"], active);
+    let source_id = &source["createDocument"]["id"];
+
+    let update = |id: &serde_json::Value, data: serde_json::Value| {
+        Request::new(r#"
+        mutation ($id: String!, $data: JSON!) { updateDocument(id: $id, data: $data, publish: false) { id } }
+    "#).variables(Variables::from_json(json!({"id": id, "data": data})))
+    };
+    let rejected = schema
+        .execute(update(
+            source_id,
+            json!({"title": "Wrong choice", "reviewer": inactive}),
+        ))
+        .await;
+    assert!(rejected.errors[0].message.contains("target filter"));
+
+    let publish = || {
+        Request::new(
+            r#"
+        mutation ($id: String!) { publishDocument(id: $id) }
+    "#,
+        )
+        .variables(Variables::from_json(json!({"id": source_id})))
+    };
+    schema
+        .execute(update(
+            active,
+            json!({"name": "Ada, renamed", "active": true}),
+        ))
+        .await
+        .into_result()
+        .unwrap();
+    schema.execute(publish()).await.into_result().unwrap();
+    schema
+        .execute(update(
+            active,
+            json!({"name": "Ada, renamed", "active": false}),
+        ))
+        .await
+        .into_result()
+        .unwrap();
+    let rejected = schema.execute(publish()).await;
+    assert!(rejected.errors[0].message.contains("target filter"));
+
+    let published = schema
+        .execute(
+            Request::new(
+                r#"
+        query ($id: String!) { getDocument(id: $id) { data } }
+    "#,
+            )
+            .variables(Variables::from_json(json!({"id": source_id}))),
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(&published["getDocument"]["data"]["reviewer"], active);
+}
+
+#[tokio::test]
+async fn taxonomy_assignments_validate_vocabulary_and_preserve_configured_cardinality() {
+    use serde_json::json;
+
+    let schema = create_test_schema().await;
+    let terms = schema
+        .execute(
+            r#"
+        mutation {
+            category: createDocument(type: "categories", data: {name: "Botany"}) { id }
+            label: createDocument(type: "labels", data: {name: "Recommended"}) { id }
+        }
+    "#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let category = &terms["category"]["id"];
+    let label = &terms["label"]["id"];
+    let create = |data: serde_json::Value| {
+        Request::new(
+            r#"
+        mutation ($data: JSON!) { createDocument(type: "articles", data: $data) { data } }
+    "#,
+        )
+        .variables(Variables::from_json(json!({"data": data})))
+    };
+    for (data, error) in [
+        (
+            json!({"title": "Wrong vocabulary", "categories": [label]}),
+            "not a 'categories' record",
+        ),
+        (
+            json!({"title": "Expected a list", "categories": category}),
+            "array",
+        ),
+        (
+            json!({"title": "Expected one label", "labels": [label]}),
+            "string",
+        ),
+    ] {
+        let response = schema.execute(create(data)).await;
+        assert_eq!(response.errors.len(), 1);
+        assert!(
+            response.errors[0].message.contains(error),
+            "{:?}",
+            response.errors
+        );
+    }
+    let result = schema
+        .execute(create(json!({
+            "title": "Correct assignments", "categories": [category], "labels": label
+        })))
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(
+        result["createDocument"]["data"]["categories"],
+        json!([category])
+    );
+    assert_eq!(&result["createDocument"]["data"]["labels"], label);
+}
+
+#[tokio::test]
+async fn inverse_query_pages_published_references_once_and_uses_published_snapshots() {
+    use serde_json::json;
+
+    let schema = create_test_schema().await;
+    let term = schema
+        .execute(
+            r#"
+        mutation {
+            createDocument(type: "categories", publish: false, data: {name: "Botany"}) { id }
+        }
+    "#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let term_id = term["createDocument"]["id"].as_str().unwrap();
+    let nested = json!([{"type": "quote", "data": {"content": "Fern", "category": term_id}}]);
+    for (publish, data) in [
+        (true, json!({"title": "B: nested", "body_blocks": nested})),
+        (true, json!({"title": "C: list", "categories": [term_id]})),
+        (true, json!({"title": "D: text only", "summary": term_id})),
+        (
+            false,
+            json!({"title": "Draft", "primary_category": term_id}),
+        ),
+    ] {
+        schema
+            .execute(
+                Request::new(
+                    r#"
+            mutation ($publish: Boolean!, $data: JSON!) {
+                createDocument(type: "articles", publish: $publish, data: $data) { id }
+            }
+        "#,
+                )
+                .variables(Variables::from_json(
+                    json!({"publish": publish, "data": data}),
+                )),
+            )
+            .await
+            .into_result()
+            .unwrap();
+    }
+    let repeated = schema
+        .execute(
+            Request::new(
+                r#"
+        mutation ($data: JSON!) { createDocument(type: "articles", data: $data) { id } }
+    "#,
+            )
+            .variables(Variables::from_json(json!({"data": {
+                "title": "A: repeated", "primary_category": term_id, "categories": [term_id]
+            }}))),
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let repeated_id = repeated["createDocument"]["id"].as_str().unwrap();
+
+    let list = |id: &str| {
+        Request::new(
+            r#"
+        query ($id: String!) {
+            all: listDocuments(type: "articles", options: {
+                referencesId: $id, order: {field: "title", direction: ASC}
+            }) { data }
+            next: listDocuments(type: "articles", options: {
+                referencesId: $id, order: {field: "title", direction: ASC}, offset: 1, limit: 1
+            }) { data }
+        }
+    "#,
+        )
+        .variables(Variables::from_json(json!({"id": id})))
+    };
+    for id in [term_id, "missing"] {
+        let data = schema
+            .execute(list(id))
+            .await
+            .into_result()
+            .unwrap()
+            .data
+            .into_json()
+            .unwrap();
+        assert_eq!(data, json!({"all": [], "next": []}));
+    }
+
+    let publish = |id: &str| {
+        Request::new(
+            r#"
+        mutation ($id: String!) { publishDocument(id: $id) }
+    "#,
+        )
+        .variables(Variables::from_json(json!({"id": id})))
+    };
+    schema
+        .execute(publish(term_id))
+        .await
+        .into_result()
+        .unwrap();
+
+    // A draft removing the reference does not change the public query yet.
+    schema
+        .execute(
+            Request::new(
+                r#"
+        mutation ($id: String!) {
+            updateDocument(id: $id, publish: false, data: {title: "A: repeated"}) { id }
+        }
+    "#,
+            )
+            .variables(Variables::from_json(json!({"id": repeated_id}))),
+        )
+        .await
+        .into_result()
+        .unwrap();
+
+    let data = schema
+        .execute(list(term_id))
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let titles: Vec<_> = data["all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["data"]["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["A: repeated", "B: nested", "C: list"]);
+    assert_eq!(data["next"][0]["data"]["title"], "B: nested");
+    assert_eq!(data["next"].as_array().unwrap().len(), 1);
+
+    schema
+        .execute(publish(repeated_id))
+        .await
+        .into_result()
+        .unwrap();
+    let data = schema
+        .execute(list(term_id))
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let titles: Vec<_> = data["all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["data"]["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["B: nested", "C: list"]);
+    assert_eq!(data["next"][0]["data"]["title"], "C: list");
 }
 
 #[tokio::test]
@@ -997,8 +1574,9 @@ async fn test_graphql_localization() {
     assert_eq!(data["getLocalizedDocument"]["data"]["title"], "Hello");
 
     // List with locale filter
-    let list_pl =
-        r#"query { listDocuments(type: "articles", options: {locale: "pl"}) { id locale } }"#;
+    let list_pl = r#"query {
+        listDocuments(type: "articles", options: {locale: "pl", sortBy: "title", sortOrder: "desc", limit: 1}) { id locale }
+    }"#;
     let response = schema.execute(Request::new(list_pl)).await;
     let data = response.data.into_json().unwrap();
     let docs = data["listDocuments"].as_array().unwrap();

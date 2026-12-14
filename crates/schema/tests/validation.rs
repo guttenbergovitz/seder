@@ -5,6 +5,78 @@ use schema::{
 use serde_json::json;
 
 #[test]
+fn relation_filters_require_declared_scalar_fields_and_matching_value_types() {
+    let registry = Registry::from_yaml(
+        r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      active: {type: boolean}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      reviewer: {type: relation, to: authors, filter: {active: "yes", missing: 1}}
+"#,
+    )
+    .unwrap();
+    let errors = validate_registry(&registry).unwrap_err();
+    let paths: Vec<_> = errors.iter().map(|error| error.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "articles.reviewer.filter.active",
+            "articles.reviewer.filter.missing"
+        ]
+    );
+}
+
+#[test]
+fn taxonomy_assignment_declarations_validate_targets_and_collisions() {
+    let registry = Registry::from_yaml(
+        r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    taxonomies: [topics, labels, missing, topics]
+    fields:
+      labels: {type: text}
+taxonomies:
+  topics:
+    name: Editorial topics
+    singular_name: Topic
+    fields: {}
+  labels:
+    name: Labels
+    singular_name: Label
+    fields: {}
+"#,
+    )
+    .unwrap();
+    let errors = validate_registry(&registry).unwrap_err();
+    let paths: Vec<_> = errors.iter().map(|error| error.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "collections.articles.taxonomies[1]",
+            "collections.articles.taxonomies[2]",
+            "collections.articles.taxonomies[3]",
+        ]
+    );
+    let field = &registry.collections["articles"].fields["topics"];
+    assert!(matches!(
+        field,
+        schema::Field::Relation { required: false, to, multiple: true, .. } if to == "topics"
+    ));
+    let admin = field.admin().unwrap();
+    assert_eq!(admin.label.as_deref(), Some("Editorial topics"));
+    assert_eq!(admin.tab.as_deref(), Some("Classification"));
+}
+
+#[test]
 fn component_block_variants_validate_registry_and_entry_shapes() {
     let yaml = r#"
 collections:
