@@ -6,6 +6,22 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-14
+
+### Added
+
+- Standalone `seder` CLI binary (`--version`, `--help`, `seder init [dir] [--force]`,
+  `seder schema-plan`, `seder reset-admin <username>`) with embedded admin
+  assets and no required frontend build tooling (`seder-aze.10`).
+- Starter project scaffolding (`seder init`) generating a validated
+  `contenttypes.yaml` (collections, taxonomy, singleton, localisation),
+  `.env.example`, `README.md` and `data/media/` directories.
+- GitHub Actions release workflow (`.github/workflows/release.yml`) building
+  direct `seder` release binaries and `SHA256SUMS` on `v*` tags for Linux
+  x86_64 and macOS (ARM64 and x86_64).
+- Expanded deployment guide with `seder init` quick start, SQLite/PostgreSQL/
+  media backup & restore procedures, and safe upgrade/rollback steps.
+
 ## [0.21.0] - 2026-12-14
 
 ### Added
