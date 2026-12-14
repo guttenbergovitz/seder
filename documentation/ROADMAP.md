@@ -82,17 +82,13 @@ and recovery from invalid input.
 
 ## Admin design-system increment: component library
 
-**State:** catalogue and shared primitives implemented. The remaining admin
-component migration is tracked in Beads issue `seder-aze.21`.
+**State:** implemented (`seder-aze.21`).
 
-Extract shared server-rendered buttons, form fields, validation messages,
-panels and editable-list controls from the existing admin. Use them in
-the collection editor first, then reuse them for typed blocks. Document
-component variants and states with examples from the admin. Use BEM for
-new and migrated component classes and keep utility classes limited to
-documented cross-component needs. Document the CSS custom properties that
-themes can override, and verify a token override and both built-in themes
-on the migrated views. See the [admin design system](design-system/README.md).
+Editorial forms use shared button and icon actions, field labels and
+feedback, record panels and ordered-list controls. Collections, typed blocks
+and ordered references use the same list shell. The design system documents
+component states and the CSS custom properties available to themes.
+See the [admin design system](design-system/README.md).
 
 The development catalogue at `/design-system` is implemented. Its examples
 share editor renderers, styles and browser behaviour. Contributors can
@@ -131,7 +127,7 @@ on the [field comparison](research/field-type-parity.md).
 | Files, images and galleries | `seder-aze.8.1` provides upload, original delivery, selection and lifecycle under [ADR 0012](adr/0012-media.md). Derivatives come from embedded Murklet under [ADR 0048](adr/0048-image-delivery-through-embedded-murklet.md) and [ADR 0052](adr/0052-media-derivative-urls-and-presets.md), implemented in `seder-aze.8.2`. `seder-aze.24.4` implements `file` and `image` fields with bounded ordered lists ([ADR 0050](adr/0050-file-and-image-fields.md)). `seder-aze.24.5` adds image nodes to rich text ([ADR 0051](adr/0051-images-in-rich-text.md)). |
 | Tables | [ADR 0053](adr/0053-tables-in-rich-text-and-the-table-field.md) shares one cell model between rich text and a `table` field. `seder-aze.24.18` implements rich text tables and `seder-aze.24.19` the `table` field with cell kinds, header and size options; `seder-aze.24.20` adds a grid display for typed `collection` rows; `seder-aze.24.21` enables merged cells and the GraphQL `tableGrid` helper. |
 | Record-backed choices | Implemented in `seder-aze.24.6`. Relation filters restrict the admin picker and are checked by shared writes. Values are stable record IDs. See [ADR 0062](adr/0062-filtered-record-choices.md). |
-| Public routing and templates | `seder-aze.24.7` covers slug routing, uniqueness and ID-link compatibility. `seder-aze.24.8` covers template selection from a theme allowlist. Both build on themes and routing in `seder-aze.5`. |
+| Slugs | `seder-aze.24.7` covers slug uniqueness and lookup through the content APIs. Consumers own frontend routing. |
 | External embeds and auxiliary values | `seder-aze.24.9` implements the `video` field under [ADR 0056](adr/0056-video-field-and-rich-text-embeds.md); `seder-aze.24.23` adds rich text embeds of videos, posts and maps, and a location field with geocoding is planned in `seder-aze.24.22`. `seder-aze.24.11` covers integration-managed JSON and configuration-owned constants, with explicit write semantics for each. |
 
 Markdown is a separate evaluation in `seder-aze.24.12`. Exact decimal, time
@@ -215,6 +211,11 @@ choices, deterministic ordering and locale-aware pagination. REST content
 delivery and storage-side query planning remain separate work.
 See [ADR 0058](adr/0058-shared-typed-content-queries.md).
 
+Consumers own public rendering, routing and presentation under
+[ADR 0057](adr/0057-headless-content-delivery.md). Plan the transition from
+the existing built-in HTML routes and document compatibility for existing
+installations (`seder-aze.32`).
+
 Before REST delivery, implement persisted admin identities, role-based
 permissions and revocable sessions as proposed in
 [ADR 0066](adr/0066-persistent-admin-identities.md) (`seder-aze.42`). The REST
@@ -257,20 +258,18 @@ policy. See the [field implementation sequence](#implementation-sequence-and-bou
 ## Slice 7: editorial maturity
 
 Add revision history and restore, durable scheduling, optimistic concurrency,
-collection-level capabilities and audit events.
+collection-level capabilities and audit events. A later preview may show the
+consumer-rendered draft in the admin before publication.
 
 ## Slice 8: distribution
 
-Ship direct release binaries, `seder init`, a working starter website,
-backup/restore and upgrade guidance. Keep frontend build tooling optional for
-deployment and operation. PostgreSQL remains supported.
+Ship direct release binaries, `seder init`, a starter content configuration,
+backup/restore and upgrade guidance. PostgreSQL remains supported.
 
 ## Ordering constraints
 
-The first workflow depends on a shared application boundary, the minimum
-authentication and session policy, explicit content lifecycle rules, storage
-support, and a public rendering route. Its scope can keep templates and query
-features intentionally small. Schema evolution follows before the broad
-theme/query work; relationships and taxonomies precede translation-heavy
-content management. Decisions that change system boundaries or public
+The first workflow depends on shared application services, authentication,
+explicit content lifecycle rules and storage. Schema evolution precedes shared
+query work. Relationships and taxonomies precede translation-heavy content
+management. Decisions that change system boundaries or public
 contracts must be accepted in ADRs before implementation.

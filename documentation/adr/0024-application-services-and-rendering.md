@@ -1,6 +1,6 @@
 # 24. Shared application services and template rendering
 
-- Status: Accepted
+- Status: Accepted in part. Public template rendering superseded by [ADR 0057](0057-headless-content-delivery.md).
 - Date: 2026-12-12
 - Supersedes in part: ADR 0005's requirement that the admin uses GraphQL for
   all data fetching

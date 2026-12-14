@@ -25,10 +25,10 @@ ADRs describe decisions, not project progress. Track implementation status in
 | Number | Title | Status |
 | --- | --- | --- |
 | 0001 | Rust as the implementation language | Accepted |
-| 0002 | Headless-first architecture | Superseded in part by 0026 |
+| 0002 | Headless-first architecture | Accepted with delivery scope updated by 0057 |
 | 0003 | Multi-database storage | Accepted |
 | 0004 | Content types defined in YAML | Accepted |
-| 0005 | GraphQL-only API | Superseded in part by 0024 |
+| 0005 | GraphQL-only API | Superseded by 0057 |
 | 0006 | API standards and sane defaults | Accepted |
 | 0007 | Unified record engine with three kinds | Superseded in part by 0061 |
 | 0008 | Localisation model | Accepted |
@@ -47,10 +47,10 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0021 | Development and deployment setup | Accepted |
 | 0022 | Richtext field type | Accepted |
 | 0023 | Pin the Rust toolchain | Accepted |
-| 0024 | Shared application services and template rendering | Accepted |
+| 0024 | Shared application services and template rendering | Superseded in part by 0057 |
 | 0025 | Standalone default deployment | Proposed |
-| 0026 | Headless capability with template-rendered sites | Accepted |
-| 0027 | GraphQL content API with a forms exception | Proposed |
+| 0026 | Headless capability with template-rendered sites | Superseded by 0057 |
+| 0027 | GraphQL content API with a forms exception | Superseded by 0057 |
 | 0028 | Group GraphQL list query options | Accepted |
 | 0029 | Slice 1 authentication and lifecycle bootstrap | Accepted |
 | 0030 | Repeatable collection field | Accepted |
@@ -80,6 +80,7 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0054 | [Field labels, help and editor visibility](0054-field-labels-help-and-editor-visibility.md) | Accepted |
 | 0055 | [Semantic schema change checks](0055-semantic-schema-change-checks.md) | Accepted |
 | 0056 | [Video field and rich text embeds](0056-video-field-and-rich-text-embeds.md) | Accepted |
+| 0057 | [Headless content delivery through GraphQL and REST](0057-headless-content-delivery.md) | Accepted |
 | 0058 | [Shared typed public content queries](0058-shared-typed-content-queries.md) | Accepted |
 | 0059 | [Query public content by inverse reference](0059-inverse-content-references.md) | Accepted |
 | 0060 | [Optional vocabulary hierarchy](0060-optional-vocabulary-hierarchy.md) | Accepted |

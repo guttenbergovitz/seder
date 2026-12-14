@@ -1,6 +1,6 @@
 # 27. GraphQL content API with a forms exception
 
-- Status: Proposed
+- Status: Superseded by [ADR 0057](0057-headless-content-delivery.md)
 - Date: 2026-12-12
 - Supersedes if accepted: ADR 0005's absolute GraphQL-only external API claim
 

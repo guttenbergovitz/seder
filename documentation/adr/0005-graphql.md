@@ -1,6 +1,6 @@
 # 5. GraphQL-only API
 
-- Status: superseded in part by ADR 0024 (admin service access)
+- Status: Superseded by [ADR 0057](0057-headless-content-delivery.md).
 - Date: 2026-07-22
 - Amended: 2026-07-22 (GraphQL-only for v1)
 

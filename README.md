@@ -3,8 +3,8 @@
 **A little order in a world of content.**
 
 Seder is an independent Rust CMS project, evolving toward a lightweight,
-self-hosted, content-first system inspired by Bolt's declarative content
-model, editorial experience and template-driven rendering.
+self-hosted, headless CMS inspired by Bolt's declarative content model and
+editorial experience. Consuming applications own the frontend.
 
 ## Seder 0.14.1
 
@@ -29,8 +29,8 @@ reads and authenticated writes.
 
 The development build includes a catalogue with 52 component examples.
 The example Articles collection includes the SEO preset and its search preview.
-Locale editions and fallback, and
-installable themes remain on the [roadmap](documentation/ROADMAP.md).
+REST content delivery and locale editions remain on the
+[roadmap](documentation/ROADMAP.md). The built-in theme serves the admin.
 See [STATUS.md](STATUS.md) for the verified release scope and remaining work.
 
 The product direction is in the [charter](documentation/product/charter.md).
@@ -83,9 +83,9 @@ collections:
 ```
 
 The [`contenttypes.yaml` reference](documentation/reference/contenttypes-yaml.md)
-lists every field type and option. Public pages render through the
-[default theme template](themes/default/templates/record.html), a MiniJinja
-file that `TEMPLATE_PATH` can replace.
+lists every field type and option. This release also ships an existing
+[MiniJinja record template](themes/default/templates/record.html) used by
+the HTML routes. The transition to API delivery is tracked in the roadmap.
 
 ## Use the API
 

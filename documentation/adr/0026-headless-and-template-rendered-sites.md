@@ -1,6 +1,6 @@
 # 26. Headless capability with template-rendered sites
 
-- Status: Accepted
+- Status: Superseded by [ADR 0057](0057-headless-content-delivery.md)
 - Date: 2026-12-12
 - Supersedes: ADR 0002, public-frontend exclusion
 

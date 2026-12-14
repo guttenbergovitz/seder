@@ -1,6 +1,6 @@
 # 2. Headless-first architecture
 
-- Status: superseded in part by ADR 0026 (public rendering exclusion)
+- Status: Accepted with delivery scope updated by [ADR 0057](0057-headless-content-delivery.md).
 - Date: 2026-07-22
 
 ## Context
@@ -29,3 +29,6 @@ that external consumers use.
 
 The public-rendering exclusion above is superseded by ADR 0026. The headless
 API remains a supported interface.
+
+[ADR 0057](0057-headless-content-delivery.md) is the current decision on
+headless delivery through GraphQL and REST and consumer-owned rendering.

@@ -37,8 +37,11 @@ The specification and implementation must evolve together.
 | Catalogue structure and examples | `crates/api/src/admin/catalogue.rs` and `crates/api/src/admin/catalogue/stories.rs` |
 | Catalogue navigation, controls and HTML display | `crates/api/src/admin/assets/catalogue.css` and `catalogue.js` |
 
-The colour direction comes from the
+The built-in theme serves the admin and its development catalogue. Its
+colour palette draws from the
 [Guttenbergovitz theme](https://github.com/guttenbergovitz/guttenbergovitz-theme).
+Consuming applications own their public presentation under
+[ADR 0057](../adr/0057-headless-content-delivery.md).
 The type families are DM Serif Text, DM Sans and DM Mono. Icons are inline
 Lucide-style SVGs. Fonts and icons are served locally; the admin has no runtime
 CDN or front-end framework dependency.
