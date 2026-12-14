@@ -3,7 +3,7 @@
 **Last assessed:** 2026-12-14
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.14.1
+**Release:** 0.15.0
 
 ## Verified implementation
 
@@ -116,10 +116,10 @@ in top-level fields, SEO fields and nested collection and block fields.
 
 On Rust 1.100.1, `task check` passes formatting, Clippy with warnings denied,
 all workspace tests, all-targets compilation and Rust documentation. The run
-includes 18 API unit tests, 38 GraphQL tests, 18 application tests,
-55 schema tests and 11 SQLite tests. The default run skips the eleven
+includes 24 API unit tests, 39 GraphQL tests, 18 application tests,
+55 schema tests and 12 SQLite tests. The default run skips the twelve
 PostgreSQL tests and one live oEmbed test, which passed separately against
-YouTube, Vimeo, Dailymotion, X and Bluesky. The 22 Playwright tests in
+YouTube, Vimeo, Dailymotion, X and Bluesky. The 31 Playwright tests in
 `crates/api/frontend` (ADR 0046) passed in Chromium, covering rich text
 with library images, tables and map embeds, the `video` field, merged cells, the `table` field, collection grids with and without
 JavaScript, field labels, help and hidden or read-only fields, reference

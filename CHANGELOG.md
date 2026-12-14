@@ -6,6 +6,45 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-14
+
+### Added
+
+- Fieldable vocabularies (`taxonomies`) in the admin and GraphQL, with
+  optional parent hierarchy (`hierarchical: true`) and transactional cycle
+  prevention across draft, published and scheduled revisions (ADR 0060).
+- Taxonomy assignment fields derived from a type's `taxonomies` list using
+  the shared relation picker, revision storage and GraphQL contract
+  (ADR 0061).
+- Filtered editorial record choices on `relation` fields, enforced in the
+  admin combobox, datalists and shared write/publication paths (ADR 0062).
+- Typed public GraphQL list queries with scalar equality, list-membership
+  predicates, deterministic ordering, locale-aware pagination and inverse
+  reference lookup (ADRs 0058 and 0059).
+- Modular YAML schema imports and an opt-in development schema editor in
+  Settings with in-process reload (ADRs 0063 and 0064).
+- Singleton records edited directly under Settings and queried through
+  GraphQL `getSingleton` (ADR 0065), plus collapsible layered admin
+  navigation.
+- Shared admin UI primitives in `admin::ui` (`action`, `icon_action`,
+  `labelled_field`, `FieldFeedback`, `badge`, `alert`, `dialog`, `drawer`
+  and `data_table`) with inline server validation feedback across top-level,
+  SEO and nested collection/block fields.
+- Inline media upload and library picker drawer for `image`, `file` and
+  rich-text image insertion without leaving the host record, backed by JSON
+  upload responses on `POST /admin/media/upload` (ADR 0067).
+- Slide-over drawer for creating and quick-editing related records,
+  vocabulary terms and reusable components inline from reference pickers
+  without discarding unsaved host edits (ADR 0068).
+
+### Changed
+
+- Adopted headless content delivery through GraphQL and REST as the product
+  direction; consuming applications own public presentation while the
+  built-in theme serves the admin (ADR 0057).
+- Split `crates/api/src/admin.rs` into focused `assets`, `editor`, `fields`
+  and `forms` submodules.
+
 ## [0.14.1] - 2026-12-14
 
 ### Added
