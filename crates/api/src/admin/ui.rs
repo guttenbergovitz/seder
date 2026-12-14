@@ -144,6 +144,21 @@ pub fn admin_page(
         icon(Icon::ChevronRight),
     ));
     body.push_str(&format!(
+        "<a class='nav-link{}' href='/admin/settings/users'{}>{}<span>Users</span>{}</a>",
+        if active == Some("/settings/users") {
+            " active"
+        } else {
+            ""
+        },
+        if active == Some("/settings/users") {
+            " aria-current='page'"
+        } else {
+            ""
+        },
+        icon(Icon::Edit),
+        icon(Icon::ChevronRight),
+    ));
+    body.push_str(&format!(
         "<a class='nav-link{}' href='/admin/settings/schema'{}>{}<span>Content schema</span>{}</a>",
         if active == Some("/settings/schema") {
             " active"

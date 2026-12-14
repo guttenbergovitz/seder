@@ -1,7 +1,8 @@
 use crate::{
-    hierarchy, inspect_active_references, schedule, CreateRecord, DuePublication, HierarchyParent,
-    InvalidReference, Publication, Record, ReferenceInspector, RelationReference, Repository,
-    Schedule, ScheduleChange, SingletonExists, SortOptions, UpdateRecord,
+    hierarchy, inspect_active_references, schedule, ApiToken, AuthError, CreateRecord,
+    DuePublication, HierarchyParent, InvalidReference, Publication, Record, ReferenceInspector,
+    RelationReference, Repository, Role, Schedule, ScheduleChange, Session, SingletonExists,
+    SortOptions, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -258,6 +259,36 @@ impl PostgresRepository {
                  WHERE v.record_id = r.id AND v.revision = r.published_revision
                    AND r.first_published_at IS NULL",
                 &[],
+            )
+            .await?;
+        client
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    active BOOLEAN NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    csrf_token TEXT NOT NULL,
+                    expires_at BIGINT NOT NULL,
+                    created_at BIGINT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS api_tokens (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    revoked_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id);",
             )
             .await?;
         client
@@ -929,6 +960,424 @@ impl Repository for PostgresRepository {
 
         Ok(records)
     }
+
+    async fn count_users(&self) -> Result<i64, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client.query_one("SELECT COUNT(*) FROM users", &[]).await?;
+        Ok(row.get(0))
+    }
+
+    async fn list_users(&self) -> Result<Vec<User>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let rows = client
+            .query(
+                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                 FROM users ORDER BY username",
+                &[],
+            )
+            .await?;
+        rows.into_iter().map(user_from_pg_row).collect()
+    }
+
+    async fn get_user_by_id(&self, id: &str) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                 FROM users WHERE id = $1",
+                &[&id],
+            )
+            .await?;
+        row.map(user_from_pg_row).transpose()
+    }
+
+    async fn get_user_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                 FROM users WHERE username = $1",
+                &[&username],
+            )
+            .await?;
+        row.map(user_from_pg_row).transpose()
+    }
+
+    async fn bootstrap_admin(&self, user: &User) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut client = self.conn.lock().await;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::Serializable)
+            .start()
+            .await?;
+        tx.execute("LOCK TABLE users IN EXCLUSIVE MODE", &[])
+            .await?;
+        let count: i64 = tx
+            .query_one("SELECT COUNT(*) FROM users", &[])
+            .await?
+            .get(0);
+        if count > 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let role = user.role.as_str();
+        tx.execute(
+            "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &user.id,
+                &user.username,
+                &user.password_hash,
+                &role,
+                &user.active,
+                &user.created_at,
+                &user.updated_at,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn create_user(&self, user: &User) -> Result<User, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let role = user.role.as_str();
+        match client
+            .execute(
+                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[
+                    &user.id,
+                    &user.username,
+                    &user.password_hash,
+                    &role,
+                    &user.active,
+                    &user.created_at,
+                    &user.updated_at,
+                ],
+            )
+            .await
+        {
+            Ok(_) => Ok(user.clone()),
+            Err(error)
+                if error
+                    .as_db_error()
+                    .is_some_and(|db| db.code().code() == "23505") =>
+            {
+                Err(Box::new(AuthError::UsernameTaken(user.username.clone())))
+            }
+            Err(error) => Err(Box::new(error)),
+        }
+    }
+
+    async fn update_user(
+        &self,
+        id: &str,
+        role: Role,
+        active: bool,
+        updated_at: &str,
+    ) -> Result<User, Box<dyn Error + Send + Sync>> {
+        let mut client = self.conn.lock().await;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::Serializable)
+            .start()
+            .await?;
+        tx.execute("LOCK TABLE users IN EXCLUSIVE MODE", &[])
+            .await?;
+        let Some(existing_row) = tx
+            .query_opt(
+                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                 FROM users WHERE id = $1",
+                &[&id],
+            )
+            .await?
+        else {
+            return Err(Box::new(AuthError::NotFound(id.to_string())));
+        };
+        let existing = user_from_pg_row(existing_row)?;
+        let losing_admin =
+            existing.role == Role::Admin && existing.active && (role != Role::Admin || !active);
+        if losing_admin {
+            let active_admins: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = TRUE",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if active_admins <= 1 {
+                return Err(Box::new(AuthError::LastActiveAdmin));
+            }
+        }
+        let role_str = role.as_str();
+        tx.execute(
+            "UPDATE users SET role = $1, active = $2, updated_at = $3 WHERE id = $4",
+            &[&role_str, &active, &updated_at, &id],
+        )
+        .await?;
+        if !active {
+            tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
+                .await?;
+        }
+        let updated = user_from_pg_row(
+            tx.query_one(
+                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                 FROM users WHERE id = $1",
+                &[&id],
+            )
+            .await?,
+        )?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    async fn reset_user_password(
+        &self,
+        id: &str,
+        password_hash: &str,
+        updated_at: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut client = self.conn.lock().await;
+        let tx = client.transaction().await?;
+        let changed = tx
+            .execute(
+                "UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3",
+                &[&password_hash, &updated_at, &id],
+            )
+            .await?;
+        if changed == 0 {
+            return Err(Box::new(AuthError::NotFound(id.to_string())));
+        }
+        tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn recover_admin(
+        &self,
+        id: &str,
+        username: &str,
+        password_hash: &str,
+        now: &str,
+    ) -> Result<User, Box<dyn Error + Send + Sync>> {
+        let mut client = self.conn.lock().await;
+        let tx = client.transaction().await?;
+        tx.execute("LOCK TABLE users IN EXCLUSIVE MODE", &[])
+            .await?;
+        let existing = tx
+            .query_opt(
+                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                 FROM users WHERE username = $1",
+                &[&username],
+            )
+            .await?;
+        let user = if let Some(existing_row) = existing {
+            let existing = user_from_pg_row(existing_row)?;
+            tx.execute(
+                "UPDATE users SET password_hash = $1, role = 'admin', active = TRUE, updated_at = $2 WHERE id = $3",
+                &[&password_hash, &now, &existing.id],
+            )
+            .await?;
+            tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&existing.id])
+                .await?;
+            user_from_pg_row(
+                tx.query_one(
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                     FROM users WHERE id = $1",
+                    &[&existing.id],
+                )
+                .await?,
+            )?
+        } else {
+            tx.execute(
+                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
+                 VALUES ($1, $2, $3, 'admin', TRUE, $4, $5)",
+                &[&id, &username, &password_hash, &now, &now],
+            )
+            .await?;
+            user_from_pg_row(
+                tx.query_one(
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                     FROM users WHERE id = $1",
+                    &[&id],
+                )
+                .await?,
+            )?
+        };
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    async fn create_session(&self, session: &Session) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &session.token_hash,
+                    &session.user_id,
+                    &session.csrf_token,
+                    &session.expires_at,
+                    &session.created_at,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn get_session(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<(Session, User)>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT s.token_hash, s.user_id, s.csrf_token, s.expires_at, s.created_at,
+                        u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at
+                 FROM sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.active = TRUE",
+                &[&token_hash, &now],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let role_str: String = row.get(8);
+        let role = Role::parse(&role_str).ok_or_else(|| format!("unknown role '{role_str}'"))?;
+        Ok(Some((
+            Session {
+                token_hash: row.get(0),
+                user_id: row.get(1),
+                csrf_token: row.get(2),
+                expires_at: row.get(3),
+                created_at: row.get(4),
+            },
+            User {
+                id: row.get(5),
+                username: row.get(6),
+                password_hash: row.get(7),
+                role,
+                active: row.get(9),
+                created_at: row.get(10),
+                updated_at: row.get(11),
+            },
+        )))
+    }
+
+    async fn delete_session(&self, token_hash: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        client
+            .execute("DELETE FROM sessions WHERE token_hash = $1", &[&token_hash])
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_user_sessions(
+        &self,
+        user_id: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        client
+            .execute("DELETE FROM sessions WHERE user_id = $1", &[&user_id])
+            .await?;
+        Ok(())
+    }
+
+    async fn create_api_token(&self, token: &ApiToken) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at, revoked_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &token.id,
+                    &token.user_id,
+                    &token.name,
+                    &token.token_hash,
+                    &token.created_at,
+                    &token.revoked_at,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn list_api_tokens(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<ApiToken>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let rows = client
+            .query(
+                "SELECT id, user_id, name, token_hash, created_at, revoked_at
+                 FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
+                &[&user_id],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ApiToken {
+                id: row.get(0),
+                user_id: row.get(1),
+                name: row.get(2),
+                token_hash: row.get(3),
+                created_at: row.get(4),
+                revoked_at: row.get(5),
+            })
+            .collect())
+    }
+
+    async fn get_user_by_api_token(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at
+                 FROM api_tokens t JOIN users u ON u.id = t.user_id
+                 WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND u.active = TRUE",
+                &[&token_hash],
+            )
+            .await?;
+        row.map(user_from_pg_row).transpose()
+    }
+
+    async fn revoke_api_token(
+        &self,
+        id: &str,
+        revoked_at: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let changed = client
+            .execute(
+                "UPDATE api_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
+                &[&revoked_at, &id],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+}
+
+fn user_from_pg_row(row: tokio_postgres::Row) -> Result<User, Box<dyn Error + Send + Sync>> {
+    let role_str: String = row.get(3);
+    let role = Role::parse(&role_str).ok_or_else(|| format!("unknown role '{role_str}'"))?;
+    Ok(User {
+        id: row.get(0),
+        username: row.get(1),
+        password_hash: row.get(2),
+        role,
+        active: row.get(4),
+        created_at: row.get(5),
+        updated_at: row.get(6),
+    })
 }
 
 #[cfg(test)]
@@ -1202,5 +1651,12 @@ mod tests {
         let definition = repo.get_metadata("schema_definition").await.unwrap();
         assert_eq!(hash.as_deref(), Some("def456"));
         assert_eq!(definition.as_deref(), Some("{}"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn auth_users_sessions_and_tokens_lifecycle() {
+        let repo = test_repo().await;
+        crate::verify_auth_lifecycle(&repo).await;
     }
 }

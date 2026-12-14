@@ -1,6 +1,6 @@
 use application::{
     query::{Direction, Operator, Predicate, PublishedQuery, Sort},
-    ContentService, ResolvedRecord,
+    Action, ContentService, ResolvedRecord, Role,
 };
 use async_graphql::{ComplexObject, Context, Enum, InputObject, Object, Result, SimpleObject};
 use schema::{validate::validate, Registry};
@@ -103,7 +103,7 @@ impl QueryRoot {
         ctx: &Context<'_>,
         id: String,
     ) -> Result<Option<PublicationSchedule>> {
-        require_mutation_access(ctx)?;
+        require_action(ctx, Action::Publish)?;
         Ok(publication(ctx, &id)
             .await?
             .map(|state| PublicationSchedule {
@@ -288,7 +288,17 @@ pub struct MutationRoot;
 #[derive(Clone, Copy)]
 pub struct MutationAccess(pub bool);
 
-fn require_mutation_access(ctx: &Context<'_>) -> Result<()> {
+#[derive(Clone, Copy)]
+pub struct AuthenticatedRole(pub Role);
+
+fn require_action(ctx: &Context<'_>, action: Action) -> Result<()> {
+    if let Some(AuthenticatedRole(role)) = ctx.data_opt::<AuthenticatedRole>() {
+        return if role.can(action) {
+            Ok(())
+        } else {
+            Err(format!("Role '{}' does not permit this action", role.as_str()).into())
+        };
+    }
     if ctx
         .data_opt::<MutationAccess>()
         .is_some_and(|access| access.0)
@@ -310,7 +320,10 @@ impl MutationRoot {
         base_id: Option<String>,
         publish: Option<bool>,
     ) -> Result<Document> {
-        require_mutation_access(ctx)?;
+        require_action(ctx, Action::Create)?;
+        if publish.unwrap_or(true) {
+            require_action(ctx, Action::Publish)?;
+        }
         let service = ctx.data::<Arc<ContentService>>()?;
         let record = service
             .create_draft_localized(&record_type, data, locale, base_id)
@@ -336,7 +349,10 @@ impl MutationRoot {
         data: Value,
         publish: Option<bool>,
     ) -> Result<Document> {
-        require_mutation_access(ctx)?;
+        require_action(ctx, Action::Update)?;
+        if publish.unwrap_or(true) {
+            require_action(ctx, Action::Publish)?;
+        }
         let service = ctx.data::<Arc<ContentService>>()?;
         let record = service
             .update_draft(&id, data)
@@ -356,7 +372,7 @@ impl MutationRoot {
     }
 
     async fn delete_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
-        require_mutation_access(ctx)?;
+        require_action(ctx, Action::Delete)?;
         let service = ctx.data::<Arc<ContentService>>()?;
         service
             .delete_draft(&id)
@@ -365,7 +381,7 @@ impl MutationRoot {
     }
 
     async fn publish_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
-        require_mutation_access(ctx)?;
+        require_action(ctx, Action::Publish)?;
         let service = ctx.data::<Arc<ContentService>>()?;
         service
             .publish(&id)

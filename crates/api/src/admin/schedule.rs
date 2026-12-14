@@ -85,7 +85,9 @@ pub(super) async fn change(
     Path(id): Path<String>,
     Form(form): Form<ScheduleForm>,
 ) -> Response {
-    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !session.role.can(application::Action::Publish)
+        || !csrf_valid(&form.csrf_token, &session.csrf_token)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     let now = match publication_clock() {

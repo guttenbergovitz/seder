@@ -35,6 +35,14 @@ Single-record content types can be edited directly under Settings and
 queried by type after publication using GraphQL `getSingleton`. The example
 schema includes project settings. See [ADR 0065](documentation/adr/0065-singleton-records.md).
 
+Admin accounts, roles (`admin`, `editor`, `viewer`), revocable database
+sessions and personal API bearer tokens are stored in SQLite and PostgreSQL
+under [ADR 0066](documentation/adr/0066-persistent-admin-identities.md).
+`ADMIN_USERNAME` and `ADMIN_PASSWORD` bootstrap the initial administrator on
+an empty user store only. Administrators manage accounts under
+`/admin/settings/users`, and operators can recover access with
+`RECOVERY_PASSWORD=... api reset-admin <username>`.
+
 The schema supports the repeatable `collection` field plus `textarea` and
 `select`. Collections retain order, validate indexed
 nested paths and limits, and have add, remove and move controls. Textareas
@@ -203,7 +211,7 @@ rendered by the consuming application.
 | Editorial fields | Mastodon embeds and a location field. |
 | Localisation | Per-type modes and fallback, translated fields, complete locale editions and locale-aware publication. |
 | Content delivery and schema | REST, slug lookup and uniqueness, and migration files for renames and conversions. |
-| Administration and distribution | Persisted users and roles, durable sessions, audit history, and project initialisation. |
+| Administration and distribution | Audit history and project initialisation. |
 
 The Publishing panel keeps the saved state visible while edits are in
 progress. Publishing includes validated form changes. Discard changes and

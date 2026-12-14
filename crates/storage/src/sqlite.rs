@@ -1,7 +1,8 @@
 use crate::{
-    hierarchy, inspect_active_references, schedule, CreateRecord, DuePublication, HierarchyParent,
-    InvalidReference, Publication, Record, ReferenceInspector, RelationReference, Repository,
-    Schedule, ScheduleChange, SingletonExists, SortOptions, UpdateRecord,
+    hierarchy, inspect_active_references, schedule, ApiToken, AuthError, CreateRecord,
+    DuePublication, HierarchyParent, InvalidReference, Publication, Record, ReferenceInspector,
+    RelationReference, Repository, Role, Schedule, ScheduleChange, Session, SingletonExists,
+    SortOptions, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -214,6 +215,35 @@ impl SqliteRepository {
                      WHERE v.record_id = records.id AND v.revision = records.published_revision)
                  WHERE published_revision IS NOT NULL AND first_published_at IS NULL",
                 [],
+            )?;
+
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    active INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    csrf_token TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS api_tokens (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    revoked_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id);",
             )?;
 
             Ok::<_, Box<dyn Error + Send + Sync>>(Self {
@@ -920,6 +950,497 @@ impl Repository for SqliteRepository {
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
+
+    async fn count_users(&self) -> Result<i64, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(count)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_users(&self) -> Result<Vec<User>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare(
+                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                 FROM users ORDER BY username",
+            )?;
+            let rows = stmt.query_map([], user_from_row)?;
+            let mut users = Vec::new();
+            for row in rows {
+                users.push(row?);
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(users)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_user_by_id(&self, id: &str) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let user = conn
+                .query_row(
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                     FROM users WHERE id = ?1",
+                    [&id],
+                    user_from_row,
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(user)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_user_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let username = username.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let user = conn
+                .query_row(
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                     FROM users WHERE username = ?1",
+                    [&username],
+                    user_from_row,
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(user)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn bootstrap_admin(&self, user: &User) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user = user.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let count: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+            if count > 0 {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+            }
+            tx.execute(
+                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    user.id,
+                    user.username,
+                    user.password_hash,
+                    user.role.as_str(),
+                    i64::from(user.active),
+                    user.created_at,
+                    user.updated_at,
+                ],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn create_user(&self, user: &User) -> Result<User, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user = user.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            match conn.execute(
+                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    user.id,
+                    user.username,
+                    user.password_hash,
+                    user.role.as_str(),
+                    i64::from(user.active),
+                    user.created_at,
+                    user.updated_at,
+                ],
+            ) {
+                Ok(_) => Ok::<_, Box<dyn Error + Send + Sync>>(user),
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Err(Box::new(AuthError::UsernameTaken(user.username))
+                        as Box<dyn Error + Send + Sync>)
+                }
+                Err(error) => Err(Box::new(error) as Box<dyn Error + Send + Sync>),
+            }
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn update_user(
+        &self,
+        id: &str,
+        role: Role,
+        active: bool,
+        updated_at: &str,
+    ) -> Result<User, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let id = id.to_string();
+        let updated_at = updated_at.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(existing) = tx
+                .query_row(
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                     FROM users WHERE id = ?1",
+                    [&id],
+                    user_from_row,
+                )
+                .optional()?
+            else {
+                return Err(Box::new(AuthError::NotFound(id)) as Box<dyn Error + Send + Sync>);
+            };
+            let losing_admin =
+                existing.role == Role::Admin && existing.active && (role != Role::Admin || !active);
+            if losing_admin {
+                let active_admins: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if active_admins <= 1 {
+                    return Err(Box::new(AuthError::LastActiveAdmin));
+                }
+            }
+            tx.execute(
+                "UPDATE users SET role = ?1, active = ?2, updated_at = ?3 WHERE id = ?4",
+                params![role.as_str(), i64::from(active), updated_at, id],
+            )?;
+            if !active {
+                tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
+            }
+            let updated = tx.query_row(
+                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                 FROM users WHERE id = ?1",
+                [&id],
+                user_from_row,
+            )?;
+            tx.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(updated)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn reset_user_password(
+        &self,
+        id: &str,
+        password_hash: &str,
+        updated_at: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let id = id.to_string();
+        let password_hash = password_hash.to_string();
+        let updated_at = updated_at.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                params![password_hash, updated_at, id],
+            )?;
+            if changed == 0 {
+                return Err(Box::new(AuthError::NotFound(id)) as Box<dyn Error + Send + Sync>);
+            }
+            tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn recover_admin(
+        &self,
+        id: &str,
+        username: &str,
+        password_hash: &str,
+        now: &str,
+    ) -> Result<User, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let id = id.to_string();
+        let username = username.to_string();
+        let password_hash = password_hash.to_string();
+        let now = now.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing = tx
+                .query_row(
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                     FROM users WHERE username = ?1",
+                    [&username],
+                    user_from_row,
+                )
+                .optional()?;
+            let user = if let Some(existing) = existing {
+                tx.execute(
+                    "UPDATE users SET password_hash = ?1, role = 'admin', active = 1, updated_at = ?2 WHERE id = ?3",
+                    params![password_hash, now, existing.id],
+                )?;
+                tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&existing.id])?;
+                tx.query_row(
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                     FROM users WHERE id = ?1",
+                    [&existing.id],
+                    user_from_row,
+                )?
+            } else {
+                tx.execute(
+                    "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'admin', 1, ?4, ?5)",
+                    params![id, username, password_hash, now, now],
+                )?;
+                tx.query_row(
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                     FROM users WHERE id = ?1",
+                    [&id],
+                    user_from_row,
+                )?
+            };
+            tx.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(user)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn create_session(&self, session: &Session) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let session = session.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    session.token_hash,
+                    session.user_id,
+                    session.csrf_token,
+                    session.expires_at,
+                    session.created_at,
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_session(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<(Session, User)>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let token_hash = token_hash.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let found = conn
+                .query_row(
+                    "SELECT s.token_hash, s.user_id, s.csrf_token, s.expires_at, s.created_at,
+                            u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at
+                     FROM sessions s JOIN users u ON u.id = s.user_id
+                     WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1",
+                    params![token_hash, now],
+                    |row| {
+                        let role_str: String = row.get(8)?;
+                        let role = Role::parse(&role_str).ok_or_else(|| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                8,
+                                rusqlite::types::Type::Text,
+                                format!("unknown role '{role_str}'").into(),
+                            )
+                        })?;
+                        Ok((
+                            Session {
+                                token_hash: row.get(0)?,
+                                user_id: row.get(1)?,
+                                csrf_token: row.get(2)?,
+                                expires_at: row.get(3)?,
+                                created_at: row.get(4)?,
+                            },
+                            User {
+                                id: row.get(5)?,
+                                username: row.get(6)?,
+                                password_hash: row.get(7)?,
+                                role,
+                                active: row.get::<_, i64>(9)? != 0,
+                                created_at: row.get(10)?,
+                                updated_at: row.get(11)?,
+                            },
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(found)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn delete_session(&self, token_hash: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let token_hash = token_hash.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?1", [&token_hash])?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn delete_user_sessions(
+        &self,
+        user_id: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user_id = user_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM sessions WHERE user_id = ?1", [&user_id])?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn create_api_token(&self, token: &ApiToken) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let token = token.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    token.id,
+                    token.user_id,
+                    token.name,
+                    token.token_hash,
+                    token.created_at,
+                    token.revoked_at,
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_api_tokens(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<ApiToken>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user_id = user_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, name, token_hash, created_at, revoked_at
+                 FROM api_tokens WHERE user_id = ?1 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([&user_id], |row| {
+                Ok(ApiToken {
+                    id: row.get(0)?,
+                    user_id: row.get(1)?,
+                    name: row.get(2)?,
+                    token_hash: row.get(3)?,
+                    created_at: row.get(4)?,
+                    revoked_at: row.get(5)?,
+                })
+            })?;
+            let mut tokens = Vec::new();
+            for row in rows {
+                tokens.push(row?);
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(tokens)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_user_by_api_token(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let token_hash = token_hash.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let user = conn
+                .query_row(
+                    "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at
+                     FROM api_tokens t JOIN users u ON u.id = t.user_id
+                     WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.active = 1",
+                    [&token_hash],
+                    user_from_row,
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(user)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn revoke_api_token(
+        &self,
+        id: &str,
+        revoked_at: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let id = id.to_string();
+        let revoked_at = revoked_at.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let changed = conn.execute(
+                "UPDATE api_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+                params![revoked_at, id],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+}
+
+fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
+    let role_str: String = row.get(3)?;
+    let role = Role::parse(&role_str).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            format!("unknown role '{role_str}'").into(),
+        )
+    })?;
+    Ok(User {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        password_hash: row.get(2)?,
+        role,
+        active: row.get::<_, i64>(4)? != 0,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
 }
 
 #[cfg(test)]
@@ -1220,5 +1741,11 @@ mod tests {
         assert!(reopened.read_published(&record.id).await.unwrap().is_none());
         drop(reopened);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn auth_users_sessions_and_tokens_lifecycle() {
+        let repo = test_repo().await;
+        crate::verify_auth_lifecycle(&repo).await;
     }
 }

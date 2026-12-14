@@ -40,6 +40,16 @@ pub(super) async fn upload(
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|accept| accept.contains("application/json"));
+    if !session.role.can(application::Action::Create) {
+        if wants_json {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Insufficient permissions to upload media." })),
+            )
+                .into_response();
+        }
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let mut csrf = None;
     let mut kind = None;
     let mut file = None;

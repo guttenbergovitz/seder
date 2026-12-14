@@ -3,10 +3,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, error::Error, fmt};
 
+pub mod auth;
 mod hierarchy;
 pub mod postgres;
 mod schedule;
 pub mod sqlite;
+pub use auth::{Action, ApiToken, AuthError, Role, Session, User};
 pub use hierarchy::{HierarchyCycle, HierarchyParent};
 pub use schedule::{DuePublication, Schedule, ScheduleChange};
 
@@ -338,6 +340,64 @@ pub trait Repository: Send + Sync {
         key: &str,
         value: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    async fn count_users(&self) -> Result<i64, Box<dyn Error + Send + Sync>>;
+    async fn list_users(&self) -> Result<Vec<User>, Box<dyn Error + Send + Sync>>;
+    async fn get_user_by_id(&self, id: &str) -> Result<Option<User>, Box<dyn Error + Send + Sync>>;
+    async fn get_user_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>>;
+    /// Inserts the initial administrator only when the user store is empty.
+    async fn bootstrap_admin(&self, user: &User) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn create_user(&self, user: &User) -> Result<User, Box<dyn Error + Send + Sync>>;
+    /// Updates role and active state, rejecting demotion or deactivation of the
+    /// last active administrator and revoking sessions on deactivation.
+    async fn update_user(
+        &self,
+        id: &str,
+        role: Role,
+        active: bool,
+        updated_at: &str,
+    ) -> Result<User, Box<dyn Error + Send + Sync>>;
+    /// Resets a user's Argon2id hash and revokes their active sessions.
+    async fn reset_user_password(
+        &self,
+        id: &str,
+        password_hash: &str,
+        updated_at: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Operator recovery: promotes/activates `username` and resets its password,
+    /// or creates a new active administrator if `username` does not exist.
+    async fn recover_admin(
+        &self,
+        id: &str,
+        username: &str,
+        password_hash: &str,
+        now: &str,
+    ) -> Result<User, Box<dyn Error + Send + Sync>>;
+    async fn create_session(&self, session: &Session) -> Result<(), Box<dyn Error + Send + Sync>>;
+    async fn get_session(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<(Session, User)>, Box<dyn Error + Send + Sync>>;
+    async fn delete_session(&self, token_hash: &str) -> Result<(), Box<dyn Error + Send + Sync>>;
+    async fn delete_user_sessions(&self, user_id: &str)
+        -> Result<(), Box<dyn Error + Send + Sync>>;
+    async fn create_api_token(&self, token: &ApiToken) -> Result<(), Box<dyn Error + Send + Sync>>;
+    async fn list_api_tokens(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<ApiToken>, Box<dyn Error + Send + Sync>>;
+    async fn get_user_by_api_token(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>>;
+    async fn revoke_api_token(
+        &self,
+        id: &str,
+        revoked_at: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(
@@ -841,4 +901,130 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
         .change_schedule(&failing.id, change(&current, None, Some(900)), Vec::new())
         .await
         .unwrap());
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_auth_lifecycle(repo: &dyn Repository) {
+    let admin = User {
+        id: "u-admin".into(),
+        username: "admin".into(),
+        password_hash: "hash-1".into(),
+        role: Role::Admin,
+        active: true,
+        created_at: "10".into(),
+        updated_at: "10".into(),
+    };
+    assert!(repo.bootstrap_admin(&admin).await.unwrap());
+    // Second bootstrap is a no-op and never overwrites credentials.
+    let second_boot = User {
+        id: "u-other".into(),
+        username: "other".into(),
+        password_hash: "hash-2".into(),
+        role: Role::Admin,
+        active: true,
+        created_at: "11".into(),
+        updated_at: "11".into(),
+    };
+    assert!(!repo.bootstrap_admin(&second_boot).await.unwrap());
+    assert_eq!(repo.count_users().await.unwrap(), 1);
+
+    // Duplicate username rejected.
+    let dup = repo.create_user(&admin).await;
+    assert!(dup
+        .unwrap_err()
+        .downcast_ref::<AuthError>()
+        .is_some_and(|error| matches!(error, AuthError::UsernameTaken(_))));
+
+    // Last active admin cannot be demoted or disabled.
+    assert!(repo
+        .update_user("u-admin", Role::Editor, true, "12")
+        .await
+        .unwrap_err()
+        .downcast_ref::<AuthError>()
+        .is_some_and(|error| matches!(error, AuthError::LastActiveAdmin)));
+    assert!(repo
+        .update_user("u-admin", Role::Admin, false, "12")
+        .await
+        .unwrap_err()
+        .downcast_ref::<AuthError>()
+        .is_some_and(|error| matches!(error, AuthError::LastActiveAdmin)));
+
+    // Create editor and session, verify expiry and revocation on deactivation.
+    let editor = User {
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash-ed".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "12".into(),
+        updated_at: "12".into(),
+    };
+    repo.create_user(&editor).await.unwrap();
+    repo.create_session(&Session {
+        token_hash: "sess-hash".into(),
+        user_id: "u-editor".into(),
+        csrf_token: "csrf-1".into(),
+        expires_at: 100,
+        created_at: 50,
+    })
+    .await
+    .unwrap();
+    assert!(repo.get_session("sess-hash", 99).await.unwrap().is_some());
+    assert!(repo.get_session("sess-hash", 100).await.unwrap().is_none());
+
+    // API token lookup and revocation.
+    repo.create_api_token(&ApiToken {
+        id: "tok-1".into(),
+        user_id: "u-editor".into(),
+        name: "CI".into(),
+        token_hash: "tok-hash".into(),
+        created_at: "12".into(),
+        revoked_at: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_user_by_api_token("tok-hash")
+            .await
+            .unwrap()
+            .unwrap()
+            .username,
+        "editor"
+    );
+
+    // Deactivating editor revokes sessions and blocks API tokens.
+    repo.update_user("u-editor", Role::Editor, false, "13")
+        .await
+        .unwrap();
+    assert!(repo.get_session("sess-hash", 60).await.unwrap().is_none());
+    assert!(repo
+        .get_user_by_api_token("tok-hash")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Re-activating allows API token until explicitly revoked.
+    repo.update_user("u-editor", Role::Editor, true, "14")
+        .await
+        .unwrap();
+    assert!(repo
+        .get_user_by_api_token("tok-hash")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(repo.revoke_api_token("tok-1", "15").await.unwrap());
+    assert!(repo
+        .get_user_by_api_token("tok-hash")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Operator recovery promotes/activates and resets password.
+    let recovered = repo
+        .recover_admin("u-rec", "editor", "hash-recovered", "16")
+        .await
+        .unwrap();
+    assert_eq!(recovered.role, Role::Admin);
+    assert!(recovered.active);
+    assert_eq!(recovered.password_hash, "hash-recovered");
 }

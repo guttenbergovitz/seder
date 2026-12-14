@@ -150,6 +150,9 @@ pub(super) async fn page(
     Extension(session): Extension<AuthenticatedSession>,
     Query(selection): Query<Selection>,
 ) -> Response {
+    if !session.role.can_manage_settings() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let state = runtime.active.read().await;
     let Some(editor) = &runtime.editor else {
         return Html(render(&state, &session, None, None)).into_response();
@@ -176,7 +179,10 @@ pub(super) async fn apply(
     Extension(session): Extension<AuthenticatedSession>,
     Form(form): Form<SchemaForm>,
 ) -> Response {
-    if runtime.editor.is_none() || !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !session.role.can_manage_settings()
+        || runtime.editor.is_none()
+        || !csrf_valid(&form.csrf_token, &session.csrf_token)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     if form.yaml.len() > MAX_SCHEMA_BYTES {
@@ -371,13 +377,12 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin::{self, AdminSession};
+    use crate::admin;
     use axum::{
         body::{to_bytes, Body},
         http::{header, Request},
         Router,
     };
-    use std::time::{Duration, Instant};
     use storage::sqlite::SqliteRepository;
     use tower::ServiceExt;
 
@@ -402,13 +407,33 @@ mod tests {
             PathBuf::new(),
             false,
         );
-        state.sessions.lock().unwrap().insert(
-            "test".into(),
-            AdminSession {
+        let admin_user = storage::User {
+            id: "admin-test".into(),
+            username: "admin".into(),
+            password_hash: "hash".into(),
+            role: storage::Role::Admin,
+            active: true,
+            created_at: "0".into(),
+            updated_at: "0".into(),
+        };
+        let _ = state
+            .service
+            .repository()
+            .bootstrap_admin(&admin_user)
+            .await
+            .unwrap();
+        state
+            .service
+            .repository()
+            .create_session(&storage::Session {
+                token_hash: crate::auth::hash_token("test"),
+                user_id: "admin-test".into(),
                 csrf_token: "expected".into(),
-                expires_at: Instant::now() + Duration::from_secs(60),
-            },
-        );
+                expires_at: crate::auth::now_unix() + 60,
+                created_at: crate::auth::now_unix(),
+            })
+            .await
+            .unwrap();
         state
     }
 

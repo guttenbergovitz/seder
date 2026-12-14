@@ -18,11 +18,14 @@ use std::{
     fmt,
     sync::Arc,
 };
+pub use storage::{
+    Action, ApiToken, AuthError, Publication, PublicationStatus, Role, Schedule, ScheduleChange,
+    Session, User,
+};
 use storage::{
     CreateRecord, HierarchyCycle, HierarchyParent, InboundReference, InvalidReference, Record,
     RelationReference, Repository, UpdateRecord,
 };
-pub use storage::{Publication, PublicationStatus, Schedule, ScheduleChange};
 
 #[derive(Debug)]
 pub enum ApplicationError {
@@ -122,6 +125,10 @@ impl ContentService {
     pub fn with_media_store(mut self, store: MediaStore) -> Self {
         self.media = Some(store);
         self
+    }
+
+    pub fn repository(&self) -> &Arc<dyn Repository> {
+        &self.repository
     }
 
     pub fn media_store(&self) -> Option<&MediaStore> {

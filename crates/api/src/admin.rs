@@ -8,9 +8,10 @@ mod schedule;
 mod seo;
 pub(crate) mod settings;
 mod ui;
+mod users;
 
-use crate::AppSchema;
-use application::{ApplicationError, PublicationStatus, RenderMode};
+use crate::{auth, AppSchema};
+use application::{Action, ApplicationError, PublicationStatus, RenderMode, Role};
 use assets::{admin_asset, favicon};
 use axum::{
     body::Body,
@@ -36,22 +37,11 @@ use forms::record_data;
 use schema::{BlockVariant, Field, FieldMap, RecordType, Registry, MEDIA_TYPE};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use ui::{
     admin_page, alert, badge, data_table, document, escape_html, icon, labelled_field, panel_start,
     theme_toggle, validation_alert, BadgeTone, ButtonVariant, Icon,
 };
-
-#[derive(Clone)]
-struct AdminSession {
-    csrf_token: String,
-    expires_at: Instant,
-}
 
 #[derive(Clone)]
 pub struct AdminCredentials {
@@ -69,7 +59,6 @@ pub struct AppState {
     pub admin_credentials: Option<AdminCredentials>,
     pub template_path: PathBuf,
     pub secure_cookie: bool,
-    sessions: Arc<Mutex<HashMap<String, AdminSession>>>,
 }
 
 impl AppState {
@@ -91,7 +80,6 @@ impl AppState {
             admin_credentials,
             template_path,
             secure_cookie,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
     fn replace_schema(&mut self, registry: Arc<Registry>) {
@@ -188,7 +176,10 @@ fn editor_registry(registry: &Registry) -> Registry {
 
 #[derive(Clone)]
 struct AuthenticatedSession {
+    user_id: String,
+    role: Role,
     csrf_token: String,
+    token_hash: String,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +211,15 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
     let protected = Router::new()
         .route("/dashboard", get(dashboard))
         .route("/settings/content/{record_type}", get(singleton_editor))
+        .route("/settings/users", get(users::page))
+        .route("/settings/users/create", post(users::create))
+        .route("/settings/users/{id}/update", post(users::update))
+        .route("/settings/users/{id}/password", post(users::reset_password))
+        .route("/settings/users/tokens", post(users::create_token))
+        .route(
+            "/settings/users/tokens/{id}/revoke",
+            post(users::revoke_token),
+        )
         .route("/logout", post(logout))
         .route("/{record_type}", get(record_list).post(create_record))
         .route("/{record_type}/new", get(new_record))
@@ -246,7 +246,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route("/records/{id}/unpublish", post(unpublish_record))
         .route("/records/{id}/discard", post(discard_record))
         .route_layer(middleware::from_fn_with_state(
-            state.sessions.clone(),
+            state.service.repository().clone(),
             require_authentication,
         ));
 
@@ -272,7 +272,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             get(settings::page).post(settings::apply),
         )
         .route_layer(middleware::from_fn_with_state(
-            state.sessions,
+            state.service.repository().clone(),
             require_authentication,
         ))
         .with_state(runtime.clone());
@@ -286,22 +286,26 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn require_authentication(
-    State(sessions): State<Arc<Mutex<HashMap<String, AdminSession>>>>,
+    State(repository): State<Arc<dyn storage::Repository>>,
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
     let Some(token) = cookie_value(request.headers(), "seder_session") else {
         return Redirect::to("/admin/login").into_response();
     };
-    let session = match sessions.lock() {
-        Ok(sessions) => sessions.get(&token).cloned(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let token_hash = auth::hash_token(&token);
+    let found = match repository.get_session(&token_hash, auth::now_unix()).await {
+        Ok(found) => found,
+        Err(error) => return internal_error(error),
     };
-    let Some(session) = session.filter(|session| session.expires_at > Instant::now()) else {
+    let Some((session, user)) = found else {
         return Redirect::to("/admin/login").into_response();
     };
     request.extensions_mut().insert(AuthenticatedSession {
+        user_id: user.id,
+        role: user.role,
         csrf_token: session.csrf_token,
+        token_hash,
     });
     next.run(request).await
 }
@@ -324,31 +328,43 @@ fn render_login(error: Option<&str>) -> String {
 }
 
 async fn login(Extension(state): Extension<AppState>, Form(form): Form<LoginForm>) -> Response {
-    let Some(credentials) = state.admin_credentials.clone() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Html(render_login(Some(
-                "Set ADMIN_USERNAME and ADMIN_PASSWORD to enable administrator login.",
-            ))),
-        )
-            .into_response();
+    let repository = state.service.repository();
+    let user_count = match repository.count_users().await {
+        Ok(count) => count,
+        Err(error) => return internal_error(error),
     };
-    let password = form.password;
-    let expected_username = credentials.username;
-    let password_hash = credentials.password_hash;
-    let password_valid = tokio::task::spawn_blocking(move || {
-        use argon2::{password_hash::PasswordHash, Argon2, PasswordVerifier};
-        PasswordHash::new(&password_hash)
-            .ok()
-            .is_some_and(|parsed| {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), &parsed)
-                    .is_ok()
-            })
-    })
-    .await
-    .unwrap_or(false);
-    if form.username != expected_username || !password_valid {
+    if user_count == 0 {
+        if let Some(credentials) = state.admin_credentials.as_ref() {
+            if let Err(error) = auth::bootstrap_initial_admin(
+                repository.as_ref(),
+                &credentials.username,
+                &credentials.password_hash,
+            )
+            .await
+            {
+                return internal_error(error);
+            }
+        } else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Html(render_login(Some(
+                    "Set ADMIN_USERNAME and ADMIN_PASSWORD to provision the initial administrator.",
+                ))),
+            )
+                .into_response();
+        }
+    }
+    let user = match repository.get_user_by_username(form.username.trim()).await {
+        Ok(user) => user,
+        Err(error) => return internal_error(error),
+    };
+    let password_valid = match user.as_ref().filter(|user| user.active) {
+        Some(user) => auth::verify_password(user.password_hash.clone(), form.password)
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    let Some(user) = user.filter(|user| user.active && password_valid) else {
         return (
             StatusCode::UNAUTHORIZED,
             Html(render_login(Some(
@@ -356,26 +372,11 @@ async fn login(Extension(state): Extension<AppState>, Form(form): Form<LoginForm
             ))),
         )
             .into_response();
-    }
-
-    let token = match random_token() {
-        Ok(token) => token,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let csrf_token = match random_token() {
-        Ok(token) => token,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let (token, _) = match auth::create_browser_session(repository.as_ref(), &user.id).await {
+        Ok(tokens) => tokens,
+        Err(error) => return internal_error(error),
     };
-    let session = AdminSession {
-        csrf_token,
-        expires_at: Instant::now() + Duration::from_secs(604_800),
-    };
-    match state.sessions.lock() {
-        Ok(mut sessions) => {
-            sessions.insert(token.clone(), session);
-        }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
     let mut response = Redirect::to("/admin/dashboard").into_response();
     let cookie = session_cookie(&token, true, state.secure_cookie);
     if let Ok(value) = HeaderValue::from_str(&cookie) {
@@ -837,6 +838,15 @@ async fn drawer_create_record(
     Path(record_type): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
+    if !session.role.can(Action::Create)
+        || (form.intent == "publish" && !session.role.can(Action::Publish))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Insufficient permissions." })),
+        )
+            .into_response();
+    }
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return (
             StatusCode::FORBIDDEN,
@@ -937,6 +947,15 @@ async fn drawer_update_record(
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
+    if !session.role.can(Action::Update)
+        || (form.intent == "publish" && !session.role.can(Action::Publish))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Insufficient permissions." })),
+        )
+            .into_response();
+    }
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return (
             StatusCode::FORBIDDEN,
@@ -1037,7 +1056,10 @@ async fn create_record(
     Path(record_type): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !session.role.can(Action::Create)
+        || (form.intent == "publish" && !session.role.can(Action::Publish))
+        || !csrf_valid(&form.csrf_token, &session.csrf_token)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     let (data, input_errors) = record_data(&state.registry, &record_type, &form.fields);
@@ -1095,7 +1117,10 @@ async fn update_record(
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !session.role.can(Action::Update)
+        || (form.intent == "publish" && !session.role.can(Action::Publish))
+        || !csrf_valid(&form.csrf_token, &session.csrf_token)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     let current = match state.service.preview(&id).await {
@@ -1259,7 +1284,7 @@ async fn unpublish_record(
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !session.role.can(Action::Publish) || !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
     match state.service.unpublish(&id).await {
@@ -1277,7 +1302,7 @@ async fn discard_record(
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !session.role.can(Action::Update) || !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
     match state.service.discard_changes(&id).await {
@@ -1296,7 +1321,7 @@ async fn publish_record(
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !session.role.can(Action::Publish) || !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
     match state.service.publish(&id).await {
@@ -1334,17 +1359,19 @@ async fn record_action_error(
 
 async fn logout(
     Extension(state): Extension<AppState>,
-    headers: HeaderMap,
     Extension(session): Extension<AuthenticatedSession>,
     Form(form): Form<MutationForm>,
 ) -> Response {
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(token) = cookie_value(&headers, "seder_session") {
-        if let Ok(mut sessions) = state.sessions.lock() {
-            sessions.remove(&token);
-        }
+    if let Err(error) = state
+        .service
+        .repository()
+        .delete_session(&session.token_hash)
+        .await
+    {
+        return internal_error(error);
     }
     let mut response = Redirect::to("/admin/login").into_response();
     let cookie = session_cookie("", false, state.secure_cookie);
@@ -3129,5 +3156,409 @@ collections:
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(media_dir);
+    }
+
+    #[tokio::test]
+    async fn persisted_identities_roles_sessions_and_recovery() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+"#,
+            )
+            .unwrap(),
+        );
+        let db_path =
+            std::env::temp_dir().join(format!("seder-auth-test-{}.db", random_token().unwrap()));
+        let db_url = db_path.to_str().unwrap().to_string();
+        let make_router = |repo: Arc<dyn Repository>, creds: Option<AdminCredentials>| {
+            let service = Arc::new(application::ContentService::new(
+                Arc::clone(&registry),
+                repo,
+            ));
+            let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+                .data(Arc::clone(&registry))
+                .data(Arc::clone(&service))
+                .finish();
+            let state = AppState::new(
+                service,
+                Arc::clone(&registry),
+                gql,
+                None,
+                creds,
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../themes/default/templates/record.html"),
+                false,
+            );
+            auth_router(state, false)
+        };
+
+        let repo: Arc<dyn Repository> =
+            Arc::from(storage::create_repository(&db_url).await.unwrap());
+        let admin_hash = auth::hash_password("initial-secret".to_string())
+            .await
+            .unwrap();
+        let router = make_router(
+            Arc::clone(&repo),
+            Some(AdminCredentials {
+                username: "admin".to_string(),
+                password_hash: admin_hash,
+            }),
+        );
+
+        let login_as = |app: &Router, user: &str, pass: &str| {
+            let app = app.clone();
+            let body = format!("username={user}&password={pass}");
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/admin/login")
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let cookie = res
+                    .headers()
+                    .get(header::SET_COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.split(';').next().unwrap_or("").to_string());
+                (status, cookie)
+            }
+        };
+
+        // 1. Bootstrap initial admin on first login.
+        let (status, admin_cookie) = login_as(&router, "admin", "initial-secret").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let admin_cookie = admin_cookie.unwrap();
+
+        // 2. Session survives router/process restart against the same DB, and a
+        // different env ADMIN_USERNAME/ADMIN_PASSWORD does not act as a parallel login.
+        drop(router);
+        drop(repo);
+        let reopened: Arc<dyn Repository> =
+            Arc::from(storage::create_repository(&db_url).await.unwrap());
+        let parallel_hash = auth::hash_password("parallel-secret".to_string())
+            .await
+            .unwrap();
+        let router = make_router(
+            Arc::clone(&reopened),
+            Some(AdminCredentials {
+                username: "env-admin".to_string(),
+                password_hash: parallel_hash,
+            }),
+        );
+        let (parallel_status, _) = login_as(&router, "env-admin", "parallel-secret").await;
+        assert_eq!(parallel_status, StatusCode::UNAUTHORIZED);
+
+        let users_page = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/settings/users")
+                    .header(header::COOKIE, &admin_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(users_page.status(), StatusCode::OK);
+        let users_html = String::from_utf8(
+            axum::body::to_bytes(users_page.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let admin_csrf = users_html
+            .split("name='csrf_token' value='")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 3. Last active admin cannot be disabled or demoted.
+        let admin_user = reopened
+            .get_user_by_username("admin")
+            .await
+            .unwrap()
+            .unwrap();
+        let demote = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/settings/users/{}/update", admin_user.id))
+                    .header(header::COOKIE, &admin_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf_token={admin_csrf}&role=editor&active=true"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(demote.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Admin creates an Editor and a Viewer (CSRF enforced).
+        let bad_csrf = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/settings/users/create")
+                    .header(header::COOKIE, &admin_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "csrf_token=wrong&username=ed&password=editor-pass&role=editor",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+
+        for (uname, pass, role) in [
+            ("ed", "editor-pass", "editor"),
+            ("vw", "viewer-pass", "viewer"),
+        ] {
+            let res = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/settings/users/create")
+                        .header(header::COOKIE, &admin_cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "csrf_token={admin_csrf}&username={uname}&password={pass}&role={role}"
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        }
+
+        // 5. Viewer can read dashboard, cannot create records or access Users/Settings.
+        let (vw_status, vw_cookie) = login_as(&router, "vw", "viewer-pass").await;
+        assert_eq!(vw_status, StatusCode::SEE_OTHER);
+        let vw_cookie = vw_cookie.unwrap();
+        let vw_dash = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/dashboard")
+                    .header(header::COOKIE, &vw_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vw_dash.status(), StatusCode::OK);
+        let vw_dash_html = String::from_utf8(
+            axum::body::to_bytes(vw_dash.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let vw_csrf = vw_dash_html
+            .split("name='csrf_token' value='")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap()
+            .to_string();
+        let vw_create = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/articles")
+                    .header(header::COOKIE, &vw_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf_token={vw_csrf}&title=Nope")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vw_create.status(), StatusCode::FORBIDDEN);
+        let vw_users = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/settings/users")
+                    .header(header::COOKIE, &vw_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vw_users.status(), StatusCode::FORBIDDEN);
+
+        // 6. Editor can create articles, cannot access Users or Schema Settings.
+        let (ed_status, ed_cookie) = login_as(&router, "ed", "editor-pass").await;
+        assert_eq!(ed_status, StatusCode::SEE_OTHER);
+        let ed_cookie = ed_cookie.unwrap();
+        let ed_users = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/settings/users")
+                    .header(header::COOKIE, &ed_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ed_users.status(), StatusCode::FORBIDDEN);
+        let ed_schema = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/settings/schema")
+                    .header(header::COOKIE, &ed_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ed_schema.status(), StatusCode::FORBIDDEN);
+
+        // 7. Deactivating viewer immediately revokes their session.
+        let vw_user = reopened.get_user_by_username("vw").await.unwrap().unwrap();
+        let disable_vw = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/settings/users/{}/update", vw_user.id))
+                    .header(header::COOKIE, &admin_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf_token={admin_csrf}&role=viewer")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disable_vw.status(), StatusCode::SEE_OTHER);
+        let vw_revoked = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/dashboard")
+                    .header(header::COOKIE, &vw_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vw_revoked.status(), StatusCode::SEE_OTHER);
+
+        // 8. GraphQL user API tokens enforce ADR 0017 roles.
+        let ed_user = reopened.get_user_by_username("ed").await.unwrap().unwrap();
+        let (_, ed_token) = auth::create_user_api_token(reopened.as_ref(), &ed_user.id, "ed-cli")
+            .await
+            .unwrap();
+        let gql_create = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/graphql")
+                    .header(header::AUTHORIZATION, format!("Bearer {ed_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"query":"mutation { createDocument(type: \"articles\", data: {title: \"By editor\"}) { id } }"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let gql_create_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(gql_create.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let created_id = gql_create_json["data"]["createDocument"]["id"]
+            .as_str()
+            .unwrap();
+        // Editor cannot delete documents via GraphQL.
+        let gql_delete = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/graphql")
+                    .header(header::AUTHORIZATION, format!("Bearer {ed_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"query":"mutation {{ deleteDocument(id: \"{created_id}\") }}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let gql_delete_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(gql_delete.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(gql_delete_json["errors"].is_array());
+
+        // 9. Logout revokes admin session.
+        let logout_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/logout")
+                    .header(header::COOKIE, &admin_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf_token={admin_csrf}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status(), StatusCode::SEE_OTHER);
+        let after_logout = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/dashboard")
+                    .header(header::COOKIE, &admin_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_logout.status(), StatusCode::SEE_OTHER);
+
+        // 10. Operator recovery restores login with a new password.
+        auth::recover_admin(reopened.as_ref(), "admin", "recovered-pass".to_string())
+            .await
+            .unwrap();
+        let (rec_status, _) = login_as(&router, "admin", "recovered-pass").await;
+        assert_eq!(rec_status, StatusCode::SEE_OTHER);
+
+        drop(router);
+        drop(reopened);
+        let _ = std::fs::remove_file(db_path);
     }
 }

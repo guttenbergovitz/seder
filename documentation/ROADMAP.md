@@ -216,11 +216,12 @@ Consumers own public rendering, routing and presentation under
 the existing built-in HTML routes and document compatibility for existing
 installations (`seder-aze.32`).
 
-Before REST delivery, implement persisted admin identities, role-based
-permissions and revocable sessions as proposed in
-[ADR 0066](adr/0066-persistent-admin-identities.md) (`seder-aze.42`). The REST
-contract in `seder-aze.31` depends on that identity foundation so protected
-content access uses the same authorisation rules as the admin.
+Persisted admin identities, role-based permissions (`admin`, `editor`,
+`viewer`), revocable database sessions, personal API bearer tokens and the
+`reset-admin` recovery command are implemented under
+[ADR 0066](adr/0066-persistent-admin-identities.md) (`seder-aze.42`). The
+REST contract in `seder-aze.31` can now build on that shared identity and
+authorisation foundation.
 
 ## Slice 4: relations and taxonomies
 

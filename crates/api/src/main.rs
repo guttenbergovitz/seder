@@ -1,8 +1,4 @@
 use application::{publication_clock, ContentService};
-use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
-    Argon2,
-};
 use async_graphql::{EmptySubscription, Schema};
 use axum::{http::HeaderMap, response::Html, Extension};
 use schema::Registry;
@@ -10,11 +6,12 @@ use std::{env, error::Error, fs, path::PathBuf, sync::Arc};
 use storage::Repository;
 
 mod admin;
+mod auth;
 mod graphql;
 mod schema_change;
 mod schema_files;
 use admin::{AdminCredentials, AppState};
-use graphql::{MutationAccess, MutationRoot, QueryRoot};
+use graphql::{AuthenticatedRole, MutationAccess, MutationRoot, QueryRoot};
 
 pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
@@ -31,6 +28,22 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let repository: Arc<dyn Repository> =
         Arc::from(storage::create_repository(&database_url).await?);
+    if env::args().nth(1).as_deref() == Some("reset-admin") {
+        // Explicit operator recovery path (ADR 0066).
+        let username = env::args()
+            .nth(2)
+            .ok_or("usage: api reset-admin <username> (set RECOVERY_PASSWORD in environment)")?;
+        let password = env::var("RECOVERY_PASSWORD")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or("RECOVERY_PASSWORD must be set to recover an administrator account")?;
+        let user = auth::recover_admin(repository.as_ref(), &username, password).await?;
+        println!(
+            "Administrator '{}' ({}) is active and its password has been reset.",
+            user.username, user.id
+        );
+        return Ok(());
+    }
     let schema_path = env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
     let schema_yaml = fs::read_to_string(&schema_path)?;
     let registry = Arc::new(schema_files::load(std::path::Path::new(&schema_path), None)?.registry);
@@ -113,16 +126,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let admin_credentials = match (env::var("ADMIN_USERNAME"), env::var("ADMIN_PASSWORD")) {
         (Ok(username), Ok(password)) => {
-            let password_hash = tokio::task::spawn_blocking(move || {
-                let salt = SaltString::generate(&mut OsRng);
-                Argon2::default()
-                    .hash_password(password.as_bytes(), &salt)
-                    .map(|hash| hash.to_string())
-                    .map_err(|error| error.to_string())
-            })
-            .await
-            .map_err(|error| format!("administrator password hashing task failed: {error}"))?
-            .map_err(|error| format!("administrator password hashing failed: {error}"))?;
+            let password_hash = auth::hash_password(password).await?;
+            let _ = auth::bootstrap_initial_admin(repository.as_ref(), &username, &password_hash)
+                .await?;
             Some(AdminCredentials {
                 username,
                 password_hash,
@@ -198,16 +204,29 @@ async fn graphql_handler(
     headers: HeaderMap,
     request: async_graphql_axum::GraphQLRequest,
 ) -> async_graphql_axum::GraphQLResponse {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty());
+    let mut inner = request.into_inner();
+    if let Some(token) = bearer {
+        if let Ok(Some(user)) =
+            auth::authenticate_bearer_token(state.service.repository().as_ref(), token).await
+        {
+            inner = inner
+                .data(AuthenticatedRole(user.role))
+                .data(MutationAccess(user.role.can(application::Action::Create)));
+            return state.graphql_schema.execute(inner).await.into();
+        }
+    }
     let authorized = state
         .graphql_admin_token
         .as_deref()
-        .zip(headers.get(axum::http::header::AUTHORIZATION))
-        .and_then(|(expected, supplied)| supplied.to_str().ok().map(|value| (expected, value)))
-        .is_some_and(|(expected, supplied)| {
-            constant_time_equal(supplied.strip_prefix("Bearer ").unwrap_or(""), expected)
-        });
-    let request = request.into_inner().data(MutationAccess(authorized));
-    state.graphql_schema.execute(request).await.into()
+        .zip(bearer)
+        .is_some_and(|(expected, supplied)| constant_time_equal(supplied, expected));
+    let inner = inner.data(MutationAccess(authorized));
+    state.graphql_schema.execute(inner).await.into()
 }
 
 async fn graphql_playground() -> Html<String> {

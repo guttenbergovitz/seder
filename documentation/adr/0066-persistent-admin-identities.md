@@ -1,6 +1,6 @@
 # ADR 0066: Persisted admin identities and role authorisation
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-14
 
 ## Context
