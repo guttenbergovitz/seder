@@ -6,6 +6,18 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-14
+
+### Added
+
+- Bounded `type: json` integration-data field (`shape: object | array | any`,
+  `write: api | all`, `max_bytes`, `max_depth`, and `localized: true` support)
+  enforcing write policy independently of `admin.hidden`/`admin.readonly`
+  (ADR 0073, `seder-aze.24.11`).
+- Read-only configuration-owned `constants` on content types, validated at
+  registry load and exposed across REST (`constants`), GraphQL
+  (`Document.constants`) and MiniJinja templates (`constants`) (ADR 0073).
+
 ## [0.23.0] - 2026-12-14
 
 ### Added
