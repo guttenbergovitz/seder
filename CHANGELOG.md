@@ -6,6 +6,17 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-14
+
+### Added
+
+- Slug uniqueness per `(type, field, locale)` across drafts and published
+  snapshots, with automatic numeric disambiguation (`-2`, `-3`, …) for
+  generated slugs and validation errors on explicit duplicates (ADR 0070).
+- Published slug lookup in GraphQL (`getDocumentBySlug(type, slug, locale)`)
+  and REST (`GET /api/v1/content/{type}/by-slug/{slug}?locale=...`) while
+  preserving existing ID-based reads.
+
 ## [0.17.0] - 2026-12-14
 
 ### Added
