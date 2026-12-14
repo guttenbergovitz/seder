@@ -512,6 +512,7 @@ pub struct Document {
     pub resolved_locale: Option<String>,
     pub field_locales: Value,
     pub alternates: Vec<DocumentAlternate>,
+    pub constants: Value,
 }
 
 #[ComplexObject]
@@ -581,6 +582,7 @@ impl From<ResolvedRecord> for Document {
             resolved_locale,
             field_locales,
             alternates,
+            constants,
         }: ResolvedRecord,
     ) -> Self {
         let field_locales = Value::Object(
@@ -589,6 +591,7 @@ impl From<ResolvedRecord> for Document {
                 .map(|(k, v)| (k, Value::String(v)))
                 .collect(),
         );
+        let constants = Value::Object(constants.into_iter().collect());
         Self {
             id: record.id,
             record_type: record.record_type,
@@ -610,6 +613,7 @@ impl From<ResolvedRecord> for Document {
                     is_default: item.is_default,
                 })
                 .collect(),
+            constants,
         }
     }
 }

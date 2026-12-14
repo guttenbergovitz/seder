@@ -160,6 +160,9 @@ pub struct RecordType {
     /// Optional per-content-type role overrides for editorial actions (ADR 0072).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<CollectionPermissions>,
+    /// Configuration-owned read-only constants exposed in APIs and templates (ADR 0073).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub constants: IndexMap<String, Value>,
 }
 
 /// Optional per-content-type role overrides for editorial actions (ADR 0072).
@@ -426,6 +429,64 @@ pub enum Field {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
     },
+    /// Integration-managed bounded JSON payload with explicit write policy (ADR 0073).
+    Json(JsonField),
+}
+
+/// Top-level JSON shape allowed for a `json` field (ADR 0073).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonShape {
+    #[default]
+    Object,
+    Array,
+    Any,
+}
+
+/// Write policy for a `json` field, independent of presentation visibility (ADR 0073).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonWritePolicy {
+    /// API writes only; the admin editor displays a read-only preview and preserves stored values.
+    #[default]
+    Api,
+    /// Both API clients and the admin editor may write values.
+    All,
+}
+
+pub const DEFAULT_JSON_MAX_BYTES: usize = 16_384;
+pub const MAX_JSON_BYTES: usize = 65_536;
+pub const DEFAULT_JSON_MAX_DEPTH: usize = 6;
+pub const MAX_JSON_DEPTH: usize = 8;
+
+/// Options of a `json` integration-data field (ADR 0073).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonField {
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub localized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<FieldAdmin>,
+    #[serde(default)]
+    pub shape: JsonShape,
+    #[serde(default)]
+    pub write: JsonWritePolicy,
+    #[serde(default = "JsonField::default_max_bytes")]
+    pub max_bytes: usize,
+    #[serde(default = "JsonField::default_max_depth")]
+    pub max_depth: usize,
+}
+
+impl JsonField {
+    fn default_max_bytes() -> usize {
+        DEFAULT_JSON_MAX_BYTES
+    }
+
+    fn default_max_depth() -> usize {
+        DEFAULT_JSON_MAX_DEPTH
+    }
 }
 
 /// Content a `table` field cell may hold besides plain paragraphs.
@@ -577,6 +638,7 @@ impl Field {
             | Self::Video { admin, .. } => admin.as_ref(),
             Self::File(asset) | Self::Image(asset) => asset.admin.as_ref(),
             Self::Table(table) => table.admin.as_ref(),
+            Self::Json(json) => json.admin.as_ref(),
         }
     }
 
@@ -638,6 +700,7 @@ impl Field {
             | Self::Video { localized, .. } => *localized,
             Self::File(asset) | Self::Image(asset) => asset.localized,
             Self::Table(table) => table.localized,
+            Self::Json(json) => json.localized,
         }
     }
 
@@ -661,7 +724,21 @@ impl Field {
             Field::File(asset) | Field::Image(asset) => asset.required,
             Field::Table(table) => table.required,
             Field::Video { required, .. } => *required,
+            Field::Json(json) => json.required,
         }
+    }
+
+    /// Whether the admin editor must preserve the stored value without overwriting it
+    /// (ADR 0054 presentation flags or ADR 0073 `json` write policy).
+    pub fn keeps_stored_value_in_editor(&self) -> bool {
+        self.admin().is_some_and(FieldAdmin::keeps_stored_value)
+            || matches!(
+                self,
+                Self::Json(JsonField {
+                    write: JsonWritePolicy::Api,
+                    ..
+                })
+            )
     }
 
     /// The options of a `file` or `image` field.

@@ -360,6 +360,24 @@ pub(super) fn parse_field_input(
                 Some(Value::String(value.to_string()))
             }
         }
+        Field::Json(json) => {
+            if json.write == schema::JsonWritePolicy::Api {
+                None
+            } else {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(parsed) => Some(parsed),
+                        Err(_) => {
+                            errors.push(format!("{name}: expected valid JSON"));
+                            Some(Value::String(value.to_string()))
+                        }
+                    }
+                }
+            }
+        }
         Field::Set { .. }
         | Field::Richtext { .. }
         | Field::Table(_)

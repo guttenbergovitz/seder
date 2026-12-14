@@ -93,6 +93,7 @@ pub struct ResolvedRecord {
     pub resolved_locale: Option<String>,
     pub field_locales: BTreeMap<String, String>,
     pub alternates: Vec<LocaleAlternate>,
+    pub constants: BTreeMap<String, Value>,
 }
 
 /// A record offered to an editor who is choosing a reference.
@@ -1031,6 +1032,17 @@ impl ContentService {
                 }
             }
         }
+        let constants: BTreeMap<String, Value> = self
+            .registry
+            .get_type(&record.record_type)
+            .map(|definition| {
+                definition
+                    .constants
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         ResolvedRecord {
             record,
             derived_fields,
@@ -1039,6 +1051,7 @@ impl ContentService {
             resolved_locale: None,
             field_locales: BTreeMap::new(),
             alternates: Vec::new(),
+            constants,
         }
     }
 
@@ -1157,7 +1170,25 @@ impl ContentService {
         let assets = self
             .referenced_media(&record.record_type, &record.data, mode)
             .await?;
-        render_with_components(template_source, record, &components, &unresolved, &assets)
+        let constants: BTreeMap<String, Value> = self
+            .registry
+            .get_type(&record.record_type)
+            .map(|definition| {
+                definition
+                    .constants
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        render_with_components(
+            template_source,
+            record,
+            &components,
+            &unresolved,
+            &assets,
+            &constants,
+        )
     }
 
     pub async fn public_records(&self, record_type: &str) -> Result<Vec<Record>, ApplicationError> {
@@ -1605,7 +1636,8 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
             | Field::Relation { .. }
             | Field::File(_)
             | Field::Image(_)
-            | Field::Table(_) => {}
+            | Field::Table(_)
+            | Field::Json(_) => {}
         }
     }
 }
@@ -1830,7 +1862,8 @@ fn collect_references(
         | Field::Select { .. }
         | Field::Integer { .. }
         | Field::Boolean { .. }
-        | Field::Video { .. } => {}
+        | Field::Video { .. }
+        | Field::Json(_) => {}
     }
 }
 
@@ -1870,6 +1903,7 @@ pub fn render_record(
         &BTreeMap::new(),
         &[],
         &BTreeMap::new(),
+        &BTreeMap::new(),
     )
 }
 
@@ -1879,6 +1913,7 @@ fn render_with_components(
     block_components: &BTreeMap<&str, Vec<Option<Value>>>,
     unresolved_components: &[String],
     assets: &BTreeMap<String, Value>,
+    constants: &BTreeMap<String, Value>,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
     let mut environment = Environment::new();
     environment.add_filter("web_url", |value: Option<String>| {
@@ -1944,6 +1979,7 @@ fn render_with_components(
         block_components => minijinja::value::Value::from_serialize(block_components),
         unresolved_components => minijinja::value::Value::from_serialize(unresolved_components),
         assets => minijinja::value::Value::from_serialize(assets),
+        constants => minijinja::value::Value::from_serialize(constants),
     };
     Ok(template.render(context)?)
 }

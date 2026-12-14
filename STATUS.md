@@ -96,6 +96,12 @@ Ordered YAML schema data migrations (`seder migrate [--dir <path>] [--dry-run]`,
 translations) are implemented on top of ADR 0055 startup checks
 ([ADR 0016](documentation/adr/0016-schema-evolution.md)).
 
+Integration-managed structured data (`type: json` with `shape`, `write: api | all`,
+`max_bytes`, `max_depth`, and localisation support) and configuration-owned
+read-only `constants` on content types are implemented across schema validation,
+REST, GraphQL, templates and the admin editor
+([ADR 0073](documentation/adr/0073-integration-data-and-constants.md)).
+
 The registry validates relation targets across record kinds and nested fields.
 Relation fields and component block references use a combobox that searches
 drafts by a record label, set per type as a field or `{field}` pattern, and

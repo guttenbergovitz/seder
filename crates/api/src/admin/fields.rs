@@ -800,6 +800,33 @@ pub(super) fn render_field_with_fallback(
         render_video_editor(page, control, field.is_required(), current);
         return;
     }
+    if let Field::Json(json) = field {
+        let pretty = current
+            .and_then(|val| serde_json::to_string_pretty(val).ok())
+            .unwrap_or_default();
+        if json.write == schema::JsonWritePolicy::Api {
+            let display = if pretty.is_empty() {
+                String::from(
+                    "<p class='field-note'>Managed by API integrations (no stored value).</p>",
+                )
+            } else {
+                format!("<pre class='ui-code'>{}</pre>", escape_html(&pretty))
+            };
+            page.push_str(&format!(
+                "<div class='field'><span class='field-label'>{} <span class='badge'>API-managed</span></span>{display}</div>",
+                escape_html(control.label),
+            ));
+        } else {
+            page.push_str(&format!(
+                "<label class='field'><span class='field-label'>{}</span><textarea class='ui-input' name='{}' rows='6'{}>{}</textarea></label>",
+                escape_html(control.label),
+                escape_html(control.name),
+                if json.required { " required" } else { "" },
+                escape_html(&pretty),
+            ));
+        }
+        return;
+    }
     if let Field::Table(table) = field {
         render_rich_text_editor(page, control, table.required, current, Some(table));
         return;

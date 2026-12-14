@@ -134,6 +134,7 @@ fn scalar(field: &Field) -> bool {
         Field::Richtext { .. }
             | Field::Table(_)
             | Field::Video { .. }
+            | Field::Json(_)
             | Field::Set { .. }
             | Field::Collection { .. }
             | Field::Block { .. }

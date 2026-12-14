@@ -85,6 +85,8 @@ struct RestRecord {
     field_locales: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     alternates: Vec<RestAlternate>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    constants: std::collections::BTreeMap<String, Value>,
 }
 
 impl From<ResolvedRecord> for RestRecord {
@@ -111,6 +113,7 @@ impl From<ResolvedRecord> for RestRecord {
                     is_default: item.is_default,
                 })
                 .collect(),
+            constants: view.constants,
         }
     }
 }
@@ -2267,5 +2270,186 @@ collections:
         assert!(actions.contains(&"update"), "{actions:?}");
         assert!(actions.contains(&"restore"), "{actions:?}");
         assert!(actions.contains(&"publish"), "{actions:?}");
+    }
+
+    #[tokio::test]
+    async fn integration_json_field_and_constants_contract() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  products:
+    name: Products
+    singular_name: Product
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    constants:
+      layout: product-detail
+      schema_version: 2
+    fields:
+      title: {type: text, required: true, localized: true}
+      sync_meta:
+        type: json
+        shape: object
+        write: api
+        max_bytes: 256
+        max_depth: 3
+        localized: true
+"#,
+            )
+            .unwrap(),
+        );
+        schema::validate::validate_registry(&registry).unwrap();
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            registry.clone(),
+            repo.clone(),
+        ));
+        let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .finish();
+        let state = AppState::new(
+            service.clone(),
+            registry,
+            graphql_schema,
+            None,
+            None,
+            PathBuf::from("schema.yaml"),
+            false,
+        );
+
+        let now = "1700000000";
+        repo.create_user(&User {
+            id: "u-json-ed".to_string(),
+            username: "json-ed".to_string(),
+            password_hash: auth::hash_password("pass-123456".to_string())
+                .await
+                .unwrap(),
+            role: Role::Editor,
+            active: true,
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+        })
+        .await
+        .unwrap();
+        repo.create_api_token(&storage::ApiToken {
+            id: "t-json-ed".to_string(),
+            user_id: "u-json-ed".to_string(),
+            name: "editor".to_string(),
+            token_hash: auth::hash_token("seder_json_ed"),
+            created_at: now.to_string(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+        let app = auth_router(state.clone(), false);
+
+        // 1. Reject wrong JSON shape (array instead of object) and excessive depth (> 3).
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/products")
+                .header(header::AUTHORIZATION, "Bearer seder_json_ed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Widget","sync_meta":[1,2,3]}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/products")
+                .header(header::AUTHORIZATION, "Bearer seder_json_ed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Widget","sync_meta":{"a":{"b":{"c":{"d":1}}}}}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 2. Valid API write succeeds and exposes `constants` in REST, GraphQL, and templates.
+        let (status, _, created) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/products")
+                .header(header::AUTHORIZATION, "Bearer seder_json_ed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Widget","sync_meta":{"sku":"W-1","tier":1}},"publish":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["constants"]["layout"], "product-detail");
+        assert_eq!(created["constants"]["schema_version"], 2);
+        let id = created["id"].as_str().unwrap().to_string();
+
+        // 3. `sync_meta` participates in field-level localisation.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/content/products/{id}/translations/pl"))
+                .header(header::AUTHORIZATION, "Bearer seder_json_ed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Widżet","sync_meta":{"sku":"W-1-PL"}},"publish":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 4. GraphQL exposes `constants` and localised `sync_meta`.
+        let gql = state
+            .graphql_schema
+            .execute(format!(
+                r#"query {{ getDocument(id: "{id}", locale: "pl") {{ data constants }} }}"#
+            ))
+            .await;
+        assert!(gql.errors.is_empty(), "{:?}", gql.errors);
+        let gql_json = gql.data.into_json().unwrap();
+        assert_eq!(
+            gql_json["getDocument"]["data"]["sync_meta"]["sku"],
+            "W-1-PL"
+        );
+        assert_eq!(
+            gql_json["getDocument"]["constants"]["layout"],
+            "product-detail"
+        );
+
+        // 5. MiniJinja templates receive `constants`.
+        let pub_rec = service
+            .public_record_view_localized(&id, Some("en"))
+            .await
+            .unwrap()
+            .unwrap();
+        let rendered = service
+            .render_composition(
+                "{{ constants.layout }}:{{ constants.schema_version }}:{{ record.data.sync_meta.sku }}",
+                &pub_rec.record,
+                application::RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rendered, "product-detail:2:W-1");
     }
 }

@@ -1371,10 +1371,7 @@ fn keep_stored_values(registry: &Registry, record_type: &str, data: &mut Value, 
         return;
     };
     for (name, field) in &definition.fields {
-        if field
-            .admin()
-            .is_some_and(schema::FieldAdmin::keeps_stored_value)
-        {
+        if field.keeps_stored_value_in_editor() {
             match stored.get(name) {
                 Some(value) => object.insert(name.clone(), value.clone()),
                 None => object.remove(name),

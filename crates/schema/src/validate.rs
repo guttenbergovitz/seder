@@ -147,6 +147,33 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
                 }
             }
         }
+        for (const_key, const_val) in &definition.constants {
+            if definition.fields.contains_key(const_key) {
+                errors.push(FieldError {
+                    path: format!("{record_type}.constants.{const_key}"),
+                    message: format!("constant '{const_key}' collides with a declared field name"),
+                });
+            }
+            if json_depth(const_val) > crate::MAX_JSON_DEPTH {
+                errors.push(FieldError {
+                    path: format!("{record_type}.constants.{const_key}"),
+                    message: format!(
+                        "constant exceeds maximum nesting depth of {}",
+                        crate::MAX_JSON_DEPTH
+                    ),
+                });
+            }
+            let size = serde_json::to_vec(const_val).map(|v| v.len()).unwrap_or(0);
+            if size > crate::MAX_JSON_BYTES {
+                errors.push(FieldError {
+                    path: format!("{record_type}.constants.{const_key}"),
+                    message: format!(
+                        "constant exceeds maximum size of {} bytes",
+                        crate::MAX_JSON_BYTES
+                    ),
+                });
+            }
+        }
         for (field_name, field) in &definition.fields {
             validate_field_definition(
                 registry,
@@ -572,6 +599,21 @@ fn validate_field_definition(
                 errors.push(FieldError {
                     path: format!("{path}.cells"),
                     message,
+                });
+            }
+            None
+        }
+        Field::Json(json) => {
+            if !(1..=crate::MAX_JSON_BYTES).contains(&json.max_bytes) {
+                errors.push(FieldError {
+                    path: format!("{path}.max_bytes"),
+                    message: format!("max_bytes must be between 1 and {}", crate::MAX_JSON_BYTES),
+                });
+            }
+            if !(1..=crate::MAX_JSON_DEPTH).contains(&json.max_depth) {
+                errors.push(FieldError {
+                    path: format!("{path}.max_depth"),
+                    message: format!("max_depth must be between 1 and {}", crate::MAX_JSON_DEPTH),
                 });
             }
             None
@@ -1075,7 +1117,61 @@ pub(crate) fn validate_field(
                     errors.push(error);
                 }
             }
+            Field::Json(json_field) => {
+                validate_json_field_value(path, val, json_field, errors);
+            }
         },
+    }
+}
+
+fn json_depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),
+        Value::Object(map) => 1 + map.values().map(json_depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn validate_json_field_value(
+    path: &str,
+    val: &Value,
+    field: &crate::JsonField,
+    errors: &mut Vec<FieldError>,
+) {
+    match field.shape {
+        crate::JsonShape::Object if !val.is_object() => {
+            errors.push(FieldError {
+                path: path.to_owned(),
+                message: "expected JSON object".to_owned(),
+            });
+            return;
+        }
+        crate::JsonShape::Array if !val.is_array() => {
+            errors.push(FieldError {
+                path: path.to_owned(),
+                message: "expected JSON array".to_owned(),
+            });
+            return;
+        }
+        _ => {}
+    }
+    if json_depth(val) > field.max_depth {
+        errors.push(FieldError {
+            path: path.to_owned(),
+            message: format!("JSON value exceeds maximum depth of {}", field.max_depth),
+        });
+    }
+    let bytes = serde_json::to_vec(val)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if bytes > field.max_bytes {
+        errors.push(FieldError {
+            path: path.to_owned(),
+            message: format!(
+                "JSON value exceeds maximum size of {} bytes",
+                field.max_bytes
+            ),
+        });
     }
 }
 
