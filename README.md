@@ -6,7 +6,7 @@ Seder is an independent Rust CMS project, evolving toward a lightweight,
 self-hosted, content-first system inspired by Bolt's declarative content
 model, editorial experience and template-driven rendering.
 
-## Seder 0.14.0
+## Seder 0.14.1
 
 YAML content types drive server-rendered forms for validated publishing
 fields, single and multiple choices, ordered relations, repeatable
