@@ -6,6 +6,23 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-14
+
+### Added
+
+- Revision history and non-destructive restore in the admin record editor and
+  REST API (`GET /api/v1/content/{type}/{id}/revisions`,
+  `POST /api/v1/content/{type}/{id}/revisions/{revision}/restore`) (ADRs 0009
+  and 0072).
+- Optimistic concurrency control returning `ETag: "<revision>"` on REST reads,
+  enforcing `If-Match` / `expected_revision` (and admin `__expected_revision`)
+  inside storage transactions with `409 Conflict` on stale saves (ADR 0072).
+- Per-content-type `permissions` overrides in schema YAML (`create`, `read`,
+  `update`, `delete`, `publish` role lists) validated on startup and enforced
+  across REST and admin handlers (ADR 0072).
+- Persisted `audit_events` log in SQLite and PostgreSQL with administrator
+  views at `/admin/settings/audit` and `GET /api/v1/audit` (ADR 0072).
+
 ## [0.20.0] - 2026-12-14
 
 ### Added
