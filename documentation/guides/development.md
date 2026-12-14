@@ -30,9 +30,8 @@ Common commands:
 
 PostgreSQL tests are ignored in the default workspace run and shown as ignored
 by Cargo. Start a test database, set `DATABASE_URL` to its connection string,
-then run `RUST_TEST_THREADS=1 task test-postgres` for a fresh database.
-Serial execution avoids concurrent schema initialisation (Beads issue
-`seder-aze.19`). Connection errors fail the explicitly invoked suite.
+then run `task test-postgres`. The tests run in parallel, also against a
+fresh database. Connection errors fail the explicitly invoked suite.
 
 After intentionally changing `contenttypes.yaml`, Seder may refuse to start
 against a database with an earlier schema hash. Review the YAML change first.

@@ -22,6 +22,11 @@ to the product contract.
   grid rows with the same controls and stored value, falling back to cards
   in narrow editors.
 
+### Fixed
+
+- Concurrent first connections to a fresh PostgreSQL database no longer fail
+  while creating the schema; initialisation takes an advisory lock.
+
 ## [0.12.0] - 2026-12-13
 
 ### Added

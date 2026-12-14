@@ -83,8 +83,10 @@ does not change storage and they were not rerun. The ten Playwright tests
 in `crates/api/frontend` (ADR 0046) passed in Chromium, covering rich text
 with library images, reference search, tabs and the sidebar with and
 without JavaScript, derived values, the SEO preview, scheduling, media
-upload with the focal point, and cover and gallery picking. Concurrent initialisation of a
-fresh PostgreSQL database remains open in Beads issue `seder-aze.19`.
+upload with the focal point, and cover and gallery picking. PostgreSQL
+schema initialisation is serialised with an advisory lock, so concurrent
+first connections to a fresh database succeed (`seder-aze.19`); the nine
+PostgreSQL tests passed in parallel against a fresh PostgreSQL 16 database.
 
 Chrome verification covered draft save, preview, publication and public
 rendering, invalid form values, mobile light and dark themes, and slug
