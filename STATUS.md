@@ -108,6 +108,13 @@ click-to-load `location` template rendering, and cached Photon forward/reverse
 geocoding (`PHOTON_URL`, `/admin/location-geocode`) are implemented
 ([ADR 0074](documentation/adr/0074-location-field.md)).
 
+Markdown authoring has been evaluated and decided in
+[ADR 0075](documentation/adr/0075-markdown-evaluation.md) (structured
+`richtext` remains canonical; raw Markdown uses `textarea`). Allowlisted
+Mastodon post embeds (`MASTODON_INSTANCES`, `/api/oembed`, same quotation
+rendering as X and Bluesky) are implemented under
+[ADR 0076](documentation/adr/0076-mastodon-embeds.md).
+
 The registry validates relation targets across record kinds and nested fields.
 Relation fields and component block references use a combobox that searches
 drafts by a record label, set per type as a field or `{field}` pattern, and

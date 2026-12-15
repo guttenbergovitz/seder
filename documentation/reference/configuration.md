@@ -90,22 +90,21 @@ From a checkout, run them with `cargo run --locked -p api` and
 
 ## Network access
 
-Seder listens on `HOST:PORT` and serves the admin, GraphQL at `/graphql`,
-public pages, media and `/health`. When an editor pastes a video or post
-link, the server requests the provider's oEmbed endpoint over HTTPS
-(YouTube, Vimeo, Dailymotion, X and Bluesky) with a 5-second limit
-([ADR 0056](../adr/0056-video-field-and-rich-text-embeds.md)). Without
-outbound access, links are saved without titles and thumbnails. Seder makes
-no other outbound requests.
+Seder listens on `HOST:PORT` and serves the admin, REST at `/api/v1`,
+GraphQL at `/graphql`, media, `/health`, and optional legacy public HTML
+pages (`ENABLE_PUBLIC_HTML`). When an editor pastes a video or post link,
+the server requests the provider's oEmbed endpoint over HTTPS (YouTube,
+Vimeo, Dailymotion, X, Bluesky, and any Mastodon host listed in
+`MASTODON_INSTANCES`, [ADR 0056](../adr/0056-video-field-and-rich-text-embeds.md),
+[ADR 0076](../adr/0076-mastodon-embeds.md)) with a 5-second limit. Location
+geocoding queries `PHOTON_URL` (default `https://photon.komoot.io`,
+[ADR 0074](../adr/0074-location-field.md)) with a 15-minute in-memory cache.
+Without outbound access, links are saved without metadata.
 
 ## State
 
 | Data | Location | Notes |
 | --- | --- | --- |
-| Records, revisions, schedules, stored schema | `DATABASE_URL` | Back up with the media directory. |
+| Records, revisions, translations, schedules, users, sessions, tokens, audit log, migrations | `DATABASE_URL` | Back up with the media directory. |
 | Uploaded originals | `MEDIA_PATH` | Back up with the database. |
 | Image variant cache | `MEDIA_PATH/cache` | Rebuilt on demand; no backup needed. |
-| Admin sessions | process memory | A restart signs editors out. |
-
-Because sessions live in one process, run a single Seder instance per
-database.

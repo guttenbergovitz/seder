@@ -56,8 +56,12 @@ pub fn lookup(link: &str) -> Result<Value, LookupError> {
         Embed::Video(_) => lookup_video(link),
         Embed::Post(post) => {
             // X is asked to leave out its script and tracking.
-            let options: &[(&str, &str)] = &[("omit_script", "1"), ("dnt", "true")];
-            let oembed = fetch(post.provider.oembed_endpoint(), &post.url, options)?;
+            let options: &[(&str, &str)] = match post.provider {
+                schema::embed::PostProvider::X => &[("omit_script", "1"), ("dnt", "true")],
+                schema::embed::PostProvider::Bluesky | schema::embed::PostProvider::Mastodon => &[],
+            };
+            let endpoint = post.oembed_endpoint();
+            let oembed = fetch(&endpoint, &post.url, options)?;
             Ok(post_metadata(&post, &oembed))
         }
         embed @ Embed::Map(_) => Ok(embed.to_value(link)),

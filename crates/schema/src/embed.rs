@@ -23,6 +23,7 @@ pub enum Embed {
 pub enum PostProvider {
     X,
     Bluesky,
+    Mastodon,
 }
 
 impl PostProvider {
@@ -30,6 +31,7 @@ impl PostProvider {
         match self {
             Self::X => "x",
             Self::Bluesky => "bluesky",
+            Self::Mastodon => "mastodon",
         }
     }
 
@@ -37,14 +39,17 @@ impl PostProvider {
         match self {
             Self::X => "X",
             Self::Bluesky => "Bluesky",
+            Self::Mastodon => "Mastodon",
         }
     }
 
-    /// oEmbed endpoint; X is asked to omit its script and tracking.
+    /// Fixed oEmbed endpoint for non-federated providers.
+    /// For federated providers (Mastodon), use [`Post::oembed_endpoint`].
     pub fn oembed_endpoint(self) -> &'static str {
         match self {
             Self::X => "https://publish.x.com/oembed",
             Self::Bluesky => "https://embed.bsky.app/oembed",
+            Self::Mastodon => "",
         }
     }
 }
@@ -54,6 +59,52 @@ pub struct Post {
     pub provider: PostProvider,
     /// Canonical link to the post, sent to oEmbed.
     pub url: String,
+}
+
+impl Post {
+    /// Returns the oEmbed endpoint URL for this post, including federated
+    /// Mastodon instances (`https://<host>/api/oembed`, ADR 0076).
+    pub fn oembed_endpoint(&self) -> String {
+        match self.provider {
+            PostProvider::X | PostProvider::Bluesky => self.provider.oembed_endpoint().to_owned(),
+            PostProvider::Mastodon => {
+                let host = url::Url::parse(&self.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_default();
+                format!("https://{host}/api/oembed")
+            }
+        }
+    }
+}
+
+/// Parses a comma-separated `MASTODON_INSTANCES` allowlist into normalised hostnames (ADR 0076).
+pub fn parse_mastodon_instances(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .map(|item| {
+            item.strip_prefix("https://")
+                .or_else(|| item.strip_prefix("http://"))
+                .unwrap_or(item)
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        })
+        .filter(|host| {
+            !host.is_empty()
+                && host.len() <= 253
+                && host.contains('.')
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+        .collect()
+}
+
+/// Reads the configured `MASTODON_INSTANCES` allowlist from the environment.
+pub fn configured_mastodon_instances() -> Vec<String> {
+    std::env::var("MASTODON_INSTANCES")
+        .map(|raw| parse_mastodon_instances(&raw))
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +248,7 @@ fn decode(text: &str) -> String {
         .unwrap_or_default()
 }
 
-fn post(host: &str, segments: &[&str]) -> Option<Post> {
+fn post(host: &str, segments: &[&str], mastodon_instances: &[String]) -> Option<Post> {
     let token = |text: &str, max: usize, allowed: fn(char) -> bool| {
         (1..=max).contains(&text.len()) && text.chars().all(allowed)
     };
@@ -219,6 +270,29 @@ fn post(host: &str, segments: &[&str]) -> Option<Post> {
             Some(Post {
                 provider: PostProvider::Bluesky,
                 url: format!("https://bsky.app/profile/{handle}/post/{key}"),
+            })
+        }
+        (host, [user, id])
+            if mastodon_instances.iter().any(|allowed| allowed == host)
+                && user.starts_with('@')
+                && token(&user[1..], 64, |c| {
+                    c.is_ascii_alphanumeric() || "_.-".contains(c)
+                })
+                && token(id, 30, |c| c.is_ascii_digit()) =>
+        {
+            Some(Post {
+                provider: PostProvider::Mastodon,
+                url: format!("https://{host}/{user}/{id}"),
+            })
+        }
+        (host, ["users", user, "statuses", id])
+            if mastodon_instances.iter().any(|allowed| allowed == host)
+                && token(user, 64, |c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+                && token(id, 30, |c| c.is_ascii_digit()) =>
+        {
+            Some(Post {
+                provider: PostProvider::Mastodon,
+                url: format!("https://{host}/@{user}/{id}"),
             })
         }
         _ => None,
@@ -308,6 +382,11 @@ fn map(input: &url::Url, host: &str, segments: &[&str]) -> Option<MapLink> {
 
 /// Recognises a video, post or map link. Other links return `None`.
 pub fn parse_url(input: &str) -> Option<Embed> {
+    parse_url_with_instances(input, &configured_mastodon_instances())
+}
+
+/// Recognises a video, post or map link using an explicit Mastodon instance allowlist (ADR 0076).
+pub fn parse_url_with_instances(input: &str, mastodon_instances: &[String]) -> Option<Embed> {
     if let Some(video) = video::parse_url(input) {
         return Some(Embed::Video(video));
     }
@@ -319,14 +398,16 @@ pub fn parse_url(input: &str) -> Option<Embed> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    let host = url.host_str()?.trim_start_matches("www.");
+    let host = url.host_str()?.to_ascii_lowercase();
+    let host_no_www = host.strip_prefix("www.").unwrap_or(&host);
     let segments: Vec<&str> = url
         .path_segments()?
         .filter(|part| !part.is_empty())
         .collect();
-    post(host, &segments)
+    post(&host, &segments, mastodon_instances)
+        .or_else(|| post(host_no_www, &segments, mastodon_instances))
         .map(Embed::Post)
-        .or_else(|| map(&url, host, &segments).map(Embed::Map))
+        .or_else(|| map(&url, host_no_www, &segments).map(Embed::Map))
 }
 
 fn error(path: &str, message: impl Into<String>) -> FieldError {
@@ -605,5 +686,42 @@ mod tests {
         ] {
             assert_eq!(validate(&value, "e").unwrap_err().path, path, "{value}");
         }
+    }
+
+    #[test]
+    fn mastodon_posts_require_allowlisted_instance_and_derive_oembed_endpoint() {
+        let instances =
+            parse_mastodon_instances("https://Mastodon.Social/, fosstodon.org, invalid");
+        assert_eq!(instances, vec!["mastodon.social", "fosstodon.org"]);
+
+        // Allowlisted host with /@user/id and /users/user/statuses/id both work.
+        let Embed::Post(post) = parse_url_with_instances(
+            "https://mastodon.social/@gargron/109352431984342528",
+            &instances,
+        )
+        .unwrap() else {
+            panic!("expected Mastodon post");
+        };
+        assert_eq!(post.provider, PostProvider::Mastodon);
+        assert_eq!(
+            post.url,
+            "https://mastodon.social/@gargron/109352431984342528"
+        );
+        assert_eq!(post.oembed_endpoint(), "https://mastodon.social/api/oembed");
+
+        let Embed::Post(alt) = parse_url_with_instances(
+            "https://fosstodon.org/users/rust/statuses/111222333",
+            &instances,
+        )
+        .unwrap() else {
+            panic!("expected Mastodon post");
+        };
+        assert_eq!(alt.url, "https://fosstodon.org/@rust/111222333");
+        assert_eq!(alt.oembed_endpoint(), "https://fosstodon.org/api/oembed");
+
+        // Unlisted host is rejected.
+        assert!(
+            parse_url_with_instances("https://unlisted.example/@user/12345", &instances).is_none()
+        );
     }
 }
