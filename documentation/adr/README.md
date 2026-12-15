@@ -95,3 +95,9 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0069 | [REST content delivery API](0069-rest-content-api.md) | Accepted |
 | 0070 | [Slug uniqueness and content API lookup](0070-slug-uniqueness-and-lookup.md) | Accepted |
 | 0071 | [Transition and deprecation policy for built-in public HTML routes](0071-public-html-transition.md) | Accepted |
+| 0072 | [Editorial maturity: revisions, optimistic concurrency, permissions and audit log](0072-editorial-maturity.md) | Accepted |
+| 0073 | [Bounded JSON field and read-only content-type constants](0073-json-field-and-constants.md) | Accepted |
+| 0074 | [Geographic location field and geocoding](0074-location-field-and-geocoding.md) | Accepted |
+| 0075 | [Keep structured rich text as the canonical rich-text model](0075-markdown-decision.md) | Accepted |
+| 0076 | [Allowlisted Mastodon post embeds](0076-mastodon-oembed-provider.md) | Accepted |
+| 0077 | [Native MCP server for schema introspection, dry-run validation and draft authoring](0077-mcp-agent-server.md) | Accepted |

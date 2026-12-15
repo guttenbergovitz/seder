@@ -344,6 +344,54 @@ impl ContentService {
             .map_err(record_write_error)
     }
 
+    /// Validates a candidate draft payload without writing anything to storage.
+    ///
+    /// Checks schema field types, block variants, rich-text structure, image
+    /// references, slug uniqueness, and relation target existence.
+    pub async fn validate_draft_dry_run(
+        &self,
+        record_type: &str,
+        mut data: Value,
+        locale: Option<&str>,
+        exclude_id: Option<&str>,
+    ) -> Result<Value, ApplicationError> {
+        if self.registry.get_type(record_type).is_none() {
+            return Err(ApplicationError::NotFound(format!(
+                "unknown content type '{record_type}'"
+            )));
+        }
+        self.prepare_record(record_type, &mut data);
+        let references = self.validate_shape(record_type, &data)?;
+        self.check_image_references(record_type, &data).await?;
+        self.check_slug_uniqueness(record_type, &data, locale, exclude_id)
+            .await?;
+        let mut ref_errors = Vec::new();
+        for reference in references {
+            match self.repository.read(&reference.target_id).await {
+                Ok(Some(target)) if target.record_type == reference.target_type => {}
+                Ok(Some(target)) => ref_errors.push(FieldError {
+                    path: reference.path,
+                    message: format!(
+                        "referenced record '{}' has type '{}', expected '{}'",
+                        reference.target_id, target.record_type, reference.target_type
+                    ),
+                }),
+                Ok(None) => ref_errors.push(FieldError {
+                    path: reference.path,
+                    message: format!(
+                        "referenced {} record '{}' does not exist",
+                        reference.target_type, reference.target_id
+                    ),
+                }),
+                Err(error) => return Err(ApplicationError::Storage(error)),
+            }
+        }
+        if !ref_errors.is_empty() {
+            return Err(ApplicationError::Validation(ref_errors));
+        }
+        Ok(data)
+    }
+
     pub async fn update_draft(&self, id: &str, data: Value) -> Result<Record, ApplicationError> {
         self.update_draft_checked(id, data, None).await
     }

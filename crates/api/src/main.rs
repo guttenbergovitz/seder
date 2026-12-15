@@ -9,6 +9,7 @@ mod admin;
 mod auth;
 mod graphql;
 mod init;
+mod mcp;
 mod migrate;
 mod rest;
 mod schema_change;

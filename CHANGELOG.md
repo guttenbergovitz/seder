@@ -6,6 +6,29 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-15
+
+### Added
+
+- Native Streamable HTTP Model Context Protocol (MCP) server at `POST /mcp`
+  (JSON-RPC 2.0, zero external SDK dependencies) authenticated via persisted
+  personal API bearer tokens with RBAC, per-type permissions, and audit logging
+  (ADR 0077, `seder-aze.54`).
+- Live dry-run validation (`ContentService::validate_draft_dry_run` and MCP tool
+  `validate_document`) validating schema rules, typed block variants, rich-text
+  AST, image references, relation target existence, and slug uniqueness without
+  mutating the database.
+- MCP tools and resources for agentic layout builders: `list_content_types`,
+  `describe_content_type`, `validate_document`, `search_records`, `get_record`,
+  `preview_document`, `seder://schema`, `seder://schema/{type}`, plus optional
+  draft-only `create_draft` and `update_draft` (never auto-publishes).
+- **Settings → Agent access (MCP)** (`/admin/settings/mcp`) allowing
+  Administrators to inspect the active policy, copy the `/mcp` endpoint, review
+  exposed tools, and switch between `Read & validate only` (default),
+  `Draft authoring`, and `Disabled` (with optional `MCP_MODE` environment lock).
+- Integration tests in `crates/api/src/mcp.rs` and browser tests in
+  `crates/api/frontend/tests/mcp.spec.js`.
+
 ## [0.30.0] - 2026-12-15
 
 ### Added

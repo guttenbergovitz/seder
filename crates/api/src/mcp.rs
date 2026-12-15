@@ -1,0 +1,1025 @@
+//! Native Streamable HTTP Model Context Protocol (MCP) server (ADR 0077).
+//!
+//! Exposes schema introspection, dry-run validation (`validate_document`),
+//! record lookup/preview, and optional draft authoring (`create_draft`,
+//! `update_draft`) over JSON-RPC 2.0 at `POST /mcp`, authenticated via
+//! persisted personal API bearer tokens (ADR 0066).
+
+use crate::{admin::AppState, auth};
+use application::{Action, ApplicationError, PublicationStatus, User};
+use axum::{
+    extract::Extension,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use storage::Repository;
+
+pub const MCP_MODE_METADATA_KEY: &str = "mcp_mode";
+const PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Controls what capabilities MCP agents are allowed to invoke (ADR 0077).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpMode {
+    Disabled,
+    ReadOnly,
+    DraftWrite,
+}
+
+impl McpMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "off" => Some(Self::Disabled),
+            "read_only" | "readonly" | "read" => Some(Self::ReadOnly),
+            "draft_write" | "drafts" | "write" => Some(Self::DraftWrite),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::ReadOnly => "read_only",
+            Self::DraftWrite => "draft_write",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::ReadOnly => "Read & validate only",
+            Self::DraftWrite => "Draft authoring",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Disabled => "The /mcp endpoint is turned off and returns 404 Not Found.",
+            Self::ReadOnly => {
+                "Agents can inspect the schema, search and read records, preview drafts, and run dry-run validation. Creating or editing records is blocked."
+            }
+            Self::DraftWrite => {
+                "Agents can read, validate, and create or update drafts (subject to their token role and permissions). Publication always remains a human action."
+            }
+        }
+    }
+
+    pub fn allows_draft_writes(self) -> bool {
+        matches!(self, Self::DraftWrite)
+    }
+}
+
+/// Optional infrastructure-level override from the `MCP_MODE` environment variable.
+pub fn env_override() -> Option<McpMode> {
+    std::env::var("MCP_MODE")
+        .ok()
+        .and_then(|value| McpMode::parse(&value))
+}
+
+/// Returns `(effective_mode, locked_by_env)`. Defaults to `McpMode::ReadOnly`.
+pub async fn current_mode(repository: &dyn Repository) -> (McpMode, bool) {
+    if let Some(mode) = env_override() {
+        return (mode, true);
+    }
+    let stored = repository
+        .get_metadata(MCP_MODE_METADATA_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|value| McpMode::parse(&value));
+    (stored.unwrap_or(McpMode::ReadOnly), false)
+}
+
+pub async fn save_mode(
+    repository: &dyn Repository,
+    mode: McpMode,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    repository
+        .set_metadata(MCP_MODE_METADATA_KEY, mode.as_str())
+        .await
+}
+
+/// Lists the tools exposed by the server for the given mode (for both MCP and Settings UI).
+pub fn tool_catalogue(include_writes: bool) -> Vec<Value> {
+    let mut tools = vec![
+        json!({
+            "name": "list_content_types",
+            "description": "List all configured collections, components, vocabularies, and singletons with field counts and localisation mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "describe_content_type",
+            "description": "Return the full field schema, block variants, required constraints, constants, and localisation policy for one content type.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "description": "Content type key, e.g. 'articles'." }
+                },
+                "required": ["type"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "validate_document",
+            "description": "Dry-run validate a candidate document or layout payload against the content schema, block variants, rich-text AST, relation targets, and slug uniqueness without writing to the database.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "description": "Content type key." },
+                    "data": { "type": "object", "description": "Candidate field values." },
+                    "locale": { "type": "string", "description": "Optional locale code." },
+                    "exclude_id": { "type": "string", "description": "Optional existing record ID to exclude from slug uniqueness checks." }
+                },
+                "required": ["type", "data"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "search_records",
+            "description": "Search draft records of a content type by title or ID to discover real record, component, taxonomy, or media IDs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "description": "Content type key (e.g. 'articles', 'media', 'calls_to_action')." },
+                    "q": { "type": "string", "description": "Optional case-insensitive substring filter." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum records to return (default 20)." }
+                },
+                "required": ["type"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_record",
+            "description": "Fetch a single draft record by ID including its current revision and publication status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Record ID." }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "preview_document",
+            "description": "Return the resolved draft preview (including derived fallbacks, SEO, and publication state) for a record ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Record ID." }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+    ];
+
+    if include_writes {
+        tools.push(json!({
+            "name": "create_draft",
+            "description": "Validate and save a new draft record. Never auto-publishes; human editors review and publish in the admin.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "description": "Content type key." },
+                    "data": { "type": "object", "description": "Field values for the new draft." }
+                },
+                "required": ["type", "data"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "update_draft",
+            "description": "Validate and update an existing draft record with optional optimistic concurrency (`expected_revision`). Creates a new revision and audit entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Record ID." },
+                    "data": { "type": "object", "description": "Updated field values." },
+                    "expected_revision": { "type": "integer", "description": "Optional optimistic concurrency revision check." }
+                },
+                "required": ["id", "data"],
+                "additionalProperties": false
+            }
+        }));
+    }
+    tools
+}
+
+pub fn router() -> Router {
+    Router::new().route("/mcp", post(handle_mcp))
+}
+
+#[derive(Deserialize)]
+struct JsonRpcRequest {
+    #[serde(default)]
+    jsonrpc: String,
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+fn rpc_ok(id: Option<Value>, result: Value) -> Response {
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "result": result,
+    }))
+    .into_response()
+}
+
+fn rpc_error(id: Option<Value>, code: i64, message: &str) -> Response {
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    }))
+    .into_response()
+}
+
+fn publication_status_str(status: PublicationStatus) -> &'static str {
+    match status {
+        PublicationStatus::Published => "published",
+        PublicationStatus::Changed => "changed",
+        PublicationStatus::Draft => "draft",
+    }
+}
+
+fn tool_result(payload: Value, is_error: bool) -> Value {
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": payload,
+        "isError": is_error,
+    })
+}
+
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User, Box<Response>> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty());
+    let Some(token) = bearer else {
+        return Err(Box::new((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32001, "message": "Authorization: Bearer <personal-api-token> is required." }
+            })),
+        )
+            .into_response()));
+    };
+    match auth::authenticate_bearer_token(state.service.repository().as_ref(), token).await {
+        Ok(Some(user)) => Ok(user),
+        Ok(None) => Err(Box::new(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32001, "message": "Invalid or revoked API bearer token." }
+                })),
+            )
+                .into_response(),
+        )),
+        Err(error) => {
+            eprintln!("MCP auth error: {error}");
+            Err(Box::new(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32603, "message": "Could not verify credentials." }
+                    })),
+                )
+                    .into_response(),
+            ))
+        }
+    }
+}
+
+async fn handle_mcp(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<JsonRpcRequest>,
+) -> Response {
+    let (mode, _) = current_mode(state.service.repository().as_ref()).await;
+    if mode == McpMode::Disabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let user = match authenticate(&state, &headers).await {
+        Ok(user) => user,
+        Err(response) => return *response,
+    };
+    if !request.jsonrpc.is_empty() && request.jsonrpc != "2.0" {
+        return rpc_error(
+            request.id,
+            -32600,
+            "Invalid JSON-RPC version; expected 2.0.",
+        );
+    }
+
+    match request.method.as_str() {
+        "initialize" => rpc_ok(
+            request.id,
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {},
+                    "resources": {}
+                },
+                "serverInfo": {
+                    "name": "seder-mcp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "mode": mode.as_str(),
+                }
+            }),
+        ),
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "ping" => rpc_ok(request.id, json!({})),
+        "resources/list" => {
+            let mut resources = vec![json!({
+                "uri": "seder://schema",
+                "name": "Seder content schema",
+                "description": "Complete content type registry including collections, components, vocabularies, singletons, and locales.",
+                "mimeType": "application/json"
+            })];
+            for (key, def) in state.registry.all_types() {
+                resources.push(json!({
+                    "uri": format!("seder://schema/{key}"),
+                    "name": def.name,
+                    "description": format!("Field schema and block variants for '{key}'."),
+                    "mimeType": "application/json"
+                }));
+            }
+            rpc_ok(request.id, json!({ "resources": resources }))
+        }
+        "resources/read" => {
+            let Some(uri) = request.params.get("uri").and_then(Value::as_str) else {
+                return rpc_error(request.id, -32602, "Missing required 'uri' parameter.");
+            };
+            let payload = if uri == "seder://schema" {
+                serde_json::to_value(state.registry.as_ref()).unwrap_or(Value::Null)
+            } else if let Some(type_key) = uri.strip_prefix("seder://schema/") {
+                match state.registry.get_type(type_key) {
+                    Some(def) => serde_json::to_value(def).unwrap_or(Value::Null),
+                    None => {
+                        return rpc_error(
+                            request.id,
+                            -32002,
+                            &format!("Unknown content type '{type_key}'."),
+                        )
+                    }
+                }
+            } else {
+                return rpc_error(request.id, -32002, "Unknown resource URI.");
+            };
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+            rpc_ok(
+                request.id,
+                json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": text
+                    }]
+                }),
+            )
+        }
+        "tools/list" => {
+            let include_writes = mode.allows_draft_writes() && user.role.can(Action::Create);
+            rpc_ok(
+                request.id,
+                json!({ "tools": tool_catalogue(include_writes) }),
+            )
+        }
+        "tools/call" => {
+            let Some(name) = request.params.get("name").and_then(Value::as_str) else {
+                return rpc_error(request.id, -32602, "Missing tool 'name'.");
+            };
+            let args = request
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let result = dispatch_tool(&state, &user, mode, name, args).await;
+            rpc_ok(request.id, result)
+        }
+        _ => rpc_error(request.id, -32601, "Method not found."),
+    }
+}
+
+async fn dispatch_tool(
+    state: &AppState,
+    user: &User,
+    mode: McpMode,
+    name: &str,
+    args: Value,
+) -> Value {
+    match name {
+        "list_content_types" => {
+            let mut types = Vec::new();
+            for (kind, map) in [
+                ("collection", &state.registry.collections),
+                ("component", &state.registry.components),
+                ("taxonomy", &state.registry.taxonomies),
+                ("singleton", &state.registry.singletons),
+            ] {
+                for (key, def) in map {
+                    types.push(json!({
+                        "key": key,
+                        "kind": kind,
+                        "name": def.name,
+                        "singular_name": def.singular_name,
+                        "fields": def.fields.len(),
+                        "seo": def.seo_preset().is_some(),
+                        "localisation": def.localisation_policy(),
+                    }));
+                }
+            }
+            tool_result(
+                json!({
+                    "mode": mode.as_str(),
+                    "locales": state.registry.locales,
+                    "types": types,
+                }),
+                false,
+            )
+        }
+        "describe_content_type" => {
+            let Some(record_type) = args.get("type").and_then(Value::as_str) else {
+                return tool_result(json!({ "error": "Missing 'type' argument." }), true);
+            };
+            let Some(def) = state.registry.get_type(record_type) else {
+                return tool_result(
+                    json!({ "error": format!("Unknown content type '{record_type}'.") }),
+                    true,
+                );
+            };
+            let serialized = serde_json::to_value(def).unwrap_or(Value::Null);
+            tool_result(
+                json!({
+                    "type": record_type,
+                    "definition": serialized,
+                }),
+                false,
+            )
+        }
+        "validate_document" => {
+            let Some(record_type) = args.get("type").and_then(Value::as_str) else {
+                return tool_result(json!({ "error": "Missing 'type' argument." }), true);
+            };
+            let Some(data) = args.get("data").cloned() else {
+                return tool_result(json!({ "error": "Missing 'data' argument." }), true);
+            };
+            let locale = args.get("locale").and_then(Value::as_str);
+            let exclude_id = args.get("exclude_id").and_then(Value::as_str);
+            match state
+                .service
+                .validate_draft_dry_run(record_type, data, locale, exclude_id)
+                .await
+            {
+                Ok(prepared) => tool_result(
+                    json!({
+                        "valid": true,
+                        "errors": [],
+                        "prepared_data": prepared,
+                    }),
+                    false,
+                ),
+                Err(ApplicationError::Validation(errors)) => {
+                    let list: Vec<Value> = errors
+                        .into_iter()
+                        .map(|e| json!({ "path": e.path, "message": e.message }))
+                        .collect();
+                    tool_result(
+                        json!({
+                            "valid": false,
+                            "errors": list,
+                        }),
+                        false,
+                    )
+                }
+                Err(error) => tool_result(
+                    json!({
+                        "valid": false,
+                        "errors": [{ "path": "", "message": error.to_string() }],
+                    }),
+                    true,
+                ),
+            }
+        }
+        "search_records" => {
+            let Some(record_type) = args.get("type").and_then(Value::as_str) else {
+                return tool_result(json!({ "error": "Missing 'type' argument." }), true);
+            };
+            if !state
+                .service
+                .can_perform(record_type, user.role, Action::Read)
+            {
+                return tool_result(
+                    json!({ "error": "Your role does not permit reading this content type." }),
+                    true,
+                );
+            }
+            let q = args
+                .get("q")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase();
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, 50))
+                .unwrap_or(20);
+            match state.service.draft_records(record_type, 200, 0).await {
+                Ok(records) => {
+                    let items: Vec<Value> = records
+                        .into_iter()
+                        .filter_map(|rec| {
+                            let label = state.service.record_label(&rec);
+                            if q.is_empty()
+                                || label.to_lowercase().contains(&q)
+                                || rec.id.to_lowercase().contains(&q)
+                            {
+                                Some(json!({
+                                    "id": rec.id,
+                                    "type": rec.record_type,
+                                    "label": label,
+                                    "revision": rec.revision,
+                                    "updated_at": rec.updated_at,
+                                }))
+                            } else {
+                                None
+                            }
+                        })
+                        .take(limit)
+                        .collect();
+                    tool_result(json!({ "items": items }), false)
+                }
+                Err(error) => tool_result(json!({ "error": error.to_string() }), true),
+            }
+        }
+        "get_record" => {
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return tool_result(json!({ "error": "Missing 'id' argument." }), true);
+            };
+            match state.service.preview(id).await {
+                Ok(Some(record)) => {
+                    if !state
+                        .service
+                        .can_perform(&record.record_type, user.role, Action::Read)
+                    {
+                        return tool_result(
+                            json!({ "error": "Your role does not permit reading this record." }),
+                            true,
+                        );
+                    }
+                    let publication = state
+                        .service
+                        .publication(std::slice::from_ref(&record.id))
+                        .await
+                        .ok()
+                        .and_then(|mut map| map.remove(&record.id));
+                    tool_result(
+                        json!({
+                            "id": record.id,
+                            "type": record.record_type,
+                            "revision": record.revision,
+                            "updated_at": record.updated_at,
+                            "data": record.data,
+                            "publication": publication.map(|p| publication_status_str(p.status)),
+                        }),
+                        false,
+                    )
+                }
+                Ok(None) => tool_result(json!({ "error": "Record not found." }), true),
+                Err(error) => tool_result(json!({ "error": error.to_string() }), true),
+            }
+        }
+        "preview_document" => {
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return tool_result(json!({ "error": "Missing 'id' argument." }), true);
+            };
+            match state.service.preview(id).await {
+                Ok(Some(record)) => {
+                    if !state
+                        .service
+                        .can_perform(&record.record_type, user.role, Action::Read)
+                    {
+                        return tool_result(
+                            json!({ "error": "Your role does not permit reading this record." }),
+                            true,
+                        );
+                    }
+                    let publication = state
+                        .service
+                        .publication(std::slice::from_ref(&record.id))
+                        .await
+                        .ok()
+                        .and_then(|mut map| map.remove(&record.id));
+                    let resolved = state
+                        .service
+                        .resolve_with_publication(record, publication.as_ref());
+                    tool_result(
+                        json!({
+                            "id": resolved.record.id,
+                            "type": resolved.record.record_type,
+                            "revision": resolved.record.revision,
+                            "data": resolved.record.data,
+                            "derived_fields": resolved.derived_fields,
+                            "seo_overridden_fields": resolved.seo_overridden_fields,
+                            "publication": publication.map(|p| publication_status_str(p.status)),
+                        }),
+                        false,
+                    )
+                }
+                Ok(None) => tool_result(json!({ "error": "Record not found." }), true),
+                Err(error) => tool_result(json!({ "error": error.to_string() }), true),
+            }
+        }
+        "create_draft" => {
+            if !mode.allows_draft_writes() {
+                return tool_result(
+                    json!({
+                        "error": "MCP server is in read-only mode. Enable Draft authoring in Settings -> Agent access (MCP) to allow draft creation."
+                    }),
+                    true,
+                );
+            }
+            let Some(record_type) = args.get("type").and_then(Value::as_str) else {
+                return tool_result(json!({ "error": "Missing 'type' argument." }), true);
+            };
+            let Some(data) = args.get("data").cloned() else {
+                return tool_result(json!({ "error": "Missing 'data' argument." }), true);
+            };
+            if !state
+                .service
+                .can_perform(record_type, user.role, Action::Create)
+            {
+                return tool_result(
+                    json!({ "error": "Your role does not permit creating drafts of this type." }),
+                    true,
+                );
+            }
+            match state.service.create_draft(record_type, data).await {
+                Ok(record) => {
+                    state
+                        .service
+                        .record_audit(
+                            Some(&user.id),
+                            &user.username,
+                            "mcp_create",
+                            &record.record_type,
+                            &record.id,
+                            json!({ "revision": record.revision }),
+                        )
+                        .await;
+                    tool_result(
+                        json!({
+                            "id": record.id,
+                            "type": record.record_type,
+                            "revision": record.revision,
+                            "data": record.data,
+                        }),
+                        false,
+                    )
+                }
+                Err(ApplicationError::Validation(errors)) => {
+                    let list: Vec<Value> = errors
+                        .into_iter()
+                        .map(|e| json!({ "path": e.path, "message": e.message }))
+                        .collect();
+                    tool_result(json!({ "valid": false, "errors": list }), true)
+                }
+                Err(error) => tool_result(json!({ "error": error.to_string() }), true),
+            }
+        }
+        "update_draft" => {
+            if !mode.allows_draft_writes() {
+                return tool_result(
+                    json!({
+                        "error": "MCP server is in read-only mode. Enable Draft authoring in Settings -> Agent access (MCP) to allow draft updates."
+                    }),
+                    true,
+                );
+            }
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return tool_result(json!({ "error": "Missing 'id' argument." }), true);
+            };
+            let Some(data) = args.get("data").cloned() else {
+                return tool_result(json!({ "error": "Missing 'data' argument." }), true);
+            };
+            let expected_revision = args.get("expected_revision").and_then(Value::as_i64);
+            let existing = match state.service.preview(id).await {
+                Ok(Some(rec)) => rec,
+                Ok(None) => return tool_result(json!({ "error": "Record not found." }), true),
+                Err(error) => return tool_result(json!({ "error": error.to_string() }), true),
+            };
+            if !state
+                .service
+                .can_perform(&existing.record_type, user.role, Action::Update)
+            {
+                return tool_result(
+                    json!({ "error": "Your role does not permit updating drafts of this type." }),
+                    true,
+                );
+            }
+            match state
+                .service
+                .update_draft_checked(id, data, expected_revision)
+                .await
+            {
+                Ok(record) => {
+                    state
+                        .service
+                        .record_audit(
+                            Some(&user.id),
+                            &user.username,
+                            "mcp_update",
+                            &record.record_type,
+                            &record.id,
+                            json!({ "revision": record.revision }),
+                        )
+                        .await;
+                    tool_result(
+                        json!({
+                            "id": record.id,
+                            "type": record.record_type,
+                            "revision": record.revision,
+                            "data": record.data,
+                        }),
+                        false,
+                    )
+                }
+                Err(ApplicationError::Validation(errors)) => {
+                    let list: Vec<Value> = errors
+                        .into_iter()
+                        .map(|e| json!({ "path": e.path, "message": e.message }))
+                        .collect();
+                    tool_result(json!({ "valid": false, "errors": list }), true)
+                }
+                Err(error) => tool_result(json!({ "error": error.to_string() }), true),
+            }
+        }
+        _ => tool_result(json!({ "error": format!("Unknown tool '{name}'.") }), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MutationRoot, QueryRoot};
+    use application::{ContentService, Role};
+    use async_graphql::{EmptySubscription, Schema};
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use schema::Registry;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use storage::sqlite::SqliteRepository;
+    use tower::ServiceExt;
+
+    async fn test_app() -> (Router, Arc<SqliteRepository>, String, String) {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true, max_length: 80}
+      slug: {type: slug, uses: title}
+      views: {type: integer, min: 0}
+"#,
+            )
+            .unwrap(),
+        );
+        let repo = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(ContentService::new(registry.clone(), repo.clone()));
+        let now = auth::now_timestamp();
+        let hash = auth::hash_password("password123".to_string())
+            .await
+            .unwrap();
+        let editor = User {
+            id: "u-editor".into(),
+            username: "alice".into(),
+            password_hash: hash.clone(),
+            role: Role::Editor,
+            active: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let viewer = User {
+            id: "u-viewer".into(),
+            username: "bob".into(),
+            password_hash: hash,
+            role: Role::Viewer,
+            active: true,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        repo.create_user(&editor).await.unwrap();
+        repo.create_user(&viewer).await.unwrap();
+        let (_, editor_token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "agent")
+            .await
+            .unwrap();
+        let (_, viewer_token) = auth::create_user_api_token(repo.as_ref(), "u-viewer", "reader")
+            .await
+            .unwrap();
+        let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
+            .finish();
+        let state = AppState::new(
+            service,
+            Arc::clone(&registry),
+            gql,
+            None,
+            None,
+            PathBuf::new(),
+            false,
+        );
+        let app = router().layer(Extension(state));
+        (app, repo, editor_token, viewer_token)
+    }
+
+    async fn mcp_call(app: &Router, token: &str, body: Value) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn mcp_defaults_to_read_only_validates_dry_run_and_gates_writes() {
+        let (app, repo, editor_token, viewer_token) = test_app().await;
+
+        // 1. Default mode is ReadOnly: initialize & tools/list omit write tools.
+        let (status, init) = mcp_call(
+            &app,
+            &editor_token,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(init["result"]["serverInfo"]["mode"], "read_only");
+
+        let (_, tools) = mcp_call(
+            &app,
+            &editor_token,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await;
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"validate_document"));
+        assert!(!names.contains(&"create_draft"));
+
+        // 2. Dry-run validate_document reports field errors and writes nothing to DB.
+        let (_, invalid) = mcp_call(
+            &app,
+            &editor_token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "validate_document",
+                    "arguments": { "type": "articles", "data": { "views": -5 } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(invalid["result"]["structuredContent"]["valid"], false);
+        assert!(
+            invalid["result"]["structuredContent"]["errors"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 2
+        );
+
+        let (_, valid) = mcp_call(
+            &app,
+            &editor_token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "validate_document",
+                    "arguments": { "type": "articles", "data": { "title": "Hello layout", "views": 3 } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(valid["result"]["structuredContent"]["valid"], true);
+        assert_eq!(
+            valid["result"]["structuredContent"]["prepared_data"]["slug"],
+            "hello-layout"
+        );
+        assert!(repo.list("articles", 10, 0).await.unwrap().is_empty());
+
+        // 3. create_draft is blocked in read_only mode.
+        let (_, blocked) = mcp_call(
+            &app,
+            &editor_token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_draft",
+                    "arguments": { "type": "articles", "data": { "title": "Blocked" } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(blocked["result"]["isError"], true);
+
+        // 4. Switching to DraftWrite allows editor to create & update drafts,
+        //    while still blocking viewer tokens!
+        save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
+        let (_, created) = mcp_call(
+            &app,
+            &editor_token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_draft",
+                    "arguments": { "type": "articles", "data": { "title": "Agent draft" } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(created["result"]["isError"], false);
+        let id = created["result"]["structuredContent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (_, viewer_denied) = mcp_call(
+            &app,
+            &viewer_token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_draft",
+                    "arguments": { "type": "articles", "data": { "title": "Nope" } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(viewer_denied["result"]["isError"], true);
+
+        // 5. Disabled mode returns 404.
+        save_mode(repo.as_ref(), McpMode::Disabled).await.unwrap();
+        let (disabled_status, _) = mcp_call(
+            &app,
+            &editor_token,
+            json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(disabled_status, StatusCode::NOT_FOUND);
+        assert!(!id.is_empty());
+    }
+}

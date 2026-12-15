@@ -57,6 +57,7 @@ test('media library gallery, audit log filters, and Cmd+K command palette work e
   await expect(palette).toBeVisible();
   const input = palette.locator('[data-command-input]');
   await input.fill(uniqueTitle);
+  await expect(palette.locator('.ui-command-item')).toHaveCount(1);
   await expect(palette.locator('.ui-command-item', { hasText: uniqueTitle })).toBeVisible();
   await input.press('Enter');
   await expect(page).toHaveURL(new RegExp(`/admin/records/${createdId}/edit$`));

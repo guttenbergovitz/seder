@@ -3,6 +3,7 @@ mod catalogue;
 mod editor;
 mod fields;
 mod forms;
+mod mcp_settings;
 mod media;
 mod schedule;
 mod seo;
@@ -272,6 +273,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             post(restore_record_revision),
         )
         .route("/settings/audit", get(audit_log_page))
+        .route(
+            "/settings/mcp",
+            get(mcp_settings::page).post(mcp_settings::update),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.service.repository().clone(),
             require_authentication,
@@ -288,6 +293,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             get(crate::graphql_playground).post(crate::graphql_handler),
         )
         .nest("/api/v1", crate::rest::router())
+        .merge(crate::mcp::router())
         .nest("/admin", login.merge(protected));
     let router = if catalogue_enabled {
         router.route("/design-system", get(catalogue::page))
@@ -2198,6 +2204,7 @@ async fn command_search(
     if session.role.can_manage_users() {
         push_workspace("Users & access", "/admin/settings/users", "Settings");
         push_workspace("Audit log", "/admin/settings/audit", "Settings");
+        push_workspace("Agent access (MCP)", "/admin/settings/mcp", "Settings");
     }
     push_workspace("Content schema", "/admin/settings/schema", "Settings");
 

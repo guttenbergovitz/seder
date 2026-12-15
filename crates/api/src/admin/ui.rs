@@ -139,6 +139,7 @@ pub fn admin_page(
     let settings_active = active == Some("/settings/schema")
         || active == Some("/settings/users")
         || active == Some("/settings/audit")
+        || active == Some("/settings/mcp")
         || active.is_some_and(|key| registry.singletons.contains_key(key));
     body.push_str(&format!(
         "<details class='nav-group' data-nav-group='settings'{} open><summary>{}<span>Settings</span>{}</summary><div class='nav-group-items'>",
@@ -174,6 +175,21 @@ pub fn admin_page(
             ""
         },
         icon(Icon::Eye),
+        icon(Icon::ChevronRight),
+    ));
+    body.push_str(&format!(
+        "<a class='nav-link{}' href='/admin/settings/mcp'{}>{}<span>Agent access (MCP)</span>{}</a>",
+        if active == Some("/settings/mcp") {
+            " active"
+        } else {
+            ""
+        },
+        if active == Some("/settings/mcp") {
+            " aria-current='page'"
+        } else {
+            ""
+        },
+        icon(Icon::Code),
         icon(Icon::ChevronRight),
     ));
     body.push_str(&format!(
