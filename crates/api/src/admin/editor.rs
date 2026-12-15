@@ -495,7 +495,12 @@ pub(super) fn render_editor(
     if has_seo && !tabs.iter().any(|(label, _)| *label == "SEO") {
         tabs.push(("SEO", Vec::new()));
     }
-    let tabbed = tabs.len() > 1 || tabs[0].0 != "Content";
+    let layout = definition
+        .admin
+        .as_ref()
+        .and_then(|admin| admin.layout)
+        .unwrap_or(schema::EditorLayout::Tabs);
+    let tabbed = layout == schema::EditorLayout::Tabs && (tabs.len() > 1 || tabs[0].0 != "Content");
     if tabbed {
         let active = tabs
             .iter()
@@ -528,6 +533,51 @@ pub(super) fn render_editor(
     } else {
         content.push_str("<div class='form-card'>");
     }
+    let render_single_field = |out: &mut String, name: &String, field: &Field| {
+        let mut close_wrapper = false;
+        if let Some(ctx) = locale_ctx {
+            if !ctx.is_default
+                && definition.localisation_policy().mode
+                    == schema::localisation::LocalisationMode::Fields
+            {
+                if field.is_localized() {
+                    let provenance = match ctx.field_locales.get(name) {
+                        Some(src) if src == &ctx.active_locale => {
+                            ui::badge("Translated", ui::BadgeTone::Success)
+                        }
+                        Some(src) => {
+                            ui::badge(&format!("Inherited from {src}"), ui::BadgeTone::Accent)
+                        }
+                        None => ui::badge("Untranslated", ui::BadgeTone::Neutral),
+                    };
+                    out.push_str(&format!(
+                        "<div class='field-locale-wrapper'><div class='field-locale-badge'>{provenance}</div>"
+                    ));
+                } else {
+                    let shared_badge = ui::badge(
+                        &format!("Shared ({})", ctx.default_locale),
+                        ui::BadgeTone::Neutral,
+                    );
+                    out.push_str(&format!(
+                        "<div class='field-locale-wrapper field--shared-locked'><div class='field-locale-badge'>{shared_badge}</div>"
+                    ));
+                }
+                close_wrapper = true;
+            }
+        }
+        render_editor_field(
+            out,
+            name,
+            field,
+            data.and_then(|data| data.get(name)),
+            derived.get(name),
+            errors,
+        );
+        if close_wrapper {
+            out.push_str("</div>");
+        }
+    };
+
     for (index, (label, fields)) in tabs.into_iter().enumerate() {
         content.push_str(&format!(
             "<section class='form-section' id='editor-panel-{index}'><h2 class='form-section-title' id='editor-heading-{index}'>{}</h2>",
@@ -556,48 +606,82 @@ pub(super) fn render_editor(
                 );
             }
         }
+        enum TabEntry<'a> {
+            Field(&'a String, &'a Field),
+            Section {
+                name: &'a str,
+                collapsible: bool,
+                collapsed: bool,
+                fields: Vec<(&'a String, &'a Field)>,
+            },
+        }
+        let mut entries: Vec<TabEntry<'_>> = Vec::new();
         for (name, field) in fields {
-            let mut close_wrapper = false;
-            if let Some(ctx) = locale_ctx {
-                if !ctx.is_default
-                    && definition.localisation_policy().mode
-                        == schema::localisation::LocalisationMode::Fields
-                {
-                    if field.is_localized() {
-                        let provenance = match ctx.field_locales.get(name) {
-                            Some(src) if src == &ctx.active_locale => {
-                                ui::badge("Translated", ui::BadgeTone::Success)
-                            }
-                            Some(src) => {
-                                ui::badge(&format!("Inherited from {src}"), ui::BadgeTone::Accent)
-                            }
-                            None => ui::badge("Untranslated", ui::BadgeTone::Neutral),
-                        };
-                        content.push_str(&format!(
-                            "<div class='field-locale-wrapper'><div class='field-locale-badge'>{provenance}</div>"
-                        ));
-                    } else {
-                        let shared_badge = ui::badge(
-                            &format!("Shared ({})", ctx.default_locale),
-                            ui::BadgeTone::Neutral,
-                        );
-                        content.push_str(&format!(
-                            "<div class='field-locale-wrapper field--shared-locked'><div class='field-locale-badge'>{shared_badge}</div>"
-                        ));
-                    }
-                    close_wrapper = true;
+            if let Some(section_name) = field.admin().and_then(|a| a.section.as_deref()) {
+                let is_collapsible = field.admin().is_some_and(|a| a.collapsible || a.collapsed);
+                let is_collapsed = field.admin().is_some_and(|a| a.collapsed);
+                if let Some(TabEntry::Section {
+                    collapsible,
+                    collapsed,
+                    fields: group_fields,
+                    ..
+                }) = entries.iter_mut().find(|entry| {
+                    matches!(entry, TabEntry::Section { name: existing, .. } if *existing == section_name)
+                }) {
+                    *collapsible = *collapsible || is_collapsible;
+                    *collapsed = *collapsed || is_collapsed;
+                    group_fields.push((name, field));
+                } else {
+                    entries.push(TabEntry::Section {
+                        name: section_name,
+                        collapsible: is_collapsible,
+                        collapsed: is_collapsed,
+                        fields: vec![(name, field)],
+                    });
                 }
+            } else {
+                entries.push(TabEntry::Field(name, field));
             }
-            render_editor_field(
-                &mut content,
-                name,
-                field,
-                data.and_then(|data| data.get(name)),
-                derived.get(name),
-                errors,
-            );
-            if close_wrapper {
-                content.push_str("</div>");
+        }
+        for entry in entries {
+            match entry {
+                TabEntry::Field(name, field) => render_single_field(&mut content, name, field),
+                TabEntry::Section {
+                    name: section_name,
+                    collapsible,
+                    collapsed,
+                    fields: section_fields,
+                } => {
+                    let has_error = errors.iter().any(|message| {
+                        let Some((path, _)) = editor_field_error(message) else {
+                            return false;
+                        };
+                        section_fields.iter().any(|(fname, _)| {
+                            path.strip_prefix(fname.as_str()).is_some_and(|suffix| {
+                                suffix.is_empty() || suffix.starts_with(['.', '['])
+                            })
+                        })
+                    });
+                    let title = escape_html(section_name);
+                    if collapsible {
+                        let open = if !collapsed || has_error { " open" } else { "" };
+                        content.push_str(&format!(
+                            "<details class='ui-details editor-section' data-editor-section{open}><summary>{title}</summary><div class='ui-stack editor-section__body'>"
+                        ));
+                        for (fname, field) in section_fields {
+                            render_single_field(&mut content, fname, field);
+                        }
+                        content.push_str("</div></details>");
+                    } else {
+                        content.push_str(&format!(
+                            "<fieldset class='editor-section-group'><legend class='editor-section-group__title'>{title}</legend><div class='ui-stack'>"
+                        ));
+                        for (fname, field) in section_fields {
+                            render_single_field(&mut content, fname, field);
+                        }
+                        content.push_str("</div></fieldset>");
+                    }
+                }
             }
         }
         content.push_str("</section>");

@@ -58,7 +58,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=27'><link rel='stylesheet' href='/admin/assets/components.css?v=4'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=22' defer></script><script src='/admin/assets/components.js?v=3' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=27'><link rel='stylesheet' href='/admin/assets/components.css?v=6'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=22' defer></script><script src='/admin/assets/components.js?v=5' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -226,7 +226,7 @@ pub fn admin_page(
         icon(Icon::ChevronRight),
     ));
     body.push_str(&format!(
-        "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button class='sign-out' type='submit'>{}<span>Sign out</span></button></form></div><div class='pane-resizer' data-resize-target='sidebar' role='separator' aria-orientation='vertical' aria-label='Resize sidebar' title='Drag to resize · double-click to reset' tabindex='0'></div></aside><section class='nav-layer nav-pane' data-nav-layer='records' hidden aria-label='Records'><header class='nav-pane__header'><button type='button' class='nav-pane__icon-btn' data-nav-back aria-label='Close records pane' title='Close records pane'>{}</button><div class='nav-pane__heading'><strong data-nav-layer-title></strong><span class='nav-pane__count' data-nav-layer-count></span></div><div class='nav-pane__actions'><a class='nav-pane__icon-btn' data-nav-new href='#' aria-label='New record' title='New record'>{}</a><button type='button' class='nav-pane__icon-btn' data-nav-pane-collapse aria-label='Collapse records pane' title='Collapse records pane'>{}</button></div></header><div class='nav-pane__search'><input type='search' class='ui-input nav-pane__filter' data-nav-search placeholder='Filter records…' aria-label='Filter records' autocomplete='off'></div><div class='nav-pane__body' data-nav-records></div><footer class='nav-pane__footer'><a class='nav-pane__all-link' data-nav-all href='#'>Open full table →</a></footer><div class='pane-resizer' data-resize-target='nav-pane' role='separator' aria-orientation='vertical' aria-label='Resize records pane' title='Drag to resize · double-click to reset' tabindex='0'></div></section><div class='admin-workspace'><header class='admin-topbar'><a class='mobile-brand' href='/admin/dashboard'>Seder</a><button type='button' class='button button-secondary sidebar-restore' data-sidebar-expand hidden aria-label='Show sidebar'>{}<span>Menu</span></button><button type='button' class='button button-secondary nav-pane-restore' data-nav-pane-expand hidden aria-label='Show records pane'>{}<span data-nav-pane-expand-label>Records</span></button><span class='topbar-note'>A quiet place for thoughtful content.</span>{}</header><main class='admin-main'>{}</main></div></div>",
+        "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button class='sign-out' type='submit'>{}<span>Sign out</span></button></form></div><div class='pane-resizer' data-resize-target='sidebar' role='separator' aria-orientation='vertical' aria-label='Resize sidebar' title='Drag to resize · double-click to reset' tabindex='0'></div></aside><section class='nav-layer nav-pane' data-nav-layer='records' hidden aria-label='Records'><header class='nav-pane__header'><button type='button' class='nav-pane__icon-btn' data-nav-back aria-label='Close records pane' title='Close records pane'>{}</button><div class='nav-pane__heading'><strong data-nav-layer-title></strong><span class='nav-pane__count' data-nav-layer-count></span></div><div class='nav-pane__actions'><a class='nav-pane__icon-btn' data-nav-new href='#' aria-label='New record' title='New record'>{}</a><button type='button' class='nav-pane__icon-btn' data-nav-pane-collapse aria-label='Collapse records pane' title='Collapse records pane'>{}</button></div></header><div class='nav-pane__search'><input type='search' class='ui-input nav-pane__filter' data-nav-search placeholder='Filter records…' aria-label='Filter records' autocomplete='off'></div><div class='nav-pane__body' data-nav-records></div><footer class='nav-pane__footer'><a class='nav-pane__all-link' data-nav-all href='#'>Open full table →</a></footer><div class='pane-resizer' data-resize-target='nav-pane' role='separator' aria-orientation='vertical' aria-label='Resize records pane' title='Drag to resize · double-click to reset' tabindex='0'></div></section><div class='admin-workspace'><header class='admin-topbar'><a class='mobile-brand' href='/admin/dashboard'>Seder</a><button type='button' class='button button-secondary sidebar-restore' data-sidebar-expand hidden aria-label='Show sidebar'>{}<span>Menu</span></button><button type='button' class='button button-secondary nav-pane-restore' data-nav-pane-expand hidden aria-label='Show records pane'>{}<span data-nav-pane-expand-label>Records</span></button><span class='topbar-note'>A quiet place for thoughtful content.</span><button type='button' class='button button-secondary ui-command-trigger' data-command-open aria-label='Quick search'><span>Search…</span><kbd class='ui-kbd'>⌘K</kbd></button>{}</header><main class='admin-main'>{}</main></div></div>{}",
         escape_html(csrf_token),
         icon(Icon::LogOut),
         icon(Icon::ArrowLeft),
@@ -235,7 +235,8 @@ pub fn admin_page(
         icon(Icon::Layout),
         icon(Icon::File),
         theme_toggle(),
-        content
+        content,
+        command_palette_dialog(),
     ));
     document(title, &body)
 }
@@ -558,6 +559,29 @@ pub fn notice(message: &str) -> String {
     format!(
         "<div class='ui-notice' role='status'><p>{}</p></div>",
         escape_html(message),
+    )
+}
+
+/// Renders a media thumbnail gallery card for `.ui-media-grid`.
+pub fn media_card(
+    href: &str,
+    thumb_html: &str,
+    title: &str,
+    meta: &str,
+    badge_html: &str,
+) -> String {
+    format!(
+        "<a class='ui-media-card' href='{}'><div class='ui-media-card__thumb'>{thumb_html}</div><div class='ui-media-card__body'><span class='ui-media-card__title'>{}</span><div class='ui-media-card__meta'><span>{}</span>{badge_html}</div></div></a>",
+        escape_html(href),
+        escape_html(title),
+        escape_html(meta),
+    )
+}
+
+/// Renders the shared global command palette dialog (`#command-palette`).
+pub fn command_palette_dialog() -> String {
+    String::from(
+        "<dialog class='ui-dialog ui-command-dialog' id='command-palette' aria-label='Quick search'><div class='ui-command-dialog__header'><input class='ui-command-dialog__input' type='search' placeholder='Jump to a page, content type, or record…' aria-label='Search workspace' autocomplete='off' data-command-input><kbd class='ui-kbd'>Esc</kbd></div><div class='ui-command-dialog__results' role='listbox' aria-label='Search results' data-command-results></div><div class='ui-command-dialog__footer'><span><kbd class='ui-kbd'>↑</kbd> <kbd class='ui-kbd'>↓</kbd> Navigate</span><span><kbd class='ui-kbd'>↵</kbd> Open</span><span><kbd class='ui-kbd'>Esc</kbd> Close</span></div></dialog>",
     )
 }
 

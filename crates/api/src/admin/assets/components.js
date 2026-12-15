@@ -31,6 +31,15 @@ document.querySelectorAll('[data-editor-tabs]').forEach(group => {
   }, true);
 });
 
+// Reveal any collapsed `<details>` section when a nested form control fails native validation.
+document.addEventListener('invalid', event => {
+  let node = event.target?.closest?.('details');
+  while (node) {
+    node.open = true;
+    node = node.parentElement?.closest?.('details');
+  }
+}, true);
+
 document.addEventListener('keydown', event => {
   const tab = event.target.closest('[role=tab]');
   if (!tab || !['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
@@ -75,3 +84,159 @@ document.addEventListener('click', event => {
       pagination.querySelectorAll('[data-page]').length;
   }
 });
+
+// Shared drag-and-drop file upload zone (`[data-dropzone]`).
+document.querySelectorAll('[data-dropzone]').forEach(zone => {
+  const input = zone.querySelector('input[type="file"]');
+  const form = zone.closest('form');
+  if (!input || !form) return;
+  const prevent = event => {
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  ['dragenter', 'dragover'].forEach(name => {
+    zone.addEventListener(name, event => {
+      prevent(event);
+      zone.classList.add('is-dragover');
+    });
+  });
+  ['dragleave', 'drop'].forEach(name => {
+    zone.addEventListener(name, event => {
+      prevent(event);
+      zone.classList.remove('is-dragover');
+    });
+  });
+  input.addEventListener('change', () => {
+    if (input.files && input.files.length > 0) form.requestSubmit();
+  });
+  zone.addEventListener('drop', event => {
+    const files = event.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    try {
+      const transfer = new DataTransfer();
+      transfer.items.add(files[0]);
+      input.files = transfer.files;
+      form.requestSubmit();
+    } catch {}
+  });
+});
+
+// Shared global Command Palette (`⌘K` / `Ctrl+K`, `#command-palette`).
+{
+  const dialog = document.getElementById('command-palette');
+  const input = dialog?.querySelector('[data-command-input]');
+  const results = dialog?.querySelector('[data-command-results]');
+  let fetchController = null;
+  let searchTimer = null;
+  let selectedIndex = 0;
+
+  function renderCommandItems(groups) {
+    if (!results) return;
+    const flat = [];
+    let html = '';
+    for (const group of groups) {
+      if (!group.items || group.items.length === 0) continue;
+      html += `<p class="ui-command-dialog__group">${escapeText(group.label)}</p>`;
+      for (const item of group.items) {
+        const idx = flat.length;
+        flat.push(item);
+        const meta = item.meta ? `<span class="ui-command-item__meta">${escapeText(item.meta)}</span>` : '';
+        html += `<a class="ui-command-item" href="${escapeAttr(item.href)}" role="option" data-command-idx="${idx}" aria-selected="${idx === 0}"><span class="ui-command-item__title">${escapeText(item.title)}</span>${meta}</a>`;
+      }
+    }
+    if (flat.length === 0) {
+      results.innerHTML = '<p class="ui-command-dialog__empty">No matching pages or records.</p>';
+    } else {
+      results.innerHTML = html;
+    }
+    selectedIndex = 0;
+  }
+
+  function escapeText(value) {
+    return String(value ?? '').replace(/[&<>]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]));
+  }
+
+  function escapeAttr(value) {
+    return escapeText(value).replace(/"/g, '&quot;');
+  }
+
+  function updateSelection(nextIndex) {
+    if (!results) return;
+    const items = [...results.querySelectorAll('.ui-command-item')];
+    if (items.length === 0) return;
+    selectedIndex = (nextIndex + items.length) % items.length;
+    items.forEach((item, idx) => {
+      const active = idx === selectedIndex;
+      item.setAttribute('aria-selected', String(active));
+      if (active) item.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  async function runCommandSearch(query) {
+    if (!results) return;
+    fetchController?.abort();
+    fetchController = new AbortController();
+    try {
+      const params = new URLSearchParams();
+      if (query.trim()) params.set('q', query.trim());
+      const response = await fetch(`/admin/search?${params}`, {
+        headers: { Accept: 'application/json' },
+        credentials: 'same-origin',
+        signal: fetchController.signal,
+      });
+      if (!response.ok) throw new Error('Search failed');
+      const payload = await response.json();
+      renderCommandItems(payload.groups || []);
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
+      results.innerHTML = '<p class="ui-command-dialog__empty">Search unavailable.</p>';
+    }
+  }
+
+  function openCommandPalette() {
+    if (!dialog || !input) return;
+    if (!dialog.open) dialog.showModal();
+    input.value = '';
+    input.focus();
+    runCommandSearch('');
+  }
+
+  if (dialog && input && results) {
+    document.addEventListener('click', event => {
+      if (event.target.closest('[data-command-open]')) {
+        openCommandPalette();
+      }
+    });
+    dialog.addEventListener('click', event => {
+      if (event.target === dialog) dialog.close();
+    });
+    document.addEventListener('keydown', event => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        if (dialog.open) dialog.close();
+        else openCommandPalette();
+      }
+    });
+    input.addEventListener('input', () => {
+      clearTimeout(searchTimer);
+      const q = input.value;
+      searchTimer = setTimeout(() => runCommandSearch(q), 140);
+    });
+    input.addEventListener('keydown', event => {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        updateSelection(selectedIndex + 1);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        updateSelection(selectedIndex - 1);
+      } else if (event.key === 'Enter') {
+        const active = results.querySelector('.ui-command-item[aria-selected="true"]');
+        if (active) {
+          event.preventDefault();
+          dialog.close();
+          window.location.assign(active.href);
+        }
+      }
+    });
+  }
+}

@@ -814,11 +814,14 @@ h3 {
   font-size: 25px;
 }
 
+.ui-command-trigger {
+  margin-left: auto;
+}
+
 .theme-toggle {
   display: grid;
   width: 38px;
   height: 38px;
-  margin-left: auto;
   place-items: center;
   border: 1px solid var(--border);
   border-radius: 10px;

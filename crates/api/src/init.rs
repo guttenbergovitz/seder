@@ -39,6 +39,8 @@ collections:
     singular_name: Article
     label: title
     taxonomies: [topics]
+    admin:
+      layout: tabs
     localisation:
       mode: fields
       fallback: chain
@@ -49,19 +51,22 @@ collections:
         required: true
         localized: true
         max_length: 160
+      body:
+        type: richtext
+        localized: true
       slug:
         type: slug
         uses: title
         localized: true
+        admin: {section: Summary & URL, collapsible: true, collapsed: true}
       excerpt:
         type: textarea
         localized: true
         max_length: 400
+        admin: {section: Summary & URL}
       cover:
         type: image
-      body:
-        type: richtext
-        localized: true
+        admin: {placement: sidebar}
 
 taxonomies:
   topics:

@@ -3,6 +3,8 @@ collections:
     seo: true
     name: Articles
     singular_name: Article
+    admin:
+      layout: tabs
     fields:
       title:
         type: text
@@ -17,23 +19,29 @@ collections:
         type: slug
         uses: title
         max_length: 100
+        admin: {section: Metadata, collapsible: true, collapsed: true}
       publication_date:
         type: date
+        admin: {section: Metadata}
       published_at:
         type: datetime
+        admin: {section: Metadata}
       rating:
         type: number
         min: 0
         max: 5
+        admin: {section: Metadata}
       category:
         type: select
         options:
           news: News
           guide: Guide
         default: news
+        admin: {section: Metadata}
       views:
         type: integer
         min: 0
+        admin: {section: Metadata}
       cover_image:
         type: image
         admin: {placement: sidebar}
@@ -41,16 +49,20 @@ collections:
         type: image
         multiple: true
         limit: 12
+        admin: {tab: Media & Relations}
       related_article:
         type: relation
         to: articles
+        admin: {tab: Media & Relations, section: Related articles, collapsible: true, collapsed: true}
       related_articles:
         type: relation
         to: articles
         multiple: true
+        admin: {tab: Media & Relations, section: Related articles}
       sections:
         type: collection
         limit: 12
+        admin: {section: Structured content, collapsible: true}
         fields:
           heading:
             type: text
@@ -60,6 +72,7 @@ collections:
       body_blocks:
         type: block
         limit: 12
+        admin: {section: Structured content}
         blocks:
           text:
             fields:

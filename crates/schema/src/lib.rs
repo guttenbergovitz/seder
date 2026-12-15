@@ -164,6 +164,26 @@ pub struct RecordType {
     /// Configuration-owned read-only constants exposed in APIs and templates (ADR 0073).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub constants: IndexMap<String, Value>,
+    /// Editor presentation overrides for this content type (e.g. `layout: tabs | sections`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<RecordAdmin>,
+}
+
+/// How top-level field groups (`tab`) are presented in the admin editor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorLayout {
+    #[default]
+    Tabs,
+    Sections,
+}
+
+/// Editor presentation overrides for a content type.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordAdmin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<EditorLayout>,
 }
 
 /// Optional per-content-type role overrides for editorial actions (ADR 0072).
@@ -577,6 +597,15 @@ pub struct FieldAdmin {
     pub placement: Option<FieldPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
+    /// Optional visual section name grouping fields inside a tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// Whether the named section renders as a collapsible disclosure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsible: bool,
+    /// Whether a collapsible section starts collapsed (implies `collapsible: true`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
     /// How a `collection` is edited; the stored value is the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<FieldDisplay>,

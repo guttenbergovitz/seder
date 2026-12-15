@@ -226,6 +226,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route("/assets/{*path}", get(admin_asset));
     let protected = Router::new()
         .route("/dashboard", get(dashboard))
+        .route("/search", get(command_search))
         .route("/settings/content/{record_type}", get(singleton_editor))
         .route("/account", get(users::account_page))
         .route("/account/password", post(users::change_own_password))
@@ -1020,12 +1021,31 @@ async fn record_list(
         }
     };
 
+    let is_media = record_type == MEDIA_TYPE;
     let search_q = query.get("q").map(|s| s.trim()).unwrap_or_default();
     let status_filter = query
         .get("status")
         .map(|s| s.trim())
         .filter(|s| matches!(*s, "draft" | "published" | "changed"))
         .unwrap_or("all");
+    let kind_filter = if is_media {
+        query
+            .get("kind")
+            .map(|s| s.trim())
+            .filter(|s| matches!(*s, "images" | "files"))
+            .unwrap_or("all")
+    } else {
+        "all"
+    };
+    let view_mode = if is_media {
+        query
+            .get("view")
+            .map(|s| s.trim())
+            .filter(|s| matches!(*s, "grid" | "table"))
+            .unwrap_or("grid")
+    } else {
+        "table"
+    };
     let sort_by = query
         .get("sort")
         .map(|s| s.trim())
@@ -1056,6 +1076,14 @@ async fn record_list(
                 && !record.id.to_lowercase().contains(&search_lower)
             {
                 return false;
+            }
+            if is_media && kind_filter != "all" {
+                let is_image = record.data["mime"]
+                    .as_str()
+                    .is_some_and(|mime| mime.starts_with("image/"));
+                if (kind_filter == "images" && !is_image) || (kind_filter == "files" && is_image) {
+                    return false;
+                }
             }
             if status_filter != "all" {
                 let st = states
@@ -1133,6 +1161,14 @@ async fn record_list(
     {
         content.push_str(&validation_alert(&[message]));
     }
+    if is_media
+        && state
+            .service
+            .can_perform(MEDIA_TYPE, session.role, Action::Create)
+    {
+        content.push_str("<div class='ui-stack u-gap-large'>");
+        content.push_str(&media::dropzone_form(&session.csrf_token));
+    }
     let count_label = if record_count == total_unfiltered {
         format!(
             "{record_count} {}",
@@ -1151,8 +1187,10 @@ async fn record_list(
         Some(&count_label),
     ));
 
-    let has_active_filter =
-        !search_q.is_empty() || status_filter != "all" || sort_by != "updated_desc";
+    let has_active_filter = !search_q.is_empty()
+        || status_filter != "all"
+        || kind_filter != "all"
+        || sort_by != "updated_desc";
     if total_unfiltered > 0 || has_active_filter {
         let selected = |val: &str, cur: &str| if val == cur { " selected" } else { "" };
         let reset_link = if has_active_filter {
@@ -1160,16 +1198,37 @@ async fn record_list(
         } else {
             String::new()
         };
+        let kind_select = if is_media {
+            format!(
+                "<select class='ui-select ui-filter-bar__select' name='kind' aria-label='Filter by file type'>\
+                <option value='all'{}>All files</option>\
+                <option value='images'{}>Images</option>\
+                <option value='files'{}>Documents</option>\
+                </select>\
+                <select class='ui-select ui-filter-bar__select' name='view' aria-label='Display mode'>\
+                <option value='grid'{}>Gallery grid</option>\
+                <option value='table'{}>Table list</option>\
+                </select>",
+                selected("all", kind_filter),
+                selected("images", kind_filter),
+                selected("files", kind_filter),
+                selected("grid", view_mode),
+                selected("table", view_mode),
+            )
+        } else {
+            String::new()
+        };
         content.push_str(&format!(
-            "<form method='get' action='/admin/{record_type_html}' class='list-toolbar' role='search' aria-label='Filter {name}'>\
-            <input class='ui-input list-toolbar__search' type='search' name='q' value='{}' placeholder='Search by title or ID…' aria-label='Search records'>\
-            <select class='ui-select list-toolbar__select' name='status' aria-label='Filter by status'>\
+            "<form method='get' action='/admin/{record_type_html}' class='ui-filter-bar' role='search' aria-label='Filter {name}'>\
+            <input class='ui-input ui-filter-bar__search' type='search' name='q' value='{}' placeholder='Search by title or ID…' aria-label='Search records'>\
+            {kind_select}\
+            <select class='ui-select ui-filter-bar__select' name='status' aria-label='Filter by status'>\
             <option value='all'{}>All statuses</option>\
             <option value='published'{}>Published</option>\
             <option value='changed'{}>Changed</option>\
             <option value='draft'{}>Draft</option>\
             </select>\
-            <select class='ui-select list-toolbar__select' name='sort' aria-label='Sort records'>\
+            <select class='ui-select ui-filter-bar__select' name='sort' aria-label='Sort records'>\
             <option value='updated_desc'{}>Recently updated</option>\
             <option value='updated_asc'{}>Oldest updated</option>\
             <option value='title_asc'{}>Title A–Z</option>\
@@ -1189,16 +1248,41 @@ async fn record_list(
     }
 
     if total_unfiltered == 0 {
-        content.push_str(&format!(
-            "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
-            icon(Icon::File),
-            icon(Icon::Plus)
-        ));
+        if is_media {
+            content.push_str(&format!(
+                "<div class='empty-state'><span class='record-icon'>{}</span><h3>No media uploaded yet.</h3><p class='field-note'>Use the upload zone above to add images or documents.</p></div>",
+                icon(Icon::File),
+            ));
+        } else {
+            content.push_str(&format!(
+                "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
+                icon(Icon::File),
+                icon(Icon::Plus)
+            ));
+        }
     } else if page_items.is_empty() {
         content.push_str(&format!(
             "<div class='empty-state'><span class='record-icon'>{}</span><h3>No matching entries.</h3><a class='button button-secondary' href='/admin/{record_type_html}'>Clear filters</a></div>",
             icon(Icon::File),
         ));
+    } else if is_media && view_mode == "grid" {
+        let has_thumb = state
+            .service
+            .media_store()
+            .is_some_and(|store| store.preset_names().iter().any(|name| name == "thumb"));
+        content.push_str("<div class='ui-media-grid'>");
+        for (record, label) in page_items {
+            let href = format!("/admin/records/{}/edit", record.id);
+            let status_badge = match states.get(&record.id).map(|state| state.status) {
+                Some(PublicationStatus::Published) => badge("Published", BadgeTone::Success),
+                Some(PublicationStatus::Changed) => badge("Changed", BadgeTone::Accent),
+                _ => badge("Draft", BadgeTone::Neutral),
+            };
+            let thumb = media::thumbnail(&record, has_thumb);
+            let meta = media::card_meta(&record);
+            content.push_str(&ui::media_card(&href, &thumb, &label, &meta, &status_badge));
+        }
+        content.push_str("</div>");
     } else {
         let mut rows = String::new();
         for (record, label) in page_items {
@@ -1213,7 +1297,7 @@ async fn record_list(
                 .get(&record.id)
                 .map(|state| schedule::badge(&state.schedule))
                 .unwrap_or_default();
-            let record_icon = if record.record_type == MEDIA_TYPE {
+            let record_icon = if is_media {
                 media::thumbnail(
                     &record,
                     state.service.media_store().is_some_and(|store| {
@@ -1239,41 +1323,57 @@ async fn record_list(
             ],
             &rows,
         ));
-        if total_pages > 1 {
-            let page_url = |target: usize| {
+    }
+    if total_unfiltered > 0 && total_pages > 1 {
+        let page_url = |target: usize| {
+            if is_media {
+                format!(
+                    "/admin/{record_type_html}?q={}&status={}&kind={}&view={}&sort={}&page={target}",
+                    escape_html(search_q),
+                    escape_html(status_filter),
+                    escape_html(kind_filter),
+                    escape_html(view_mode),
+                    escape_html(sort_by),
+                )
+            } else {
                 format!(
                     "/admin/{record_type_html}?q={}&status={}&sort={}&page={target}",
                     escape_html(search_q),
                     escape_html(status_filter),
                     escape_html(sort_by),
                 )
-            };
-            let prev = if current_page > 1 {
-                format!(
-                    "<a class='button button-secondary' href='{}'>Previous</a>",
-                    page_url(current_page - 1)
-                )
-            } else {
-                String::from(
-                    "<span class='button button-secondary' aria-disabled='true'>Previous</span>",
-                )
-            };
-            let next = if current_page < total_pages {
-                format!(
-                    "<a class='button button-secondary' href='{}'>Next</a>",
-                    page_url(current_page + 1)
-                )
-            } else {
-                String::from(
-                    "<span class='button button-secondary' aria-disabled='true'>Next</span>",
-                )
-            };
-            content.push_str(&format!(
-                "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
-            ));
-        }
+            }
+        };
+        let prev = if current_page > 1 {
+            format!(
+                "<a class='button button-secondary' href='{}'>Previous</a>",
+                page_url(current_page - 1)
+            )
+        } else {
+            String::from(
+                "<span class='button button-secondary' aria-disabled='true'>Previous</span>",
+            )
+        };
+        let next = if current_page < total_pages {
+            format!(
+                "<a class='button button-secondary' href='{}'>Next</a>",
+                page_url(current_page + 1)
+            )
+        } else {
+            String::from("<span class='button button-secondary' aria-disabled='true'>Next</span>")
+        };
+        content.push_str(&format!(
+            "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
+        ));
     }
     content.push_str("</section>");
+    if is_media
+        && state
+            .service
+            .can_perform(MEDIA_TYPE, session.role, Action::Create)
+    {
+        content.push_str("</div>");
+    }
     Html(admin_page(
         &state.registry,
         Some(&record_type),
@@ -2072,48 +2172,308 @@ async fn actor_name(state: &AppState, session: &AuthenticatedSession) -> String 
         .unwrap_or_else(|| session.user_id.clone())
 }
 
+async fn command_search(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let q = query
+        .get("q")
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    let matches_q = |text: &str| q.is_empty() || text.to_lowercase().contains(&q);
+
+    let mut workspace_items = Vec::new();
+    let mut push_workspace = |title: &str, href: &str, meta: &str| {
+        if matches_q(title) || matches_q(meta) {
+            workspace_items.push(serde_json::json!({
+                "title": title,
+                "href": href,
+                "meta": meta,
+            }));
+        }
+    };
+    push_workspace("Overview", "/admin/dashboard", "Dashboard");
+    push_workspace("My account", "/admin/account", "Profile & tokens");
+    if session.role.can_manage_users() {
+        push_workspace("Users & access", "/admin/settings/users", "Settings");
+        push_workspace("Audit log", "/admin/settings/audit", "Settings");
+    }
+    push_workspace("Content schema", "/admin/settings/schema", "Settings");
+
+    let mut type_items = Vec::new();
+    for (key, def) in &state.registry.collections {
+        let kind = if key == MEDIA_TYPE {
+            "Library"
+        } else {
+            "Collection"
+        };
+        if matches_q(&def.name) || matches_q(key) || matches_q(kind) {
+            type_items.push(serde_json::json!({
+                "title": def.name,
+                "href": format!("/admin/{key}"),
+                "meta": kind,
+            }));
+        }
+        if key != MEDIA_TYPE && state.service.can_perform(key, session.role, Action::Create) {
+            let new_title = format!("New {}", def.singular_name);
+            if matches_q(&new_title) || matches_q(&def.name) {
+                type_items.push(serde_json::json!({
+                    "title": new_title,
+                    "href": format!("/admin/{key}/new"),
+                    "meta": "Create",
+                }));
+            }
+        }
+    }
+    for (key, def) in editable_taxonomies(&state.registry) {
+        if matches_q(&def.name) || matches_q(key) || matches_q("Vocabulary") {
+            type_items.push(serde_json::json!({
+                "title": def.name,
+                "href": format!("/admin/{key}"),
+                "meta": "Vocabulary",
+            }));
+        }
+    }
+    for (key, def) in &state.registry.singletons {
+        if matches_q(&def.name) || matches_q(key) || matches_q("Singleton") {
+            type_items.push(serde_json::json!({
+                "title": def.name,
+                "href": format!("/admin/settings/content/{key}"),
+                "meta": "Singleton",
+            }));
+        }
+    }
+
+    let mut record_items = Vec::new();
+    // ponytail: scans up to 50 drafts per collection for command palette; a global search index is the upgrade.
+    for (key, def) in &state.registry.collections {
+        if !state.service.can_perform(key, session.role, Action::Read) {
+            continue;
+        }
+        if let Ok(records) = state.service.draft_records(key, 50, 0).await {
+            for rec in records {
+                let label = state.service.record_label(&rec);
+                if matches_q(&label) || matches_q(&rec.id) || matches_q(&def.name) {
+                    record_items.push(serde_json::json!({
+                        "title": label,
+                        "href": format!("/admin/records/{}/edit", rec.id),
+                        "meta": def.name,
+                    }));
+                    if record_items.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+        if record_items.len() >= 12 {
+            break;
+        }
+    }
+
+    Json(serde_json::json!({
+        "groups": [
+            { "label": "Records", "items": record_items },
+            { "label": "Content types", "items": type_items },
+            { "label": "Workspace", "items": workspace_items },
+        ]
+    }))
+    .into_response()
+}
+
 async fn audit_log_page(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !session.role.can_manage_users() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let events = match state.service.list_audit_events(100, 0).await {
+    // ponytail: loads up to 500 audit events in memory for filtering; a repository filter query is the upgrade.
+    let all_events = match state.service.list_audit_events(500, 0).await {
         Ok(events) => events,
         Err(error) => return internal_error(error),
     };
-    let mut rows = String::new();
-    for event in &events {
-        let time = fields::display_timestamp(&event.timestamp);
-        rows.push_str(&format!(
-            "<tr><td class='ui-table__cell--mono'>{}</td><td><strong>{}</strong></td><td>{}</td><td class='ui-table__cell--mono'><code>{}/{}</code></td></tr>",
-            escape_html(&time),
-            escape_html(&event.actor_username),
-            ui::badge(&event.action, ui::BadgeTone::Neutral),
-            escape_html(&event.resource_type),
-            escape_html(&event.resource_id),
-        ));
-    }
-    let body = if rows.is_empty() {
-        String::from(
-            "<div class='page-header'><div class='page-heading'><h1>Audit log</h1></div></div><p class='field-note'>No audit events recorded yet.</p>",
-        )
-    } else {
-        format!(
-            "<div class='page-header'><div class='page-heading'><h1>Audit log</h1></div></div><section class='ui-box ui-box--flush'>{}</section>",
-            ui::data_table(
-                "ui-table",
-                &["Time", "Actor", "Action", "Resource"],
-                &rows
-            ),
-        )
+    let search_q = query.get("q").map(|s| s.trim()).unwrap_or_default();
+    let actor_filter = query.get("actor").map(|s| s.trim()).unwrap_or_default();
+    let action_filter = query.get("action").map(|s| s.trim()).unwrap_or_default();
+    let type_filter = query.get("type").map(|s| s.trim()).unwrap_or_default();
+    let page: usize = query
+        .get("page")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|p| *p >= 1)
+        .unwrap_or(1);
+
+    let mut actors: Vec<String> = all_events
+        .iter()
+        .map(|e| e.actor_username.clone())
+        .collect();
+    actors.sort();
+    actors.dedup();
+    let mut actions: Vec<String> = all_events.iter().map(|e| e.action.clone()).collect();
+    actions.sort();
+    actions.dedup();
+    let mut resource_types: Vec<String> =
+        all_events.iter().map(|e| e.resource_type.clone()).collect();
+    resource_types.sort();
+    resource_types.dedup();
+
+    let search_lower = search_q.to_lowercase();
+    let filtered: Vec<_> = all_events
+        .iter()
+        .filter(|event| {
+            if !actor_filter.is_empty() && event.actor_username != actor_filter {
+                return false;
+            }
+            if !action_filter.is_empty() && event.action != action_filter {
+                return false;
+            }
+            if !type_filter.is_empty() && event.resource_type != type_filter {
+                return false;
+            }
+            if !search_lower.is_empty()
+                && !event.actor_username.to_lowercase().contains(&search_lower)
+                && !event.action.to_lowercase().contains(&search_lower)
+                && !event.resource_type.to_lowercase().contains(&search_lower)
+                && !event.resource_id.to_lowercase().contains(&search_lower)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    const PAGE_SIZE: usize = 25;
+    let total_matching = filtered.len();
+    let total_pages = total_matching.div_ceil(PAGE_SIZE).max(1);
+    let current_page = page.min(total_pages);
+    let start = (current_page - 1) * PAGE_SIZE;
+    let page_events: Vec<_> = filtered
+        .iter()
+        .skip(start)
+        .take(PAGE_SIZE)
+        .copied()
+        .collect();
+
+    let latest_time = filtered
+        .first()
+        .map(|event| fields::display_timestamp(&event.timestamp))
+        .unwrap_or_else(|| String::from("—"));
+
+    let mut content = String::from(
+        "<div class='page-header'><div class='page-heading'><h1>Audit log</h1><p class='dashboard-subtitle'>Immutable trail of editorial publications, updates, restores, and administrative changes.</p></div></div><div class='ui-stack u-gap-large'>",
+    );
+    content.push_str(&ui::stat_grid(
+        "Audit summary",
+        &[
+            ("Matching events", total_matching.to_string(), None),
+            ("Unique actors", actors.len().to_string(), None),
+            ("Latest event", latest_time, None),
+        ],
+    ));
+
+    let has_active_filter = !search_q.is_empty()
+        || !actor_filter.is_empty()
+        || !action_filter.is_empty()
+        || !type_filter.is_empty();
+    let build_options = |values: &[String], current: &str, all_label: &str| {
+        let mut out = format!("<option value=''>{all_label}</option>");
+        for val in values {
+            let sel = if val == current { " selected" } else { "" };
+            let esc = escape_html(val);
+            out.push_str(&format!("<option value='{esc}'{sel}>{esc}</option>"));
+        }
+        out
     };
+    let reset_link = if has_active_filter {
+        "<a class='button button-secondary' href='/admin/settings/audit'>Reset</a>"
+    } else {
+        ""
+    };
+
+    content.push_str("<section class='ui-box ui-box--flush'>");
+    content.push_str(&format!(
+        "<form method='get' action='/admin/settings/audit' class='ui-filter-bar' role='search' aria-label='Filter audit events'>\
+        <input class='ui-input ui-filter-bar__search' type='search' name='q' value='{}' placeholder='Search actor, action, or resource…' aria-label='Search audit events'>\
+        <select class='ui-select ui-filter-bar__select' name='actor' aria-label='Filter by actor'>{}</select>\
+        <select class='ui-select ui-filter-bar__select' name='action' aria-label='Filter by action'>{}</select>\
+        <select class='ui-select ui-filter-bar__select' name='type' aria-label='Filter by resource type'>{}</select>\
+        <button type='submit' class='button button-secondary'>Filter</button>{reset_link}</form>",
+        escape_html(search_q),
+        build_options(&actors, actor_filter, "All actors"),
+        build_options(&actions, action_filter, "All actions"),
+        build_options(&resource_types, type_filter, "All types"),
+    ));
+
+    if page_events.is_empty() {
+        let msg = if all_events.is_empty() {
+            "No audit events recorded yet."
+        } else {
+            "No audit events match your current filters."
+        };
+        content.push_str(&format!(
+            "<div class='ui-panel-body'><p class='field-note'>{msg}</p></div>"
+        ));
+    } else {
+        let mut rows = String::new();
+        for event in page_events {
+            let time = fields::display_timestamp(&event.timestamp);
+            rows.push_str(&format!(
+                "<tr><td class='ui-table__cell--mono'>{}</td><td><strong>{}</strong></td><td>{}</td><td class='ui-table__cell--mono'><code>{}/{}</code></td></tr>",
+                escape_html(&time),
+                escape_html(&event.actor_username),
+                ui::badge(&event.action, ui::BadgeTone::Neutral),
+                escape_html(&event.resource_type),
+                escape_html(&event.resource_id),
+            ));
+        }
+        content.push_str(&ui::data_table(
+            "ui-table",
+            &["Time", "Actor", "Action", "Resource"],
+            &rows,
+        ));
+        if total_pages > 1 {
+            let page_url = |target: usize| {
+                format!(
+                    "/admin/settings/audit?q={}&actor={}&action={}&type={}&page={target}",
+                    escape_html(search_q),
+                    escape_html(actor_filter),
+                    escape_html(action_filter),
+                    escape_html(type_filter),
+                )
+            };
+            let prev = if current_page > 1 {
+                format!(
+                    "<a class='button button-secondary' href='{}'>Previous</a>",
+                    page_url(current_page - 1)
+                )
+            } else {
+                String::from(
+                    "<span class='button button-secondary' aria-disabled='true'>Previous</span>",
+                )
+            };
+            let next = if current_page < total_pages {
+                format!(
+                    "<a class='button button-secondary' href='{}'>Next</a>",
+                    page_url(current_page + 1)
+                )
+            } else {
+                String::from(
+                    "<span class='button button-secondary' aria-disabled='true'>Next</span>",
+                )
+            };
+            content.push_str(&format!(
+                "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
+            ));
+        }
+    }
+    content.push_str("</section></div>");
+
     Html(admin_page(
         &state.registry,
         Some("/settings/audit"),
         "Audit log",
-        &body,
+        &content,
         &session.csrf_token,
     ))
     .into_response()

@@ -6,6 +6,38 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-15
+
+### Added
+
+- Shared UI library primitives in `components.css`, `components.js`, `ui.rs`,
+  and `/design-system`: `.ui-media-grid` / `ui::media_card`, `.ui-dropzone`,
+  `.ui-filter-bar`, `ui::command_palette_dialog` (`#command-palette`), and
+  `.ui-kbd` (`seder-aze.52`).
+- Global Command Palette (`⌘K` / `Ctrl+K` and topbar `Search… ⌘K` button)
+  backed by `GET /admin/search?q=...` searching readable records, content types,
+  quick-create actions, and workspace pages.
+- Configurable editor sections (`admin.section`, `admin.collapsible`,
+  `admin.collapsed` on top-level fields) and content-type layout mode
+  (`admin.layout: tabs | sections`) with automatic section expansion on native
+  and server validation errors (`seder-aze.53`).
+- Repository design-style skill at `.agents/skills/seder-design-style/SKILL.md`,
+  referenced from `AGENTS.md`.
+- Browser test coverage in `crates/api/frontend/tests/media-audit-cmdk.spec.js`.
+
+### Changed
+
+- Upgraded **Media library** (`/admin/media`) with a drag-and-drop upload zone,
+  default thumbnail gallery grid with `Gallery grid` / `Table list` toggle, file
+  type filter (`All files` / `Images` / `Documents`), status filter, search, and
+  pagination.
+- Upgraded **Audit log** (`/admin/settings/audit`) with summary metrics
+  (`ui::stat_grid`), search and facet filters (`actor`, `action`, `type`), and
+  pagination.
+- Updated default `contenttypes.yaml` and `seder init` starter schema to use
+  `admin.layout: tabs` and collapsible sections (`Metadata`, `Structured content`,
+  `Related articles`, `Summary & URL`).
+
 ## [0.29.0] - 2026-12-15
 
 ### Added

@@ -57,9 +57,10 @@ all code and documentation work in this repository.
   `.agents/skills/architecture-decisions/SKILL.md`.
 - For Rust implementation or review, follow
   `.agents/skills/rust-idioms/SKILL.md`.
-- For admin UI changes, read `documentation/design-system/README.md` and
-  follow `documentation/design-system/catalogue.md` to reuse shared
-  primitives, update affected examples and check them in both themes.
+- For admin UI changes, follow `.agents/skills/seder-design-style/SKILL.md`,
+  read `documentation/design-system/README.md`, and follow
+  `documentation/design-system/catalogue.md` to add or reuse shared primitives
+  first, update affected examples, and check them in both themes.
 - For project task tracking, follow `documentation/guides/beads.md`: run
   `bd prime` and `bd ready` before picking work, then claim and close issues
   against their acceptance criteria.

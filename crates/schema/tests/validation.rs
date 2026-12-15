@@ -805,3 +805,54 @@ fn admin_labels_help_and_visibility_are_checked() {
         assert!(errors.iter().any(|error| error.path == path), "{fields}: {errors:?}");
     }
 }
+
+#[test]
+fn editor_sections_and_layout_validate_options() {
+    let valid = Registry::from_yaml(
+        r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    admin:
+      layout: sections
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title, admin: {section: Metadata, collapsible: true, collapsed: true}}
+      summary: {type: textarea, admin: {section: Metadata}}
+"#,
+    )
+    .unwrap();
+    validate_registry(&valid).unwrap();
+    assert_eq!(
+        valid.collections["articles"]
+            .admin
+            .as_ref()
+            .and_then(|a| a.layout),
+        Some(schema::EditorLayout::Sections)
+    );
+
+    let invalid = Registry::from_yaml(
+        r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      a: {type: text, admin: {collapsed: true}}
+      b: {type: text, admin: {placement: sidebar, section: Details}}
+      c: {type: text, admin: {section: "  "}}
+"#,
+    )
+    .unwrap();
+    let errors = validate_registry(&invalid).unwrap_err();
+    let paths: Vec<_> = errors.iter().map(|error| error.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "articles.a.admin.collapsed",
+            "articles.b.admin.section",
+            "articles.c.admin.section",
+        ]
+    );
+}

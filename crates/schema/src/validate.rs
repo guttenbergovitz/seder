@@ -289,7 +289,12 @@ fn validate_field_definition(
                 "only top-level fields can be hidden or read-only",
             ));
         }
-        let nested = depth != 0 && (admin.placement.is_some() || admin.tab.is_some());
+        let nested = depth != 0
+            && (admin.placement.is_some()
+                || admin.tab.is_some()
+                || admin.section.is_some()
+                || admin.collapsible
+                || admin.collapsed);
         if nested {
             errors.push(FieldError {
                 path: format!("{path}.admin"),
@@ -315,6 +320,35 @@ fn validate_field_definition(
                     message: message.to_string(),
                 });
             }
+        }
+        if let Some(section) = &admin.section {
+            let message = if admin.placement == Some(crate::FieldPlacement::Sidebar) {
+                Some("sidebar fields cannot belong to a section")
+            } else if section.trim().is_empty()
+                || section.trim() != section
+                || section.chars().any(char::is_control)
+            {
+                Some(
+                    "section must be a non-empty name without surrounding spaces or control characters",
+                )
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                errors.push(FieldError {
+                    path: format!("{path}.admin.section"),
+                    message: message.to_string(),
+                });
+            }
+        } else if admin.collapsible || admin.collapsed {
+            errors.push(report(
+                if admin.collapsed {
+                    "collapsed"
+                } else {
+                    "collapsible"
+                },
+                "collapsible and collapsed require admin.section to be set",
+            ));
         }
     }
 

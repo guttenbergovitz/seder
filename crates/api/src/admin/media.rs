@@ -30,6 +30,27 @@ pub(super) fn upload_form(csrf: &str) -> String {
     )
 }
 
+pub(super) fn dropzone_form(csrf: &str) -> String {
+    format!(
+        "<form class='media-upload' method='post' action='/admin/media/upload' enctype='multipart/form-data'><input type='hidden' name='csrf_token' value='{}'><label class='ui-dropzone' data-dropzone><strong>Drop a file here or click to upload</strong><small>JPEG, PNG, GIF, WebP, AVIF, SVG or PDF — uploaded files start as drafts.</small><input class='sr-only' type='file' name='file' required accept='image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml,application/pdf' data-dropzone-file></label><noscript>{}</noscript></form>",
+        escape_html(csrf),
+        button(ButtonVariant::Secondary, "Upload file", None, true, false),
+    )
+}
+
+pub(super) fn card_meta(record: &Record) -> String {
+    let mime = record.data["mime"].as_str().unwrap_or("file");
+    let short_mime = mime
+        .strip_prefix("image/")
+        .or_else(|| mime.strip_prefix("application/"))
+        .unwrap_or(mime)
+        .to_uppercase();
+    match record.data["bytes"].as_u64() {
+        Some(bytes) => format!("{short_mime} · {}", human_bytes(bytes)),
+        None => short_mime,
+    }
+}
+
 pub(super) async fn upload(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,

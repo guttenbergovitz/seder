@@ -3,8 +3,9 @@ use crate::admin::{
     relation_datalist_id, render_block_editor, render_collection_editor, render_editor_field,
     render_publish_panel,
     ui::{
-        badge, button, icon, icon_action, identity, json_tree, notice, panel_start, secret_banner,
-        setting_section, stat_grid, validation_alert, BadgeTone, ButtonVariant, Icon,
+        badge, button, icon, icon_action, identity, json_tree, media_card, notice, panel_start,
+        secret_banner, setting_section, stat_grid, validation_alert, BadgeTone, ButtonVariant,
+        Icon,
     },
     EditorField,
 };
@@ -231,6 +232,16 @@ fn organisms() -> Vec<Story> {
             "<fieldset class='ui-radio-cards'><legend class='sr-only'>Role</legend><label class='ui-radio-card'><input type='radio' name='demo_role' value='editor' checked><span class='ui-radio-card__body'><span class='ui-radio-card__title'>Editor</span><span class='ui-radio-card__desc'>Create, edit, and publish content across collections.</span></span></label><label class='ui-radio-card'><input type='radio' name='demo_role' value='viewer'><span class='ui-radio-card__body'><span class='ui-radio-card__title'>Viewer</span><span class='ui-radio-card__desc'>Read-only access to drafts and the admin workspace.</span></span></label></fieldset>"),
         story!("setting-section", "Setting section", "Separate calm guidance on the left from focused controls on the right.", "Shared renderer",
             setting_section("demo-setting", "Profile", "Your account identity across revisions and audit logs.", "<div class='ui-box'><p class='field-note'>Focused settings form content.</p></div>")),
+        story!("media-grid", "Media grid", "Browse uploaded images and files as thumbnail cards.", "Shared renderer",
+            format!("<div class='ui-box ui-box--flush'><div class='ui-media-grid'>{}{}</div></div>",
+                media_card("#", &icon(Icon::File), "harbour-sunset.webp", "image/webp", &badge("Published", BadgeTone::Success)),
+                media_card("#", &icon(Icon::File), "editorial-brief.pdf", "application/pdf", &badge("Draft", BadgeTone::Neutral)))),
+        story!("dropzone", "Upload dropzone", "Accept drag-and-drop or click-to-select file uploads.", "Shared CSS",
+            "<label class='ui-dropzone' data-dropzone><strong>Drop a file here or click to upload</strong><small>JPEG, PNG, GIF, WebP, AVIF, SVG or PDF</small><input class='sr-only' type='file'></label>"),
+        story!("filter-bar", "Filter bar", "Combine search and select filters cleanly at the top of a panel.", "Shared CSS",
+            "<div class='ui-box ui-box--flush'><div class='ui-filter-bar'><input class='ui-input ui-filter-bar__search' type='search' placeholder='Search entries…'><select class='ui-select ui-filter-bar__select'><option>All statuses</option><option>Published</option><option>Draft</option></select><button type='button' class='button button-secondary'>Filter</button></div></div>"),
+        story!("command-palette", "Command palette", "Jump to any workspace page or record with Command+K.", "Shared renderer",
+            "<button type='button' class='button button-secondary ui-command-trigger'><span>Search…</span><kbd class='ui-kbd'>⌘K</kbd></button>"),
     ]
 }
 
