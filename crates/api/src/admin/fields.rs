@@ -854,14 +854,21 @@ pub(super) fn render_field_with_fallback(
         let req = if field.is_required() { " required" } else { "" };
         page.push_str(&format!(
             "<fieldset class='ui-box ui-stack u-gap-small' data-location-field='{name}'><legend class='field-label'>{}</legend>\
-            <div style='display:grid;grid-template-columns:1fr 1fr;gap:0.75rem'>\
-            <label class='field'><span class='field-label'>Latitude</span><input class='ui-input' type='number' step='any' min='-90' max='90' name='{name}.lat' value='{}'{req}></label>\
-            <label class='field'><span class='field-label'>Longitude</span><input class='ui-input' type='number' step='any' min='-180' max='180' name='{name}.lng' value='{}'{req}></label>\
+            <div class='location-field__search'>\
+            <input class='ui-input' type='search' placeholder='Search address or place…' aria-label='Search place via Photon' data-location-query>\
+            <button type='button' class='button button-secondary' data-location-search>Search address</button>\
+            <button type='button' class='button button-secondary' data-location-reverse>Reverse geocode</button>\
             </div>\
-            <label class='field'><span class='field-label'>Place label</span><input class='ui-input' type='text' name='{name}.label' value='{}'></label>\
-            <label class='field'><span class='field-label'>Address</span><input class='ui-input' type='text' name='{name}.address' value='{}'></label>\
-            <label class='field'><span class='field-label'>Map link (OpenStreetMap, Google Maps or Apple Maps)</span><input class='ui-input' type='url' name='{name}.map_url' value='{}' placeholder='https://www.openstreetmap.org/...'></label>\
-            <p class='field-note'>Geocode via <code>/admin/location-geocode?q=...</code> or <code>?lat=...&amp;lng=...</code>.</p></fieldset>",
+            <p class='field-note' data-location-status aria-live='polite'></p>\
+            <div class='location-field__results' data-location-results></div>\
+            <div class='location-field__coords'>\
+            <label class='field'><span class='field-label'>Latitude</span><input class='ui-input' type='number' step='any' min='-90' max='90' name='{name}.lat' value='{}' data-location-lat{req}></label>\
+            <label class='field'><span class='field-label'>Longitude</span><input class='ui-input' type='number' step='any' min='-180' max='180' name='{name}.lng' value='{}' data-location-lng{req}></label>\
+            </div>\
+            <label class='field'><span class='field-label'>Place label</span><input class='ui-input' type='text' name='{name}.label' value='{}' data-location-label></label>\
+            <label class='field'><span class='field-label'>Address</span><input class='ui-input' type='text' name='{name}.address' value='{}' data-location-address></label>\
+            <label class='field'><span class='field-label'>Map link (OpenStreetMap, Google Maps or Apple Maps)</span><input class='ui-input' type='url' name='{name}.map_url' value='{}' placeholder='https://www.openstreetmap.org/...' data-location-map-url></label>\
+            </fieldset>",
             escape_html(control.label),
             escape_html(&lat),
             escape_html(&lng),

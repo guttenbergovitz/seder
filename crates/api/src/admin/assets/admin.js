@@ -1052,3 +1052,90 @@ if (recordDrawer) {
     }
   });
 }
+
+for (const fieldset of document.querySelectorAll('[data-location-field]')) {
+  const queryInput = fieldset.querySelector('[data-location-query]');
+  const searchBtn = fieldset.querySelector('[data-location-search]');
+  const reverseBtn = fieldset.querySelector('[data-location-reverse]');
+  const statusEl = fieldset.querySelector('[data-location-status]');
+  const resultsEl = fieldset.querySelector('[data-location-results]');
+  const latInput = fieldset.querySelector('[data-location-lat]');
+  const lngInput = fieldset.querySelector('[data-location-lng]');
+  const labelInput = fieldset.querySelector('[data-location-label]');
+  const addressInput = fieldset.querySelector('[data-location-address]');
+  const mapUrlInput = fieldset.querySelector('[data-location-map-url]');
+
+  const renderResults = items => {
+    if (!resultsEl) return;
+    resultsEl.innerHTML = '';
+    if (!items || !items.length) {
+      if (statusEl) statusEl.textContent = 'No matching locations found.';
+      return;
+    }
+    if (statusEl) statusEl.textContent = `Found ${items.length} result${items.length === 1 ? '' : 's'}. Select one to fill the fields.`;
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'location-field__result';
+      const title = document.createElement('strong');
+      title.textContent = item.label || `${item.lat}, ${item.lng}`;
+      const sub = document.createElement('small');
+      sub.textContent = item.address || `${item.lat}, ${item.lng}`;
+      btn.append(title, sub);
+      btn.addEventListener('click', () => {
+        if (latInput) latInput.value = item.lat ?? '';
+        if (lngInput) lngInput.value = item.lng ?? '';
+        if (labelInput && item.label) labelInput.value = item.label;
+        if (addressInput && item.address) addressInput.value = item.address;
+        if (mapUrlInput && item.map_url) mapUrlInput.value = item.map_url;
+        resultsEl.innerHTML = '';
+        if (statusEl) statusEl.textContent = 'Location updated.';
+      });
+      resultsEl.append(btn);
+    }
+  };
+
+  const runGeocode = async url => {
+    if (statusEl) statusEl.textContent = 'Searching…';
+    if (resultsEl) resultsEl.innerHTML = '';
+    try {
+      const response = await fetch(url, { headers: { Accept: 'application/json' } });
+      const payload = await response.json();
+      if (!response.ok) {
+        if (statusEl) statusEl.textContent = payload.error || 'Geocoding failed.';
+        return;
+      }
+      renderResults(payload.results || []);
+    } catch {
+      if (statusEl) statusEl.textContent = 'Could not reach the geocoding service.';
+    }
+  };
+
+  searchBtn?.addEventListener('click', () => {
+    const q = queryInput?.value?.trim();
+    if (!q) {
+      if (statusEl) statusEl.textContent = 'Enter an address or place name to search.';
+      return;
+    }
+    runGeocode(`/admin/location-geocode?q=${encodeURIComponent(q)}`);
+  });
+
+  reverseBtn?.addEventListener('click', () => {
+    const lat = latInput?.value?.trim();
+    const lng = lngInput?.value?.trim();
+    if (!lat || !lng) {
+      if (statusEl) statusEl.textContent = 'Enter latitude and longitude first.';
+      return;
+    }
+    runGeocode(`/admin/location-geocode?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`);
+  });
+}
+
+for (const form of document.querySelectorAll('form[data-confirm]')) {
+  form.addEventListener('submit', event => {
+    const message = form.getAttribute('data-confirm');
+    if (message && !window.confirm(message)) {
+      event.preventDefault();
+    }
+  });
+}

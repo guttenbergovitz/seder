@@ -22,8 +22,10 @@ use std::collections::BTreeMap;
 
 pub(super) struct EditorLocaleContext {
     pub(super) active_locale: String,
+    pub(super) default_locale: String,
     pub(super) is_default: bool,
     pub(super) completeness: Vec<LocaleCompleteness>,
+    pub(super) field_locales: BTreeMap<String, String>,
 }
 
 pub(super) async fn editor_response(
@@ -383,7 +385,7 @@ pub(super) fn render_editor(
     content.push_str("<a class='button button-secondary publish-jump' href='#publishing'>Publishing</a></div></div><div data-editor-notice role='status'></div>");
     if let (Some(id), Some(ctx)) = (record_id, locale_ctx) {
         if !ctx.completeness.is_empty() {
-            content.push_str("<nav class='locale-switcher' aria-label='Locales' style='display:flex;flex-wrap:wrap;gap:0.5rem;margin-bottom:1rem;align-items:center'>");
+            content.push_str("<nav class='locale-switcher' aria-label='Locales'>");
             for item in &ctx.completeness {
                 let is_active = item.locale == ctx.active_locale;
                 let href = if item.is_default {
@@ -425,6 +427,16 @@ pub(super) fn render_editor(
                 ));
             }
             content.push_str("</nav>");
+            if !ctx.is_default
+                && definition.localisation_policy().mode
+                    == schema::localisation::LocalisationMode::Fields
+            {
+                content.push_str(&format!(
+                    "<div class='ui-box locale-field-banner'><p class='field-note'>Editing <strong>{}</strong> translation overlay. Localised fields without a saved translation inherit from fallback; shared fields are edited in <strong>{}</strong>.</p></div>",
+                    escape_html(&ctx.active_locale),
+                    escape_html(&ctx.default_locale),
+                ));
+            }
         }
     }
     if let (MEDIA_TYPE, Some(id), Some(data)) = (record_type, record_id, data) {
@@ -545,6 +557,37 @@ pub(super) fn render_editor(
             }
         }
         for (name, field) in fields {
+            let mut close_wrapper = false;
+            if let Some(ctx) = locale_ctx {
+                if !ctx.is_default
+                    && definition.localisation_policy().mode
+                        == schema::localisation::LocalisationMode::Fields
+                {
+                    if field.is_localized() {
+                        let provenance = match ctx.field_locales.get(name) {
+                            Some(src) if src == &ctx.active_locale => {
+                                ui::badge("Translated", ui::BadgeTone::Success)
+                            }
+                            Some(src) => {
+                                ui::badge(&format!("Inherited from {src}"), ui::BadgeTone::Accent)
+                            }
+                            None => ui::badge("Untranslated", ui::BadgeTone::Neutral),
+                        };
+                        content.push_str(&format!(
+                            "<div class='field-locale-wrapper'><div class='field-locale-badge'>{provenance}</div>"
+                        ));
+                    } else {
+                        let shared_badge = ui::badge(
+                            &format!("Shared ({})", ctx.default_locale),
+                            ui::BadgeTone::Neutral,
+                        );
+                        content.push_str(&format!(
+                            "<div class='field-locale-wrapper field--shared-locked'><div class='field-locale-badge'>{shared_badge}</div>"
+                        ));
+                    }
+                    close_wrapper = true;
+                }
+            }
             render_editor_field(
                 &mut content,
                 name,
@@ -553,6 +596,9 @@ pub(super) fn render_editor(
                 derived.get(name),
                 errors,
             );
+            if close_wrapper {
+                content.push_str("</div>");
+            }
         }
         content.push_str("</section>");
     }
@@ -578,6 +624,11 @@ pub(super) fn render_editor(
     content.push_str("</div></form>");
     if let Some(id) = record_id {
         if !revisions.is_empty() {
+            let active_data = revisions
+                .iter()
+                .find(|r| current_revision == Some(r.revision))
+                .map(|r| &r.data)
+                .or(data);
             let mut rows = String::new();
             for rev in revisions.iter().take(20) {
                 let is_current = current_revision == Some(rev.revision);
@@ -585,12 +636,26 @@ pub(super) fn render_editor(
                 if is_current {
                     badges.push_str(&ui::badge("Current", ui::BadgeTone::Accent));
                 }
+                let diff_note = if is_current {
+                    String::new()
+                } else {
+                    let changed = diff_field_names(active_data, &rev.data);
+                    if changed.is_empty() {
+                        String::from("<p class='revision-diff'>Identical to current draft</p>")
+                    } else {
+                        format!(
+                            "<p class='revision-diff'>Differs in: {}</p>",
+                            escape_html(&changed.join(", ")),
+                        )
+                    }
+                };
                 let action_cell = if is_current {
                     String::from("<span class='field-note'>Active draft</span>")
                 } else {
                     format!(
-                        "<form method='post' action='/admin/records/{}/revisions/{}/restore'><input type='hidden' name='csrf_token' value='{}'><button type='submit' class='button button-secondary'>Restore</button></form>",
+                        "<form method='post' action='/admin/records/{}/revisions/{}/restore' data-confirm='Restore revision #{} as a new draft revision? History is preserved.'><input type='hidden' name='csrf_token' value='{}'><button type='submit' class='button button-secondary'>Restore</button></form>",
                         escape_html(id),
+                        rev.revision,
                         rev.revision,
                         escape_html(csrf_token),
                     )
@@ -598,13 +663,13 @@ pub(super) fn render_editor(
                 let saved_at = schema::value::rfc3339_from_unix(&rev.created_at)
                     .unwrap_or_else(|| rev.created_at.clone());
                 rows.push_str(&format!(
-                    "<tr><td><strong>#{}</strong> {badges}</td><td>{}</td><td>{action_cell}</td></tr>",
+                    "<tr><td><strong>#{}</strong> {badges}{diff_note}</td><td>{}</td><td>{action_cell}</td></tr>",
                     rev.revision,
                     escape_html(&saved_at),
                 ));
             }
             content.push_str(&format!(
-                "<details class='ui-box' style='margin-top:1.5rem'><summary><strong>Revision history ({})</strong></summary><div style='margin-top:0.75rem'>{}</div></details>",
+                "<details class='ui-box revision-history'><summary><strong>Revision history ({})</strong></summary><div class='revision-history__body'>{}</div></details>",
                 revisions.len(),
                 ui::data_table("records-table", &["Revision", "Saved", "Action"], &rows),
             ));
@@ -715,4 +780,21 @@ pub(super) async fn drawer_form_response(
     html.push_str(&datalists);
     html.push_str("</form>");
     (status, [(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
+}
+
+fn diff_field_names(active: Option<&Value>, historical: &Value) -> Vec<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    if let Some(obj) = active.and_then(Value::as_object) {
+        keys.extend(obj.keys().cloned());
+    }
+    if let Some(obj) = historical.as_object() {
+        keys.extend(obj.keys().cloned());
+    }
+    keys.into_iter()
+        .filter(|key| {
+            let a = active.and_then(|v| v.get(key));
+            let b = historical.get(key);
+            a != b
+        })
+        .collect()
 }

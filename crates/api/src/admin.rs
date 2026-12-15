@@ -449,6 +449,88 @@ async fn dashboard(
         }
         content.push_str("</div>");
     }
+
+    // Actionable editorial overview panels: unpublished drafts/changes + recent audit activity.
+    let mut draft_rows = String::new();
+    let mut pending_items: Vec<(storage::Record, PublicationStatus)> = Vec::new();
+    for key in state.registry.collections.keys() {
+        if key == MEDIA_TYPE {
+            continue;
+        }
+        if let Ok(records) = state.service.draft_records(key, 50, 0).await {
+            let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+            if let Ok(pub_map) = state.service.publication(&ids).await {
+                for rec in records {
+                    let st = pub_map
+                        .get(&rec.id)
+                        .map(|p| p.status)
+                        .unwrap_or(PublicationStatus::Draft);
+                    if st != PublicationStatus::Published {
+                        pending_items.push((rec, st));
+                    }
+                }
+            }
+        }
+    }
+    pending_items.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
+    for (rec, st) in pending_items.into_iter().take(8) {
+        let label = escape_html(&state.service.record_label(&rec));
+        let id = escape_html(&rec.id);
+        let status = match st {
+            PublicationStatus::Changed => badge("Changed", BadgeTone::Accent),
+            _ => badge("Draft", BadgeTone::Neutral),
+        };
+        draft_rows.push_str(&format!(
+            "<tr><td><a href='/admin/records/{id}/edit'><strong>{label}</strong></a><br><small>{}</small></td><td>{status}</td></tr>",
+            escape_html(&rec.record_type),
+        ));
+    }
+
+    let mut panels = String::from("<div class='dashboard-panels'>");
+    panels
+        .push_str("<section class='ui-box dashboard-panel'><h2>Drafts &amp; pending changes</h2>");
+    if draft_rows.is_empty() {
+        panels.push_str(
+            "<p class='field-note'>All collection entries are published and up to date.</p>",
+        );
+    } else {
+        panels.push_str(&data_table(
+            "record-table",
+            &["Entry", "Status"],
+            &draft_rows,
+        ));
+    }
+    panels.push_str("</section>");
+
+    if session.role.can_manage_users() {
+        panels.push_str("<section class='ui-box dashboard-panel'><h2>Recent audit activity</h2>");
+        if let Ok(events) = state.service.list_audit_events(8, 0).await {
+            if events.is_empty() {
+                panels.push_str("<p class='field-note'>No recent audit events.</p>");
+            } else {
+                let mut audit_rows = String::new();
+                for event in &events {
+                    audit_rows.push_str(&format!(
+                        "<tr><td><strong>{}</strong></td><td>{}</td><td><code>{}/{}</code></td></tr>",
+                        escape_html(&event.actor_username),
+                        badge(&event.action, BadgeTone::Neutral),
+                        escape_html(&event.resource_type),
+                        escape_html(&event.resource_id),
+                    ));
+                }
+                panels.push_str(&data_table(
+                    "record-table",
+                    &["Actor", "Action", "Resource"],
+                    &audit_rows,
+                ));
+                panels.push_str("<p class='field-note'><a href='/admin/settings/audit'>View full audit log</a></p>");
+            }
+        }
+        panels.push_str("</section>");
+    }
+    panels.push_str("</div>");
+    content.push_str(&panels);
+
     Html(admin_page(
         &state.registry,
         Some("dashboard"),
@@ -751,15 +833,95 @@ async fn record_list(
     let Some(definition) = editable_type(&state.registry, &record_type) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let records = match state.service.draft_records(&record_type, 100, 0).await {
+    let all_records = match state.service.draft_records(&record_type, 2_000, 0).await {
         Ok(records) => records,
         Err(error) => return internal_error(error),
     };
+    let all_ids: Vec<String> = all_records.iter().map(|record| record.id.clone()).collect();
+    let states = if all_ids.is_empty() {
+        HashMap::new()
+    } else {
+        match state.service.publication(&all_ids).await {
+            Ok(states) => states,
+            Err(error) => return internal_error(error),
+        }
+    };
+
+    let search_q = query.get("q").map(|s| s.trim()).unwrap_or_default();
+    let status_filter = query
+        .get("status")
+        .map(|s| s.trim())
+        .filter(|s| matches!(*s, "draft" | "published" | "changed"))
+        .unwrap_or("all");
+    let sort_by = query
+        .get("sort")
+        .map(|s| s.trim())
+        .filter(|s| {
+            matches!(
+                *s,
+                "updated_desc" | "updated_asc" | "title_asc" | "title_desc"
+            )
+        })
+        .unwrap_or("updated_desc");
+    let page: usize = query
+        .get("page")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|p| *p >= 1)
+        .unwrap_or(1);
+
+    let total_unfiltered = all_records.len();
+    let search_lower = search_q.to_lowercase();
+    let mut filtered: Vec<(storage::Record, String)> = all_records
+        .into_iter()
+        .map(|record| {
+            let label = state.service.record_label(&record);
+            (record, label)
+        })
+        .filter(|(record, label)| {
+            if !search_lower.is_empty()
+                && !label.to_lowercase().contains(&search_lower)
+                && !record.id.to_lowercase().contains(&search_lower)
+            {
+                return false;
+            }
+            if status_filter != "all" {
+                let st = states
+                    .get(&record.id)
+                    .map(|s| s.status)
+                    .unwrap_or(PublicationStatus::Draft);
+                let matches_status = match status_filter {
+                    "published" => st == PublicationStatus::Published,
+                    "changed" => st == PublicationStatus::Changed,
+                    "draft" => st == PublicationStatus::Draft,
+                    _ => true,
+                };
+                if !matches_status {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    match sort_by {
+        "updated_asc" => filtered.sort_by(|a, b| a.0.updated_at.cmp(&b.0.updated_at)),
+        "title_asc" => filtered.sort_by_key(|a| a.1.to_lowercase()),
+        "title_desc" => filtered.sort_by_key(|a| std::cmp::Reverse(a.1.to_lowercase())),
+        _ => filtered.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at)),
+    }
+
+    const PAGE_SIZE: usize = 25;
+    let record_count = filtered.len();
+    let total_pages = record_count.div_ceil(PAGE_SIZE).max(1);
+    let current_page = page.min(total_pages);
+    let start = (current_page - 1) * PAGE_SIZE;
+    let page_items: Vec<(storage::Record, String)> =
+        filtered.into_iter().skip(start).take(PAGE_SIZE).collect();
+
     let name = escape_html(&definition.name);
     let name_lower = escape_html(&definition.name.to_lowercase());
     let singular_name = escape_html(&definition.singular_name);
     let record_type_html = escape_html(&record_type);
-    let record_count = records.len();
     let (kind, intro) = if record_type == MEDIA_TYPE {
         (
             "Library",
@@ -798,33 +960,75 @@ async fn record_list(
     {
         content.push_str(&validation_alert(&[message]));
     }
-    content.push_str(&panel_start(
-        "records-title",
-        &format!("All {}", definition.name),
-        Some(&format!(
+    let count_label = if record_count == total_unfiltered {
+        format!(
             "{record_count} {}",
             if record_count == 1 {
                 "entry"
             } else {
                 "entries"
             }
-        )),
+        )
+    } else {
+        format!("{record_count} of {total_unfiltered} entries")
+    };
+    content.push_str(&panel_start(
+        "records-title",
+        &format!("All {}", definition.name),
+        Some(&count_label),
     ));
-    if records.is_empty() {
+
+    let has_active_filter =
+        !search_q.is_empty() || status_filter != "all" || sort_by != "updated_desc";
+    if total_unfiltered > 0 || has_active_filter {
+        let selected = |val: &str, cur: &str| if val == cur { " selected" } else { "" };
+        let reset_link = if has_active_filter {
+            format!("<a class='button button-secondary' href='/admin/{record_type_html}'>Reset</a>")
+        } else {
+            String::new()
+        };
+        content.push_str(&format!(
+            "<form method='get' action='/admin/{record_type_html}' class='list-toolbar' role='search' aria-label='Filter {name}'>\
+            <input class='ui-input list-toolbar__search' type='search' name='q' value='{}' placeholder='Search by title or ID…' aria-label='Search records'>\
+            <select class='ui-select list-toolbar__select' name='status' aria-label='Filter by status'>\
+            <option value='all'{}>All statuses</option>\
+            <option value='published'{}>Published</option>\
+            <option value='changed'{}>Changed</option>\
+            <option value='draft'{}>Draft</option>\
+            </select>\
+            <select class='ui-select list-toolbar__select' name='sort' aria-label='Sort records'>\
+            <option value='updated_desc'{}>Recently updated</option>\
+            <option value='updated_asc'{}>Oldest updated</option>\
+            <option value='title_asc'{}>Title A–Z</option>\
+            <option value='title_desc'{}>Title Z–A</option>\
+            </select>\
+            <button type='submit' class='button button-secondary'>Filter</button>{reset_link}</form>",
+            escape_html(search_q),
+            selected("all", status_filter),
+            selected("published", status_filter),
+            selected("changed", status_filter),
+            selected("draft", status_filter),
+            selected("updated_desc", sort_by),
+            selected("updated_asc", sort_by),
+            selected("title_asc", sort_by),
+            selected("title_desc", sort_by),
+        ));
+    }
+
+    if total_unfiltered == 0 {
         content.push_str(&format!(
             "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
             icon(Icon::File),
             icon(Icon::Plus)
         ));
+    } else if page_items.is_empty() {
+        content.push_str(&format!(
+            "<div class='empty-state'><span class='record-icon'>{}</span><h3>No matching entries.</h3><a class='button button-secondary' href='/admin/{record_type_html}'>Clear filters</a></div>",
+            icon(Icon::File),
+        ));
     } else {
-        let ids: Vec<String> = records.iter().map(|record| record.id.clone()).collect();
-        let states = match state.service.publication(&ids).await {
-            Ok(states) => states,
-            Err(error) => return internal_error(error),
-        };
         let mut rows = String::new();
-        for record in records {
-            let label = state.service.record_label(&record);
+        for (record, label) in page_items {
             let id = escape_html(&record.id);
             let label_html = escape_html(&label);
             let status_badge = match states.get(&record.id).map(|state| state.status) {
@@ -862,6 +1066,39 @@ async fn record_list(
             ],
             &rows,
         ));
+        if total_pages > 1 {
+            let page_url = |target: usize| {
+                format!(
+                    "/admin/{record_type_html}?q={}&status={}&sort={}&page={target}",
+                    escape_html(search_q),
+                    escape_html(status_filter),
+                    escape_html(sort_by),
+                )
+            };
+            let prev = if current_page > 1 {
+                format!(
+                    "<a class='button button-secondary' href='{}'>Previous</a>",
+                    page_url(current_page - 1)
+                )
+            } else {
+                String::from(
+                    "<span class='button button-secondary' aria-disabled='true'>Previous</span>",
+                )
+            };
+            let next = if current_page < total_pages {
+                format!(
+                    "<a class='button button-secondary' href='{}'>Next</a>",
+                    page_url(current_page + 1)
+                )
+            } else {
+                String::from(
+                    "<span class='button button-secondary' aria-disabled='true'>Next</span>",
+                )
+            };
+            content.push_str(&format!(
+                "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
+            ));
+        }
     }
     content.push_str("</section>");
     Html(admin_page(
@@ -1197,16 +1434,16 @@ async fn edit_record(
                 None => locales.default.clone(),
             };
             let is_default = active == locales.default;
-            let data = if is_default {
-                record.data
+            let (data, field_locales) = if is_default {
+                (record.data, std::collections::BTreeMap::new())
             } else {
                 match state
                     .service
                     .preview_record_view_localized(&id, Some(&active))
                     .await
                 {
-                    Ok(Some(resolved)) => resolved.record.data,
-                    Ok(None) => record.data,
+                    Ok(Some(resolved)) => (resolved.record.data, resolved.field_locales),
+                    Ok(None) => (record.data, std::collections::BTreeMap::new()),
                     Err(error) => return internal_error(error),
                 }
             };
@@ -1219,8 +1456,10 @@ async fn edit_record(
                 &[],
                 Some(editor::EditorLocaleContext {
                     active_locale: active,
+                    default_locale: locales.default.clone(),
                     is_default,
                     completeness,
+                    field_locales,
                 }),
             )
             .await;
