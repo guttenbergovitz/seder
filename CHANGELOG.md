@@ -6,6 +6,24 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-15
+
+### Added
+
+- Search, publication status filter (`All` / `Published` / `Changed` / `Draft`),
+  sort order (`Recently updated`, `Oldest updated`, `Title A–Z`, `Title Z–A`),
+  and pagination toolbar on `/admin/{type}` collection lists (`seder-aze.45`).
+- Interactive Photon forward and reverse geocoding controls directly inside
+  `location` editor fields, replacing inline style attributes across `editor.rs`
+  and `fields.rs` with semantic design-system CSS classes in `admin.css`
+  (`seder-aze.46`).
+- Field-level localisation provenance badges (`Translated`, `Inherited from <locale>`,
+  `Shared (<default>)`) and overlay editing banner in `fields`-mode non-default
+  locale editors (`seder-aze.47`).
+- Changed-field diff preview and restore confirmation on revision history rows,
+  plus **Drafts & pending changes** and **Recent audit activity** overview
+  panels on `/admin/dashboard` (`seder-aze.48`).
+
 ## [0.25.0] - 2026-12-15
 
 ### Added
