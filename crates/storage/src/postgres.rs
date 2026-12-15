@@ -300,6 +300,28 @@ impl PostgresRepository {
 
         client
             .execute(
+                "CREATE TABLE IF NOT EXISTS form_submissions (
+                    id TEXT PRIMARY KEY,
+                    form_key TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'unread',
+                    submitted_at TEXT NOT NULL,
+                    ip_hash TEXT
+                )",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_form_submissions_form_status
+                    ON form_submissions(form_key, status, submitted_at DESC)",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
                 r#"
             CREATE TABLE IF NOT EXISTS schema_metadata (
                 key TEXT PRIMARY KEY,
@@ -1823,6 +1845,122 @@ impl Repository for PostgresRepository {
             });
         }
         Ok(hits)
+    }
+
+    async fn create_form_submission(
+        &self,
+        submission: &crate::FormSubmission,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let data = serde_json::to_string(&submission.data)?;
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "INSERT INTO form_submissions (id, form_key, data, status, submitted_at, ip_hash)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &submission.id,
+                    &submission.form_key,
+                    &data,
+                    &submission.status,
+                    &submission.submitted_at,
+                    &submission.ip_hash,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn list_form_submissions(
+        &self,
+        form_key: &str,
+        status: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<crate::FormSubmission>, Box<dyn Error + Send + Sync>> {
+        let limit = i64::try_from(limit).unwrap_or(50);
+        let offset = i64::try_from(offset).unwrap_or(0);
+        let client = self.conn.lock().await;
+        let rows = if let Some(status) = status {
+            client
+                .query(
+                    "SELECT id, form_key, data, status, submitted_at, ip_hash
+                     FROM form_submissions
+                     WHERE form_key = $1 AND status = $2
+                     ORDER BY submitted_at DESC, id DESC
+                     LIMIT $3 OFFSET $4",
+                    &[&form_key, &status, &limit, &offset],
+                )
+                .await?
+        } else {
+            client
+                .query(
+                    "SELECT id, form_key, data, status, submitted_at, ip_hash
+                     FROM form_submissions
+                     WHERE form_key = $1
+                     ORDER BY submitted_at DESC, id DESC
+                     LIMIT $2 OFFSET $3",
+                    &[&form_key, &limit, &offset],
+                )
+                .await?
+        };
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let raw: String = row.get(2);
+            let data = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            items.push(crate::FormSubmission {
+                id: row.get(0),
+                form_key: row.get(1),
+                data,
+                status: row.get(3),
+                submitted_at: row.get(4),
+                ip_hash: row.get(5),
+            });
+        }
+        Ok(items)
+    }
+
+    async fn count_form_submissions(
+        &self,
+        form_key: &str,
+    ) -> Result<(usize, usize), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_one(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'unread' THEN 1 ELSE 0 END), 0)
+                 FROM form_submissions
+                 WHERE form_key = $1",
+                &[&form_key],
+            )
+            .await?;
+        let total: i64 = row.get(0);
+        let unread: i64 = row.get(1);
+        Ok((
+            usize::try_from(total).unwrap_or(0),
+            usize::try_from(unread).unwrap_or(0),
+        ))
+    }
+
+    async fn set_form_submission_status(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let updated = client
+            .execute(
+                "UPDATE form_submissions SET status = $1 WHERE id = $2",
+                &[&status, &id],
+            )
+            .await?;
+        Ok(updated > 0)
+    }
+
+    async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let deleted = client
+            .execute("DELETE FROM form_submissions WHERE id = $1", &[&id])
+            .await?;
+        Ok(deleted > 0)
     }
 
     async fn list_applied_migrations(

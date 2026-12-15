@@ -6,6 +6,32 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-15
+
+### Added
+
+- Configurable YAML forms (`forms:` in `contenttypes.yaml` and modular schema
+  imports) reusing Seder's shared field definitions and server-side validator
+  (ADR 0010, `seder-aze.56`).
+- Persistent `form_submissions` storage across SQLite and PostgreSQL with
+  read/unread status, filtering, deletion, and CSV export.
+- Pure-Rust SMTP mailer (`crates/application/src/mailer.rs` via `lettre` with
+  `tokio1-rustls-tls`) configured through `SMTP_*` environment variables, with
+  MiniJinja `subject` and `reply_to` template interpolation, plus non-blocking
+  webhook delivery (`webhook_url`).
+- Public headless REST forms endpoints: `GET /api/v1/forms/{form_key}` and
+  `POST /api/v1/forms/{form_key}/submissions` with per-IP rate limiting, silent
+  honeypot handling, and RFC 9457 per-field validation errors.
+- Admin Forms Inbox (`/admin/forms/{form_key}`) built with shared UI library
+  primitives (summary stats, status filters, `.ui-table`, detail drawers,
+  read/unread actions, CSV export) and integrated into `⌘K` search.
+
+### Changed
+
+- Collapsed desktop admin sidebar now shrinks into a `68px` icon rail showing
+  the Seder mark, distinct section icons, and floating hover/focus tooltips
+  (`.ui-tooltip`) instead of collapsing into a topbar `Menu` button.
+
 ## [0.32.0] - 2026-12-15
 
 ### Added

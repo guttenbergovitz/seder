@@ -246,33 +246,112 @@ if (typeGroup) {
 
 {
   const shell = document.querySelector('.admin-shell');
+  const sidebar = document.querySelector('.admin-sidebar');
   const collapseBtn = document.querySelector('[data-sidebar-collapse]');
-  const expandBtn = document.querySelector('[data-sidebar-expand]');
   const SIDEBAR_COLLAPSED_KEY = 'seder-sidebar-collapsed';
+
+  let tooltip = null;
+  function ensureTooltip() {
+    if (!tooltip) {
+      tooltip = document.createElement('div');
+      tooltip.className = 'ui-tooltip';
+      tooltip.setAttribute('role', 'tooltip');
+      tooltip.hidden = true;
+      document.body.appendChild(tooltip);
+    }
+    return tooltip;
+  }
+
+  function hideTooltip() {
+    if (!tooltip) return;
+    tooltip.classList.remove('is-visible');
+    tooltip.hidden = true;
+  }
+
+  function showTooltip(target) {
+    if (!shell || shell.dataset.sidebarCollapsed !== 'true' || !wideNavigation.matches) return;
+    const text = target.getAttribute('data-tooltip');
+    if (!text) return;
+    const tip = ensureTooltip();
+    tip.textContent = text;
+    tip.hidden = false;
+    const rect = target.getBoundingClientRect();
+    const tipRect = tip.getBoundingClientRect();
+    const top = Math.max(8, Math.min(window.innerHeight - tipRect.height - 8, rect.top + (rect.height - tipRect.height) / 2));
+    tip.style.left = `${Math.round(rect.right + 10)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+    requestAnimationFrame(() => tip.classList.add('is-visible'));
+  }
+
+  function syncNavGroupsForRail(collapsed) {
+    navigationGroups.forEach(group => {
+      if (collapsed) {
+        group.open = true;
+        return;
+      }
+      if (group.hasAttribute('data-nav-active')) {
+        group.open = true;
+        return;
+      }
+      try {
+        const saved = localStorage.getItem(`seder-nav-${group.dataset.navGroup}`);
+        group.open = saved === null ? true : saved === 'open';
+      } catch {
+        group.open = true;
+      }
+    });
+  }
 
   function applySidebarCollapsed(collapsed) {
     if (!shell) return;
     shell.dataset.sidebarCollapsed = collapsed ? 'true' : 'false';
-    if (expandBtn) expandBtn.hidden = !collapsed;
+    if (collapseBtn) {
+      const label = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+      collapseBtn.setAttribute('aria-expanded', String(!collapsed));
+      collapseBtn.setAttribute('aria-label', label);
+      collapseBtn.setAttribute('data-tooltip', label);
+    }
+    syncNavGroupsForRail(collapsed);
+    hideTooltip();
   }
 
-  if (shell && (collapseBtn || expandBtn)) {
+  if (shell && collapseBtn) {
     let collapsed = false;
     try {
       collapsed = localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
     } catch {}
     applySidebarCollapsed(collapsed);
-    collapseBtn?.addEventListener('click', () => {
+    collapseBtn.addEventListener('click', () => {
+      const next = shell.dataset.sidebarCollapsed !== 'true';
       try {
-        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, 'true');
+        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? 'true' : 'false');
       } catch {}
-      applySidebarCollapsed(true);
+      applySidebarCollapsed(next);
     });
-    expandBtn?.addEventListener('click', () => {
-      try {
-        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, 'false');
-      } catch {}
-      applySidebarCollapsed(false);
+  }
+
+  if (sidebar) {
+    sidebar.addEventListener('pointerover', event => {
+      const target = event.target.closest('[data-tooltip]');
+      if (!target || !sidebar.contains(target)) return;
+      showTooltip(target);
+    });
+    sidebar.addEventListener('pointerout', event => {
+      const target = event.target.closest('[data-tooltip]');
+      if (!target) return;
+      if (event.relatedTarget && target.contains(event.relatedTarget)) return;
+      hideTooltip();
+    });
+    sidebar.addEventListener('focusin', event => {
+      const target = event.target.closest('[data-tooltip]');
+      if (!target || !sidebar.contains(target)) return;
+      showTooltip(target);
+    });
+    sidebar.addEventListener('focusout', () => hideTooltip());
+    sidebar.addEventListener('click', () => hideTooltip());
+    document.querySelector('.admin-navigation')?.addEventListener('scroll', hideTooltip, { passive: true });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') hideTooltip();
     });
   }
 

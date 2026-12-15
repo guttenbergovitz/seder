@@ -1,6 +1,7 @@
 pub mod embed;
 pub mod geocode;
 pub mod localisation;
+pub mod mailer;
 pub mod media;
 pub mod query;
 
@@ -23,9 +24,9 @@ use std::{
     sync::Arc,
 };
 pub use storage::{
-    Action, ApiToken, AuditEvent, AuthError, Publication, PublicationStatus, RecordRevision,
-    RecordTranslation, RevisionConflict, Role, Schedule, ScheduleChange, SearchHit, SearchScope,
-    Session, User,
+    Action, ApiToken, AuditEvent, AuthError, FormSubmission, Publication, PublicationStatus,
+    RecordRevision, RecordTranslation, RevisionConflict, Role, Schedule, ScheduleChange, SearchHit,
+    SearchScope, Session, User,
 };
 
 /// Enriched full-text search hit returned by `ContentService::search` (ADR 0019).
@@ -655,6 +656,57 @@ impl ContentService {
     ) -> Result<Vec<AuditEvent>, ApplicationError> {
         self.repository
             .list_audit_events(limit, offset)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn create_form_submission(
+        &self,
+        submission: &FormSubmission,
+    ) -> Result<(), ApplicationError> {
+        self.repository
+            .create_form_submission(submission)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn list_form_submissions(
+        &self,
+        form_key: &str,
+        status: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<FormSubmission>, ApplicationError> {
+        self.repository
+            .list_form_submissions(form_key, status, limit, offset)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn count_form_submissions(
+        &self,
+        form_key: &str,
+    ) -> Result<(usize, usize), ApplicationError> {
+        self.repository
+            .count_form_submissions(form_key)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn set_form_submission_status(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> Result<bool, ApplicationError> {
+        self.repository
+            .set_form_submission_status(id, status)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn delete_form_submission(&self, id: &str) -> Result<bool, ApplicationError> {
+        self.repository
+            .delete_form_submission(id)
             .await
             .map_err(ApplicationError::Storage)
     }

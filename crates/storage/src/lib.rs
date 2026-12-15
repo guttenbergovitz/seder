@@ -145,6 +145,17 @@ impl fmt::Display for RevisionConflict {
 
 impl Error for RevisionConflict {}
 
+/// One public form submission stored in `form_submissions` (ADR 0010).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormSubmission {
+    pub id: String,
+    pub form_key: String,
+    pub data: Value,
+    pub status: String,
+    pub submitted_at: String,
+    pub ip_hash: Option<String>,
+}
+
 /// Search visibility scope for full-text search indexes (ADR 0019).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchScope {
@@ -629,6 +640,27 @@ pub trait Repository: Send + Sync {
         prefix: bool,
         limit: usize,
     ) -> Result<Vec<SearchHit>, Box<dyn Error + Send + Sync>>;
+    async fn create_form_submission(
+        &self,
+        submission: &FormSubmission,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    async fn list_form_submissions(
+        &self,
+        form_key: &str,
+        status: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<FormSubmission>, Box<dyn Error + Send + Sync>>;
+    async fn count_form_submissions(
+        &self,
+        form_key: &str,
+    ) -> Result<(usize, usize), Box<dyn Error + Send + Sync>>;
+    async fn set_form_submission_status(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn list_applied_migrations(
         &self,
     ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>>;

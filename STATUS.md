@@ -1,9 +1,9 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-14
+**Last assessed:** 2026-12-15
 
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.27.1
+**Release:** 0.33.0
 
 ## Verified implementation
 

@@ -1,0 +1,320 @@
+//! SMTP email notifications and webhook delivery for YAML-defined forms (ADR 0010).
+
+use lettre::{
+    message::{header::ContentType, Mailbox},
+    transport::smtp::authentication::Credentials,
+    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+};
+use minijinja::Environment;
+use schema::FormDefinition;
+use serde_json::{json, Value};
+use std::time::Duration;
+use storage::FormSubmission;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmtpTlsMode {
+    StartTls,
+    Tls,
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmtpConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub from: String,
+    pub default_to: Vec<String>,
+    pub tls: SmtpTlsMode,
+}
+
+impl SmtpConfig {
+    pub fn from_env() -> Option<Self> {
+        let host = std::env::var("SMTP_HOST")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())?;
+        let port = std::env::var("SMTP_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(587);
+        let username = std::env::var("SMTP_USERNAME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let password = std::env::var("SMTP_PASSWORD")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let from = std::env::var("SMTP_FROM")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "Seder <noreply@localhost>".to_string());
+        let default_to = std::env::var("SMTP_DEFAULT_TO")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tls = match std::env::var("SMTP_TLS")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("none" | "plain" | "off") => SmtpTlsMode::None,
+            Some("tls" | "smtps" | "implicit") => SmtpTlsMode::Tls,
+            _ => SmtpTlsMode::StartTls,
+        };
+        Some(Self {
+            host,
+            port,
+            username,
+            password,
+            from,
+            default_to,
+            tls,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Mailer {
+    config: Option<SmtpConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedNotification {
+    pub subject: String,
+    pub reply_to: Option<String>,
+    pub body: String,
+}
+
+impl Mailer {
+    pub fn from_env() -> Self {
+        Self {
+            config: SmtpConfig::from_env(),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.config.is_some()
+    }
+
+    pub fn host_summary(&self) -> Option<String> {
+        self.config
+            .as_ref()
+            .map(|cfg| format!("{}:{}", cfg.host, cfg.port))
+    }
+
+    /// Renders subject, optional Reply-To, and plain-text body using MiniJinja.
+    pub fn render_notification(
+        form_key: &str,
+        form: &FormDefinition,
+        submission: &FormSubmission,
+    ) -> RenderedNotification {
+        let env = Environment::new();
+        let render_inline = |template: &str| -> String {
+            env.render_str(template, &submission.data)
+                .unwrap_or_else(|_| template.to_string())
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .to_string()
+        };
+        let subject = form
+            .notify
+            .as_ref()
+            .and_then(|n| n.subject.as_deref())
+            .map(render_inline)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("New submission: {}", form.name));
+        let reply_to = form
+            .notify
+            .as_ref()
+            .and_then(|n| n.reply_to.as_deref())
+            .map(render_inline)
+            .filter(|s| !s.is_empty() && schema::value::is_valid_email(s));
+
+        let mut body = format!(
+            "New submission for {} ({form_key})\nSubmission ID: {}\nSubmitted at: {}\n\n",
+            form.name, submission.id, submission.submitted_at
+        );
+        if let Some(obj) = submission.data.as_object() {
+            for field_name in form.fields.keys() {
+                if let Some(val) = obj.get(field_name) {
+                    body.push_str(&format!("{field_name}: {}\n", format_plain_value(val)));
+                }
+            }
+        }
+        RenderedNotification {
+            subject,
+            reply_to,
+            body,
+        }
+    }
+
+    /// Sends an SMTP notification when SMTP is configured and recipients exist.
+    pub async fn send_form_notification(
+        &self,
+        form_key: &str,
+        form: &FormDefinition,
+        submission: &FormSubmission,
+    ) -> Result<bool, String> {
+        let Some(cfg) = &self.config else {
+            return Ok(false);
+        };
+        let recipients: Vec<&str> = form
+            .notify
+            .as_ref()
+            .filter(|n| !n.to.is_empty())
+            .map(|n| n.to.iter().map(String::as_str).collect())
+            .unwrap_or_else(|| cfg.default_to.iter().map(String::as_str).collect());
+        if recipients.is_empty() {
+            return Ok(false);
+        }
+
+        let rendered = Self::render_notification(form_key, form, submission);
+        let from_box: Mailbox = cfg
+            .from
+            .parse()
+            .map_err(|e| format!("invalid SMTP_FROM address: {e}"))?;
+        let mut builder = Message::builder()
+            .from(from_box)
+            .subject(rendered.subject)
+            .header(ContentType::TEXT_PLAIN);
+        for recipient in recipients {
+            let to_box: Mailbox = recipient
+                .parse()
+                .map_err(|e| format!("invalid recipient '{recipient}': {e}"))?;
+            builder = builder.to(to_box);
+        }
+        if let Some(reply_to) = rendered.reply_to {
+            if let Ok(reply_box) = reply_to.parse::<Mailbox>() {
+                builder = builder.reply_to(reply_box);
+            }
+        }
+        let message = builder
+            .body(rendered.body)
+            .map_err(|e| format!("could not build email message: {e}"))?;
+
+        let mut transport_builder = match cfg.tls {
+            SmtpTlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&cfg.host),
+            SmtpTlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.host)
+                .map_err(|e| format!("SMTP relay setup failed: {e}"))?,
+            SmtpTlsMode::StartTls => {
+                AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host)
+                    .map_err(|e| format!("SMTP STARTTLS setup failed: {e}"))?
+            }
+        }
+        .port(cfg.port)
+        .timeout(Some(Duration::from_secs(15)));
+
+        if let (Some(username), Some(password)) = (&cfg.username, &cfg.password) {
+            transport_builder =
+                transport_builder.credentials(Credentials::new(username.clone(), password.clone()));
+        }
+        let transport = transport_builder.build();
+        transport
+            .send(message)
+            .await
+            .map_err(|e| format!("SMTP delivery failed: {e}"))?;
+        Ok(true)
+    }
+}
+
+/// Posts a JSON webhook notification for a form submission.
+pub async fn send_form_webhook(
+    url: &str,
+    form_key: &str,
+    submission: &FormSubmission,
+) -> Result<(), String> {
+    let url = url.to_string();
+    let payload = json!({
+        "event": "form.submitted",
+        "form": form_key,
+        "submission": {
+            "id": submission.id,
+            "submitted_at": submission.submitted_at,
+            "data": submission.data,
+        }
+    });
+    tokio::task::spawn_blocking(move || {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .build(),
+            )
+            .build();
+        let agent = ureq::Agent::new_with_config(config);
+        agent
+            .post(&url)
+            .header("User-Agent", "Seder-CMS/1.0")
+            .send_json(&payload)
+            .map_err(|e| format!("webhook delivery failed: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("webhook task failed: {e}"))?
+}
+
+fn format_plain_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => if *b { "Yes" } else { "No" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(items) => items
+            .iter()
+            .map(format_plain_value)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use schema::Registry;
+
+    #[test]
+    fn renders_subject_reply_to_and_body_from_submission() {
+        let registry = Registry::from_yaml(
+            r#"
+forms:
+  contact:
+    name: Contact form
+    notify:
+      subject: "Enquiry from {{ name }}"
+      reply_to: "{{ email }}"
+    fields:
+      name: {type: text, required: true}
+      email: {type: email, required: true}
+      message: {type: textarea, required: true}
+"#,
+        )
+        .unwrap();
+        let form = &registry.forms["contact"];
+        let submission = FormSubmission {
+            id: "sub-1".into(),
+            form_key: "contact".into(),
+            data: json!({"name": "Ada Lovelace", "email": "ada@example.com", "message": "Hello!"}),
+            status: "unread".into(),
+            submitted_at: "1734200000".into(),
+            ip_hash: None,
+        };
+        let rendered = Mailer::render_notification("contact", form, &submission);
+        assert_eq!(rendered.subject, "Enquiry from Ada Lovelace");
+        assert_eq!(rendered.reply_to.as_deref(), Some("ada@example.com"));
+        assert!(rendered.body.contains("name: Ada Lovelace"));
+        assert!(rendered.body.contains("message: Hello!"));
+    }
+}

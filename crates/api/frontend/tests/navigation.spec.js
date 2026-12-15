@@ -139,12 +139,22 @@ test('records pane filters records, collapses, and editor publishing rail collap
   await expect.poll(async () => (await sidebar.boundingBox()).width).toBeGreaterThan(initialWidth);
 
   await page.locator('[data-sidebar-collapse]').click();
-  await expect(sidebar).toBeHidden();
-  await expect(page.locator('[data-sidebar-expand]')).toBeVisible();
-  await page.reload();
-  await expect(sidebar).toBeHidden();
-  await page.locator('[data-sidebar-expand]').click();
   await expect(sidebar).toBeVisible();
+  await expect(sidebar.locator('.brand-mark')).toBeVisible();
+  await expect.poll(async () => (await sidebar.boundingBox()).width).toBeLessThanOrEqual(76);
+  await expect(page.locator('[data-sidebar-collapse]')).toHaveAttribute('aria-expanded', 'false');
+
+  await sidebar.getByRole('link', { name: 'Overview' }).hover();
+  await expect(page.locator('.ui-tooltip')).toBeVisible();
+  await expect(page.locator('.ui-tooltip')).toHaveText('Overview');
+
+  await page.reload();
+  await expect(sidebar).toBeVisible();
+  await expect.poll(async () => (await sidebar.boundingBox()).width).toBeLessThanOrEqual(76);
+
+  await page.locator('[data-sidebar-collapse]').click();
+  await expect.poll(async () => (await sidebar.boundingBox()).width).toBeGreaterThanOrEqual(275);
+  await expect(page.locator('[data-sidebar-collapse]')).toHaveAttribute('aria-expanded', 'true');
 });
 
 test('navigation disclosures work without JavaScript', async ({ browser, baseURL }) => {

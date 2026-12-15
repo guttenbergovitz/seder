@@ -227,7 +227,17 @@ impl SqliteRepository {
                     title,
                     body,
                     tokenize='unicode61 remove_diacritics 2'
-                );",
+                );
+                CREATE TABLE IF NOT EXISTS form_submissions (
+                    id TEXT PRIMARY KEY,
+                    form_key TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'unread',
+                    submitted_at TEXT NOT NULL,
+                    ip_hash TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_form_submissions_form_status
+                    ON form_submissions(form_key, status, submitted_at DESC);",
             )?;
             conn.execute(
                 "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
@@ -1921,6 +1931,164 @@ impl Repository for SqliteRepository {
                 }
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(hits)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn create_form_submission(
+        &self,
+        submission: &crate::FormSubmission,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let submission = submission.clone();
+        let data = serde_json::to_string(&submission.data)?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "INSERT INTO form_submissions (id, form_key, data, status, submitted_at, ip_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    &submission.id,
+                    &submission.form_key,
+                    &data,
+                    &submission.status,
+                    &submission.submitted_at,
+                    &submission.ip_hash,
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_form_submissions(
+        &self,
+        form_key: &str,
+        status: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<crate::FormSubmission>, Box<dyn Error + Send + Sync>> {
+        let form_key = form_key.to_string();
+        let status = status.map(str::to_string);
+        let limit = i64::try_from(limit).unwrap_or(50);
+        let offset = i64::try_from(offset).unwrap_or(0);
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut items = Vec::new();
+            if let Some(status) = status {
+                let mut stmt = conn.prepare(
+                    "SELECT id, form_key, data, status, submitted_at, ip_hash
+                     FROM form_submissions
+                     WHERE form_key = ?1 AND status = ?2
+                     ORDER BY submitted_at DESC, id DESC
+                     LIMIT ?3 OFFSET ?4",
+                )?;
+                let mut rows = stmt.query(params![&form_key, &status, limit, offset])?;
+                while let Some(row) = rows.next()? {
+                    let raw: String = row.get(2)?;
+                    let data = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    items.push(crate::FormSubmission {
+                        id: row.get(0)?,
+                        form_key: row.get(1)?,
+                        data,
+                        status: row.get(3)?,
+                        submitted_at: row.get(4)?,
+                        ip_hash: row.get(5)?,
+                    });
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, form_key, data, status, submitted_at, ip_hash
+                     FROM form_submissions
+                     WHERE form_key = ?1
+                     ORDER BY submitted_at DESC, id DESC
+                     LIMIT ?2 OFFSET ?3",
+                )?;
+                let mut rows = stmt.query(params![&form_key, limit, offset])?;
+                while let Some(row) = rows.next()? {
+                    let raw: String = row.get(2)?;
+                    let data = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    items.push(crate::FormSubmission {
+                        id: row.get(0)?,
+                        form_key: row.get(1)?,
+                        data,
+                        status: row.get(3)?,
+                        submitted_at: row.get(4)?,
+                        ip_hash: row.get(5)?,
+                    });
+                }
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(items)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn count_form_submissions(
+        &self,
+        form_key: &str,
+    ) -> Result<(usize, usize), Box<dyn Error + Send + Sync>> {
+        let form_key = form_key.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let (total, unread): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'unread' THEN 1 ELSE 0 END), 0)
+                 FROM form_submissions
+                 WHERE form_key = ?1",
+                params![&form_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>((
+                usize::try_from(total).unwrap_or(0),
+                usize::try_from(unread).unwrap_or(0),
+            ))
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn set_form_submission_status(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let status = status.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let updated = conn.execute(
+                "UPDATE form_submissions SET status = ?1 WHERE id = ?2",
+                params![&status, &id],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(updated > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let deleted =
+                conn.execute("DELETE FROM form_submissions WHERE id = ?1", params![&id])?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?

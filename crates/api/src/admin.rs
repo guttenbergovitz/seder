@@ -3,6 +3,7 @@ mod catalogue;
 mod editor;
 mod fields;
 mod forms;
+mod forms_inbox;
 mod mcp_settings;
 mod media;
 mod schedule;
@@ -233,6 +234,16 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route("/account/password", post(users::change_own_password))
         .route("/account/tokens", post(users::create_own_token))
         .route("/account/tokens/{id}/revoke", post(users::revoke_own_token))
+        .route("/forms/{form_key}", get(forms_inbox::inbox_page))
+        .route("/forms/{form_key}/export.csv", get(forms_inbox::export_csv))
+        .route(
+            "/forms/{form_key}/submissions/{id}/status",
+            post(forms_inbox::update_status),
+        )
+        .route(
+            "/forms/{form_key}/submissions/{id}/delete",
+            post(forms_inbox::delete_submission),
+        )
         .route("/settings/users", get(users::page))
         .route("/settings/users/create", post(users::create))
         .route("/settings/users/{id}/update", post(users::update))
@@ -2248,6 +2259,15 @@ async fn command_search(
                 "title": def.name,
                 "href": format!("/admin/settings/content/{key}"),
                 "meta": "Singleton",
+            }));
+        }
+    }
+    for (key, def) in &state.registry.forms {
+        if matches_q(&def.name) || matches_q(key) || matches_q("Form") {
+            type_items.push(serde_json::json!({
+                "title": def.name,
+                "href": format!("/admin/forms/{key}"),
+                "meta": "Form inbox",
             }));
         }
     }

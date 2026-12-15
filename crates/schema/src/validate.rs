@@ -201,6 +201,52 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
             }
         }
     }
+    for (form_key, form) in &registry.forms {
+        if form.name.trim().is_empty() {
+            errors.push(FieldError {
+                path: format!("forms.{form_key}.name"),
+                message: "form name must not be empty".to_string(),
+            });
+        }
+        if let Some(honeypot) = &form.honeypot {
+            if form.fields.contains_key(honeypot) {
+                errors.push(FieldError {
+                    path: format!("forms.{form_key}.honeypot"),
+                    message: format!(
+                        "honeypot field '{honeypot}' collides with a declared form field"
+                    ),
+                });
+            }
+        }
+        if let Some(url) = &form.webhook_url {
+            if !is_valid_web_url(url) {
+                errors.push(FieldError {
+                    path: format!("forms.{form_key}.webhook_url"),
+                    message: "webhook_url must be a valid http or https URL".to_string(),
+                });
+            }
+        }
+        if let Some(notify) = &form.notify {
+            for (index, recipient) in notify.to.iter().enumerate() {
+                if !is_valid_email(recipient) {
+                    errors.push(FieldError {
+                        path: format!("forms.{form_key}.notify.to[{index}]"),
+                        message: format!("invalid email address '{recipient}'"),
+                    });
+                }
+            }
+        }
+        for (field_name, field_def) in &form.fields {
+            validate_field_definition(
+                registry,
+                &format!("forms.{form_key}.{field_name}"),
+                field_def,
+                0,
+                false,
+                &mut errors,
+            );
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {
@@ -755,6 +801,37 @@ pub fn validate(type_key: &str, data: &Value, registry: &Registry) -> Result<(),
         validate_field(field_name, field_def, value, &mut errors);
     }
 
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validates a public submission payload against a YAML-defined `FormDefinition` (ADR 0010).
+pub fn validate_form_submission(
+    form: &crate::FormDefinition,
+    data: &Value,
+) -> Result<(), Vec<FieldError>> {
+    let obj = data.as_object().ok_or_else(|| {
+        vec![FieldError {
+            path: String::new(),
+            message: "expected object".to_string(),
+        }]
+    })?;
+    let mut errors = Vec::new();
+    for key in obj.keys() {
+        if !form.fields.contains_key(key) && form.honeypot.as_deref() != Some(key.as_str()) {
+            errors.push(FieldError {
+                path: key.clone(),
+                message: "unknown field".to_string(),
+            });
+        }
+    }
+    for (field_name, field_def) in &form.fields {
+        let value = obj.get(field_name);
+        validate_field(field_name, field_def, value, &mut errors);
+    }
     if errors.is_empty() {
         Ok(())
     } else {

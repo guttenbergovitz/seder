@@ -80,7 +80,7 @@ pub fn is_valid_date(input: &str) -> bool {
     Date::parse(input, &format).is_ok()
 }
 
-pub(crate) fn is_valid_email(input: &str) -> bool {
+pub fn is_valid_email(input: &str) -> bool {
     let Some((local, domain)) = input.split_once('@') else {
         return false;
     };

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 axum = { version = "0.8", default-features = false }
 imagesize = "0.15"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder", "hostname"] }
 minijinja = { version = "2.12", features = ["serde"] }
 murklet = { git = "https://github.com/guttenbergovitz/murklet", tag = "v0.10.0", default-features = false }
 # oEmbed lookups for video fields (ADR 0056); ring avoids aws-lc's C build.

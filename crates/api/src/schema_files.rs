@@ -94,7 +94,7 @@ fn visit(
             .ok_or_else(|| format!("{}: section must be a string", path.display()))?;
         if !matches!(
             section_name,
-            "collections" | "singletons" | "taxonomies" | "components"
+            "collections" | "singletons" | "taxonomies" | "components" | "forms"
         ) {
             return Err(format!("{}: unknown section '{section_name}'", path.display()).into());
         }

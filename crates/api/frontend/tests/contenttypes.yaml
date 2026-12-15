@@ -72,3 +72,23 @@ components:
     singular_name: Callout
     fields:
       title: {type: text, required: true}
+
+forms:
+  contact:
+    name: Contact form
+    description: General enquiries from the public website.
+    submit_label: Send message
+    confirmation: Thank you — your message has been received.
+    honeypot: website
+    fields:
+      name:
+        type: text
+        required: true
+        max_length: 120
+      email:
+        type: email
+        required: true
+      message:
+        type: textarea
+        required: true
+        max_length: 4000
