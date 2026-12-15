@@ -6,6 +6,18 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-15
+
+### Added
+
+- Geographic `type: location` field storing validated `lat`/`lng` coordinates,
+  optional `label`, `address` and OpenStreetMap/Google Maps/Apple Maps
+  `map_url`, with `localized: true` support and a privacy-first click-to-load
+  `location` MiniJinja filter (ADR 0074, `seder-aze.24.22`).
+- Keyless forward and reverse geocoding via Photon (`PHOTON_URL`, defaulting
+  to `https://photon.komoot.io`) with a bounded 15-minute TTL cache, exposed
+  at `GET /admin/location-geocode`.
+
 ## [0.24.0] - 2026-12-14
 
 ### Added
