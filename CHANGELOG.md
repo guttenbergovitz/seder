@@ -6,6 +6,18 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-15
+
+### Added
+
+- Allowlisted Mastodon post embeds (`provider: "mastodon"`) configured via
+  `MASTODON_INSTANCES`, recognising `/@user/<id>` and `/users/<user>/statuses/<id>`,
+  fetching `/api/oembed` metadata and rendering escaped quotations alongside X
+  and Bluesky (ADR 0076, `seder-aze.24.24`).
+- Architectural decision ADR 0075 keeping structured `richtext` (ADR 0022) as
+  the single canonical rich-text model while documenting `textarea` for raw
+  Markdown workflows (`seder-aze.24.12`).
+
 ## [0.26.1] - 2026-12-15
 
 ### Changed
