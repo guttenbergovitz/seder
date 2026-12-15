@@ -202,6 +202,9 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let service = Arc::new(
         ContentService::new(registry.clone(), repository.clone()).with_media_store(media_store),
     );
+    if let Err(error) = service.reindex_search().await {
+        eprintln!("Warning: search reindex at startup failed: {error}");
+    }
     let graphql_schema = build_schema(registry.clone(), service.clone());
 
     let admin_credentials = match (env::var("ADMIN_USERNAME"), env::var("ADMIN_PASSWORD")) {

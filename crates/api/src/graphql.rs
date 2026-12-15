@@ -48,8 +48,53 @@ struct ContentOrder {
     direction: SortDirection,
 }
 
+#[derive(SimpleObject)]
+struct SearchDocumentHit {
+    id: String,
+    #[graphql(name = "type")]
+    record_type: String,
+    title: String,
+    slug: Option<String>,
+    rank: f64,
+    snippet: Option<String>,
+}
+
 #[Object]
 impl QueryRoot {
+    /// Full-text search across published documents, with optional prefix autocomplete (ADR 0019).
+    async fn search_documents(
+        &self,
+        ctx: &Context<'_>,
+        query: String,
+        #[graphql(name = "type")] type_key: Option<String>,
+        limit: Option<i32>,
+        autocomplete: Option<bool>,
+    ) -> Result<Vec<SearchDocumentHit>> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let limit = limit.unwrap_or(20).clamp(1, 50) as usize;
+        let prefix = autocomplete.unwrap_or(false);
+        let hits = service
+            .search(
+                query.trim(),
+                type_key.as_deref(),
+                application::SearchScope::Published,
+                prefix,
+                limit,
+            )
+            .await?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| SearchDocumentHit {
+                id: hit.id,
+                record_type: hit.record_type,
+                title: hit.title,
+                slug: hit.slug,
+                rank: hit.rank,
+                snippet: hit.snippet,
+            })
+            .collect())
+    }
+
     async fn validate_document(
         &self,
         ctx: &Context<'_>,

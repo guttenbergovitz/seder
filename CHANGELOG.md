@@ -6,6 +6,31 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-15
+
+### Added
+
+- Native full-text search and prefix autocomplete across SQLite (FTS5 with
+  `unicode61 remove_diacritics 2`, BM25 ranking, snippets) and PostgreSQL
+  (`tsvector` + GIN index, `ts_rank`, `ts_headline`) (ADR 0019, `seder-aze.55`).
+- `searchable: true` field option on `text`, `textarea`, `richtext`, `slug`,
+  `email`, and `url` fields, with structured `richtext` AST plain-text
+  extraction (`crates/schema/src/search.rs`), enabled by default on `articles`
+  in `contenttypes.yaml` and `seder init`.
+- Automatic synchronous search index updates across draft/published lifecycles
+  (`create`, `update`, `publish`, `unpublish`, `discard`, `delete`) plus
+  startup `reindex_search()`.
+- Public REST search and autocomplete endpoints:
+  `GET /api/v1/search?q=...&type=...&limit=...` and
+  `GET /api/v1/search/suggest?q=...&type=...&limit=8`.
+- GraphQL `searchDocuments(query, type, limit, autocomplete)` query.
+
+### Changed
+
+- Upgraded Admin `⌘K` Command Palette (`/admin/search`) and MCP
+  `search_records` to query the native full-text search index with prefix
+  matching across `richtext` bodies and diacritics.
+
 ## [0.31.0] - 2026-12-15
 
 ### Added

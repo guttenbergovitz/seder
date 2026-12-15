@@ -50,18 +50,22 @@ collections:
         type: text
         required: true
         localized: true
+        searchable: true
         max_length: 160
       body:
         type: richtext
         localized: true
+        searchable: true
       slug:
         type: slug
         uses: title
         localized: true
+        searchable: true
         admin: {section: Summary & URL, collapsible: true, collapsed: true}
       excerpt:
         type: textarea
         localized: true
+        searchable: true
         max_length: 400
         admin: {section: Summary & URL}
       cover:

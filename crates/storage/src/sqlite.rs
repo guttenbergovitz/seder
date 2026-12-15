@@ -219,6 +219,14 @@ impl SqliteRepository {
                     id TEXT PRIMARY KEY,
                     checksum TEXT NOT NULL,
                     applied_at TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
+                    record_id UNINDEXED,
+                    record_type UNINDEXED,
+                    scope UNINDEXED,
+                    title,
+                    body,
+                    tokenize='unicode61 remove_diacritics 2'
                 );",
             )?;
             conn.execute(
@@ -1788,6 +1796,131 @@ impl Repository for SqliteRepository {
                 });
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(events)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn upsert_search_document(
+        &self,
+        id: &str,
+        record_type: &str,
+        scope: crate::SearchScope,
+        title: &str,
+        body: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let record_type = record_type.to_string();
+        let scope = scope.as_str().to_string();
+        let title = title.to_string();
+        let body = body.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2",
+                params![&id, &scope],
+            )?;
+            conn.execute(
+                "INSERT INTO records_fts (record_id, record_type, scope, title, body)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&id, &record_type, &scope, &title, &body],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn delete_search_document(
+        &self,
+        id: &str,
+        scope: Option<crate::SearchScope>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let scope = scope.map(|s| s.as_str().to_string());
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            if let Some(scope) = scope {
+                conn.execute(
+                    "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2",
+                    params![&id, &scope],
+                )?;
+            } else {
+                conn.execute("DELETE FROM records_fts WHERE record_id = ?1", params![&id])?;
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn search_documents(
+        &self,
+        query: &str,
+        record_type: Option<&str>,
+        scope: crate::SearchScope,
+        prefix: bool,
+        limit: usize,
+    ) -> Result<Vec<crate::SearchHit>, Box<dyn Error + Send + Sync>> {
+        let Some(match_expr) = crate::fts5_match_query(query, prefix) else {
+            return Ok(Vec::new());
+        };
+        let record_type = record_type.map(str::to_string);
+        let scope = scope.as_str().to_string();
+        let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            // BM25 returns negative values (more negative = better match); negate so higher = better.
+            let mut hits = Vec::new();
+            if let Some(record_type) = record_type {
+                let mut stmt = conn.prepare(
+                    "SELECT record_id, record_type, -bm25(records_fts, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank,
+                            snippet(records_fts, 4, '', '', '…', 18) AS snippet
+                     FROM records_fts
+                     WHERE records_fts MATCH ?1 AND scope = ?2 AND record_type = ?3
+                     ORDER BY rank DESC
+                     LIMIT ?4",
+                )?;
+                let mut rows = stmt.query(params![&match_expr, &scope, &record_type, limit])?;
+                while let Some(row) = rows.next()? {
+                    let snippet: String = row.get(3)?;
+                    hits.push(crate::SearchHit {
+                        id: row.get(0)?,
+                        record_type: row.get(1)?,
+                        rank: row.get(2)?,
+                        snippet: (!snippet.trim().is_empty()).then_some(snippet),
+                    });
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT record_id, record_type, -bm25(records_fts, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank,
+                            snippet(records_fts, 4, '', '', '…', 18) AS snippet
+                     FROM records_fts
+                     WHERE records_fts MATCH ?1 AND scope = ?2
+                     ORDER BY rank DESC
+                     LIMIT ?3",
+                )?;
+                let mut rows = stmt.query(params![&match_expr, &scope, limit])?;
+                while let Some(row) = rows.next()? {
+                    let snippet: String = row.get(3)?;
+                    hits.push(crate::SearchHit {
+                        id: row.get(0)?,
+                        record_type: row.get(1)?,
+                        rank: row.get(2)?,
+                        snippet: (!snippet.trim().is_empty()).then_some(snippet),
+                    });
+                }
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(hits)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?

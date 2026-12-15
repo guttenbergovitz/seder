@@ -9,6 +9,7 @@ pub mod label;
 pub mod localisation;
 pub mod location;
 pub mod rich_text;
+pub mod search;
 pub mod seo;
 pub mod validate;
 pub mod value;
@@ -237,6 +238,8 @@ pub enum Field {
         required: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        searchable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +254,8 @@ pub enum Field {
         required: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        searchable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,6 +270,8 @@ pub enum Field {
         required: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        searchable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
     },
@@ -273,6 +280,8 @@ pub enum Field {
         required: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        searchable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default)]
@@ -311,6 +320,8 @@ pub enum Field {
         required: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        searchable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +334,8 @@ pub enum Field {
         required: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        searchable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -742,6 +755,18 @@ impl Field {
             Self::File(asset) | Self::Image(asset) => asset.localized,
             Self::Table(table) => table.localized,
             Self::Json(json) => json.localized,
+        }
+    }
+
+    pub fn is_searchable(&self) -> bool {
+        match self {
+            Field::Text { searchable, .. }
+            | Field::Textarea { searchable, .. }
+            | Field::Richtext { searchable, .. }
+            | Field::Slug { searchable, .. }
+            | Field::Email { searchable, .. }
+            | Field::Url { searchable, .. } => *searchable,
+            _ => false,
         }
     }
 

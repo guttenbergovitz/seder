@@ -541,39 +541,62 @@ async fn dispatch_tool(
                 .get("q")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-                .trim()
-                .to_lowercase();
+                .trim();
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|n| (n as usize).clamp(1, 50))
                 .unwrap_or(20);
-            match state.service.draft_records(record_type, 200, 0).await {
-                Ok(records) => {
-                    let items: Vec<Value> = records
-                        .into_iter()
-                        .filter_map(|rec| {
-                            let label = state.service.record_label(&rec);
-                            if q.is_empty()
-                                || label.to_lowercase().contains(&q)
-                                || rec.id.to_lowercase().contains(&q)
-                            {
-                                Some(json!({
+            if !q.is_empty() {
+                match state
+                    .service
+                    .search(
+                        q,
+                        Some(record_type),
+                        application::SearchScope::Draft,
+                        true,
+                        limit,
+                    )
+                    .await
+                {
+                    Ok(hits) => {
+                        let items: Vec<Value> = hits
+                            .into_iter()
+                            .map(|hit| {
+                                json!({
+                                    "id": hit.id,
+                                    "type": hit.record_type,
+                                    "label": hit.title,
+                                    "slug": hit.slug,
+                                    "rank": hit.rank,
+                                    "snippet": hit.snippet,
+                                })
+                            })
+                            .collect();
+                        tool_result(json!({ "items": items }), false)
+                    }
+                    Err(error) => tool_result(json!({ "error": error.to_string() }), true),
+                }
+            } else {
+                match state.service.draft_records(record_type, limit, 0).await {
+                    Ok(records) => {
+                        let items: Vec<Value> = records
+                            .into_iter()
+                            .map(|rec| {
+                                let label = state.service.record_label(&rec);
+                                json!({
                                     "id": rec.id,
                                     "type": rec.record_type,
                                     "label": label,
                                     "revision": rec.revision,
                                     "updated_at": rec.updated_at,
-                                }))
-                            } else {
-                                None
-                            }
-                        })
-                        .take(limit)
-                        .collect();
-                    tool_result(json!({ "items": items }), false)
+                                })
+                            })
+                            .collect();
+                        tool_result(json!({ "items": items }), false)
+                    }
+                    Err(error) => tool_result(json!({ "error": error.to_string() }), true),
                 }
-                Err(error) => tool_result(json!({ "error": error.to_string() }), true),
             }
         }
         "get_record" => {

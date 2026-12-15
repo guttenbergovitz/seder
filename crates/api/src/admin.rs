@@ -2253,15 +2253,39 @@ async fn command_search(
     }
 
     let mut record_items = Vec::new();
-    // ponytail: scans up to 50 drafts per collection for command palette; a global search index is the upgrade.
-    for (key, def) in &state.registry.collections {
-        if !state.service.can_perform(key, session.role, Action::Read) {
-            continue;
+    if !q.is_empty() {
+        if let Ok(hits) = state
+            .service
+            .search(&q, None, application::SearchScope::Draft, true, 12)
+            .await
+        {
+            for hit in hits {
+                if !state
+                    .service
+                    .can_perform(&hit.record_type, session.role, Action::Read)
+                {
+                    continue;
+                }
+                let type_name = state
+                    .registry
+                    .get_type(&hit.record_type)
+                    .map(|def| def.name.as_str())
+                    .unwrap_or(&hit.record_type);
+                record_items.push(serde_json::json!({
+                    "title": hit.title,
+                    "href": format!("/admin/records/{}/edit", hit.id),
+                    "meta": type_name,
+                }));
+            }
         }
-        if let Ok(records) = state.service.draft_records(key, 50, 0).await {
-            for rec in records {
-                let label = state.service.record_label(&rec);
-                if matches_q(&label) || matches_q(&rec.id) || matches_q(&def.name) {
+    } else {
+        for (key, def) in &state.registry.collections {
+            if !state.service.can_perform(key, session.role, Action::Read) {
+                continue;
+            }
+            if let Ok(records) = state.service.draft_records(key, 12, 0).await {
+                for rec in records {
+                    let label = state.service.record_label(&rec);
                     record_items.push(serde_json::json!({
                         "title": label,
                         "href": format!("/admin/records/{}/edit", rec.id),
@@ -2272,9 +2296,9 @@ async fn command_search(
                     }
                 }
             }
-        }
-        if record_items.len() >= 12 {
-            break;
+            if record_items.len() >= 12 {
+                break;
+            }
         }
     }
 
@@ -2972,6 +2996,7 @@ taxonomies:
             &Field::Richtext {
                 required: false,
                 localized: false,
+                searchable: false,
                 admin: None,
             },
             Some(&value),

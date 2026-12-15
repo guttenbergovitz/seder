@@ -104,10 +104,10 @@ fn atoms() -> Vec<Story> {
             Control::new("Type", "type", &[("text", "Text"), ("email", "Email"), ("search", "Search"), ("url", "URL"), ("tel", "Telephone"), ("password", "Password"), ("number", "Number"), ("date", "Date"), ("datetime-local", "Datetime"), ("time", "Time"), ("file", "File"), ("color", "Colour")]),
             DISABLED, REQUIRED),
         story!("textarea", "Textarea", "Edit longer text in a multiline control.", "Shared renderer",
-            field_markup("notes", &Field::Textarea { required: false, localized: false, admin: None, fallback: None, max_length: Some(500), default: None }, Some(&Value::from("Notes from the workshop."))),
+            field_markup("notes", &Field::Textarea { required: false, localized: false, searchable: false, admin: None, fallback: None, max_length: Some(500), default: None }, Some(&Value::from("Notes from the workshop."))),
             DISABLED, REQUIRED),
         story!("rich-text", "Rich text", "Edit structured text with a limited set of formatting.", "Shared renderer",
-            field_markup("body", &Field::Richtext { required: false, localized: false, admin: None }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
+            field_markup("body", &Field::Richtext { required: false, localized: false, searchable: false, admin: None }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
             DISABLED, REQUIRED),
         story!("table", "Table", "Edit one table with the header, size and cell kinds the field allows.", "Shared renderer",
             field_markup("prices", &Field::Table(schema::TableField {
@@ -312,6 +312,7 @@ fn text_field() -> Field {
     Field::Text {
         required: true,
         localized: false,
+        searchable: false,
         admin: None,
         fallback: None,
         max_length: Some(100),
@@ -373,6 +374,7 @@ fn block_markup() -> String {
     let content = || Field::Textarea {
         required: true,
         localized: false,
+        searchable: false,
         admin: None,
         fallback: None,
         max_length: None,

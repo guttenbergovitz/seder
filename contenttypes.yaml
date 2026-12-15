@@ -9,15 +9,19 @@ collections:
       title:
         type: text
         required: true
+        searchable: true
         max_length: 100
       summary:
         type: textarea
+        searchable: true
         max_length: 500
       body:
         type: richtext
+        searchable: true
       slug:
         type: slug
         uses: title
+        searchable: true
         max_length: 100
         admin: {section: Metadata, collapsible: true, collapsed: true}
       publication_date:

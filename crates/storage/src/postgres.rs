@@ -277,6 +277,29 @@ impl PostgresRepository {
 
         client
             .execute(
+                "CREATE TABLE IF NOT EXISTS records_search (
+                    record_id TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    record_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    search_vector tsvector NOT NULL,
+                    PRIMARY KEY (record_id, scope)
+                )",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_records_search_vector
+                    ON records_search USING GIN (search_vector)",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
                 r#"
             CREATE TABLE IF NOT EXISTS schema_metadata (
                 key TEXT PRIMARY KEY,
@@ -1696,6 +1719,110 @@ impl Repository for PostgresRepository {
             });
         }
         Ok(events)
+    }
+
+    async fn upsert_search_document(
+        &self,
+        id: &str,
+        record_type: &str,
+        scope: crate::SearchScope,
+        title: &str,
+        body: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let scope = scope.as_str();
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "INSERT INTO records_search (record_id, scope, record_type, title, body, search_vector)
+                 VALUES ($1, $2, $3, $4, $5, setweight(to_tsvector('simple', $4), 'A') || setweight(to_tsvector('simple', $5), 'B'))
+                 ON CONFLICT (record_id, scope) DO UPDATE SET
+                    record_type = EXCLUDED.record_type,
+                    title = EXCLUDED.title,
+                    body = EXCLUDED.body,
+                    search_vector = EXCLUDED.search_vector",
+                &[&id, &scope, &record_type, &title, &body],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_search_document(
+        &self,
+        id: &str,
+        scope: Option<crate::SearchScope>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        if let Some(scope) = scope {
+            let scope = scope.as_str();
+            client
+                .execute(
+                    "DELETE FROM records_search WHERE record_id = $1 AND scope = $2",
+                    &[&id, &scope],
+                )
+                .await?;
+        } else {
+            client
+                .execute("DELETE FROM records_search WHERE record_id = $1", &[&id])
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn search_documents(
+        &self,
+        query: &str,
+        record_type: Option<&str>,
+        scope: crate::SearchScope,
+        prefix: bool,
+        limit: usize,
+    ) -> Result<Vec<crate::SearchHit>, Box<dyn Error + Send + Sync>> {
+        let Some(ts_expr) = crate::postgres_tsquery(query, prefix) else {
+            return Ok(Vec::new());
+        };
+        let scope = scope.as_str();
+        let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
+        let client = self.conn.lock().await;
+        let rows = if let Some(record_type) = record_type {
+            client
+                .query(
+                    "SELECT record_id, record_type,
+                            ts_rank(search_vector, to_tsquery('simple', $1))::double precision AS rank,
+                            ts_headline('simple', body, to_tsquery('simple', $1), 'StartSel=, StopSel=, MaxWords=20, MinWords=6') AS snippet
+                     FROM records_search
+                     WHERE search_vector @@ to_tsquery('simple', $1)
+                       AND scope = $2
+                       AND record_type = $3
+                     ORDER BY rank DESC
+                     LIMIT $4",
+                    &[&ts_expr, &scope, &record_type, &limit],
+                )
+                .await?
+        } else {
+            client
+                .query(
+                    "SELECT record_id, record_type,
+                            ts_rank(search_vector, to_tsquery('simple', $1))::double precision AS rank,
+                            ts_headline('simple', body, to_tsquery('simple', $1), 'StartSel=, StopSel=, MaxWords=20, MinWords=6') AS snippet
+                     FROM records_search
+                     WHERE search_vector @@ to_tsquery('simple', $1)
+                       AND scope = $2
+                     ORDER BY rank DESC
+                     LIMIT $3",
+                    &[&ts_expr, &scope, &limit],
+                )
+                .await?
+        };
+        let mut hits = Vec::with_capacity(rows.len());
+        for row in rows {
+            let snippet: String = row.get(3);
+            hits.push(crate::SearchHit {
+                id: row.get(0),
+                record_type: row.get(1),
+                rank: row.get(2),
+                snippet: (!snippet.trim().is_empty()).then_some(snippet),
+            });
+        }
+        Ok(hits)
     }
 
     async fn list_applied_migrations(

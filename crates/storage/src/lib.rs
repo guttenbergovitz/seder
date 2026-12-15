@@ -145,6 +145,84 @@ impl fmt::Display for RevisionConflict {
 
 impl Error for RevisionConflict {}
 
+/// Search visibility scope for full-text search indexes (ADR 0019).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchScope {
+    Published,
+    Draft,
+}
+
+impl SearchScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Published => "published",
+            Self::Draft => "draft",
+        }
+    }
+}
+
+/// One ranked full-text search hit returned by a repository backend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    pub id: String,
+    pub record_type: String,
+    pub rank: f64,
+    pub snippet: Option<String>,
+}
+
+/// Extracts safe Unicode alphanumeric tokens from a raw user search string.
+pub fn search_tokens(raw: &str) -> Vec<String> {
+    raw.split(|ch: char| !ch.is_alphanumeric())
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .take(12)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Formats a safe SQLite FTS5 `MATCH` expression from user input.
+pub fn fts5_match_query(raw: &str, prefix: bool) -> Option<String> {
+    let tokens = search_tokens(raw);
+    if tokens.is_empty() {
+        return None;
+    }
+    let last = tokens.len() - 1;
+    let terms: Vec<String> = tokens
+        .into_iter()
+        .enumerate()
+        .map(|(index, token)| {
+            let escaped = token.replace('"', "\"\"");
+            if prefix && index == last {
+                format!("\"{escaped}\"*")
+            } else {
+                format!("\"{escaped}\"")
+            }
+        })
+        .collect();
+    Some(terms.join(" "))
+}
+
+/// Formats a safe PostgreSQL `to_tsquery('simple', ...)` expression from user input.
+pub fn postgres_tsquery(raw: &str, prefix: bool) -> Option<String> {
+    let tokens = search_tokens(raw);
+    if tokens.is_empty() {
+        return None;
+    }
+    let last = tokens.len() - 1;
+    let terms: Vec<String> = tokens
+        .into_iter()
+        .enumerate()
+        .map(|(index, token)| {
+            if prefix && index == last {
+                format!("{token}:*")
+            } else {
+                token
+            }
+        })
+        .collect();
+    Some(terms.join(" & "))
+}
+
 /// An applied schema data migration recorded in `schema_migrations` (ADR 0016).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedMigration {
@@ -530,6 +608,27 @@ pub trait Repository: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<AuditEvent>, Box<dyn Error + Send + Sync>>;
+    async fn upsert_search_document(
+        &self,
+        id: &str,
+        record_type: &str,
+        scope: SearchScope,
+        title: &str,
+        body: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    async fn delete_search_document(
+        &self,
+        id: &str,
+        scope: Option<SearchScope>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    async fn search_documents(
+        &self,
+        query: &str,
+        record_type: Option<&str>,
+        scope: SearchScope,
+        prefix: bool,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, Box<dyn Error + Send + Sync>>;
     async fn list_applied_migrations(
         &self,
     ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>>;

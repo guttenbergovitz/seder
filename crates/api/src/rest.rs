@@ -52,7 +52,110 @@ pub fn router() -> Router {
             post(restore_revision),
         )
         .route("/singletons/{record_type}", get(get_singleton))
+        .route("/search", get(search_published))
+        .route("/search/suggest", get(suggest_published))
         .route("/audit", get(list_audit_events))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(rename = "type")]
+    record_type: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct RestSearchHit {
+    id: String,
+    #[serde(rename = "type")]
+    record_type: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slug: Option<String>,
+    rank: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snippet: Option<String>,
+}
+
+impl From<application::SearchResult> for RestSearchHit {
+    fn from(hit: application::SearchResult) -> Self {
+        Self {
+            id: hit.id,
+            record_type: hit.record_type,
+            title: hit.title,
+            slug: hit.slug,
+            rank: hit.rank,
+            snippet: hit.snippet,
+        }
+    }
+}
+
+async fn search_published(
+    Extension(state): Extension<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let record_type = query
+        .record_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match state
+        .service
+        .search(
+            query.q.trim(),
+            record_type,
+            application::SearchScope::Published,
+            false,
+            limit,
+        )
+        .await
+    {
+        Ok(results) => {
+            let results: Vec<RestSearchHit> = results.into_iter().map(Into::into).collect();
+            Json(serde_json::json!({
+                "query": query.q.trim(),
+                "results": results,
+            }))
+            .into_response()
+        }
+        Err(error) => map_app_error(error),
+    }
+}
+
+async fn suggest_published(
+    Extension(state): Extension<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(8).clamp(1, 20);
+    let record_type = query
+        .record_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match state
+        .service
+        .search(
+            query.q.trim(),
+            record_type,
+            application::SearchScope::Published,
+            true,
+            limit,
+        )
+        .await
+    {
+        Ok(suggestions) => {
+            let suggestions: Vec<RestSearchHit> = suggestions.into_iter().map(Into::into).collect();
+            Json(serde_json::json!({
+                "query": query.q.trim(),
+                "suggestions": suggestions,
+            }))
+            .into_response()
+        }
+        Err(error) => map_app_error(error),
+    }
 }
 
 #[derive(Serialize)]
@@ -2561,5 +2664,139 @@ collections:
         assert!(html.contains("openstreetmap.org/?mlat=54.352000"));
         assert!(html.contains("Gdańsk Town Hall"));
         assert!(html.contains("<figcaption>Długa 46</figcaption>"));
+    }
+
+    #[tokio::test]
+    async fn fulltext_search_and_autocomplete_contract() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true, searchable: true}
+      slug: {type: slug, uses: title, searchable: true}
+      body: {type: richtext, searchable: true}
+      internal_note: {type: text, searchable: false}
+"#,
+            )
+            .unwrap(),
+        );
+        let repo = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            Arc::clone(&registry),
+            repo.clone(),
+        ));
+        let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
+            .finish();
+        let state = AppState::new(
+            Arc::clone(&service),
+            Arc::clone(&registry),
+            gql,
+            None,
+            None,
+            PathBuf::new(),
+            false,
+        );
+        let app = auth_router(state, false);
+
+        // 1. Draft-only article: hidden from public search, visible in draft search.
+        let draft = service
+            .create_draft(
+                "articles",
+                serde_json::json!({
+                    "title": "Gdańsk Shipyard Guide",
+                    "body": {
+                        "type": "doc",
+                        "content": [
+                            { "type": "paragraph", "content": [{ "type": "text", "text": "Cranes and Baltic architecture." }] }
+                        ]
+                    },
+                    "internal_note": "secret_unindexed_keyword"
+                }),
+            )
+            .await
+            .unwrap();
+
+        let (status, _, empty_public) = send_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/search?q=baltic")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(empty_public["results"].as_array().unwrap().is_empty());
+
+        let draft_hits = service
+            .search("baltic", None, application::SearchScope::Draft, false, 10)
+            .await
+            .unwrap();
+        assert_eq!(draft_hits.len(), 1);
+        assert_eq!(draft_hits[0].id, draft.id);
+
+        // 2. Publish: searchable richtext & diacritic-insensitive prefix autocomplete work.
+        service.publish(&draft.id).await.unwrap();
+
+        let (status, _, full_res) = send_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/search?q=architecture&type=articles")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(full_res["results"].as_array().unwrap().len(), 1);
+        assert_eq!(full_res["results"][0]["id"], draft.id);
+
+        // Diacritic-insensitive prefix autocomplete (`gdan` -> `Gdańsk Shipyard Guide`).
+        let (status, _, suggest_res) = send_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/search/suggest?q=gdan")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(suggest_res["suggestions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            suggest_res["suggestions"][0]["title"],
+            "Gdańsk Shipyard Guide"
+        );
+
+        // 3. Non-searchable field is excluded from index.
+        let (_, _, secret_res) = send_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/search?q=secret_unindexed_keyword")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(secret_res["results"].as_array().unwrap().is_empty());
+
+        // 4. Unpublish removes from public search index.
+        service.unpublish(&draft.id).await.unwrap();
+        let (_, _, after_unpub) = send_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/search?q=architecture")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(after_unpub["results"].as_array().unwrap().is_empty());
     }
 }

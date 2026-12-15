@@ -24,8 +24,20 @@ use std::{
 };
 pub use storage::{
     Action, ApiToken, AuditEvent, AuthError, Publication, PublicationStatus, RecordRevision,
-    RecordTranslation, RevisionConflict, Role, Schedule, ScheduleChange, Session, User,
+    RecordTranslation, RevisionConflict, Role, Schedule, ScheduleChange, SearchHit, SearchScope,
+    Session, User,
 };
+
+/// Enriched full-text search hit returned by `ContentService::search` (ADR 0019).
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub id: String,
+    pub record_type: String,
+    pub title: String,
+    pub slug: Option<String>,
+    pub rank: f64,
+    pub snippet: Option<String>,
+}
 use storage::{
     CreateRecord, HierarchyCycle, HierarchyParent, InboundReference, InvalidReference, Record,
     RelationReference, Repository, UpdateRecord,
@@ -329,7 +341,8 @@ impl ContentService {
         self.check_image_references(record_type, &data).await?;
         self.check_slug_uniqueness(record_type, &data, locale.as_deref(), None)
             .await?;
-        self.repository
+        let record = self
+            .repository
             .create_checked(
                 &CreateRecord {
                     record_type: record_type.to_string(),
@@ -341,7 +354,98 @@ impl ContentService {
                 self.registry.singletons.contains_key(record_type),
             )
             .await
-            .map_err(record_write_error)
+            .map_err(record_write_error)?;
+        self.index_record(&record, SearchScope::Draft).await;
+        Ok(record)
+    }
+
+    async fn index_record(&self, record: &Record, scope: SearchScope) {
+        let Some(definition) = self.registry.get_type(&record.record_type) else {
+            return;
+        };
+        let (title, body) = schema::search::extract_searchable_document(definition, &record.data);
+        if let Err(error) = self
+            .repository
+            .upsert_search_document(&record.id, &record.record_type, scope, &title, &body)
+            .await
+        {
+            eprintln!("search index update failed for {}: {error}", record.id);
+        }
+    }
+
+    /// Rebuilds the full-text search index for all existing drafts and published snapshots.
+    pub async fn reindex_search(&self) -> Result<usize, ApplicationError> {
+        let mut count = 0usize;
+        for (key, _) in self.registry.all_types() {
+            let drafts = self
+                .repository
+                .list(key, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for record in &drafts {
+                self.index_record(record, SearchScope::Draft).await;
+                count += 1;
+            }
+            let published = self
+                .repository
+                .list_published(key, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for record in &published {
+                self.index_record(record, SearchScope::Published).await;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Executes full-text search (or prefix autocomplete when `prefix` is true) (ADR 0019).
+    pub async fn search(
+        &self,
+        query: &str,
+        record_type: Option<&str>,
+        scope: SearchScope,
+        prefix: bool,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, ApplicationError> {
+        let hits = self
+            .repository
+            .search_documents(query, record_type, scope, prefix, limit)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        let mut results = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let record = match scope {
+                SearchScope::Published => self
+                    .repository
+                    .read_published(&hit.id)
+                    .await
+                    .map_err(ApplicationError::Storage)?,
+                SearchScope::Draft => self
+                    .repository
+                    .read(&hit.id)
+                    .await
+                    .map_err(ApplicationError::Storage)?,
+            };
+            let Some(record) = record else {
+                continue;
+            };
+            let title = self.record_label(&record);
+            let slug = record
+                .data
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            results.push(SearchResult {
+                id: record.id,
+                record_type: record.record_type,
+                title,
+                slug,
+                rank: hit.rank,
+                snippet: hit.snippet,
+            });
+        }
+        Ok(results)
     }
 
     /// Validates a candidate draft payload without writing anything to storage.
@@ -453,7 +557,8 @@ impl ContentService {
                 field: TAXONOMY_PARENT,
                 target_id: target_id.to_owned(),
             });
-        self.repository
+        let record = self
+            .repository
             .update_checked_revision(
                 id,
                 &UpdateRecord { data },
@@ -462,7 +567,9 @@ impl ContentService {
                 expected_revision,
             )
             .await
-            .map_err(record_write_error)
+            .map_err(record_write_error)?;
+        self.index_record(&record, SearchScope::Draft).await;
+        Ok(record)
     }
 
     /// Lists stored revisions of `id` in reverse chronological order (ADR 0009, ADR 0072).
@@ -580,6 +687,8 @@ impl ContentService {
             .await
             .map_err(record_write_error)?
         {
+            self.index_record(record, SearchScope::Published).await;
+            self.index_record(record, SearchScope::Draft).await;
             Ok(())
         } else {
             Err(ApplicationError::PublicationConflict)
@@ -839,10 +948,18 @@ impl ContentService {
     // ponytail: published hosts that embed an unpublished component omit it;
     // a guard like ADR 0040's deletion check is the upgrade if that matters.
     pub async fn unpublish(&self, id: &str) -> Result<bool, ApplicationError> {
-        self.repository
+        let unpublished = self
+            .repository
             .unpublish(id)
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(ApplicationError::Storage)?;
+        if unpublished {
+            let _ = self
+                .repository
+                .delete_search_document(id, Some(SearchScope::Published))
+                .await;
+        }
+        Ok(unpublished)
     }
 
     /// Restores the draft to the published revision.
@@ -854,10 +971,15 @@ impl ContentService {
             .into_iter()
             .filter(|reference| !reference.filter.is_empty())
             .collect();
-        self.repository
+        let discarded = self
+            .repository
             .discard_checked(id, Some(published.revision), references)
             .await
-            .map_err(record_write_error)
+            .map_err(record_write_error)?;
+        if discarded {
+            self.index_record(&published, SearchScope::Draft).await;
+        }
+        Ok(discarded)
     }
 
     pub async fn publication(
@@ -993,6 +1115,9 @@ impl ContentService {
             None => None,
         };
         let deleted = self.delete_record(id).await?;
+        if deleted {
+            let _ = self.repository.delete_search_document(id, None).await;
+        }
         if let (true, Some(store), Some(kind)) = (deleted, &self.media, media_kind) {
             // ponytail: a failed removal leaves an orphaned file, never a
             // dangling reference; a storage sweep can reclaim it later.
