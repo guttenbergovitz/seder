@@ -54,7 +54,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=24'><link rel='stylesheet' href='/admin/assets/components.css?v=2'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=20' defer></script><script src='/admin/assets/components.js?v=2' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=27'><link rel='stylesheet' href='/admin/assets/components.css?v=3'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=22' defer></script><script src='/admin/assets/components.js?v=2' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -66,7 +66,10 @@ pub fn admin_page(
     content: &str,
     csrf_token: &str,
 ) -> String {
-    let mut body = String::from("<div class='admin-shell'><aside class='admin-sidebar'><a class='brand' href='/admin/dashboard'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><details class='admin-navigation' open><summary class='admin-navigation-toggle'>Menu</summary><nav aria-label='Administration'><p class='nav-label'>Workspace</p>");
+    let mut body = format!(
+        "<div class='admin-shell'><aside class='admin-sidebar'><div class='sidebar-header'><a class='brand' href='/admin/dashboard'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><button type='button' class='nav-pane__icon-btn sidebar-collapse-btn' data-sidebar-collapse aria-label='Collapse sidebar' title='Collapse sidebar'>{}</button></div><details class='admin-navigation' open><summary class='admin-navigation-toggle'>Menu</summary><nav aria-label='Administration'><p class='nav-label'>Workspace</p>",
+        icon(Icon::ArrowLeft),
+    );
     body.push_str(&format!(
         "<a class='nav-link{}' href='/admin/dashboard'>{}<span>Overview</span></a>",
         if active == Some("dashboard") {
@@ -128,12 +131,6 @@ pub fn admin_page(
             ));
         }
         body.push_str("</div></details>");
-        if heading == "Content" {
-            body.push_str(&format!(
-                "<section class='nav-layer' data-nav-layer='records' hidden aria-label='Records'><header><button type='button' data-nav-back aria-label='Back to content types'>{}</button><strong data-nav-layer-title></strong></header><div data-nav-records></div></section>",
-                icon(Icon::ArrowLeft)
-            ));
-        }
     }
     let settings_active = active == Some("/settings/schema")
         || active == Some("/settings/users")
@@ -211,9 +208,14 @@ pub fn admin_page(
     }
     body.push_str("</div></details></nav></details><div class='sidebar-footer'><div class='workspace-note'><span class='workspace-dot'></span><span>Content workspace</span></div>");
     body.push_str(&format!(
-        "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button class='sign-out' type='submit'>{}<span>Sign out</span></button></form></div></aside><div class='admin-workspace'><header class='admin-topbar'><a class='mobile-brand' href='/admin/dashboard'>Seder</a><span class='topbar-note'>A quiet place for thoughtful content.</span>{}</header><main class='admin-main'>{}</main></div></div>",
+        "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button class='sign-out' type='submit'>{}<span>Sign out</span></button></form></div><div class='pane-resizer' data-resize-target='sidebar' role='separator' aria-orientation='vertical' aria-label='Resize sidebar' title='Drag to resize · double-click to reset' tabindex='0'></div></aside><section class='nav-layer nav-pane' data-nav-layer='records' hidden aria-label='Records'><header class='nav-pane__header'><button type='button' class='nav-pane__icon-btn' data-nav-back aria-label='Close records pane' title='Close records pane'>{}</button><div class='nav-pane__heading'><strong data-nav-layer-title></strong><span class='nav-pane__count' data-nav-layer-count></span></div><div class='nav-pane__actions'><a class='nav-pane__icon-btn' data-nav-new href='#' aria-label='New record' title='New record'>{}</a><button type='button' class='nav-pane__icon-btn' data-nav-pane-collapse aria-label='Collapse records pane' title='Collapse records pane'>{}</button></div></header><div class='nav-pane__search'><input type='search' class='ui-input nav-pane__filter' data-nav-search placeholder='Filter records…' aria-label='Filter records' autocomplete='off'></div><div class='nav-pane__body' data-nav-records></div><footer class='nav-pane__footer'><a class='nav-pane__all-link' data-nav-all href='#'>Open full table →</a></footer><div class='pane-resizer' data-resize-target='nav-pane' role='separator' aria-orientation='vertical' aria-label='Resize records pane' title='Drag to resize · double-click to reset' tabindex='0'></div></section><div class='admin-workspace'><header class='admin-topbar'><a class='mobile-brand' href='/admin/dashboard'>Seder</a><button type='button' class='button button-secondary sidebar-restore' data-sidebar-expand hidden aria-label='Show sidebar'>{}<span>Menu</span></button><button type='button' class='button button-secondary nav-pane-restore' data-nav-pane-expand hidden aria-label='Show records pane'>{}<span data-nav-pane-expand-label>Records</span></button><span class='topbar-note'>A quiet place for thoughtful content.</span>{}</header><main class='admin-main'>{}</main></div></div>",
         escape_html(csrf_token),
         icon(Icon::LogOut),
+        icon(Icon::ArrowLeft),
+        icon(Icon::Plus),
+        icon(Icon::Close),
+        icon(Icon::Layout),
+        icon(Icon::File),
         theme_toggle(),
         content
     ));
@@ -453,9 +455,16 @@ pub fn drawer(
 pub fn data_table(class: &str, headers: &[&str], rows: &str) -> String {
     let head = headers
         .iter()
-        .map(|header| format!("<th>{header}</th>"))
+        .map(|header| format!("<th scope='col'>{header}</th>"))
         .collect::<String>();
-    format!("<table class='{class}'><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>")
+    let table = format!(
+        "<table class='{class}'><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>"
+    );
+    if class.split_whitespace().any(|name| name == "ui-table") {
+        format!("<div class='ui-table-scroll'>{table}</div>")
+    } else {
+        table
+    }
 }
 
 pub fn escape_html(value: &str) -> String {

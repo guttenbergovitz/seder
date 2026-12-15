@@ -3,6 +3,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.dev
+    command: ["cargo", "run", "--bin", "seder"]
     ports:
       - "127.0.0.1:3000:3000"
     volumes:

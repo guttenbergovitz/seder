@@ -6,6 +6,44 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-15
+
+### Added
+
+- Multi-pane second-level record navigation (`.nav-pane`) in the admin shell:
+  collapsible, drag-resizable (`240px`–`440px`, persisted in `localStorage`),
+  independently scrollable, with live debounced server-side search (`?q=`),
+  publication status indicators, quick-create (`+`), and a sticky link to the
+  full collection table (`seder-aze.50`).
+- Collapsible and drag-resizable primary admin sidebar (wider `280px` default,
+  `220px`–`420px` resize range, keyboard and double-click reset, persisted in
+  `localStorage`).
+- Fluid (`clamp(290px, 26%, 360px)`) and collapsible right-hand Publishing rail
+  in the record editor with header and panel toggles persisted in `localStorage`.
+- `task build:musl` task for explicit Linux musl cross-compilation.
+
+### Changed
+
+- Replaced the dashboard's repetitive collection-card grids with a calm editorial
+  workbench featuring live summary metrics (`Total entries`, `Published`,
+  `Drafts & changes`, `Scheduled`), non-overflowing `Needs attention` and
+  `Recently updated` lists, a compact `Collections` and `Vocabularies` index
+  with quick-create links, and a compact `Recent activity` feed.
+- Upgraded shared UI library primitives in `components.css` (`.ui-table`,
+  `.ui-table-scroll`, `.ui-details`, `.ui-box--flush`) and `ui::data_table`,
+  migrating Revision history, Audit log, Users, API tokens, and the
+  `/design-system` Data table specimen to the shared primitives.
+- Changed `task build` in `Taskfile.yml` to build the native host release
+  binary by default.
+
+### Fixed
+
+- Added explicit `command: ["cargo", "run", "--bin", "seder"]` in
+  `docker/docker-compose.yml` so `task dev` and `task dev:force` work reliably
+  even with cached dev images.
+- Fixed unstyled Revision history and Audit log tables caused by a class-name
+  typo (`records-table` instead of `ui-table`).
+
 ## [0.27.1] - 2026-12-15
 
 ### Fixed

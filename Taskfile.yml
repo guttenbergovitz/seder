@@ -29,7 +29,11 @@ tasks:
     cmds: [cargo fmt --all -- --check]
 
   build:
-    desc: Build production binary for Linux musl
+    desc: Build release binary for the current host
+    cmds: [cargo build --release --locked --bin seder]
+
+  build:musl:
+    desc: Build production binary for Linux musl (requires x86_64-unknown-linux-musl target)
     cmds: [cargo build --release --locked --bin seder --target x86_64-unknown-linux-musl]
 
   test:

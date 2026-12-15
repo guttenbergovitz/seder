@@ -414,122 +414,237 @@ async fn dashboard(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
 ) -> Html<String> {
-    let mut content = "<div class='dashboard-intro'><p class='eyebrow'>Your editorial workspace</p><h1>A little order in a world of content.</h1><p>Choose a content type to edit drafts and publish changes.</p></div>".to_owned();
-    for (heading, definitions) in [
-        (
-            "Content collections",
-            state.registry.collections.iter().collect(),
-        ),
-        (
-            "Reusable components",
-            state.registry.components.iter().collect(),
-        ),
-        (
-            "Vocabularies",
-            editable_taxonomies(&state.registry).collect::<Vec<_>>(),
-        ),
-    ] {
-        if definitions.is_empty() {
-            continue;
-        }
-        content.push_str(&format!(
-            "<div class='section-heading'><h2>{heading}</h2></div><div class='collection-grid'>"
-        ));
-        for (key, definition) in definitions {
-            content.push_str(&format!(
-                "<a class='collection-card' href='/admin/{}'><span class='collection-card-icon'>{}</span><h3>{}</h3><p>{} · {} {}</p><span class='card-link'>View records {}</span></a>",
-                escape_html(key),
-                icon(Icon::Folder),
-                escape_html(&definition.name),
-                escape_html(&definition.singular_name),
-                definition.fields.len(),
-                if definition.fields.len() == 1 { "field" } else { "fields" },
-                icon(Icon::ChevronRight)
-            ));
-        }
-        content.push_str("</div>");
+    struct CollectionSummary<'a> {
+        key: &'a str,
+        name: &'a str,
+        singular_name: &'a str,
+        total: usize,
+        published: usize,
     }
 
-    // Actionable editorial overview panels: unpublished drafts/changes + recent audit activity.
-    let mut draft_rows = String::new();
-    let mut pending_items: Vec<(storage::Record, PublicationStatus)> = Vec::new();
-    for key in state.registry.collections.keys() {
+    let mut summaries: Vec<CollectionSummary<'_>> = Vec::new();
+    let mut total_entries = 0usize;
+    let mut published_entries = 0usize;
+    let mut pending_entries = 0usize;
+    let mut scheduled_entries = 0usize;
+    let mut pending_items: Vec<(storage::Record, String, PublicationStatus)> = Vec::new();
+    let mut recent_items: Vec<(storage::Record, String, PublicationStatus)> = Vec::new();
+
+    for (key, definition) in &state.registry.collections {
         if key == MEDIA_TYPE {
             continue;
         }
-        if let Ok(records) = state.service.draft_records(key, 50, 0).await {
-            let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
-            if let Ok(pub_map) = state.service.publication(&ids).await {
-                for rec in records {
-                    let st = pub_map
-                        .get(&rec.id)
-                        .map(|p| p.status)
-                        .unwrap_or(PublicationStatus::Draft);
-                    if st != PublicationStatus::Published {
-                        pending_items.push((rec, st));
-                    }
-                }
+        // ponytail: scans up to 200 drafts per collection for dashboard metrics; an aggregate repository query is the upgrade.
+        let records = state
+            .service
+            .draft_records(key, 200, 0)
+            .await
+            .unwrap_or_default();
+        let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+        let pub_map = state.service.publication(&ids).await.unwrap_or_default();
+        let mut col_published = 0usize;
+        for rec in records {
+            let publication = pub_map.get(&rec.id);
+            let status = publication
+                .map(|p| p.status)
+                .unwrap_or(PublicationStatus::Draft);
+            if publication.is_some_and(|p| {
+                p.schedule.publish_at.is_some() || p.schedule.unpublish_at.is_some()
+            }) {
+                scheduled_entries += 1;
             }
+            if status == PublicationStatus::Published {
+                col_published += 1;
+                published_entries += 1;
+            } else {
+                pending_entries += 1;
+                pending_items.push((rec.clone(), definition.name.clone(), status));
+            }
+            total_entries += 1;
+            recent_items.push((rec, definition.name.clone(), status));
+        }
+        summaries.push(CollectionSummary {
+            key: key.as_str(),
+            name: definition.name.as_str(),
+            singular_name: definition.singular_name.as_str(),
+            total: ids.len(),
+            published: col_published,
+        });
+    }
+
+    pending_items.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
+    recent_items.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
+
+    let subtitle = if total_entries == 0 {
+        String::from("No entries yet. Create your first document to begin.")
+    } else if pending_entries == 0 {
+        format!("{published_entries} published · everything up to date")
+    } else {
+        format!("{pending_entries} pending publication · {published_entries} published")
+    };
+
+    let mut content = format!(
+        "<div class='page-header'><div class='page-heading'><h1>Overview</h1><p class='dashboard-subtitle'>{}</p></div><div class='page-actions'>",
+        escape_html(&subtitle),
+    );
+    if let Some(primary) = summaries.first() {
+        if state
+            .service
+            .can_perform(primary.key, session.role, Action::Create)
+        {
+            content.push_str(&format!(
+                "<a class='button button-primary' href='/admin/{}/new'>{}<span>New {}</span></a>",
+                escape_html(primary.key),
+                icon(Icon::Plus),
+                escape_html(primary.singular_name),
+            ));
         }
     }
-    pending_items.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
-    for (rec, st) in pending_items.into_iter().take(8) {
+    content.push_str("</div></div>");
+
+    // Quiet, typographic editorial KPI strip.
+    content.push_str(&format!(
+        "<section class='dashboard-metrics' aria-label='Workspace summary'>\
+        <div class='dashboard-metric'><span class='dashboard-metric__label'>Total entries</span><strong class='dashboard-metric__value'>{total_entries}</strong></div>\
+        <div class='dashboard-metric'><span class='dashboard-metric__label'>Published</span><strong class='dashboard-metric__value'>{published_entries}</strong></div>\
+        <div class='dashboard-metric'><span class='dashboard-metric__label'>Drafts &amp; changes</span><strong class='dashboard-metric__value'>{pending_entries}</strong></div>\
+        <div class='dashboard-metric'><span class='dashboard-metric__label'>Scheduled</span><strong class='dashboard-metric__value'>{scheduled_entries}</strong></div>\
+        </section>"
+    ));
+
+    let mut draft_rows = String::new();
+    for (rec, type_name, status) in pending_items.into_iter().take(8) {
         let label = escape_html(&state.service.record_label(&rec));
         let id = escape_html(&rec.id);
-        let status = match st {
+        let status_badge = match status {
             PublicationStatus::Changed => badge("Changed", BadgeTone::Accent),
             _ => badge("Draft", BadgeTone::Neutral),
         };
         draft_rows.push_str(&format!(
-            "<tr><td><a href='/admin/records/{id}/edit'><strong>{label}</strong></a><br><small>{}</small></td><td>{status}</td></tr>",
-            escape_html(&rec.record_type),
+            "<li class='dashboard-entry-row'><a class='dashboard-entry-link' href='/admin/records/{id}/edit'><strong>{label}</strong><small>{}</small></a><div class='dashboard-entry-meta'>{status_badge}<span class='dashboard-time'>{}</span></div></li>",
+            escape_html(&type_name),
+            escape_html(&fields::display_timestamp(&rec.updated_at)),
         ));
     }
 
-    let mut panels = String::from("<div class='dashboard-panels'>");
-    panels
-        .push_str("<section class='ui-box dashboard-panel'><h2>Drafts &amp; pending changes</h2>");
+    let mut recent_rows = String::new();
+    for (rec, type_name, status) in recent_items.into_iter().take(6) {
+        let label = escape_html(&state.service.record_label(&rec));
+        let id = escape_html(&rec.id);
+        let status_badge = match status {
+            PublicationStatus::Published => badge("Published", BadgeTone::Success),
+            PublicationStatus::Changed => badge("Changed", BadgeTone::Accent),
+            PublicationStatus::Draft => badge("Draft", BadgeTone::Neutral),
+        };
+        recent_rows.push_str(&format!(
+            "<li class='dashboard-entry-row'><a class='dashboard-entry-link' href='/admin/records/{id}/edit'><strong>{label}</strong><small>{}</small></a><div class='dashboard-entry-meta'>{status_badge}<span class='dashboard-time'>{}</span></div></li>",
+            escape_html(&type_name),
+            escape_html(&fields::display_timestamp(&rec.updated_at)),
+        ));
+    }
+
+    content.push_str("<div class='dashboard-workbench'><div class='dashboard-main ui-stack'>");
+    content.push_str("<section class='ui-box dashboard-panel'><div class='dashboard-panel__header'><h2>Needs attention</h2><span class='field-note'>Drafts &amp; unpublished edits</span></div>");
     if draft_rows.is_empty() {
-        panels.push_str(
+        content.push_str(
             "<p class='field-note'>All collection entries are published and up to date.</p>",
         );
     } else {
-        panels.push_str(&data_table(
-            "record-table",
-            &["Entry", "Status"],
-            &draft_rows,
+        content.push_str(&format!(
+            "<ul class='dashboard-entry-list'>{draft_rows}</ul>"
         ));
     }
-    panels.push_str("</section>");
+    content.push_str("</section>");
+
+    content.push_str("<section class='ui-box dashboard-panel'><div class='dashboard-panel__header'><h2>Recently updated</h2></div>");
+    if recent_rows.is_empty() {
+        content.push_str("<p class='field-note'>No entries created yet.</p>");
+    } else {
+        content.push_str(&format!(
+            "<ul class='dashboard-entry-list'>{recent_rows}</ul>"
+        ));
+    }
+    content.push_str("</section></div>");
+
+    // Secondary editorial column: compact collection index + recent audit log.
+    content.push_str("<div class='dashboard-aside ui-stack'>");
+    if !summaries.is_empty() {
+        content.push_str("<section class='ui-box dashboard-panel'><div class='dashboard-panel__header'><h2>Collections</h2></div><ul class='dashboard-type-list'>");
+        for item in &summaries {
+            let create_link = if state
+                .service
+                .can_perform(item.key, session.role, Action::Create)
+            {
+                format!(
+                    "<a class='nav-pane__icon-btn' href='/admin/{}/new' aria-label='New {}' title='New {}'>{}</a>",
+                    escape_html(item.key),
+                    escape_html(item.singular_name),
+                    escape_html(item.singular_name),
+                    icon(Icon::Plus),
+                )
+            } else {
+                String::new()
+            };
+            content.push_str(&format!(
+                "<li class='dashboard-type-row'><a class='dashboard-type-row__link' href='/admin/{}'><strong>{}</strong><span class='dashboard-type-row__counts'>{} / {} published</span></a>{create_link}</li>",
+                escape_html(item.key),
+                escape_html(item.name),
+                item.published,
+                item.total,
+            ));
+        }
+        content.push_str("</ul></section>");
+    }
+
+    let vocabularies: Vec<_> = editable_taxonomies(&state.registry).collect();
+    if !vocabularies.is_empty() {
+        content.push_str("<section class='ui-box dashboard-panel'><div class='dashboard-panel__header'><h2>Vocabularies</h2></div><ul class='dashboard-type-list'>");
+        for (key, definition) in vocabularies {
+            let create_link = if state.service.can_perform(key, session.role, Action::Create) {
+                format!(
+                    "<a class='nav-pane__icon-btn' href='/admin/{}/new' aria-label='New {}' title='New {}'>{}</a>",
+                    escape_html(key),
+                    escape_html(&definition.singular_name),
+                    escape_html(&definition.singular_name),
+                    icon(Icon::Plus),
+                )
+            } else {
+                String::new()
+            };
+            content.push_str(&format!(
+                "<li class='dashboard-type-row'><a class='dashboard-type-row__link' href='/admin/{}'><strong>{}</strong><span class='dashboard-type-row__counts'>{}</span></a>{create_link}</li>",
+                escape_html(key),
+                escape_html(&definition.name),
+                escape_html(&definition.singular_name),
+            ));
+        }
+        content.push_str("</ul></section>");
+    }
 
     if session.role.can_manage_users() {
-        panels.push_str("<section class='ui-box dashboard-panel'><h2>Recent audit activity</h2>");
+        content.push_str("<section class='ui-box dashboard-panel'><div class='dashboard-panel__header'><h2>Recent activity</h2><a class='dashboard-panel__more' href='/admin/settings/audit'>View all →</a></div>");
         if let Ok(events) = state.service.list_audit_events(8, 0).await {
             if events.is_empty() {
-                panels.push_str("<p class='field-note'>No recent audit events.</p>");
+                content.push_str("<p class='field-note'>No recent audit events.</p>");
             } else {
                 let mut audit_rows = String::new();
                 for event in &events {
                     audit_rows.push_str(&format!(
-                        "<tr><td><strong>{}</strong></td><td>{}</td><td><code>{}/{}</code></td></tr>",
+                        "<li class='dashboard-activity-row'><div class='dashboard-activity-row__top'><strong>{}</strong>{}</div><code class='dashboard-activity-row__resource'>{}/{}</code></li>",
                         escape_html(&event.actor_username),
                         badge(&event.action, BadgeTone::Neutral),
                         escape_html(&event.resource_type),
-                        escape_html(&event.resource_id),
+                        escape_html(&event.resource_id[..event.resource_id.len().min(8)]),
                     ));
                 }
-                panels.push_str(&data_table(
-                    "record-table",
-                    &["Actor", "Action", "Resource"],
-                    &audit_rows,
+                content.push_str(&format!(
+                    "<ul class='dashboard-activity-list'>{audit_rows}</ul>"
                 ));
-                panels.push_str("<p class='field-note'><a href='/admin/settings/audit'>View full audit log</a></p>");
             }
         }
-        panels.push_str("</section>");
+        content.push_str("</section>");
     }
-    panels.push_str("</div>");
-    content.push_str(&panels);
+    content.push_str("</div></div>");
 
     Html(admin_page(
         &state.registry,
@@ -651,30 +766,83 @@ async fn lookup_response(link: String, lookup: fn(&str) -> Lookup) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct NavigationQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
 async fn navigation_records(
     Extension(state): Extension<AppState>,
     Path(record_type): Path<String>,
+    Query(query): Query<NavigationQuery>,
 ) -> Response {
     if !state.registry.collections.contains_key(&record_type) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let records = match state.service.draft_records(&record_type, 100, 0).await {
+    let limit = query.limit.unwrap_or(30).clamp(1, 50);
+    let search = query.q.trim().to_lowercase();
+    // ponytail: scans up to 1000 drafts in memory for filtering; a repository search query is the upgrade.
+    let records = match state.service.draft_records(&record_type, 1000, 0).await {
         Ok(records) => records,
         Err(error) => return internal_error(error),
     };
-    let items = records
+    let mut matching: Vec<_> = records
         .into_iter()
         .map(|record| {
-            let href = format!("/admin/records/{}/edit", record.id);
-            format!(
-                "<a class='nav-record' href='{}'><span>{}</span><small>{}</small></a>",
-                escape_html(&href),
-                escape_html(&state.service.record_label(&record)),
-                escape_html(&record.id[..record.id.len().min(8)]),
-            )
+            let label = state.service.record_label(&record);
+            (record, label)
         })
-        .collect::<String>();
-    Html(items).into_response()
+        .filter(|(record, label)| {
+            search.is_empty()
+                || label.to_lowercase().contains(&search)
+                || record.id.to_lowercase().contains(&search)
+        })
+        .collect();
+    let total = matching.len();
+    matching.truncate(limit);
+    let shown = matching.len();
+    let ids: Vec<String> = matching
+        .iter()
+        .map(|(record, _)| record.id.clone())
+        .collect();
+    let publications = match state.service.publication(&ids).await {
+        Ok(map) => map,
+        Err(error) => return internal_error(error),
+    };
+    let mut html =
+        format!("<div class='nav-record-list' data-total='{total}' data-shown='{shown}'>");
+    if matching.is_empty() {
+        let message = if search.is_empty() {
+            "No records yet."
+        } else {
+            "No matching records."
+        };
+        html.push_str(&format!("<p class='nav-record-empty'>{message}</p>"));
+    } else {
+        for (record, label) in matching {
+            let href = format!("/admin/records/{}/edit", record.id);
+            let (status_key, status_label) = match publications.get(&record.id).map(|p| p.status) {
+                Some(PublicationStatus::Published) => ("published", "Published"),
+                Some(PublicationStatus::Changed) => ("changed", "Changed"),
+                Some(PublicationStatus::Draft) | None => ("draft", "Draft"),
+            };
+            html.push_str(&format!(
+                "<a class='nav-record' href='{}'><span class='nav-record__title'>{}</span><span class='nav-record__meta'><span class='nav-record__status nav-record__status--{status_key}'>{status_label}</span><small>{}</small></span></a>",
+                escape_html(&href),
+                escape_html(&label),
+                escape_html(&record.id[..record.id.len().min(8)]),
+            ));
+        }
+        if total > shown {
+            html.push_str(&format!(
+                "<p class='nav-record-more'>Showing {shown} of {total} — refine filter or open full table.</p>"
+            ));
+        }
+    }
+    html.push_str("</div>");
+    Html(html).into_response()
 }
 
 async fn record_options(
@@ -1912,10 +2080,9 @@ async fn audit_log_page(
     };
     let mut rows = String::new();
     for event in &events {
-        let time = schema::value::rfc3339_from_unix(&event.timestamp)
-            .unwrap_or_else(|| event.timestamp.clone());
+        let time = fields::display_timestamp(&event.timestamp);
         rows.push_str(&format!(
-            "<tr><td>{}</td><td><strong>{}</strong></td><td>{}</td><td><code>{}/{}</code></td></tr>",
+            "<tr><td class='ui-table__cell--mono'>{}</td><td><strong>{}</strong></td><td>{}</td><td class='ui-table__cell--mono'><code>{}/{}</code></td></tr>",
             escape_html(&time),
             escape_html(&event.actor_username),
             ui::badge(&event.action, ui::BadgeTone::Neutral),
@@ -1929,9 +2096,9 @@ async fn audit_log_page(
         )
     } else {
         format!(
-            "<div class='page-header'><div class='page-heading'><h1>Audit log</h1></div></div>{}",
+            "<div class='page-header'><div class='page-heading'><h1>Audit log</h1></div></div><section class='ui-box ui-box--flush'>{}</section>",
             ui::data_table(
-                "records-table",
+                "ui-table",
                 &["Time", "Actor", "Action", "Resource"],
                 &rows
             ),

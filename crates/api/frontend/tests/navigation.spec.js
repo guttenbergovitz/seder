@@ -70,6 +70,83 @@ test('content navigation opens a record layer and returns to the type list', asy
   await expect(page.locator('[data-nav-group=content]')).toBeVisible();
 });
 
+test('records pane filters records, collapses, and editor publishing rail collapses', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/admin/login');
+  await page.getByLabel('Username').fill('editor');
+  await page.getByLabel('Password').fill('local-browser-test');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  const token = 'local-browser-graphql';
+  const create = async title => {
+    const response = await page.request.post('/graphql', {
+      headers: { authorization: `Bearer ${token}` },
+      data: { query: `mutation { createDocument(type:"articles", data:{title:"${title}"}) { id } }` },
+    });
+    const body = await response.json();
+    expect(body.errors).toBeUndefined();
+    return body.data.createDocument.id;
+  };
+  const uniqueA = `PaneAlpha-${Date.now()}`;
+  const uniqueB = `PaneBeta-${Date.now()}`;
+  const idA = await create(uniqueA);
+  await create(uniqueB);
+
+  await page.locator('[data-nav-group=content]').getByRole('link', { name: 'Articles' }).click();
+  const layer = page.locator('[data-nav-layer=records]');
+  await expect(layer).toBeVisible();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  const search = layer.locator('[data-nav-search]');
+  await search.fill(uniqueA);
+  await expect(layer.locator('a.nav-record')).toHaveCount(1);
+  await expect(layer.locator('a.nav-record').first()).toContainText(uniqueA);
+
+  await layer.locator('[data-nav-pane-collapse]').click();
+  await expect(layer).toBeHidden();
+  const restore = page.locator('[data-nav-pane-expand]');
+  await expect(restore).toBeVisible();
+
+  await page.goto(`/admin/records/${idA}/edit`);
+  await expect(layer).toBeHidden();
+  await expect(restore).toBeVisible();
+  await restore.click();
+  await expect(layer).toBeVisible();
+
+  const publishPanel = page.locator('#publishing');
+  await expect(publishPanel).toBeVisible();
+  const railToggle = page.locator('.page-actions [data-rail-toggle]');
+  await railToggle.click();
+  await expect(publishPanel).toBeHidden();
+  await expect(railToggle).toHaveAttribute('aria-expanded', 'false');
+  await page.reload();
+  await expect(publishPanel).toBeHidden();
+  await railToggle.click();
+  await expect(publishPanel).toBeVisible();
+  await expect(railToggle).toHaveAttribute('aria-expanded', 'true');
+
+  // Verify primary sidebar collapse, restore, and resize, plus zero dashboard panel overflow.
+  await page.goto('/admin/dashboard');
+  const overflow = await page.evaluate(() =>
+    [...document.querySelectorAll('.dashboard-panel')].some(el => el.scrollWidth > el.clientWidth + 1)
+  );
+  expect(overflow).toBe(false);
+
+  const sidebar = page.locator('.admin-sidebar');
+  const initialWidth = (await sidebar.boundingBox()).width;
+  expect(initialWidth).toBeGreaterThanOrEqual(275);
+  await page.locator('[data-resize-target="sidebar"]').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(async () => (await sidebar.boundingBox()).width).toBeGreaterThan(initialWidth);
+
+  await page.locator('[data-sidebar-collapse]').click();
+  await expect(sidebar).toBeHidden();
+  await expect(page.locator('[data-sidebar-expand]')).toBeVisible();
+  await page.reload();
+  await expect(sidebar).toBeHidden();
+  await page.locator('[data-sidebar-expand]').click();
+  await expect(sidebar).toBeVisible();
+});
+
 test('navigation disclosures work without JavaScript', async ({ browser, baseURL }) => {
   const context = await browser.newContext({ baseURL, javaScriptEnabled: false });
   try {

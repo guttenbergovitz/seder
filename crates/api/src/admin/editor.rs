@@ -382,7 +382,7 @@ pub(super) fn render_editor(
             escape_html(id),
         ));
     }
-    content.push_str("<a class='button button-secondary publish-jump' href='#publishing'>Publishing</a></div></div><div data-editor-notice role='status'></div>");
+    content.push_str("<button type='button' class='button button-secondary editor-rail-toggle' data-rail-toggle aria-expanded='true' aria-controls='editor-rail'><span data-rail-toggle-label>Hide publishing</span></button><a class='button button-secondary publish-jump' href='#publishing'>Publishing</a></div></div><div data-editor-notice role='status'></div>");
     if let (Some(id), Some(ctx)) = (record_id, locale_ctx) {
         if !ctx.completeness.is_empty() {
             content.push_str("<nav class='locale-switcher' aria-label='Locales'>");
@@ -603,7 +603,7 @@ pub(super) fn render_editor(
         content.push_str("</section>");
     }
     content.push_str(relation_datalists);
-    content.push_str("</div><div class='editor-rail ui-stack'>");
+    content.push_str("</div><div id='editor-rail' class='editor-rail ui-stack' data-editor-rail>");
     let (panel, dialogs) =
         render_publish_panel(record_id, publication, csrf_token, schedule_feedback);
     content.push_str(&panel);
@@ -653,25 +653,24 @@ pub(super) fn render_editor(
                     String::from("<span class='field-note'>Active draft</span>")
                 } else {
                     format!(
-                        "<form method='post' action='/admin/records/{}/revisions/{}/restore' data-confirm='Restore revision #{} as a new draft revision? History is preserved.'><input type='hidden' name='csrf_token' value='{}'><button type='submit' class='button button-secondary'>Restore</button></form>",
+                        "<form method='post' action='/admin/records/{}/revisions/{}/restore' data-confirm='Restore revision #{} as a new draft revision? History is preserved.'><input type='hidden' name='csrf_token' value='{}'><button type='submit' class='button button-secondary button-small'>Restore</button></form>",
                         escape_html(id),
                         rev.revision,
                         rev.revision,
                         escape_html(csrf_token),
                     )
                 };
-                let saved_at = schema::value::rfc3339_from_unix(&rev.created_at)
-                    .unwrap_or_else(|| rev.created_at.clone());
+                let saved_at = super::fields::display_timestamp(&rev.created_at);
                 rows.push_str(&format!(
-                    "<tr><td><strong>#{}</strong> {badges}{diff_note}</td><td>{}</td><td>{action_cell}</td></tr>",
+                    "<tr><td><div class='ui-cluster u-gap-small'><strong>#{}</strong>{badges}</div>{diff_note}</td><td class='ui-table__cell--mono'>{}</td><td class='ui-table__cell--actions'>{action_cell}</td></tr>",
                     rev.revision,
                     escape_html(&saved_at),
                 ));
             }
             content.push_str(&format!(
-                "<details class='ui-box revision-history'><summary><strong>Revision history ({})</strong></summary><div class='revision-history__body'>{}</div></details>",
-                revisions.len(),
-                ui::data_table("records-table", &["Revision", "Saved", "Action"], &rows),
+                "<details class='ui-details revision-history'><summary><span>Revision history</span>{}</summary><div class='revision-history__body'>{}</div></details>",
+                ui::badge(&revisions.len().to_string(), ui::BadgeTone::Neutral),
+                ui::data_table("ui-table", &["Revision", "Saved", "Action"], &rows),
             ));
         }
     }

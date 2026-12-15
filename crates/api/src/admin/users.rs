@@ -413,7 +413,7 @@ async fn render_page(
         content.push_str(&alert("", "No user accounts exist yet."));
     } else {
         content.push_str(&data_table(
-            "record-table",
+            "ui-table",
             &["User", "Status", "Role & access", "Password reset"],
             &rows,
         ));
@@ -455,12 +455,12 @@ async fn render_page(
                 String::new()
             };
             token_rows.push_str(&format!(
-                "<tr><td><strong>{tname}</strong></td><td>{status_cell}</td><td>{}</td><td>{action_cell}</td></tr>",
+                "<tr><td><strong>{tname}</strong></td><td>{status_cell}</td><td class='ui-table__cell--mono'>{}</td><td class='ui-table__cell--actions'>{action_cell}</td></tr>",
                 escape_html(&display_timestamp(&token.created_at)),
             ));
         }
         content.push_str(&data_table(
-            "record-table",
+            "ui-table",
             &["Label", "Status", "Created", "Action"],
             &token_rows,
         ));

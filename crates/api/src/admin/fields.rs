@@ -192,7 +192,8 @@ pub(super) fn render_publish_panel(
         ""
     };
     let mut html = format!(
-        "<aside id='publishing' class='ui-box ui-stack publish-card' aria-labelledby='publishing-title' data-publish-panel data-status='{key}'><div class='ui-stack u-gap-small'><h2 id='publishing-title'>Publishing</h2><span class='badge {tone}'>{label}</span><div role='status' data-editor-dirty></div></div><div class='ui-stack u-gap-small publish-actions'>{}{}</div>",
+        "<aside id='publishing' class='ui-box ui-stack publish-card' aria-labelledby='publishing-title' data-publish-panel data-status='{key}'><div class='ui-stack u-gap-small'><div class='publish-card__header'><h2 id='publishing-title'>Publishing</h2><button type='button' class='nav-pane__icon-btn publish-card__collapse' data-rail-toggle aria-expanded='true' aria-controls='editor-rail' aria-label='Collapse publishing panel' title='Collapse publishing panel'>{}</button></div><span class='badge {tone}'>{label}</span><div role='status' data-editor-dirty></div></div><div class='ui-stack u-gap-small publish-actions'>{}{}</div>",
+        ui::icon(Icon::Close),
         action(ButtonVariant::Secondary, "Save draft", Some(Icon::Save), true, "", " form='editor-form' name='__intent' value='save' data-save-draft"),
         action(ButtonVariant::Primary, publish, Some(Icon::Check), true, "", &format!(" form='editor-form' name='__intent' value='publish' data-publish{publish_hidden}{allow_clean_publish}")),
     );

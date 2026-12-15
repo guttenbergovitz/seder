@@ -49,34 +49,69 @@ wideNavigation.addEventListener('change', event => {
   if (event.matches && navigation) navigation.open = true;
 });
 
+const adminShell = document.querySelector('.admin-shell');
 const recordLayer = document.querySelector('[data-nav-layer="records"]');
 const typeLinks = document.querySelectorAll('[data-nav-type]');
 const typeGroup = document.querySelector('[data-nav-group="content"]');
 const layerTitle = recordLayer?.querySelector('[data-nav-layer-title]');
+const layerCount = recordLayer?.querySelector('[data-nav-layer-count]');
+const layerNewLink = recordLayer?.querySelector('[data-nav-new]');
+const layerAllLink = recordLayer?.querySelector('[data-nav-all]');
+const layerSearch = recordLayer?.querySelector('[data-nav-search]');
 const recordItems = recordLayer?.querySelector('[data-nav-records]');
+const paneRestoreButton = document.querySelector('[data-nav-pane-expand]');
+const paneRestoreLabel = paneRestoreButton?.querySelector('[data-nav-pane-expand-label]');
 
 const NAV_TYPE_KEY = 'seder-nav-record-type';
+const NAV_PANE_COLLAPSED_KEY = 'seder-records-pane-collapsed';
+let activeNavType = null;
+let navFetchController = null;
+let navSearchTimer = null;
 
-async function openRecordLayer(link) {
-  if (!recordLayer || !typeGroup || !layerTitle || !recordItems) return;
-  const type = link.pathname.split('/').filter(Boolean).at(-1);
-  const title = link.querySelector('span')?.textContent?.trim() || type;
+function isRecordPaneCollapsed() {
   try {
-    sessionStorage.setItem(NAV_TYPE_KEY, type);
+    return localStorage.getItem(NAV_PANE_COLLAPSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function setRecordPaneCollapsed(collapsed) {
+  try {
+    localStorage.setItem(NAV_PANE_COLLAPSED_KEY, collapsed ? 'true' : 'false');
   } catch {}
-  typeGroup.hidden = true;
-  recordLayer.hidden = false;
-  layerTitle.textContent = title;
+  if (!recordLayer || !activeNavType) return;
+  recordLayer.hidden = collapsed;
+  if (adminShell) {
+    adminShell.dataset.recordsPane = collapsed ? 'collapsed' : 'open';
+  }
+  if (paneRestoreButton) {
+    paneRestoreButton.hidden = !collapsed;
+  }
+}
+
+async function loadRecordItems(type, query = '') {
+  if (!recordItems) return;
+  navFetchController?.abort();
+  navFetchController = new AbortController();
+  const params = new URLSearchParams({ limit: '30' });
+  if (query.trim()) params.set('q', query.trim());
   recordItems.innerHTML = '<p class="nav-record-loading">Loading records…</p>';
   try {
-    const response = await fetch(`/admin/${encodeURIComponent(type)}/navigation`, {
+    const response = await fetch(`/admin/${encodeURIComponent(type)}/navigation?${params}`, {
       headers: { Accept: 'text/html' },
       credentials: 'same-origin',
+      signal: navFetchController.signal,
     });
     if (!response.ok) throw new Error('Could not load records');
     recordItems.innerHTML = await response.text();
-    recordItems.querySelectorAll('a').forEach(item => {
-      const currentRecord = document.querySelector('[data-nav-current-record]');
+    const list = recordItems.querySelector('[data-total]');
+    if (layerCount && list) {
+      const total = Number(list.dataset.total || '0');
+      layerCount.textContent = `${total}`;
+    }
+    const currentRecord = document.querySelector('[data-nav-current-record]');
+    recordItems.querySelectorAll('a.nav-record').forEach(item => {
       const id = item.pathname.split('/').filter(Boolean).at(-2);
       if (currentRecord?.dataset.recordId === id) item.setAttribute('aria-current', 'page');
       item.addEventListener('click', event => {
@@ -85,15 +120,44 @@ async function openRecordLayer(link) {
         window.location.assign(item.href);
       });
     });
-  } catch {
+  } catch (error) {
+    if (error?.name === 'AbortError') return;
     recordItems.innerHTML = '<p class="nav-record-loading" role="status">Could not load records.</p>';
   }
 }
 
+async function openRecordLayer(link, { expand = true } = {}) {
+  if (!recordLayer || !typeGroup || !layerTitle || !recordItems) return;
+  const type = link.pathname.split('/').filter(Boolean).at(-1);
+  const title = link.querySelector('span')?.textContent?.trim() || type;
+  const switchedType = activeNavType !== type;
+  activeNavType = type;
+  try {
+    sessionStorage.setItem(NAV_TYPE_KEY, type);
+  } catch {}
+  typeLinks.forEach(item => {
+    item.classList.toggle('is-pane-active', item === link);
+  });
+  layerTitle.textContent = title;
+  if (paneRestoreLabel) paneRestoreLabel.textContent = title;
+  if (layerCount) layerCount.textContent = '';
+  if (layerNewLink) layerNewLink.href = `/admin/${encodeURIComponent(type)}/new`;
+  if (layerAllLink) layerAllLink.href = `/admin/${encodeURIComponent(type)}`;
+  if (switchedType && layerSearch) layerSearch.value = '';
+  const collapsed = expand ? false : isRecordPaneCollapsed();
+  setRecordPaneCollapsed(collapsed);
+  await loadRecordItems(type, layerSearch?.value || '');
+}
+
 function showTypeLayer() {
   if (!recordLayer || !typeGroup) return;
+  navFetchController?.abort();
+  activeNavType = null;
   recordLayer.hidden = true;
   typeGroup.hidden = false;
+  typeLinks.forEach(item => item.classList.remove('is-pane-active'));
+  if (adminShell) delete adminShell.dataset.recordsPane;
+  if (paneRestoreButton) paneRestoreButton.hidden = true;
   try {
     sessionStorage.removeItem(NAV_TYPE_KEY);
   } catch {}
@@ -102,12 +166,12 @@ function showTypeLayer() {
 typeLinks.forEach(link => link.addEventListener('click', event => {
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
-  openRecordLayer(link);
+  openRecordLayer(link, { expand: true });
 }));
 
 document.addEventListener('click', event => {
   const link = event.target.closest('a[href]');
-  if (!link || link.matches('[data-nav-type], .nav-record')) return;
+  if (!link || link.matches('[data-nav-type], .nav-record, [data-nav-new], [data-nav-all]')) return;
   try {
     sessionStorage.removeItem(NAV_TYPE_KEY);
   } catch {}
@@ -115,6 +179,24 @@ document.addEventListener('click', event => {
 
 recordLayer?.querySelector('[data-nav-back]')?.addEventListener('click', () => {
   showTypeLayer();
+});
+
+recordLayer?.querySelector('[data-nav-pane-collapse]')?.addEventListener('click', () => {
+  setRecordPaneCollapsed(true);
+});
+
+paneRestoreButton?.addEventListener('click', () => {
+  setRecordPaneCollapsed(false);
+  layerSearch?.focus();
+});
+
+layerSearch?.addEventListener('input', () => {
+  if (!activeNavType) return;
+  clearTimeout(navSearchTimer);
+  const query = layerSearch.value;
+  navSearchTimer = setTimeout(() => {
+    loadRecordItems(activeNavType, query);
+  }, 180);
 });
 
 if (typeGroup) {
@@ -125,8 +207,160 @@ if (typeGroup) {
   } catch {}
   const selectedType = currentRecord?.dataset.recordType || rememberedType;
   const link = [...typeLinks].find(item => item.pathname.endsWith(`/${selectedType}`));
-  if (link) openRecordLayer(link);
+  if (link) openRecordLayer(link, { expand: false });
   else showTypeLayer();
+}
+
+{
+  const railForm = document.querySelector('[data-editor-form]');
+  const railToggles = document.querySelectorAll('[data-rail-toggle]');
+  const EDITOR_RAIL_COLLAPSED_KEY = 'seder-editor-rail-collapsed';
+
+  function applyEditorRailState(collapsed) {
+    if (!railForm) return;
+    railForm.dataset.railCollapsed = collapsed ? 'true' : 'false';
+    railToggles.forEach(button => {
+      button.setAttribute('aria-expanded', String(!collapsed));
+      const label = button.querySelector('[data-rail-toggle-label]');
+      if (label) label.textContent = collapsed ? 'Show publishing' : 'Hide publishing';
+    });
+  }
+
+  if (railForm && railToggles.length > 0) {
+    let savedCollapsed = false;
+    try {
+      savedCollapsed = localStorage.getItem(EDITOR_RAIL_COLLAPSED_KEY) === 'true';
+    } catch {}
+    applyEditorRailState(savedCollapsed);
+    railToggles.forEach(button => {
+      button.addEventListener('click', () => {
+        const next = railForm.dataset.railCollapsed !== 'true';
+        try {
+          localStorage.setItem(EDITOR_RAIL_COLLAPSED_KEY, next ? 'true' : 'false');
+        } catch {}
+        applyEditorRailState(next);
+      });
+    });
+  }
+}
+
+{
+  const shell = document.querySelector('.admin-shell');
+  const collapseBtn = document.querySelector('[data-sidebar-collapse]');
+  const expandBtn = document.querySelector('[data-sidebar-expand]');
+  const SIDEBAR_COLLAPSED_KEY = 'seder-sidebar-collapsed';
+
+  function applySidebarCollapsed(collapsed) {
+    if (!shell) return;
+    shell.dataset.sidebarCollapsed = collapsed ? 'true' : 'false';
+    if (expandBtn) expandBtn.hidden = !collapsed;
+  }
+
+  if (shell && (collapseBtn || expandBtn)) {
+    let collapsed = false;
+    try {
+      collapsed = localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+    } catch {}
+    applySidebarCollapsed(collapsed);
+    collapseBtn?.addEventListener('click', () => {
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, 'true');
+      } catch {}
+      applySidebarCollapsed(true);
+    });
+    expandBtn?.addEventListener('click', () => {
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, 'false');
+      } catch {}
+      applySidebarCollapsed(false);
+    });
+  }
+
+  const resizeConfigs = {
+    sidebar: {
+      cssVar: '--sidebar-width',
+      storageKey: 'seder-sidebar-width',
+      min: 220,
+      max: 420,
+      defaultWidth: 280,
+    },
+    'nav-pane': {
+      cssVar: '--nav-pane-width',
+      storageKey: 'seder-nav-pane-width',
+      min: 240,
+      max: 440,
+      defaultWidth: 312,
+    },
+  };
+
+  function applySavedWidth(config) {
+    if (!shell) return;
+    try {
+      const raw = Number(localStorage.getItem(config.storageKey));
+      if (Number.isFinite(raw) && raw >= config.min && raw <= config.max) {
+        shell.style.setProperty(config.cssVar, `${Math.round(raw)}px`);
+      }
+    } catch {}
+  }
+
+  if (shell) {
+    Object.values(resizeConfigs).forEach(applySavedWidth);
+    document.querySelectorAll('[data-resize-target]').forEach(handle => {
+      const config = resizeConfigs[handle.dataset.resizeTarget];
+      if (!config) return;
+      const pane = handle.parentElement;
+      const setWidth = width => {
+        const clamped = Math.round(Math.min(config.max, Math.max(config.min, width)));
+        shell.style.setProperty(config.cssVar, `${clamped}px`);
+        try {
+          localStorage.setItem(config.storageKey, String(clamped));
+        } catch {}
+      };
+
+      handle.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || !pane) return;
+        event.preventDefault();
+        handle.classList.add('is-resizing');
+        handle.setPointerCapture(event.pointerId);
+        const startX = event.clientX;
+        const startWidth = pane.getBoundingClientRect().width;
+        const onMove = moveEvent => {
+          setWidth(startWidth + (moveEvent.clientX - startX));
+        };
+        const onEnd = () => {
+          handle.classList.remove('is-resizing');
+          handle.removeEventListener('pointermove', onMove);
+          handle.removeEventListener('pointerup', onEnd);
+          handle.removeEventListener('pointercancel', onEnd);
+        };
+        handle.addEventListener('pointermove', onMove);
+        handle.addEventListener('pointerup', onEnd);
+        handle.addEventListener('pointercancel', onEnd);
+      });
+
+      handle.addEventListener('dblclick', () => {
+        shell.style.removeProperty(config.cssVar);
+        try {
+          localStorage.removeItem(config.storageKey);
+        } catch {}
+      });
+
+      handle.addEventListener('keydown', event => {
+        if (!pane) return;
+        const current = pane.getBoundingClientRect().width;
+        if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          setWidth(current + 16);
+        } else if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          setWidth(current - 16);
+        } else if (event.key === 'Home') {
+          event.preventDefault();
+          setWidth(config.defaultWidth);
+        }
+      });
+    });
+  }
 }
 
 function renameOrderedInputs(scope, from, to) {
