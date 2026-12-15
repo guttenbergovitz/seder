@@ -1,9 +1,9 @@
 # Seder design system
 
 **Status:** Living specification for the server-rendered administrator interface.
-The current interface implements the colour, font, icon and component rules.
-The breakpoint typography scale marked **Target** is an agreed design direction
-and is not yet fully applied in `admin.css`.
+The current interface implements the colour, font, icon, Major Third (`1.25`)
+breakpoint typography scale, `1.5rem` (24px) baseline vertical rhythm, reduced
+motion, and component rules in `admin.css` and `components.css`.
 
 ## Purpose
 

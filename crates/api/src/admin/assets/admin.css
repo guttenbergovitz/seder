@@ -78,10 +78,59 @@
   --font-ui: 'DM Sans', sans-serif;
   --font-display: 'DM Serif Text', Georgia, serif;
   --font-mono: 'DM Mono', monospace;
+  /* Typographic vertical rhythm: 15px body * 1.6 = 24px (1.5rem) baseline */
+  --rhythm: 1.5rem;
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+  --space-8: 4.5rem;
+  /* Major Third (1.25) modular typographic scale */
+  --type-xs: 0.75rem;
+  --type-sm: 0.8125rem;
+  --type-ui: 0.875rem;
+  --type-body: 0.9375rem;
+  --type-lead: 1rem;
+  --type-h3: 1.0625rem;
+  --type-card-title: 1.125rem;
+  --type-section-title: 1.25rem;
+  --type-h2: 1.5rem;
+  --type-login-title: 2rem;
+  --type-h1: 2.25rem;
   --radius-control: 9px;
   --radius-panel: 14px;
   --radius-list-item: 11px;
-  --gap-list: 14px;
+  --gap-list: var(--space-3);
+}
+
+@media (max-width: 1050px) {
+  :root {
+    --type-h1: 2rem;
+    --type-login-title: 1.875rem;
+    --type-h2: 1.375rem;
+  }
+}
+
+@media (max-width: 800px) {
+  :root {
+    --type-h1: 1.75rem;
+    --type-login-title: 1.75rem;
+    --type-h2: 1.25rem;
+    --type-section-title: 1.125rem;
+  }
+}
+
+@media (max-width: 560px) {
+  :root {
+    --type-h1: 1.5rem;
+    --type-login-title: 1.5rem;
+    --type-h2: 1.1875rem;
+    --type-card-title: 1rem;
+    --type-h3: 1rem;
+  }
 }
 
 :root[data-theme='dark'] {
@@ -123,8 +172,8 @@ body {
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-ui);
-  font-size: 15px;
-  line-height: 1.55;
+  font-size: var(--type-body);
+  line-height: 1.6;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -174,28 +223,33 @@ h1,
 h2,
 h3 {
   color: var(--text-strong);
-  font-family: var(--font-display);
-  font-weight: 400;
 }
 
 h1 {
-  margin-bottom: 12px;
-  font-size: clamp(42px, 5vw, 56px);
-  line-height: 1.04;
-  letter-spacing: -0.026em;
+  margin-bottom: var(--space-3);
+  font-family: var(--font-display);
+  font-weight: 400;
+  font-size: var(--type-h1);
+  line-height: 1.15;
+  letter-spacing: -0.02em;
 }
 
 h2 {
-  margin-bottom: 10px;
-  font-size: 29px;
-  line-height: 1.15;
-  letter-spacing: -0.018em;
+  margin-bottom: var(--space-3);
+  font-family: var(--font-ui);
+  font-weight: 400;
+  font-size: var(--type-h2);
+  line-height: 1.25;
+  letter-spacing: -0.015em;
 }
 
 h3 {
-  margin-bottom: 8px;
-  font-size: 22px;
-  line-height: 1.2;
+  margin-bottom: var(--space-2);
+  font-family: var(--font-ui);
+  font-weight: 500;
+  font-size: var(--type-h3);
+  line-height: 1.35;
+  letter-spacing: -0.01em;
 }
 
 :focus-visible {
@@ -709,52 +763,56 @@ h3 {
 }
 
 .dashboard-intro {
-  max-width: 740px;
-  margin-bottom: 42px;
+  max-width: 46rem;
+  margin-bottom: var(--space-6);
 }
 
 .dashboard-intro h1 {
-  max-width: 650px;
+  max-width: 40rem;
 }
 
 .dashboard-intro p {
-  max-width: 570px;
+  max-width: 36rem;
   color: var(--muted);
-  font-size: 16px;
+  font-size: var(--type-lead);
+  line-height: 1.6;
 }
 
 .section-heading {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 20px;
-  margin-bottom: 18px;
+  gap: var(--space-4);
+  margin-top: var(--space-6);
+  margin-bottom: var(--space-4);
 }
 
 .section-heading h2 {
   margin-bottom: 0;
+  font-size: var(--type-section-title);
+  font-weight: 450;
 }
 
 .section-heading span {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--type-xs);
   text-transform: uppercase;
 }
 
 .collection-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 360px));
-  gap: 18px;
+  gap: var(--space-4);
 }
 
 .collection-card {
   position: relative;
-  min-height: 205px;
-  padding: 25px;
+  min-height: 11.5rem;
+  padding: var(--space-5);
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius-panel);
   background: var(--surface);
   box-shadow: var(--shadow);
   transition: border-color 150ms ease, transform 150ms ease;
@@ -767,9 +825,9 @@ h3 {
 
 .collection-card-icon {
   display: grid;
-  width: 39px;
-  height: 39px;
-  margin-bottom: 25px;
+  width: 2.25rem;
+  height: 2.25rem;
+  margin-bottom: var(--space-4);
   place-items: center;
   border-radius: 10px;
   background: var(--accent-soft);
@@ -777,22 +835,23 @@ h3 {
 }
 
 .collection-card h3 {
-  margin-bottom: 7px;
+  margin-bottom: var(--space-2);
+  font-size: var(--type-card-title);
 }
 
 .collection-card p {
-  margin-bottom: 24px;
+  margin-bottom: var(--space-5);
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--type-sm);
 }
 
 .card-link {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: var(--space-2);
   color: var(--accent-hover);
-  font-size: 13px;
-  font-weight: 650;
+  font-size: var(--type-sm);
+  font-weight: 500;
 }
 
 .card-link .icon {
@@ -812,14 +871,15 @@ h3 {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
-  padding: 18px 22px;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
   border-bottom: 1px solid var(--border);
 }
 
 .panel-header h2 {
   margin: 0;
-  font-size: 23px;
+  font-size: var(--type-card-title);
+  font-weight: 500;
 }
 
 .panel-header span {
@@ -1081,7 +1141,8 @@ input[type='checkbox'] {
 .publish-card h2,
 .editor-sidebar h2 {
   margin: 0;
-  font-size: 22px;
+  font-size: var(--type-card-title);
+  font-weight: 500;
 }
 
 .editor-sidebar h2 {
@@ -1256,18 +1317,18 @@ html:not([data-choice-ordering]) [data-choice-controls] {
 
 .login-brand {
   display: inline-flex;
-  margin: 0 0 32px;
+  margin: 0 0 var(--space-6);
 }
 
 .login-card h1 {
-  margin-bottom: 11px;
-  font-size: 44px;
+  margin-bottom: var(--space-3);
+  font-size: var(--type-login-title);
 }
 
 .login-intro {
-  margin-bottom: 29px;
+  margin-bottom: var(--space-5);
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--type-ui);
 }
 
 .login-card .button {
@@ -1482,10 +1543,6 @@ html:not([data-choice-ordering]) [data-choice-controls] {
 
   .page-actions .button {
     flex: 1;
-  }
-
-  h1 {
-    font-size: 42px;
   }
 
   .collection-grid {
@@ -2849,5 +2906,16 @@ pre.readonly-value {
 @media (max-width: 640px) {
   .location-field__coords {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

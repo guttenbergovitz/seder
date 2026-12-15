@@ -113,60 +113,54 @@ Fallbacks must remain usable while fonts load or if a font request fails.
 
 ### Body and UI scale
 
-These sizes are stable across viewports unless a component has a documented
-responsive rule. The interface should not shrink ordinary controls merely
-because the screen is narrow.
+These sizes are stable across viewports and rooted in a **1.5rem (24px)
+typographic baseline vertical rhythm** (`15px` body × `1.6` line height).
 
-| Role | Current size | Line height or treatment |
-| --- | --- | --- |
-| Introductory copy | 16px | Regular UI or muted prose |
-| Body | 15px | 1.55 |
-| Navigation and record titles | 14px | Medium or semibold as required |
-| Buttons and compact links | 13px | 650 weight for actions |
-| Field labels and compact metadata | 12px | 650 for labels; regular for supporting text |
-| Eyebrows and table metadata | 10–11px | Mono, uppercase, letter spacing where useful |
+| Role | Token | Size | Line height / weight |
+| --- | --- | ---: | --- |
+| Introductory copy | `--type-lead` | 1rem (16px) | 1.6, regular |
+| Body | `--type-body` | 0.9375rem (15px) | 1.6 (24px = 1× `--rhythm`) |
+| Navigation and record titles | `--type-ui` | 0.875rem (14px) | 1.45, medium |
+| Buttons and compact links | `--type-sm` | 0.8125rem (13px) | 500–600 weight |
+| Field labels and compact metadata | `--type-xs` | 0.75rem (12px) | 500–600 for labels; regular for supporting text |
+| Eyebrows and table metadata | — | 10–12px | Mono, uppercase, modest tracking |
 
 Textareas use 1.65 line height for comfortable multiline editing. Code-like
 inputs use DM Mono at 12px. Inputs and textareas must not inherit display type.
 
-### Heading scale — Target
+### Heading scale (Major Third 1.25, breakpoint-driven)
 
-The agreed direction is a **breakpoint scale**, not fluid interpolation. Define
-shared custom properties for the roles below and use them for global headings
-and component heading overrides. The table records intended values; the current
-stylesheet still uses fluid `h1` and fixed component values until this target is
-implemented.
+Headings follow a calmer **Major Third (`1.25`) modular scale** in `rem` units
+with lighter weights: `h1` retains `DM Serif Text` at `400` for editorial
+character, while `h2`, section titles, and `h3` use `DM Sans` at lighter
+weights (`400`–`500`) to keep dense editorial screens airy and scannable.
 
-| Token | Above 1050px | Up to 1050px | Up to 800px | Up to 560px | Primary use |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `--type-h1` | 56px | 50px | 46px | 42px | Main page heading |
-| `--type-login-title` | 44px | 42px | 40px | 36px | Focused login heading |
-| `--type-h2` | 29px | 28px | 27px | 25px | Major sections |
-| `--type-section-title` | 26px | 25px | 24px | 23px | Form sections and publishing heading |
-| `--type-card-title` | 23px | 22px | 22px | 21px | Panel and compact card headings |
-| `--type-h3` | 22px | 22px | 22px | 20px | Collection cards and empty states |
+| Token | Above 1050px | Up to 1050px | Up to 800px | Up to 560px | Family / weight | Primary use |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| `--type-h1` | 2.25rem (36px) | 2rem (32px) | 1.75rem (28px) | 1.5rem (24px) | DM Serif Text 400 | Main page heading |
+| `--type-login-title` | 2rem (32px) | 1.875rem (30px) | 1.75rem (28px) | 1.5rem (24px) | DM Serif Text 400 | Focused login heading |
+| `--type-h2` | 1.5rem (24px) | 1.375rem (22px) | 1.25rem (20px) | 1.1875rem (19px) | DM Sans 400 | Major sections |
+| `--type-section-title` | 1.25rem (20px) | 1.25rem (20px) | 1.125rem (18px) | 1.125rem (18px) | DM Sans 450 | Form sections and section headings |
+| `--type-card-title` | 1.125rem (18px) | 1.125rem (18px) | 1.125rem (18px) | 1rem (16px) | DM Sans 500 | Panel and card headings |
+| `--type-h3` | 1.0625rem (17px) | 1.0625rem (17px) | 1.0625rem (17px) | 1rem (16px) | DM Sans 500 | Collection cards and empty states |
 
-Heading line heights remain approximately 1.04 for `h1`, 1.15 for `h2` and 1.2
-for `h3`. Local headings should use the nearest semantic role instead of adding
-new pixel values. Text sizes for controls and body copy do not participate in
-this breakpoint scale.
+Heading line heights are `1.15` for `h1`, `1.25` for `h2`, and `1.35` for `h3`.
 
-## Spacing and whitespace
+## Spacing and vertical rhythm
 
-Use a **4px base rhythm**. The most common steps are:
+Spacing is expressed in `rem` multiples/fractions of the **`--rhythm: 1.5rem`
+(24px) typographic baseline**:
 
-| Proposed token | Value | Typical use |
-| --- | ---: | --- |
-| `--space-1` | 4px | Optical adjustments and tightly paired metadata |
-| `--space-2` | 8px | Icon-to-label, label-to-control and compact gaps |
-| `--space-3` | 12px | Control padding and related inline items |
-| `--space-4` | 16px | Mobile gutters and ordinary component gaps |
-| `--space-5` | 20px | Compact panel padding and grouped actions |
-| `--space-6` | 24px | Standard card padding and section separation |
-| `--space-7` | 32px | Page introductions and major group spacing |
-| `--space-8` | 40px | Desktop page padding and generous separation |
-| `--space-9` | 48px | Desktop content gutters |
-| `--space-10` | 64px | Bottom page breathing room |
+| Token | Value | Rhythm ratio | Typical use |
+| --- | ---: | ---: | --- |
+| `--space-1` | 0.25rem (4px) | 1/6× | Optical adjustments and tightly paired metadata |
+| `--space-2` | 0.5rem (8px) | 1/3× | Icon-to-label, label-to-control and compact gaps (`--space-small`) |
+| `--space-3` | 0.75rem (12px) | 1/2× | Control padding, heading bottom rhythm, related inline items |
+| `--space-4` | 1rem (16px) | 2/3× | Mobile gutters, card grid gaps (`--space-medium`) |
+| `--space-5` | 1.5rem (24px) | 1× | Card padding and section rhythm (`--space-large`) |
+| `--space-6` | 2rem (32px) | 4/3× | Page introductions and major group spacing |
+| `--space-7` | 3rem (48px) | 2× | Desktop content gutters |
+| `--space-8` | 4.5rem (72px) | 3× | Bottom page breathing room |
 
 These are target semantic aliases for new work, not a requirement to rewrite
 every existing optical value immediately. Existing 2–3px optical adjustments,
@@ -227,9 +221,8 @@ colour, background, border, opacity, shadow and small transforms.
 - Navigation chevrons may fade in on hover or selection.
 - Motion must not delay editing, conceal content or be required to understand
   state.
-- A future `prefers-reduced-motion` rule should remove non-essential transforms
-  and transitions; until implemented, treat this as an accessibility gap rather
-  than a completed feature.
+- `@media (prefers-reduced-motion: reduce)` disables non-essential transitions
+  and animations globally in `admin.css`.
 
 ## Iconography
 
