@@ -54,6 +54,17 @@ document.addEventListener('click', event => {
     if (trigger.matches('[data-dismiss-toast]')) trigger.closest('[data-notice]').querySelector('[data-toast]').focus();
   } else if (trigger.matches('[role=tab]')) {
     selectTab(trigger);
+  } else if (trigger.matches('[data-copy-value]')) {
+    const value = trigger.dataset.copyValue || '';
+    const original = trigger.dataset.copyLabel || trigger.textContent;
+    trigger.dataset.copyLabel = original;
+    navigator.clipboard?.writeText(value).then(() => {
+      trigger.textContent = 'Copied';
+      clearTimeout(Number(trigger.dataset.copyTimer || 0));
+      trigger.dataset.copyTimer = String(setTimeout(() => {
+        trigger.textContent = original;
+      }, 2000));
+    }).catch(() => {});
   } else if (trigger.matches('[data-page]')) {
     const pagination = trigger.closest('.ui-pagination');
     for (const item of pagination.querySelectorAll('[data-page]')) {

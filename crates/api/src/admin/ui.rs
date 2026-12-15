@@ -14,6 +14,7 @@ pub enum Icon {
     Eye,
     File,
     Folder,
+    Key,
     Layout,
     LogOut,
     Moon,
@@ -21,6 +22,7 @@ pub enum Icon {
     Save,
     Sun,
     Trash,
+    User,
 }
 
 pub fn icon(icon: Icon) -> String {
@@ -37,6 +39,7 @@ pub fn icon(icon: Icon) -> String {
         Icon::Eye => ("icon", "<path d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12'/><circle cx='12' cy='12' r='3'/>"),
         Icon::File => ("icon", "<path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><path d='M14 2v6h6M8 13h8M8 17h5'/>"),
         Icon::Folder => ("icon", "<path d='M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'/>"),
+        Icon::Key => ("icon", "<circle cx='7.5' cy='15.5' r='4.5'/><path d='m21 2-9.6 9.6M15.5 7.5 19 11l2-2-3.5-3.5'/>"),
         Icon::Layout => ("icon", "<rect x='3' y='3' width='7' height='7' rx='1.5'/><rect x='14' y='3' width='7' height='7' rx='1.5'/><rect x='3' y='14' width='7' height='7' rx='1.5'/><rect x='14' y='14' width='7' height='7' rx='1.5'/>"),
         Icon::LogOut => ("icon", "<path d='M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9'/>"),
         Icon::Moon => ("icon icon-moon", "<path d='M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z'/>"),
@@ -44,6 +47,7 @@ pub fn icon(icon: Icon) -> String {
         Icon::Save => ("icon", "<path d='M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z'/><path d='M17 21v-8H7v8M7 3v5h8'/>"),
         Icon::Sun => ("icon icon-sun", "<circle cx='12' cy='12' r='4'/><path d='M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19'/>"),
         Icon::Trash => ("icon", "<path d='M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5'/>"),
+        Icon::User => ("icon", "<path d='M20 21a8 8 0 0 0-16 0'/><circle cx='12' cy='8' r='4'/>"),
     };
     format!("<svg class='{class}' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>{paths}</svg>")
 }
@@ -54,7 +58,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=27'><link rel='stylesheet' href='/admin/assets/components.css?v=3'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=22' defer></script><script src='/admin/assets/components.js?v=2' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=27'><link rel='stylesheet' href='/admin/assets/components.css?v=4'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=22' defer></script><script src='/admin/assets/components.js?v=3' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -143,7 +147,7 @@ pub fn admin_page(
         icon(Icon::ChevronRight),
     ));
     body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/settings/users'{}>{}<span>Users</span>{}</a>",
+        "<a class='nav-link{}' href='/admin/settings/users'{}>{}<span>Users &amp; access</span>{}</a>",
         if active == Some("/settings/users") {
             " active"
         } else {
@@ -154,7 +158,7 @@ pub fn admin_page(
         } else {
             ""
         },
-        icon(Icon::Edit),
+        icon(Icon::User),
         icon(Icon::ChevronRight),
     ));
     body.push_str(&format!(
@@ -206,7 +210,21 @@ pub fn admin_page(
             icon(Icon::ChevronRight)
         ));
     }
-    body.push_str("</div></details></nav></details><div class='sidebar-footer'><div class='workspace-note'><span class='workspace-dot'></span><span>Content workspace</span></div>");
+    body.push_str(&format!(
+        "</div></details></nav></details><div class='sidebar-footer'><a class='nav-link{}' href='/admin/account'{}>{}<span>My account</span>{}</a>",
+        if active == Some("/account") {
+            " active"
+        } else {
+            ""
+        },
+        if active == Some("/account") {
+            " aria-current='page'"
+        } else {
+            ""
+        },
+        icon(Icon::User),
+        icon(Icon::ChevronRight),
+    ));
     body.push_str(&format!(
         "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button class='sign-out' type='submit'>{}<span>Sign out</span></button></form></div><div class='pane-resizer' data-resize-target='sidebar' role='separator' aria-orientation='vertical' aria-label='Resize sidebar' title='Drag to resize · double-click to reset' tabindex='0'></div></aside><section class='nav-layer nav-pane' data-nav-layer='records' hidden aria-label='Records'><header class='nav-pane__header'><button type='button' class='nav-pane__icon-btn' data-nav-back aria-label='Close records pane' title='Close records pane'>{}</button><div class='nav-pane__heading'><strong data-nav-layer-title></strong><span class='nav-pane__count' data-nav-layer-count></span></div><div class='nav-pane__actions'><a class='nav-pane__icon-btn' data-nav-new href='#' aria-label='New record' title='New record'>{}</a><button type='button' class='nav-pane__icon-btn' data-nav-pane-collapse aria-label='Collapse records pane' title='Collapse records pane'>{}</button></div></header><div class='nav-pane__search'><input type='search' class='ui-input nav-pane__filter' data-nav-search placeholder='Filter records…' aria-label='Filter records' autocomplete='off'></div><div class='nav-pane__body' data-nav-records></div><footer class='nav-pane__footer'><a class='nav-pane__all-link' data-nav-all href='#'>Open full table →</a></footer><div class='pane-resizer' data-resize-target='nav-pane' role='separator' aria-orientation='vertical' aria-label='Resize records pane' title='Drag to resize · double-click to reset' tabindex='0'></div></section><div class='admin-workspace'><header class='admin-topbar'><a class='mobile-brand' href='/admin/dashboard'>Seder</a><button type='button' class='button button-secondary sidebar-restore' data-sidebar-expand hidden aria-label='Show sidebar'>{}<span>Menu</span></button><button type='button' class='button button-secondary nav-pane-restore' data-nav-pane-expand hidden aria-label='Show records pane'>{}<span data-nav-pane-expand-label>Records</span></button><span class='topbar-note'>A quiet place for thoughtful content.</span>{}</header><main class='admin-main'>{}</main></div></div>",
         escape_html(csrf_token),
@@ -465,6 +483,82 @@ pub fn data_table(class: &str, headers: &[&str], rows: &str) -> String {
     } else {
         table
     }
+}
+
+/// Renders a quiet typographic summary strip of key metrics.
+pub fn stat_grid(aria_label: &str, items: &[(&str, String, Option<&str>)]) -> String {
+    let mut html = format!(
+        "<section class='ui-stat-grid' aria-label='{}'>",
+        escape_html(aria_label)
+    );
+    for (label, value, note) in items {
+        let note_html = note
+            .map(|text| format!("<span class='ui-stat__note'>{}</span>", escape_html(text)))
+            .unwrap_or_default();
+        html.push_str(&format!(
+            "<div class='ui-stat'><span class='ui-stat__label'>{}</span><strong class='ui-stat__value'>{}</strong>{note_html}</div>",
+            escape_html(label),
+            escape_html(value),
+        ));
+    }
+    html.push_str("</section>");
+    html
+}
+
+/// Renders a user or actor identity with an avatar monogram, name, optional trusted badge markup, and metadata.
+pub fn identity(name: &str, meta: &str, badges: &str, small: bool) -> String {
+    let initial = name
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_uppercase().to_string())
+        .unwrap_or_else(|| String::from("?"));
+    let avatar_class = if small {
+        "avatar avatar--small"
+    } else {
+        "avatar"
+    };
+    let meta_html = if meta.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<span class='ui-identity__meta'>{}</span>",
+            escape_html(meta)
+        )
+    };
+    format!(
+        "<div class='ui-identity'><span class='{avatar_class}' aria-hidden='true'>{}</span><div class='ui-identity__body'><span class='ui-identity__name'><span>{}</span>{badges}</span>{meta_html}</div></div>",
+        escape_html(&initial),
+        escape_html(name),
+    )
+}
+
+/// Renders a humanist two-column settings section (context on the left, controls on the right).
+pub fn setting_section(id: &str, heading: &str, description: &str, body: &str) -> String {
+    let heading_id = format!("{}-heading", escape_html(id));
+    format!(
+        "<section class='ui-setting-section' id='{}' aria-labelledby='{heading_id}'><div class='ui-setting-section__aside'><h2 id='{heading_id}'>{}</h2><p>{}</p></div><div class='ui-setting-section__body'>{body}</div></section>",
+        escape_html(id),
+        escape_html(heading),
+        escape_html(description),
+    )
+}
+
+/// Renders a one-time secret reveal banner with a click-to-copy button.
+pub fn secret_banner(heading: &str, note: &str, secret: &str) -> String {
+    let secret_html = escape_html(secret);
+    format!(
+        "<section class='ui-secret-banner' role='status'><div class='ui-secret-banner__header'><strong>{}</strong></div><p class='ui-secret-banner__note'>{}</p><div class='ui-secret-banner__value'><code>{secret_html}</code><button type='button' class='button button-secondary button-small' data-copy-value='{secret_html}'>Copy</button></div></section>",
+        escape_html(heading),
+        escape_html(note),
+    )
+}
+
+/// Renders a calm inline status confirmation banner.
+pub fn notice(message: &str) -> String {
+    format!(
+        "<div class='ui-notice' role='status'><p>{}</p></div>",
+        escape_html(message),
+    )
 }
 
 pub fn escape_html(value: &str) -> String {

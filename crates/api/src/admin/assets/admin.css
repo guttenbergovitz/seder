@@ -3227,6 +3227,7 @@ pre.readonly-value {
   grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr);
   gap: var(--space-5);
   align-items: start;
+  margin-top: var(--space-5);
 }
 
 .dashboard-main,

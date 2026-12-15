@@ -227,6 +227,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
     let protected = Router::new()
         .route("/dashboard", get(dashboard))
         .route("/settings/content/{record_type}", get(singleton_editor))
+        .route("/account", get(users::account_page))
+        .route("/account/password", post(users::change_own_password))
+        .route("/account/tokens", post(users::create_own_token))
+        .route("/account/tokens/{id}/revoke", post(users::revoke_own_token))
         .route("/settings/users", get(users::page))
         .route("/settings/users/create", post(users::create))
         .route("/settings/users/{id}/update", post(users::update))
@@ -502,14 +506,15 @@ async fn dashboard(
     }
     content.push_str("</div></div>");
 
-    // Quiet, typographic editorial KPI strip.
-    content.push_str(&format!(
-        "<section class='dashboard-metrics' aria-label='Workspace summary'>\
-        <div class='dashboard-metric'><span class='dashboard-metric__label'>Total entries</span><strong class='dashboard-metric__value'>{total_entries}</strong></div>\
-        <div class='dashboard-metric'><span class='dashboard-metric__label'>Published</span><strong class='dashboard-metric__value'>{published_entries}</strong></div>\
-        <div class='dashboard-metric'><span class='dashboard-metric__label'>Drafts &amp; changes</span><strong class='dashboard-metric__value'>{pending_entries}</strong></div>\
-        <div class='dashboard-metric'><span class='dashboard-metric__label'>Scheduled</span><strong class='dashboard-metric__value'>{scheduled_entries}</strong></div>\
-        </section>"
+    // Quiet, typographic editorial KPI strip using the shared UI library primitive.
+    content.push_str(&ui::stat_grid(
+        "Workspace summary",
+        &[
+            ("Total entries", total_entries.to_string(), None),
+            ("Published", published_entries.to_string(), None),
+            ("Drafts & changes", pending_entries.to_string(), None),
+            ("Scheduled", scheduled_entries.to_string(), None),
+        ],
     ));
 
     let mut draft_rows = String::new();
@@ -2252,7 +2257,7 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .find_map(|(key, value)| (key == name).then(|| value.to_string()))
 }
 
-fn session_cookie(token: &str, active: bool, secure: bool) -> String {
+pub(super) fn session_cookie(token: &str, active: bool, secure: bool) -> String {
     let secure_attribute = if secure { "; Secure" } else { "" };
     if active {
         format!(

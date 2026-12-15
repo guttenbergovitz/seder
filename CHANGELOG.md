@@ -6,6 +6,30 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-15
+
+### Added
+
+- Dedicated **My account** view (`/admin/account`) available to every signed-in
+  user (Administrator, Editor, Viewer) from the sidebar footer, separating
+  personal profile summary, self-service password rotation (with current-password
+  verification, revocation of other active sessions, and seamless cookie refresh),
+  and personal API bearer tokens from administrator user management (`seder-aze.51`).
+- New shared UI library primitives in `components.css`, `components.js`,
+  `crates/api/src/admin/ui.rs`, and the `/design-system` catalogue:
+  `ui::stat_grid`, `ui::identity`, `ui::setting_section`, `ui::secret_banner`
+  (with one-click copy), `ui::notice`, and `.ui-radio-cards`.
+- Browser test suite coverage in `crates/api/frontend/tests/account.spec.js`
+  covering `/admin/account` token creation and `/admin/settings/users` drawers.
+
+### Changed
+
+- Redesigned **Users & access** (`/admin/settings/users`) as a clean
+  administrator directory using `ui::stat_grid`, `ui::identity`, `ui-table`,
+  and slide-over drawers (`ui::drawer`) for **Add user** and **Manage user**
+  (with plain-English role radio cards and separated password reset).
+- Reused `ui::stat_grid` on the admin dashboard for consistent workspace metrics.
+
 ## [0.28.0] - 2026-12-15
 
 ### Added

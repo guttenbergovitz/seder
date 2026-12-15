@@ -3,7 +3,8 @@ use crate::admin::{
     relation_datalist_id, render_block_editor, render_collection_editor, render_editor_field,
     render_publish_panel,
     ui::{
-        button, icon, icon_action, json_tree, panel_start, validation_alert, ButtonVariant, Icon,
+        badge, button, icon, icon_action, identity, json_tree, notice, panel_start, secret_banner,
+        setting_section, stat_grid, validation_alert, BadgeTone, ButtonVariant, Icon,
     },
     EditorField,
 };
@@ -218,6 +219,18 @@ fn organisms() -> Vec<Story> {
             overlay_markup("drawer", "Filters", "Refine the records shown in this view.")),
         story!("toast", "Toast", "Report a completed action without interrupting the current view.", "Interactive example",
             "<div class='ui-stack' data-notice><button class='button button-secondary' type='button' data-toast>Show message</button><div class='ui-toast' role='status' hidden><span>Draft saved.</span><button class='button button-secondary button-small' type='button' data-dismiss-toast>Dismiss</button></div></div>"),
+        story!("stat-grid", "Stat grid", "Summarise key workspace or directory metrics in a quiet typographic strip.", "Shared renderer",
+            stat_grid("Workspace summary", &[("Total users", "12".into(), None), ("Administrators", "2".into(), None), ("Active", "11".into(), None), ("Disabled", "1".into(), None)])),
+        story!("identity", "Identity", "Pair an avatar monogram with a person's name, role badge, and concise metadata.", "Shared renderer",
+            identity("Ada Lovelace", "Updated 15 Dec 2026 · 14:20 UTC", &badge("Administrator", BadgeTone::Accent), false)),
+        story!("secret-banner", "Secret banner", "Reveal a newly minted API token once with one-click copy.", "Shared renderer",
+            secret_banner("New personal API token", "Copy this token now — for security, it will not be shown again.", "seder_tok_8f3a19c4d2e7b601")),
+        story!("notice", "Inline notice", "Confirm a completed account or settings action calmly.", "Shared renderer",
+            notice("Password updated. Other active sessions have been signed out.")),
+        story!("radio-cards", "Radio cards", "Present mutually exclusive choices such as roles with plain-English descriptions.", "Shared CSS",
+            "<fieldset class='ui-radio-cards'><legend class='sr-only'>Role</legend><label class='ui-radio-card'><input type='radio' name='demo_role' value='editor' checked><span class='ui-radio-card__body'><span class='ui-radio-card__title'>Editor</span><span class='ui-radio-card__desc'>Create, edit, and publish content across collections.</span></span></label><label class='ui-radio-card'><input type='radio' name='demo_role' value='viewer'><span class='ui-radio-card__body'><span class='ui-radio-card__title'>Viewer</span><span class='ui-radio-card__desc'>Read-only access to drafts and the admin workspace.</span></span></label></fieldset>"),
+        story!("setting-section", "Setting section", "Separate calm guidance on the left from focused controls on the right.", "Shared renderer",
+            setting_section("demo-setting", "Profile", "Your account identity across revisions and audit logs.", "<div class='ui-box'><p class='field-note'>Focused settings form content.</p></div>")),
     ]
 }
 
