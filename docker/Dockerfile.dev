@@ -3,4 +3,4 @@ FROM rust:1.100.1-bookworm
 WORKDIR /app
 
 # ponytail: skip cargo-watch (slow install), manual restart OK for Phase 0
-CMD ["cargo", "run", "--bin", "api"]
+CMD ["cargo", "run", "--bin", "seder"]
