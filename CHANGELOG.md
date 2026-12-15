@@ -6,6 +6,19 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-15
+
+### Changed
+
+- Refined admin typography with a breakpoint-driven Major Third (`1.25`) modular
+  scale in `rem` units, calmer `DM Serif Text 400` page titles (`2.25rem` / 36px),
+  and lighter `DM Sans` (`400`–`500`) weights for `h2`, section titles, cards,
+  `h3` and badges (`seder-aze.49`).
+- Standardised spacing on a `1.5rem` (24px) typographic baseline vertical rhythm
+  (`--rhythm`, `--space-1`..`--space-8`) across `admin.css`, `components.css`
+  and `documentation/design-system/foundations.md`, and added global
+  `@media (prefers-reduced-motion: reduce)` support.
+
 ## [0.26.0] - 2026-12-15
 
 ### Added
