@@ -335,15 +335,28 @@ pub struct MutationRoot;
 #[derive(Clone, Copy)]
 pub struct MutationAccess(pub bool);
 
-#[derive(Clone, Copy)]
-pub struct AuthenticatedRole(pub Role);
+#[derive(Clone)]
+pub struct AuthenticatedRole {
+    pub user_id: Option<String>,
+    pub role: Role,
+}
+
+impl AuthenticatedRole {
+    #[allow(dead_code)]
+    pub fn for_user(user_id: String, role: Role) -> Self {
+        Self {
+            user_id: Some(user_id),
+            role,
+        }
+    }
+}
 
 fn require_action(ctx: &Context<'_>, action: Action) -> Result<()> {
-    if let Some(AuthenticatedRole(role)) = ctx.data_opt::<AuthenticatedRole>() {
-        return if role.can(action) {
+    if let Some(actor) = ctx.data_opt::<AuthenticatedRole>() {
+        return if actor.role.can(action) {
             Ok(())
         } else {
-            Err(format!("Role '{}' does not permit this action", role.as_str()).into())
+            Err(format!("Role '{}' does not permit this action", actor.role.as_str()).into())
         };
     }
     if ctx
@@ -351,6 +364,34 @@ fn require_action(ctx: &Context<'_>, action: Action) -> Result<()> {
         .is_some_and(|access| access.0)
     {
         Ok(())
+    } else {
+        Err("Bearer token with content write access required".into())
+    }
+}
+
+async fn resolve_graphql_policy(
+    ctx: &Context<'_>,
+    service: &ContentService,
+    record_type: &str,
+    action: Action,
+) -> Result<(Option<String>, Option<application::TypePolicy>)> {
+    if let Some(actor) = ctx.data_opt::<AuthenticatedRole>() {
+        let policy = service.resolve_policy(record_type, &actor.role).await;
+        if !policy.scope_for(action).allows_any() {
+            return Err(format!(
+                "Role '{}' does not permit this action on '{}'",
+                actor.role.as_str(),
+                record_type
+            )
+            .into());
+        }
+        return Ok((actor.user_id.clone(), Some(policy)));
+    }
+    if ctx
+        .data_opt::<MutationAccess>()
+        .is_some_and(|access| access.0)
+    {
+        Ok((None, None))
     } else {
         Err("Bearer token with content write access required".into())
     }
@@ -367,13 +408,27 @@ impl MutationRoot {
         base_id: Option<String>,
         publish: Option<bool>,
     ) -> Result<Document> {
-        require_action(ctx, Action::Create)?;
-        if publish.unwrap_or(true) {
-            require_action(ctx, Action::Publish)?;
-        }
         let service = ctx.data::<Arc<ContentService>>()?;
+        let (actor_id, policy) =
+            resolve_graphql_policy(ctx, service, &record_type, Action::Create).await?;
+        if publish.unwrap_or(true) {
+            if let Some(ref policy) = policy {
+                if !policy.scope_for(Action::Publish).allows_any() {
+                    return Err("Your role does not permit publishing this content type".into());
+                }
+            }
+        }
+        if let Some(ref policy) = policy {
+            if let Err(fields) = policy.check_write_data(&data, None) {
+                return Err(format!(
+                    "Your role cannot modify restricted field(s): {}",
+                    fields.join(", ")
+                )
+                .into());
+            }
+        }
         let record = service
-            .create_draft_localized(&record_type, data, locale, base_id)
+            .create_draft_localized_by(&record_type, data, locale, base_id, actor_id)
             .await
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {
@@ -382,11 +437,14 @@ impl MutationRoot {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok(service
+        let mut resolved = service
             .resolve_record(record)
             .await
-            .map_err(|error| error.to_string())?
-            .into())
+            .map_err(|error| error.to_string())?;
+        if let Some(ref policy) = policy {
+            resolved.record = policy.filter_read_record(resolved.record);
+        }
+        Ok(resolved.into())
     }
 
     async fn update_document(
@@ -396,11 +454,42 @@ impl MutationRoot {
         data: Value,
         publish: Option<bool>,
     ) -> Result<Document> {
-        require_action(ctx, Action::Update)?;
-        if publish.unwrap_or(true) {
-            require_action(ctx, Action::Publish)?;
-        }
         let service = ctx.data::<Arc<ContentService>>()?;
+        let existing = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Record '{id}' not found"))?;
+        let (actor_id, policy) =
+            resolve_graphql_policy(ctx, service, &existing.record_type, Action::Update).await?;
+        let data = if let Some(ref policy) = policy {
+            if !policy.allows_record(
+                Action::Update,
+                actor_id.as_deref(),
+                existing.created_by.as_deref(),
+            ) {
+                return Err("Your role may only update its own records".into());
+            }
+            if publish.unwrap_or(true)
+                && !policy.allows_record(
+                    Action::Publish,
+                    actor_id.as_deref(),
+                    existing.created_by.as_deref(),
+                )
+            {
+                return Err("Your role does not permit publishing this record".into());
+            }
+            if let Err(fields) = policy.check_write_data(&data, Some(&existing.data)) {
+                return Err(format!(
+                    "Your role cannot modify restricted field(s): {}",
+                    fields.join(", ")
+                )
+                .into());
+            }
+            policy.preserve_unwritable_fields(&data, Some(&existing.data))
+        } else {
+            data
+        };
         let record = service
             .update_draft(&id, data)
             .await
@@ -411,16 +500,37 @@ impl MutationRoot {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok(service
+        let mut resolved = service
             .resolve_record(record)
             .await
-            .map_err(|error| error.to_string())?
-            .into())
+            .map_err(|error| error.to_string())?;
+        if let Some(ref policy) = policy {
+            resolved.record = policy.filter_read_record(resolved.record);
+        }
+        Ok(resolved.into())
     }
 
     async fn delete_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
-        require_action(ctx, Action::Delete)?;
         let service = ctx.data::<Arc<ContentService>>()?;
+        if let Some(existing) = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let (actor_id, policy) =
+                resolve_graphql_policy(ctx, service, &existing.record_type, Action::Delete).await?;
+            if let Some(ref policy) = policy {
+                if !policy.allows_record(
+                    Action::Delete,
+                    actor_id.as_deref(),
+                    existing.created_by.as_deref(),
+                ) {
+                    return Err("Your role may only delete its own records".into());
+                }
+            }
+        } else {
+            require_action(ctx, Action::Delete)?;
+        }
         service
             .delete_draft(&id)
             .await
@@ -428,8 +538,27 @@ impl MutationRoot {
     }
 
     async fn publish_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
-        require_action(ctx, Action::Publish)?;
         let service = ctx.data::<Arc<ContentService>>()?;
+        if let Some(existing) = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let (actor_id, policy) =
+                resolve_graphql_policy(ctx, service, &existing.record_type, Action::Publish)
+                    .await?;
+            if let Some(ref policy) = policy {
+                if !policy.allows_record(
+                    Action::Publish,
+                    actor_id.as_deref(),
+                    existing.created_by.as_deref(),
+                ) {
+                    return Err("Your role may only publish its own records".into());
+                }
+            }
+        } else {
+            require_action(ctx, Action::Publish)?;
+        }
         service
             .publish(&id)
             .await

@@ -1,6 +1,7 @@
 use super::{
-    editable_type, editor_field_error, internal_error, media, render_editor_field,
-    render_publish_panel, schedule, seo,
+    editable_type, editor_field_error,
+    fields::render_editor_field_with_readonly,
+    internal_error, media, render_editor_field, render_publish_panel, schedule, seo,
     ui::{
         self, action, admin_page, document, escape_html, icon, icon_action, validation_alert,
         ButtonVariant, Icon,
@@ -9,6 +10,7 @@ use super::{
 };
 use application::{
     ApplicationError, LocaleCompleteness, Publication, PublicationStatus, RecordRevision,
+    TypePolicy,
 };
 use axum::{
     http::{header, StatusCode},
@@ -48,7 +50,8 @@ pub(super) async fn editor_response(
     .await
 }
 
-pub(super) async fn editor_response_with_locale(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn editor_response_with_policy(
     state: &AppState,
     record_type: &str,
     data: Option<&Value>,
@@ -56,6 +59,7 @@ pub(super) async fn editor_response_with_locale(
     csrf_token: &str,
     errors: &[String],
     locale_ctx: Option<EditorLocaleContext>,
+    policy: Option<&TypePolicy>,
 ) -> Response {
     editor_response_inner(
         state,
@@ -66,6 +70,7 @@ pub(super) async fn editor_response_with_locale(
         errors,
         None,
         locale_ctx,
+        policy,
     )
     .await
 }
@@ -88,6 +93,7 @@ pub(super) async fn editor_response_with_schedule(
         errors,
         schedule_feedback,
         None,
+        None,
     )
     .await
 }
@@ -102,6 +108,7 @@ async fn editor_response_inner(
     errors: &[String],
     schedule_feedback: Option<&schedule::Feedback<'_>>,
     locale_ctx: Option<EditorLocaleContext>,
+    policy: Option<&TypePolicy>,
 ) -> Response {
     let mut datalists = match relation_datalists(state, record_type).await {
         Ok(datalists) => datalists,
@@ -131,8 +138,11 @@ async fn editor_response_inner(
             Err(error) => return internal_error(error),
         }
         match state.service.preview(id).await {
-            Ok(Some(record)) => {
+            Ok(Some(mut record)) => {
                 current_revision = Some(record.revision);
+                if let Some(policy) = policy {
+                    record = policy.filter_read_record(record);
+                }
                 let view = state
                     .service
                     .resolve_with_publication(record, publication.as_ref());
@@ -153,7 +163,7 @@ async fn editor_response_inner(
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Html(render_editor(
+        Html(render_editor_with_policy(
             &state.registry,
             record_type,
             data,
@@ -168,6 +178,7 @@ async fn editor_response_inner(
             csrf_token,
             errors,
             &datalists,
+            policy,
         )),
     )
         .into_response()
@@ -329,6 +340,7 @@ pub(super) struct EditorRecord<'a> {
     pub(super) locale: Option<&'a EditorLocaleContext>,
 }
 
+#[cfg(test)]
 pub(super) fn render_editor(
     registry: &Registry,
     record_type: &str,
@@ -337,6 +349,29 @@ pub(super) fn render_editor(
     csrf_token: &str,
     errors: &[String],
     relation_datalists: &str,
+) -> String {
+    render_editor_with_policy(
+        registry,
+        record_type,
+        data,
+        record,
+        csrf_token,
+        errors,
+        relation_datalists,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_editor_with_policy(
+    registry: &Registry,
+    record_type: &str,
+    data: Option<&Value>,
+    record: Option<EditorRecord<'_>>,
+    csrf_token: &str,
+    errors: &[String],
+    relation_datalists: &str,
+    policy: Option<&TypePolicy>,
 ) -> String {
     let record_id = record.as_ref().map(|record| record.id);
     let current_revision = record.as_ref().and_then(|record| record.current_revision);
@@ -473,6 +508,7 @@ pub(super) fn render_editor(
         .iter()
         .filter(|(name, _)| !(is_media && MEDIA_FILE_FIELDS.contains(&name.as_str())))
         .filter(|(_, field)| !field.admin().is_some_and(|admin| admin.hidden))
+        .filter(|(name, _)| !policy.is_some_and(|p| !p.field_access(name).is_readable()))
         .partition(|(_, field)| {
             field.admin().and_then(|admin| admin.placement) != Some(FieldPlacement::Sidebar)
         });
@@ -565,13 +601,15 @@ pub(super) fn render_editor(
                 close_wrapper = true;
             }
         }
-        render_editor_field(
+        let force_readonly = policy.is_some_and(|p| !p.field_access(name).is_writable());
+        render_editor_field_with_readonly(
             out,
             name,
             field,
             data.and_then(|data| data.get(name)),
             derived.get(name),
             errors,
+            force_readonly,
         );
         if close_wrapper {
             out.push_str("</div>");
@@ -694,13 +732,15 @@ pub(super) fn render_editor(
     if !sidebar.is_empty() {
         content.push_str("<section class='ui-box editor-sidebar' aria-labelledby='editor-sidebar-heading'><h2 id='editor-sidebar-heading'>Details</h2>");
         for (name, field) in sidebar {
-            render_editor_field(
+            let force_readonly = policy.is_some_and(|p| !p.field_access(name).is_writable());
+            render_editor_field_with_readonly(
                 &mut content,
                 name,
                 field,
                 data.and_then(|data| data.get(name)),
                 derived.get(name),
                 errors,
+                force_readonly,
             );
         }
         content.push_str("</section>");

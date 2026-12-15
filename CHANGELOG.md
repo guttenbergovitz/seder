@@ -6,6 +6,26 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-15
+
+### Added
+
+- Directus-inspired custom roles, record-level ownership conditions (`all` /
+  `own` / `none`), and field-level permissions (`editable` / `readonly` /
+  `hidden`) persisted in SQLite and PostgreSQL (`roles`, `role_permissions`,
+  and `records.created_by`) (ADR 0078, `seder-21s`).
+- Centralised policy evaluator (`crates/application/src/policy.rs`,
+  `TypePolicy`) enforcing ownership scopes and field read/write restrictions
+  consistently across Admin, REST (`/api/v1`), GraphQL, and MCP.
+- **Settings → Roles & permissions** (`/admin/settings/roles`) admin UI built
+  with shared UI library primitives: role directory, `Add custom role` drawer,
+  and per-content-type permission matrix for action scopes and field rules.
+
+### Changed
+
+- **Settings → Users & access** (`/admin/settings/users`) now supports
+  assigning any built-in or custom role to user accounts.
+
 ## [0.33.0] - 2026-12-15
 
 ### Added

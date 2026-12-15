@@ -1,14 +1,14 @@
 use crate::{
-    hierarchy, inspect_active_references, schedule, ApiToken, AppliedMigration, AuditEvent,
-    AuthError, CreateRecord, DuePublication, HierarchyParent, InvalidReference, Publication,
-    Record, RecordRevision, RecordTranslation, ReferenceInspector, RelationReference, Repository,
-    RevisionConflict, Role, Schedule, ScheduleChange, Session, SingletonExists, SortOptions,
-    UpdateRecord, User,
+    hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
+    AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
+    InvalidReference, Publication, Record, RecordRevision, RecordTranslation, ReferenceInspector,
+    RelationReference, Repository, RevisionConflict, Role, RoleDefinition, RolePermission,
+    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +30,7 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
         locale: row.get(5)?,
         base_id: row.get(6)?,
         revision: row.get(7)?,
+        created_by: row.get(8)?,
     })
 }
 
@@ -161,6 +162,7 @@ impl SqliteRepository {
 
             ensure_record_column(&conn, "locale", "locale TEXT")?;
             ensure_record_column(&conn, "base_id", "base_id TEXT")?;
+            ensure_record_column(&conn, "created_by", "created_by TEXT")?;
 
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_records_type ON records(type)",
@@ -237,7 +239,31 @@ impl SqliteRepository {
                     ip_hash TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_form_submissions_form_status
-                    ON form_submissions(form_key, status, submitted_at DESC);",
+                    ON form_submissions(form_key, status, submitted_at DESC);
+                CREATE TABLE IF NOT EXISTS roles (
+                    slug TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    is_system INTEGER NOT NULL DEFAULT 0,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS role_permissions (
+                    role_slug TEXT NOT NULL REFERENCES roles(slug) ON DELETE CASCADE,
+                    record_type TEXT NOT NULL,
+                    create_scope TEXT NOT NULL DEFAULT 'none',
+                    read_scope TEXT NOT NULL DEFAULT 'none',
+                    update_scope TEXT NOT NULL DEFAULT 'none',
+                    delete_scope TEXT NOT NULL DEFAULT 'none',
+                    publish_scope TEXT NOT NULL DEFAULT 'none',
+                    field_rules TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (role_slug, record_type)
+                );
+                INSERT OR IGNORE INTO roles (slug, name, description, is_system, is_admin, created_at, updated_at) VALUES
+                    ('admin', 'Administrator', 'Full access to content, schema settings, roles, and user accounts.', 1, 1, '0', '0'),
+                    ('editor', 'Editor', 'Creates, edits, and publishes content records.', 1, 0, '0', '0'),
+                    ('viewer', 'Viewer', 'Read-only access to drafts and the editorial workspace.', 1, 0, '0', '0');",
             )?;
             conn.execute(
                 "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
@@ -361,6 +387,7 @@ impl Repository for SqliteRepository {
 
         let locale_clone = record.locale.clone();
         let base_id_clone = record.base_id.clone();
+        let created_by_clone = record.created_by.clone();
 
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
@@ -379,8 +406,8 @@ impl Repository for SqliteRepository {
                 check_relation_targets(&transaction, references)?;
             }
             transaction.execute(
-                "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![&id_clone, &record_type_clone, &data_json_clone, &now_clone, &now_clone, &locale_clone, &base_id_clone],
+                "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![&id_clone, &record_type_clone, &data_json_clone, &now_clone, &now_clone, &locale_clone, &base_id_clone, &created_by_clone],
             )?;
             transaction.execute(
                 "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES (?1, 1, ?2, ?3)",
@@ -401,6 +428,7 @@ impl Repository for SqliteRepository {
             locale: record.locale.clone(),
             base_id: record.base_id.clone(),
             revision: 1,
+            created_by: record.created_by.clone(),
         })
     }
 
@@ -411,23 +439,13 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut stmt = conn.prepare(
-                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE id = ?1"
+                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE id = ?1"
             )?;
 
             let mut rows = stmt.query(params![&id])?;
 
             if let Some(row) = rows.next()? {
-                let data_json: String = row.get(2)?;
-                Ok(Some(Record {
-                    id: row.get(0)?,
-                    record_type: row.get(1)?,
-                    data: serde_json::from_str(&data_json)?,
-                    created_at: row.get(3)?,
-                    updated_at: row.get(4)?,
-                    locale: row.get(5)?,
-                    base_id: row.get(6)?,
-                    revision: row.get(7)?,
-                }))
+                Ok(Some(record_from_row(row)?))
             } else {
                 Ok(None)
             }
@@ -503,6 +521,7 @@ impl Repository for SqliteRepository {
             revision,
             locale: None,
             base_id: None,
+            created_by: None,
         })
     }
 
@@ -806,7 +825,7 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut statement = conn.prepare(
-                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
                  FROM records r JOIN record_revisions v
                    ON v.record_id = r.id AND v.revision = r.published_revision
                  WHERE r.id = ?1",
@@ -815,17 +834,7 @@ impl Repository for SqliteRepository {
             let Some(row) = rows.next()? else {
                 return Ok(None);
             };
-            let data: String = row.get(2)?;
-            Ok(Some(Record {
-                id: row.get(0)?,
-                record_type: row.get(1)?,
-                data: serde_json::from_str(&data)?,
-                created_at: row.get(3)?,
-                updated_at: row.get(4)?,
-                locale: row.get(5)?,
-                base_id: row.get(6)?,
-                revision: row.get(7)?,
-            }))
+            Ok(Some(record_from_row(row)?))
         })
         .await
         .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
@@ -844,7 +853,7 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut statement = conn.prepare(
-                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
                  FROM records r JOIN record_revisions v
                    ON v.record_id = r.id AND v.revision = r.published_revision
                  WHERE r.type = ?1 ORDER BY r.id LIMIT ?2 OFFSET ?3",
@@ -868,7 +877,7 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut stmt = conn.prepare(
-                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE type = ?1 ORDER BY id LIMIT ?2 OFFSET ?3"
+                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1 ORDER BY id LIMIT ?2 OFFSET ?3"
             )?;
 
             let rows = stmt.query_map(params![&record_type, limit, offset], record_from_row)?;
@@ -1003,7 +1012,7 @@ impl Repository for SqliteRepository {
 
             if let Some(fj) = filter_json {
                 let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE type = ?1{}{} LIMIT ?3 OFFSET ?4",
+                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1{}{} LIMIT ?3 OFFSET ?4",
                     where_clause,
                     order_clause
                 );
@@ -1014,7 +1023,7 @@ impl Repository for SqliteRepository {
                 }
             } else {
                 let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE type = ?1{} LIMIT ?2 OFFSET ?3",
+                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1{} LIMIT ?2 OFFSET ?3",
                     order_clause
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -1496,6 +1505,286 @@ impl Repository for SqliteRepository {
                 params![revoked_at, id],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_roles(&self) -> Result<Vec<RoleDefinition>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT slug, name, description, is_system, is_admin, created_at, updated_at
+                 FROM roles
+                 ORDER BY is_admin DESC, is_system DESC, name ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(RoleDefinition {
+                    slug: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    is_system: row.get::<_, i64>(3)? != 0,
+                    is_admin: row.get::<_, i64>(4)? != 0,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_role(
+        &self,
+        slug: &str,
+    ) -> Result<Option<RoleDefinition>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let slug = slug.trim().to_ascii_lowercase();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let role = conn
+                .query_row(
+                    "SELECT slug, name, description, is_system, is_admin, created_at, updated_at
+                     FROM roles WHERE slug = ?1",
+                    [&slug],
+                    |row| {
+                        Ok(RoleDefinition {
+                            slug: row.get(0)?,
+                            name: row.get(1)?,
+                            description: row.get(2)?,
+                            is_system: row.get::<_, i64>(3)? != 0,
+                            is_admin: row.get::<_, i64>(4)? != 0,
+                            created_at: row.get(5)?,
+                            updated_at: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(role)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn upsert_role(
+        &self,
+        role: RoleDefinition,
+    ) -> Result<RoleDefinition, Box<dyn Error + Send + Sync>> {
+        if !Role::is_valid_slug(&role.slug) {
+            return Err(Box::new(AuthError::RoleSlugInvalid(role.slug)));
+        }
+        let conn = self.conn.clone();
+        let role_clone = role.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "INSERT INTO roles (slug, name, description, is_system, is_admin, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(slug) DO UPDATE SET
+                   name = excluded.name,
+                   description = excluded.description,
+                   updated_at = excluded.updated_at",
+                params![
+                    role_clone.slug,
+                    role_clone.name,
+                    role_clone.description,
+                    i64::from(role_clone.is_system),
+                    i64::from(role_clone.is_admin),
+                    role_clone.created_at,
+                    role_clone.updated_at,
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(role_clone)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn delete_role(&self, slug: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let slug = slug.trim().to_ascii_lowercase();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let is_system: Option<i64> = tx
+                .query_row(
+                    "SELECT is_system FROM roles WHERE slug = ?1",
+                    [&slug],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(is_system) = is_system else {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+            };
+            if is_system != 0 {
+                return Err(Box::new(AuthError::SystemRoleImmutable(slug)));
+            }
+            let assigned: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM users WHERE role = ?1",
+                [&slug],
+                |row| row.get(0),
+            )?;
+            if assigned > 0 {
+                return Err(Box::new(AuthError::RoleInUse(slug)));
+            }
+            tx.execute("DELETE FROM role_permissions WHERE role_slug = ?1", [&slug])?;
+            let deleted = tx.execute("DELETE FROM roles WHERE slug = ?1", [&slug])?;
+            tx.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_role_permissions(
+        &self,
+        role_slug: &str,
+    ) -> Result<Vec<RolePermission>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let role_slug = role_slug.trim().to_ascii_lowercase();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules
+                 FROM role_permissions
+                 WHERE role_slug = ?1
+                 ORDER BY record_type ASC",
+            )?;
+            let rows = stmt.query_map([&role_slug], |row| {
+                let rules_json: String = row.get(7)?;
+                let field_rules: BTreeMap<String, FieldAccess> =
+                    serde_json::from_str(&rules_json).unwrap_or_default();
+                Ok(RolePermission {
+                    role_slug: row.get(0)?,
+                    record_type: row.get(1)?,
+                    create_scope: AccessScope::parse(&row.get::<_, String>(2)?).unwrap_or_default(),
+                    read_scope: AccessScope::parse(&row.get::<_, String>(3)?).unwrap_or_default(),
+                    update_scope: AccessScope::parse(&row.get::<_, String>(4)?).unwrap_or_default(),
+                    delete_scope: AccessScope::parse(&row.get::<_, String>(5)?).unwrap_or_default(),
+                    publish_scope: AccessScope::parse(&row.get::<_, String>(6)?).unwrap_or_default(),
+                    field_rules,
+                })
+            })?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_role_permission(
+        &self,
+        role_slug: &str,
+        record_type: &str,
+    ) -> Result<Option<RolePermission>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let role_slug = role_slug.trim().to_ascii_lowercase();
+        let record_type = record_type.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let perm = conn
+                .query_row(
+                    "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules
+                     FROM role_permissions
+                     WHERE role_slug = ?1 AND record_type = ?2",
+                    params![role_slug, record_type],
+                    |row| {
+                        let rules_json: String = row.get(7)?;
+                        let field_rules: BTreeMap<String, FieldAccess> =
+                            serde_json::from_str(&rules_json).unwrap_or_default();
+                        Ok(RolePermission {
+                            role_slug: row.get(0)?,
+                            record_type: row.get(1)?,
+                            create_scope: AccessScope::parse(&row.get::<_, String>(2)?)
+                                .unwrap_or_default(),
+                            read_scope: AccessScope::parse(&row.get::<_, String>(3)?)
+                                .unwrap_or_default(),
+                            update_scope: AccessScope::parse(&row.get::<_, String>(4)?)
+                                .unwrap_or_default(),
+                            delete_scope: AccessScope::parse(&row.get::<_, String>(5)?)
+                                .unwrap_or_default(),
+                            publish_scope: AccessScope::parse(&row.get::<_, String>(6)?)
+                                .unwrap_or_default(),
+                            field_rules,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(perm)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn upsert_role_permission(
+        &self,
+        permission: RolePermission,
+    ) -> Result<RolePermission, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let perm_clone = permission.clone();
+        let rules_json = serde_json::to_string(&permission.field_rules)?;
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "INSERT INTO role_permissions
+                    (role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(role_slug, record_type) DO UPDATE SET
+                    create_scope = excluded.create_scope,
+                    read_scope = excluded.read_scope,
+                    update_scope = excluded.update_scope,
+                    delete_scope = excluded.delete_scope,
+                    publish_scope = excluded.publish_scope,
+                    field_rules = excluded.field_rules",
+                params![
+                    perm_clone.role_slug,
+                    perm_clone.record_type,
+                    perm_clone.create_scope.as_str(),
+                    perm_clone.read_scope.as_str(),
+                    perm_clone.update_scope.as_str(),
+                    perm_clone.delete_scope.as_str(),
+                    perm_clone.publish_scope.as_str(),
+                    rules_json,
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(perm_clone)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn delete_role_permission(
+        &self,
+        role_slug: &str,
+        record_type: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let role_slug = role_slug.trim().to_ascii_lowercase();
+        let record_type = record_type.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let deleted = conn.execute(
+                "DELETE FROM role_permissions WHERE role_slug = ?1 AND record_type = ?2",
+                params![role_slug, record_type],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -2342,6 +2631,7 @@ mod tests {
             data: json!({"title": "Test"}),
             locale: None,
             base_id: None,
+            created_by: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -2361,6 +2651,7 @@ mod tests {
             data: json!({"title": "Original"}),
             locale: None,
             base_id: None,
+            created_by: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -2383,6 +2674,7 @@ mod tests {
             data: json!({"title": "Delete me"}),
             locale: None,
             base_id: None,
+            created_by: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -2400,6 +2692,7 @@ mod tests {
                 data: json!({"title": format!("Article {}", i)}),
                 locale: None,
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();
@@ -2469,6 +2762,7 @@ mod tests {
                 data: serde_json::json!({}),
                 locale: None,
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();
@@ -2512,6 +2806,7 @@ mod tests {
                 data: json!({"title": "Published title"}),
                 locale: None,
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();
@@ -2552,6 +2847,7 @@ mod tests {
                 data: json!({"title": "After restart"}),
                 locale: None,
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();
@@ -2587,6 +2883,7 @@ mod tests {
                 data: json!({"title": "Hello"}),
                 locale: None,
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();

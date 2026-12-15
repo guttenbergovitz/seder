@@ -72,15 +72,16 @@ fn require_admin(session: &AuthenticatedSession) -> Option<Response> {
     }
 }
 
-fn role_tone(role: Role) -> BadgeTone {
+fn role_tone(role: &Role) -> BadgeTone {
     match role {
         Role::Admin => BadgeTone::Accent,
         Role::Editor => BadgeTone::Success,
         Role::Viewer => BadgeTone::Neutral,
+        Role::Custom(_) => BadgeTone::Accent,
     }
 }
 
-fn role_description(role: Role) -> &'static str {
+fn role_description(role: &Role) -> &'static str {
     match role {
         Role::Admin => {
             "Full workspace access, including user accounts, schema settings, and audit logs."
@@ -89,24 +90,34 @@ fn role_description(role: Role) -> &'static str {
             "Create, edit, schedule, and publish content across collections and vocabularies."
         }
         Role::Viewer => "Read-only access to drafts and the editorial workspace.",
+        Role::Custom(_) => "Custom workspace role with tailored collection and field permissions.",
     }
 }
 
-fn render_role_radio_cards(name: &str, selected: Role) -> String {
+fn render_role_radio_cards(
+    name: &str,
+    selected: &Role,
+    roles: &[storage::RoleDefinition],
+) -> String {
     let mut html =
         String::from("<fieldset class='ui-radio-cards'><legend class='field-label'>Role</legend>");
-    for candidate in [Role::Editor, Role::Viewer, Role::Admin] {
-        let checked = if candidate == selected {
+    for candidate in roles {
+        let checked = if candidate.slug == selected.as_str() {
             " checked"
         } else {
             ""
         };
+        let description = if candidate.description.is_empty() {
+            "Custom role"
+        } else {
+            candidate.description.as_str()
+        };
         html.push_str(&format!(
             "<label class='ui-radio-card'><input type='radio' name='{}' value='{}'{checked}><span class='ui-radio-card__body'><span class='ui-radio-card__title'>{}</span><span class='ui-radio-card__desc'>{}</span></span></label>",
             escape_html(name),
-            candidate.as_str(),
-            candidate.label(),
-            role_description(candidate),
+            escape_html(&candidate.slug),
+            escape_html(&candidate.name),
+            escape_html(description),
         ));
     }
     html.push_str("</fieldset>");
@@ -206,7 +217,7 @@ pub(super) async fn change_own_password(
     let refreshed = AuthenticatedSession {
         token_hash: auth::hash_token(&raw_token),
         user_id: session.user_id.clone(),
-        role: session.role,
+        role: session.role.clone(),
         csrf_token,
     };
     let mut response = render_account_page(
@@ -337,7 +348,7 @@ async fn render_account_page(
     }
 
     // 1. Profile summary
-    let role_badge = badge(user.role.label(), role_tone(user.role));
+    let role_badge = badge(user.role.label(), role_tone(&user.role));
     let status_badge = if user.active {
         badge("Active", BadgeTone::Success)
     } else {
@@ -351,7 +362,7 @@ async fn render_account_page(
             &format!("{role_badge} {status_badge}"),
             false,
         ),
-        role_description(user.role),
+        role_description(&user.role),
         escape_html(&display_timestamp(&user.created_at)),
         escape_html(&display_timestamp(&user.updated_at)),
     );
@@ -474,9 +485,24 @@ pub(super) async fn create(
         errors.push("Password must be at least 8 characters long.");
     }
     let role = match Role::parse(&form.role) {
-        Some(role) => role,
+        Some(role) => {
+            let exists = role.is_system()
+                || state
+                    .service
+                    .get_role(role.as_str())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if exists {
+                role
+            } else {
+                errors.push("Choose an existing workspace role.");
+                Role::Viewer
+            }
+        }
         None => {
-            errors.push("Choose a supported role (admin, editor or viewer).");
+            errors.push("Choose a valid role.");
             Role::Viewer
         }
     };
@@ -546,12 +572,31 @@ pub(super) async fn update(
             &state,
             &session,
             None,
-            Some(&["Choose a supported role (admin, editor or viewer)."]),
+            Some(&["Choose a valid role."]),
             None,
             StatusCode::BAD_REQUEST,
         )
         .await;
     };
+    if !role.is_system()
+        && state
+            .service
+            .get_role(role.as_str())
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return render_users_page(
+            &state,
+            &session,
+            None,
+            Some(&["Choose an existing workspace role."]),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
     let active = form.active.as_deref() == Some("true");
     let now = auth::now_timestamp();
     match state
@@ -691,6 +736,14 @@ async fn render_users_page(
         Ok(users) => users,
         Err(error) => return internal_error(error),
     };
+    let roles = match state.service.list_roles().await {
+        Ok(roles) => roles,
+        Err(error) => return internal_error(error),
+    };
+    let role_names: std::collections::HashMap<&str, &str> = roles
+        .iter()
+        .map(|r| (r.slug.as_str(), r.name.as_str()))
+        .collect();
     let csrf = escape_html(&session.csrf_token);
     let total_users = users.len();
     let admin_count = users.iter().filter(|u| u.role == Role::Admin).count();
@@ -756,7 +809,13 @@ async fn render_users_page(
                 &you_badge,
                 true,
             ),
-            badge(user.role.label(), role_tone(user.role)),
+            badge(
+                role_names
+                    .get(user.role.as_str())
+                    .copied()
+                    .unwrap_or_else(|| user.role.label()),
+                role_tone(&user.role),
+            ),
             action(
                 ButtonVariant::Secondary,
                 "Manage",
@@ -786,7 +845,7 @@ async fn render_users_page(
               <div class='ui-cluster u-gap-small'>{}</div>\
             </form>\
             </div>",
-            render_role_radio_cards("role", user.role),
+            render_role_radio_cards("role", &user.role, &roles),
             action(ButtonVariant::Primary, "Save changes", Some(Icon::Check), true, "", ""),
             labelled_field(&format!("reset-pw-{id}"), "New password", "", ""),
             action(ButtonVariant::Secondary, "Reset password", Some(Icon::Key), true, "", ""),
@@ -825,7 +884,7 @@ async fn render_users_page(
         </form>",
         labelled_field("new-username", "Username", "", ""),
         labelled_field("new-password", "Initial password", "", ""),
-        render_role_radio_cards("role", Role::Editor),
+        render_role_radio_cards("role", &Role::Editor, &roles),
         action(ButtonVariant::Primary, "Create user", Some(Icon::Plus), true, "", ""),
     );
     drawers.push_str(&drawer(

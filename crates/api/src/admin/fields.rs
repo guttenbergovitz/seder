@@ -22,10 +22,22 @@ pub(super) fn render_editor_field(
     derived: Option<&Value>,
     errors: &[String],
 ) {
+    render_editor_field_with_readonly(page, name, field, current, derived, errors, false);
+}
+
+pub(super) fn render_editor_field_with_readonly(
+    page: &mut String,
+    name: &str,
+    field: &Field,
+    current: Option<&Value>,
+    derived: Option<&Value>,
+    errors: &[String],
+    force_readonly: bool,
+) {
     let label = display_label(name, field);
     let control = EditorField::new(name, &label, field, errors);
     match field {
-        _ if field.admin().is_some_and(|admin| admin.readonly) => {
+        _ if force_readonly || field.admin().is_some_and(|admin| admin.readonly) => {
             render_readonly_field(page, &control, field, current.or(derived));
         }
         Field::Collection {

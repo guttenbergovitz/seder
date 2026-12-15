@@ -528,10 +528,8 @@ async fn dispatch_tool(
             let Some(record_type) = args.get("type").and_then(Value::as_str) else {
                 return tool_result(json!({ "error": "Missing 'type' argument." }), true);
             };
-            if !state
-                .service
-                .can_perform(record_type, user.role, Action::Read)
-            {
+            let policy = state.service.resolve_policy(record_type, &user.role).await;
+            if !policy.scope_for(Action::Read).allows_any() {
                 return tool_result(
                     json!({ "error": "Your role does not permit reading this content type." }),
                     true,
@@ -547,6 +545,7 @@ async fn dispatch_tool(
                 .and_then(Value::as_u64)
                 .map(|n| (n as usize).clamp(1, 50))
                 .unwrap_or(20);
+            let own_only = policy.scope_for(Action::Read) == application::AccessScope::Own;
             if !q.is_empty() {
                 match state
                     .service
@@ -555,24 +554,47 @@ async fn dispatch_tool(
                         Some(record_type),
                         application::SearchScope::Draft,
                         true,
-                        limit,
+                        if own_only {
+                            limit.saturating_mul(3)
+                        } else {
+                            limit
+                        },
                     )
                     .await
                 {
                     Ok(hits) => {
-                        let items: Vec<Value> = hits
-                            .into_iter()
-                            .map(|hit| {
-                                json!({
-                                    "id": hit.id,
-                                    "type": hit.record_type,
-                                    "label": hit.title,
-                                    "slug": hit.slug,
-                                    "rank": hit.rank,
-                                    "snippet": hit.snippet,
-                                })
-                            })
-                            .collect();
+                        let mut items = Vec::new();
+                        for hit in hits {
+                            if own_only {
+                                let allowed = state
+                                    .service
+                                    .preview(&hit.id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|rec| {
+                                        policy.allows_record(
+                                            Action::Read,
+                                            Some(&user.id),
+                                            rec.created_by.as_deref(),
+                                        )
+                                    });
+                                if !allowed {
+                                    continue;
+                                }
+                            }
+                            items.push(json!({
+                                "id": hit.id,
+                                "type": hit.record_type,
+                                "label": hit.title,
+                                "slug": hit.slug,
+                                "rank": hit.rank,
+                                "snippet": hit.snippet,
+                            }));
+                            if items.len() >= limit {
+                                break;
+                            }
+                        }
                         tool_result(json!({ "items": items }), false)
                     }
                     Err(error) => tool_result(json!({ "error": error.to_string() }), true),
@@ -582,6 +604,13 @@ async fn dispatch_tool(
                     Ok(records) => {
                         let items: Vec<Value> = records
                             .into_iter()
+                            .filter(|rec| {
+                                policy.allows_record(
+                                    Action::Read,
+                                    Some(&user.id),
+                                    rec.created_by.as_deref(),
+                                )
+                            })
                             .map(|rec| {
                                 let label = state.service.record_label(&rec);
                                 json!({
@@ -605,10 +634,15 @@ async fn dispatch_tool(
             };
             match state.service.preview(id).await {
                 Ok(Some(record)) => {
-                    if !state
+                    let policy = state
                         .service
-                        .can_perform(&record.record_type, user.role, Action::Read)
-                    {
+                        .resolve_policy(&record.record_type, &user.role)
+                        .await;
+                    if !policy.allows_record(
+                        Action::Read,
+                        Some(&user.id),
+                        record.created_by.as_deref(),
+                    ) {
                         return tool_result(
                             json!({ "error": "Your role does not permit reading this record." }),
                             true,
@@ -620,13 +654,14 @@ async fn dispatch_tool(
                         .await
                         .ok()
                         .and_then(|mut map| map.remove(&record.id));
+                    let filtered_data = policy.filter_read_data(&record.data);
                     tool_result(
                         json!({
                             "id": record.id,
                             "type": record.record_type,
                             "revision": record.revision,
                             "updated_at": record.updated_at,
-                            "data": record.data,
+                            "data": filtered_data,
                             "publication": publication.map(|p| publication_status_str(p.status)),
                         }),
                         false,
@@ -642,10 +677,15 @@ async fn dispatch_tool(
             };
             match state.service.preview(id).await {
                 Ok(Some(record)) => {
-                    if !state
+                    let policy = state
                         .service
-                        .can_perform(&record.record_type, user.role, Action::Read)
-                    {
+                        .resolve_policy(&record.record_type, &user.role)
+                        .await;
+                    if !policy.allows_record(
+                        Action::Read,
+                        Some(&user.id),
+                        record.created_by.as_deref(),
+                    ) {
                         return tool_result(
                             json!({ "error": "Your role does not permit reading this record." }),
                             true,
@@ -657,9 +697,10 @@ async fn dispatch_tool(
                         .await
                         .ok()
                         .and_then(|mut map| map.remove(&record.id));
-                    let resolved = state
+                    let mut resolved = state
                         .service
                         .resolve_with_publication(record, publication.as_ref());
+                    resolved.record = policy.filter_read_record(resolved.record);
                     tool_result(
                         json!({
                             "id": resolved.record.id,
@@ -692,16 +733,26 @@ async fn dispatch_tool(
             let Some(data) = args.get("data").cloned() else {
                 return tool_result(json!({ "error": "Missing 'data' argument." }), true);
             };
-            if !state
-                .service
-                .can_perform(record_type, user.role, Action::Create)
-            {
+            let policy = state.service.resolve_policy(record_type, &user.role).await;
+            if !policy.scope_for(Action::Create).allows_any() {
                 return tool_result(
                     json!({ "error": "Your role does not permit creating drafts of this type." }),
                     true,
                 );
             }
-            match state.service.create_draft(record_type, data).await {
+            if let Err(fields) = policy.check_write_data(&data, None) {
+                return tool_result(
+                    json!({
+                        "error": format!("Your role cannot modify restricted field(s): {}.", fields.join(", "))
+                    }),
+                    true,
+                );
+            }
+            match state
+                .service
+                .create_draft_by(record_type, data, Some(user.id.clone()))
+                .await
+            {
                 Ok(record) => {
                     state
                         .service
@@ -714,12 +765,13 @@ async fn dispatch_tool(
                             json!({ "revision": record.revision }),
                         )
                         .await;
+                    let filtered_data = policy.filter_read_data(&record.data);
                     tool_result(
                         json!({
                             "id": record.id,
                             "type": record.record_type,
                             "revision": record.revision,
-                            "data": record.data,
+                            "data": filtered_data,
                         }),
                         false,
                     )
@@ -755,18 +807,32 @@ async fn dispatch_tool(
                 Ok(None) => return tool_result(json!({ "error": "Record not found." }), true),
                 Err(error) => return tool_result(json!({ "error": error.to_string() }), true),
             };
-            if !state
+            let policy = state
                 .service
-                .can_perform(&existing.record_type, user.role, Action::Update)
-            {
+                .resolve_policy(&existing.record_type, &user.role)
+                .await;
+            if !policy.allows_record(
+                Action::Update,
+                Some(&user.id),
+                existing.created_by.as_deref(),
+            ) {
                 return tool_result(
-                    json!({ "error": "Your role does not permit updating drafts of this type." }),
+                    json!({ "error": "Your role does not permit updating this draft." }),
                     true,
                 );
             }
+            if let Err(fields) = policy.check_write_data(&data, Some(&existing.data)) {
+                return tool_result(
+                    json!({
+                        "error": format!("Your role cannot modify restricted field(s): {}.", fields.join(", "))
+                    }),
+                    true,
+                );
+            }
+            let merged_data = policy.preserve_unwritable_fields(&data, Some(&existing.data));
             match state
                 .service
-                .update_draft_checked(id, data, expected_revision)
+                .update_draft_checked(id, merged_data, expected_revision)
                 .await
             {
                 Ok(record) => {
@@ -781,12 +847,13 @@ async fn dispatch_tool(
                             json!({ "revision": record.revision }),
                         )
                         .await;
+                    let filtered_data = policy.filter_read_data(&record.data);
                     tool_result(
                         json!({
                             "id": record.id,
                             "type": record.record_type,
                             "revision": record.revision,
-                            "data": record.data,
+                            "data": filtered_data,
                         }),
                         false,
                     )

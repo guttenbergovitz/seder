@@ -705,6 +705,33 @@ pub enum BlockVariant {
 }
 
 impl Field {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Text { .. } => "text",
+            Self::Textarea { .. } => "textarea",
+            Self::Richtext { .. } => "richtext",
+            Self::Slug { .. } => "slug",
+            Self::Date { .. } => "date",
+            Self::Datetime { .. } => "datetime",
+            Self::Email { .. } => "email",
+            Self::Url { .. } => "url",
+            Self::Number { .. } => "number",
+            Self::Select { .. } => "select",
+            Self::Integer { .. } => "integer",
+            Self::Boolean { .. } => "boolean",
+            Self::Set { .. } => "set",
+            Self::Collection { .. } => "collection",
+            Self::Block { .. } => "block",
+            Self::Relation { .. } => "relation",
+            Self::Video { .. } => "video",
+            Self::Location { .. } => "location",
+            Self::File(_) => "file",
+            Self::Image(_) => "image",
+            Self::Table(_) => "table",
+            Self::Json(_) => "json",
+        }
+    }
+
     pub fn admin(&self) -> Option<&FieldAdmin> {
         match self {
             Self::Text { admin, .. }

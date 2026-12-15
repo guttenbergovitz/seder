@@ -6,6 +6,7 @@ mod forms;
 mod forms_inbox;
 mod mcp_settings;
 mod media;
+mod roles;
 mod schedule;
 mod seo;
 pub(crate) mod settings;
@@ -252,6 +253,14 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route(
             "/settings/users/tokens/{id}/revoke",
             post(users::revoke_token),
+        )
+        .route("/settings/roles", get(roles::index))
+        .route("/settings/roles/create", post(roles::create))
+        .route("/settings/roles/{slug}", get(roles::detail))
+        .route("/settings/roles/{slug}/delete", post(roles::delete))
+        .route(
+            "/settings/roles/{slug}/permissions/{record_type}",
+            post(roles::save_permissions),
         )
         .route("/logout", post(logout))
         .route("/{record_type}", get(record_list).post(create_record))
@@ -512,7 +521,8 @@ async fn dashboard(
     if let Some(primary) = summaries.first() {
         if state
             .service
-            .can_perform(primary.key, session.role, Action::Create)
+            .can_perform(primary.key, &session.role, Action::Create)
+            .await
         {
             content.push_str(&format!(
                 "<a class='button button-primary' href='/admin/{}/new'>{}<span>New {}</span></a>",
@@ -596,7 +606,8 @@ async fn dashboard(
         for item in &summaries {
             let create_link = if state
                 .service
-                .can_perform(item.key, session.role, Action::Create)
+                .can_perform(item.key, &session.role, Action::Create)
+                .await
             {
                 format!(
                     "<a class='nav-pane__icon-btn' href='/admin/{}/new' aria-label='New {}' title='New {}'>{}</a>",
@@ -623,7 +634,11 @@ async fn dashboard(
     if !vocabularies.is_empty() {
         content.push_str("<section class='ui-box dashboard-panel'><div class='dashboard-panel__header'><h2>Vocabularies</h2></div><ul class='dashboard-type-list'>");
         for (key, definition) in vocabularies {
-            let create_link = if state.service.can_perform(key, session.role, Action::Create) {
+            let create_link = if state
+                .service
+                .can_perform(key, &session.role, Action::Create)
+                .await
+            {
                 format!(
                     "<a class='nav-pane__icon-btn' href='/admin/{}/new' aria-label='New {}' title='New {}'>{}</a>",
                     escape_html(key),
@@ -798,11 +813,19 @@ struct NavigationQuery {
 
 async fn navigation_records(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
     Path(record_type): Path<String>,
     Query(query): Query<NavigationQuery>,
 ) -> Response {
     if !state.registry.collections.contains_key(&record_type) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    if !policy.scope_for(Action::Read).allows_any() {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let limit = query.limit.unwrap_or(30).clamp(1, 50);
     let search = query.q.trim().to_lowercase();
@@ -813,6 +836,13 @@ async fn navigation_records(
     };
     let mut matching: Vec<_> = records
         .into_iter()
+        .filter(|record| {
+            policy.allows_record(
+                Action::Read,
+                Some(&session.user_id),
+                record.created_by.as_deref(),
+            )
+        })
         .map(|record| {
             let label = state.service.record_label(&record);
             (record, label)
@@ -1024,10 +1054,27 @@ async fn record_list(
     let Some(definition) = editable_type(&state.registry, &record_type) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let all_records = match state.service.draft_records(&record_type, 2_000, 0).await {
-        Ok(records) => records,
-        Err(error) => return internal_error(error),
-    };
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    if !policy.scope_for(Action::Read).allows_any() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let all_records: Vec<storage::Record> =
+        match state.service.draft_records(&record_type, 2_000, 0).await {
+            Ok(records) => records
+                .into_iter()
+                .filter(|record| {
+                    policy.allows_record(
+                        Action::Read,
+                        Some(&session.user_id),
+                        record.created_by.as_deref(),
+                    )
+                })
+                .collect(),
+            Err(error) => return internal_error(error),
+        };
     let all_ids: Vec<String> = all_records.iter().map(|record| record.id.clone()).collect();
     let states = if all_ids.is_empty() {
         HashMap::new()
@@ -1181,7 +1228,8 @@ async fn record_list(
     if is_media
         && state
             .service
-            .can_perform(MEDIA_TYPE, session.role, Action::Create)
+            .can_perform(MEDIA_TYPE, &session.role, Action::Create)
+            .await
     {
         content.push_str("<div class='ui-stack u-gap-large'>");
         content.push_str(&media::dropzone_form(&session.csrf_token));
@@ -1387,7 +1435,8 @@ async fn record_list(
     if is_media
         && state
             .service
-            .can_perform(MEDIA_TYPE, session.role, Action::Create)
+            .can_perform(MEDIA_TYPE, &session.role, Action::Create)
+            .await
     {
         content.push_str("</div>");
     }
@@ -1439,8 +1488,12 @@ async fn drawer_create_record(
     Path(record_type): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !session.role.can(Action::Create)
-        || (form.intent == "publish" && !session.role.can(Action::Publish))
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    if !policy.scope_for(Action::Create).allows_any()
+        || (form.intent == "publish" && !policy.scope_for(Action::Publish).allows_any())
     {
         return (
             StatusCode::FORBIDDEN,
@@ -1458,7 +1511,8 @@ async fn drawer_create_record(
     if editable_type(&state.registry, &record_type).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let (data, errors) = record_data(&state.registry, &record_type, &form.fields);
+    let (raw_data, errors) = record_data(&state.registry, &record_type, &form.fields);
+    let data = policy.preserve_unwritable_fields(&raw_data, None);
     if !errors.is_empty() {
         return drawer_form_response(
             &state,
@@ -1471,7 +1525,11 @@ async fn drawer_create_record(
         )
         .await;
     }
-    let record = match state.service.create_draft(&record_type, data.clone()).await {
+    let record = match state
+        .service
+        .create_draft_by(&record_type, data.clone(), Some(session.user_id.clone()))
+        .await
+    {
         Ok(record) => record,
         Err(error) => {
             if let Some(messages) = editor_error_messages(&error) {
@@ -1548,15 +1606,6 @@ async fn drawer_update_record(
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !session.role.can(Action::Update)
-        || (form.intent == "publish" && !session.role.can(Action::Publish))
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Insufficient permissions." })),
-        )
-            .into_response();
-    }
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return (
             StatusCode::FORBIDDEN,
@@ -1569,6 +1618,27 @@ async fn drawer_update_record(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
+    let policy = state
+        .service
+        .resolve_policy(&existing.record_type, &session.role)
+        .await;
+    if !policy.allows_record(
+        Action::Update,
+        Some(&session.user_id),
+        existing.created_by.as_deref(),
+    ) || (form.intent == "publish"
+        && !policy.allows_record(
+            Action::Publish,
+            Some(&session.user_id),
+            existing.created_by.as_deref(),
+        ))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Insufficient permissions." })),
+        )
+            .into_response();
+    }
     let (mut data, errors) = record_data(&state.registry, &existing.record_type, &form.fields);
     keep_stored_values(
         &state.registry,
@@ -1576,6 +1646,7 @@ async fn drawer_update_record(
         &mut data,
         &existing.data,
     );
+    let data = policy.preserve_unwritable_fields(&data, Some(&existing.data));
     if !errors.is_empty() {
         return drawer_form_response(
             &state,
@@ -1648,7 +1719,24 @@ async fn new_record(
     if record_type == MEDIA_TYPE {
         return Redirect::to("/admin/media").into_response();
     }
-    editor_response(&state, &record_type, None, None, &session.csrf_token, &[]).await
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    if !policy.scope_for(Action::Create).allows_any() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    editor::editor_response_with_policy(
+        &state,
+        &record_type,
+        None,
+        None,
+        &session.csrf_token,
+        &[],
+        None,
+        Some(&policy),
+    )
+    .await
 }
 
 async fn create_record(
@@ -1657,25 +1745,36 @@ async fn create_record(
     Path(record_type): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !session.role.can(Action::Create)
-        || (form.intent == "publish" && !session.role.can(Action::Publish))
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    if !policy.scope_for(Action::Create).allows_any()
+        || (form.intent == "publish" && !policy.scope_for(Action::Publish).allows_any())
         || !csrf_valid(&form.csrf_token, &session.csrf_token)
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let (data, input_errors) = record_data(&state.registry, &record_type, &form.fields);
+    let (raw_data, input_errors) = record_data(&state.registry, &record_type, &form.fields);
+    let data = policy.preserve_unwritable_fields(&raw_data, None);
     if !input_errors.is_empty() {
-        return editor_response(
+        return editor::editor_response_with_policy(
             &state,
             &record_type,
             Some(&data),
             None,
             &session.csrf_token,
             &input_errors,
+            None,
+            Some(&policy),
         )
         .await;
     }
-    match state.service.create_draft(&record_type, data).await {
+    match state
+        .service
+        .create_draft_by(&record_type, data, Some(session.user_id.clone()))
+        .await
+    {
         Ok(record) => finish_write(&state, &session, &record, &form.intent).await,
         Err(error) => {
             render_write_error(
@@ -1707,6 +1806,17 @@ async fn edit_record(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
+    let access_policy = state
+        .service
+        .resolve_policy(&record.record_type, &session.role)
+        .await;
+    if !access_policy.allows_record(
+        Action::Read,
+        Some(&session.user_id),
+        record.created_by.as_deref(),
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let completeness = match state.service.translation_completeness(&id).await {
         Ok(list) => list,
         Err(error) => return internal_error(error),
@@ -1737,7 +1847,7 @@ async fn edit_record(
                     Err(error) => return internal_error(error),
                 }
             };
-            return editor::editor_response_with_locale(
+            return editor::editor_response_with_policy(
                 &state,
                 &record.record_type,
                 Some(&data),
@@ -1751,17 +1861,20 @@ async fn edit_record(
                     completeness,
                     field_locales,
                 }),
+                Some(&access_policy),
             )
             .await;
         }
     }
-    editor_response(
+    editor::editor_response_with_policy(
         &state,
         &record.record_type,
         Some(&record.data),
         Some(&record.id),
         &session.csrf_token,
         &[],
+        None,
+        Some(&access_policy),
     )
     .await
 }
@@ -1773,10 +1886,7 @@ async fn update_record(
     Query(query): Query<EditLocaleQuery>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !session.role.can(Action::Update)
-        || (form.intent == "publish" && !session.role.can(Action::Publish))
-        || !csrf_valid(&form.csrf_token, &session.csrf_token)
-    {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let current = match state.service.preview(&id).await {
@@ -1784,6 +1894,23 @@ async fn update_record(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
+    let access_policy = state
+        .service
+        .resolve_policy(&current.record_type, &session.role)
+        .await;
+    if !access_policy.allows_record(
+        Action::Update,
+        Some(&session.user_id),
+        current.created_by.as_deref(),
+    ) || (form.intent == "publish"
+        && !access_policy.allows_record(
+            Action::Publish,
+            Some(&session.user_id),
+            current.created_by.as_deref(),
+        ))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let (mut data, input_errors) = record_data(&state.registry, &current.record_type, &form.fields);
     keep_stored_values(
         &state.registry,
@@ -1791,6 +1918,7 @@ async fn update_record(
         &mut data,
         &current.data,
     );
+    let data = access_policy.preserve_unwritable_fields(&data, Some(&current.data));
     if !input_errors.is_empty() {
         return editor_response(
             &state,
@@ -1901,16 +2029,6 @@ async fn update_record(
         .expected_revision
         .as_deref()
         .and_then(|raw| raw.trim().parse::<i64>().ok());
-    if !state
-        .service
-        .can_perform(&current.record_type, session.role, Action::Update)
-        || (form.intent == "publish"
-            && !state
-                .service
-                .can_perform(&current.record_type, session.role, Action::Publish))
-    {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     match state
         .service
         .update_draft_checked(&id, data, expected_revision)
@@ -2065,7 +2183,24 @@ async fn unpublish_record(
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !session.role.can(Action::Publish) || !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let record = match state.service.preview(&id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    if !state
+        .service
+        .can_access_record(
+            &record,
+            &session.role,
+            Some(&session.user_id),
+            Action::Publish,
+        )
+        .await
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     match state.service.unpublish(&id).await {
@@ -2083,7 +2218,24 @@ async fn discard_record(
     Path(id): Path<String>,
     Form(form): Form<MutationForm>,
 ) -> Response {
-    if !session.role.can(Action::Update) || !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let record = match state.service.preview(&id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    if !state
+        .service
+        .can_access_record(
+            &record,
+            &session.role,
+            Some(&session.user_id),
+            Action::Update,
+        )
+        .await
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     match state.service.discard_changes(&id).await {
@@ -2105,14 +2257,21 @@ async fn publish_record(
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let record_type = match state.service.preview(&id).await {
-        Ok(Some(record)) => record.record_type,
+    let record = match state.service.preview(&id).await {
+        Ok(Some(record)) => record,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
+    let record_type = record.record_type.clone();
     if !state
         .service
-        .can_perform(&record_type, session.role, Action::Publish)
+        .can_access_record(
+            &record,
+            &session.role,
+            Some(&session.user_id),
+            Action::Publish,
+        )
+        .await
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -2146,14 +2305,21 @@ async fn restore_record_revision(
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let record_type = match state.service.preview(&id).await {
-        Ok(Some(record)) => record.record_type,
+    let record = match state.service.preview(&id).await {
+        Ok(Some(record)) => record,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
+    let record_type = record.record_type.clone();
     if !state
         .service
-        .can_perform(&record_type, session.role, Action::Update)
+        .can_access_record(
+            &record,
+            &session.role,
+            Some(&session.user_id),
+            Action::Update,
+        )
+        .await
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -2233,7 +2399,12 @@ async fn command_search(
                 "meta": kind,
             }));
         }
-        if key != MEDIA_TYPE && state.service.can_perform(key, session.role, Action::Create) {
+        if key != MEDIA_TYPE
+            && state
+                .service
+                .can_perform(key, &session.role, Action::Create)
+                .await
+        {
             let new_title = format!("New {}", def.singular_name);
             if matches_q(&new_title) || matches_q(&def.name) {
                 type_items.push(serde_json::json!({
@@ -2280,11 +2451,30 @@ async fn command_search(
             .await
         {
             for hit in hits {
-                if !state
+                let policy = state
                     .service
-                    .can_perform(&hit.record_type, session.role, Action::Read)
-                {
+                    .resolve_policy(&hit.record_type, &session.role)
+                    .await;
+                if !policy.scope_for(Action::Read).allows_any() {
                     continue;
+                }
+                if policy.scope_for(Action::Read) == application::AccessScope::Own {
+                    let allowed = state
+                        .service
+                        .preview(&hit.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|rec| {
+                            policy.allows_record(
+                                Action::Read,
+                                Some(&session.user_id),
+                                rec.created_by.as_deref(),
+                            )
+                        });
+                    if !allowed {
+                        continue;
+                    }
                 }
                 let type_name = state
                     .registry
@@ -2300,11 +2490,19 @@ async fn command_search(
         }
     } else {
         for (key, def) in &state.registry.collections {
-            if !state.service.can_perform(key, session.role, Action::Read) {
+            let policy = state.service.resolve_policy(key, &session.role).await;
+            if !policy.scope_for(Action::Read).allows_any() {
                 continue;
             }
             if let Ok(records) = state.service.draft_records(key, 12, 0).await {
                 for rec in records {
+                    if !policy.allows_record(
+                        Action::Read,
+                        Some(&session.user_id),
+                        rec.created_by.as_deref(),
+                    ) {
+                        continue;
+                    }
                     let label = state.service.record_label(&rec);
                     record_items.push(serde_json::json!({
                         "title": label,
@@ -3558,6 +3756,7 @@ collections:
             ]}),
             locale: None,
             base_id: None,
+            created_by: None,
         }).await.unwrap();
         let publish_error = router
             .clone()

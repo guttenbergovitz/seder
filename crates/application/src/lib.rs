@@ -3,9 +3,11 @@ pub mod geocode;
 pub mod localisation;
 pub mod mailer;
 pub mod media;
+pub mod policy;
 pub mod query;
 
 pub use localisation::{LocaleAlternate, LocaleCompleteness};
+pub use policy::TypePolicy;
 
 use media::{MediaKind, MediaStore};
 use minijinja::Environment;
@@ -24,9 +26,9 @@ use std::{
     sync::Arc,
 };
 pub use storage::{
-    Action, ApiToken, AuditEvent, AuthError, FormSubmission, Publication, PublicationStatus,
-    RecordRevision, RecordTranslation, RevisionConflict, Role, Schedule, ScheduleChange, SearchHit,
-    SearchScope, Session, User,
+    AccessScope, Action, ApiToken, AuditEvent, AuthError, FieldAccess, FormSubmission, Publication,
+    PublicationStatus, RecordRevision, RecordTranslation, RevisionConflict, Role, RoleDefinition,
+    RolePermission, Schedule, ScheduleChange, SearchHit, SearchScope, Session, User,
 };
 
 /// Enriched full-text search hit returned by `ContentService::search` (ADR 0019).
@@ -195,7 +197,9 @@ impl ContentService {
             data["width"] = width.into();
             data["height"] = height.into();
         }
-        let record = self.insert_draft(MEDIA_TYPE, data, None, None).await?;
+        let record = self
+            .insert_draft(MEDIA_TYPE, data, None, None, None)
+            .await?;
         if let Err(error) = store.write(&record.id, kind, bytes).await {
             // Without its original the record is useless; remove it again.
             let _ = self.repository.delete(&record.id).await;
@@ -285,7 +289,17 @@ impl ContentService {
         record_type: &str,
         data: Value,
     ) -> Result<Record, ApplicationError> {
-        self.create_draft_localized(record_type, data, None, None)
+        self.create_draft_localized_by(record_type, data, None, None, None)
+            .await
+    }
+
+    pub async fn create_draft_by(
+        &self,
+        record_type: &str,
+        data: Value,
+        created_by: Option<String>,
+    ) -> Result<Record, ApplicationError> {
+        self.create_draft_localized_by(record_type, data, None, None, created_by)
             .await
     }
 
@@ -295,6 +309,18 @@ impl ContentService {
         data: Value,
         locale: Option<String>,
         base_id: Option<String>,
+    ) -> Result<Record, ApplicationError> {
+        self.create_draft_localized_by(record_type, data, locale, base_id, None)
+            .await
+    }
+
+    pub async fn create_draft_localized_by(
+        &self,
+        record_type: &str,
+        data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+        created_by: Option<String>,
     ) -> Result<Record, ApplicationError> {
         if self.registry.singletons.contains_key(record_type)
             && (locale.is_some() || base_id.is_some())
@@ -318,7 +344,8 @@ impl ContentService {
                 "Create media by uploading a file.".to_string(),
             ));
         }
-        self.insert_draft(record_type, data, locale, base_id).await
+        self.insert_draft(record_type, data, locale, base_id, created_by)
+            .await
     }
 
     async fn insert_draft(
@@ -327,6 +354,7 @@ impl ContentService {
         mut data: Value,
         locale: Option<String>,
         base_id: Option<String>,
+        created_by: Option<String>,
     ) -> Result<Record, ApplicationError> {
         let generated_slugs = self.missing_slug_fields(record_type, &data);
         self.prepare_record(record_type, &mut data);
@@ -350,6 +378,7 @@ impl ContentService {
                     data,
                     locale,
                     base_id,
+                    created_by,
                 },
                 references,
                 self.registry.singletons.contains_key(record_type),
@@ -600,25 +629,110 @@ impl ContentService {
         self.update_draft(id, snapshot.data).await
     }
 
-    /// Checks whether `role` may perform `action` on `record_type`, honouring optional
-    /// per-type `permissions` overrides before falling back to global role rules (ADR 0072).
-    pub fn can_perform(&self, record_type: &str, role: Role, action: Action) -> bool {
-        let action_key = match action {
-            Action::Create => "create",
-            Action::Read => "read",
-            Action::Update => "update",
-            Action::Delete => "delete",
-            Action::Publish => "publish",
-        };
-        if let Some(allowed) = self
+    /// Resolves the effective permission policy for `(role, record_type)`, checking persisted
+    /// `role_permissions` first before falling back to `contenttypes.yaml` and ADR 0017 defaults
+    /// (ADR 0078). Administrators always receive full access.
+    pub async fn resolve_policy(&self, record_type: &str, role: &Role) -> TypePolicy {
+        if role.is_admin() {
+            return TypePolicy::full_access();
+        }
+        if let Ok(Some(permission)) = self
+            .repository
+            .get_role_permission(role.as_str(), record_type)
+            .await
+        {
+            return TypePolicy::from_permission(permission);
+        }
+        let yaml_permissions = self
             .registry
             .get_type(record_type)
-            .and_then(|definition| definition.permissions.as_ref())
-            .and_then(|permissions| permissions.allows(action_key, role.as_str()))
-        {
-            return allowed;
-        }
-        role.can(action)
+            .and_then(|definition| definition.permissions.as_ref());
+        TypePolicy::from_fallback(role, yaml_permissions)
+    }
+
+    /// Checks whether `role` may perform `action` on `record_type` (with either `own` or `all`
+    /// scope) according to persisted custom role rules or fallback defaults (ADRs 0072 and 0078).
+    pub async fn can_perform(&self, record_type: &str, role: &Role, action: Action) -> bool {
+        self.resolve_policy(record_type, role)
+            .await
+            .scope_for(action)
+            .allows_any()
+    }
+
+    /// Checks whether `actor_id` with `role` may perform `action` on a specific `record`,
+    /// enforcing record-level `own` vs `all` ownership conditions (ADR 0078).
+    pub async fn can_access_record(
+        &self,
+        record: &Record,
+        role: &Role,
+        actor_id: Option<&str>,
+        action: Action,
+    ) -> bool {
+        self.resolve_policy(&record.record_type, role)
+            .await
+            .allows_record(action, actor_id, record.created_by.as_deref())
+    }
+
+    pub async fn list_roles(&self) -> Result<Vec<RoleDefinition>, ApplicationError> {
+        self.repository
+            .list_roles()
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn get_role(&self, slug: &str) -> Result<Option<RoleDefinition>, ApplicationError> {
+        self.repository
+            .get_role(slug)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn upsert_role(
+        &self,
+        role: RoleDefinition,
+    ) -> Result<RoleDefinition, ApplicationError> {
+        self.repository
+            .upsert_role(role)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn delete_role(&self, slug: &str) -> Result<bool, ApplicationError> {
+        self.repository
+            .delete_role(slug)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn list_role_permissions(
+        &self,
+        role_slug: &str,
+    ) -> Result<Vec<RolePermission>, ApplicationError> {
+        self.repository
+            .list_role_permissions(role_slug)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn upsert_role_permission(
+        &self,
+        permission: RolePermission,
+    ) -> Result<RolePermission, ApplicationError> {
+        self.repository
+            .upsert_role_permission(permission)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn delete_role_permission(
+        &self,
+        role_slug: &str,
+        record_type: &str,
+    ) -> Result<bool, ApplicationError> {
+        self.repository
+            .delete_role_permission(role_slug, record_type)
+            .await
+            .map_err(ApplicationError::Storage)
     }
 
     /// Appends an audit event best-effort (ADR 0072).
@@ -3039,6 +3153,7 @@ collections:
                 data: json!({"title":"Stale","body_blocks":[{"type":"cta","ref":"missing"}]}),
                 locale: Some("pl".to_string()),
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();

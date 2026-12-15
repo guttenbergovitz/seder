@@ -536,11 +536,7 @@ fn map_app_error(error: ApplicationError) -> Response {
 
 /// Authenticates strictly against persisted user API bearer tokens (ADR 0066).
 /// Does not accept the legacy `GRAPHQL_ADMIN_TOKEN`.
-async fn authenticate_user(
-    state: &AppState,
-    headers: &HeaderMap,
-    required: Action,
-) -> Result<User, Box<Response>> {
+async fn authenticate_bearer(state: &AppState, headers: &HeaderMap) -> Result<User, Box<Response>> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -554,36 +550,72 @@ async fn authenticate_user(
             None,
         )));
     };
-    let user =
-        match auth::authenticate_bearer_token(state.service.repository().as_ref(), token).await {
-            Ok(Some(user)) => user,
-            Ok(None) => {
-                return Err(Box::new(problem(
-                    StatusCode::UNAUTHORIZED,
-                    "Unauthorized",
-                    "The supplied bearer token is invalid or revoked.",
-                    None,
-                )))
-            }
-            Err(error) => {
-                eprintln!("REST auth error: {error}");
-                return Err(Box::new(problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal server error",
-                    "Could not verify credentials.",
-                    None,
-                )));
-            }
-        };
-    if !user.role.can(required) {
+    match auth::authenticate_bearer_token(state.service.repository().as_ref(), token).await {
+        Ok(Some(user)) => Ok(user),
+        Ok(None) => Err(Box::new(problem(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "The supplied bearer token is invalid or revoked.",
+            None,
+        ))),
+        Err(error) => {
+            eprintln!("REST auth error: {error}");
+            Err(Box::new(problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error",
+                "Could not verify credentials.",
+                None,
+            )))
+        }
+    }
+}
+
+async fn authenticate_type_policy(
+    state: &AppState,
+    headers: &HeaderMap,
+    record_type: &str,
+    required: Action,
+) -> Result<(User, application::TypePolicy), Box<Response>> {
+    let user = authenticate_bearer(state, headers).await?;
+    let policy = state.service.resolve_policy(record_type, &user.role).await;
+    if !policy.scope_for(required).allows_any() {
         return Err(Box::new(problem(
             StatusCode::FORBIDDEN,
             "Forbidden",
-            format!("Role '{}' does not permit this action.", user.role.as_str()),
+            format!(
+                "Role '{}' does not permit this action on '{}'.",
+                user.role.as_str(),
+                record_type
+            ),
             None,
         )));
     }
-    Ok(user)
+    Ok((user, policy))
+}
+
+fn forbidden_fields_response(fields: &[String]) -> Response {
+    problem(
+        StatusCode::FORBIDDEN,
+        "Forbidden",
+        format!(
+            "Your role cannot modify restricted field(s): {}.",
+            fields.join(", ")
+        ),
+        None,
+    )
+}
+
+fn forbidden_ownership_response(role: &storage::Role, record_type: &str) -> Response {
+    problem(
+        StatusCode::FORBIDDEN,
+        "Forbidden",
+        format!(
+            "Role '{}' may only access its own '{}' records.",
+            role.as_str(),
+            record_type
+        ),
+        None,
+    )
 }
 
 fn known_collection_or_taxonomy(state: &AppState, record_type: &str) -> bool {
@@ -756,15 +788,25 @@ async fn get_content(
         );
     }
     if query.draft {
-        if let Err(denied) = authenticate_user(&state, &headers, Action::Read).await {
-            return *denied;
-        }
+        let (user, policy) =
+            match authenticate_type_policy(&state, &headers, &record_type, Action::Read).await {
+                Ok(pair) => pair,
+                Err(denied) => return *denied,
+            };
         return match state
             .service
             .preview_record_view_localized(&id, query.locale.as_deref())
             .await
         {
-            Ok(Some(resolved)) if resolved.record.record_type == record_type => {
+            Ok(Some(mut resolved)) if resolved.record.record_type == record_type => {
+                if !policy.allows_record(
+                    Action::Read,
+                    Some(&user.id),
+                    resolved.record.created_by.as_deref(),
+                ) {
+                    return forbidden_ownership_response(&user.role, &record_type);
+                }
+                resolved.record = policy.filter_read_record(resolved.record);
                 let etag = format!("\"{}\"", resolved.record.revision);
                 let mut response =
                     (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
@@ -824,9 +866,11 @@ async fn get_singleton(
         );
     }
     if query.draft {
-        if let Err(denied) = authenticate_user(&state, &headers, Action::Read).await {
-            return *denied;
-        }
+        let (user, policy) =
+            match authenticate_type_policy(&state, &headers, &record_type, Action::Read).await {
+                Ok(pair) => pair,
+                Err(denied) => return *denied,
+            };
         let draft = match state.service.repository().list(&record_type, 1, 0).await {
             Ok(records) => match records.into_iter().next() {
                 Some(record) => record,
@@ -841,12 +885,16 @@ async fn get_singleton(
             },
             Err(error) => return map_app_error(ApplicationError::Storage(error)),
         };
+        if !policy.allows_record(Action::Read, Some(&user.id), draft.created_by.as_deref()) {
+            return forbidden_ownership_response(&user.role, &record_type);
+        }
         return match state
             .service
             .preview_record_view_localized(&draft.id, query.locale.as_deref())
             .await
         {
-            Ok(Some(resolved)) => {
+            Ok(Some(mut resolved)) => {
+                resolved.record = policy.filter_read_record(resolved.record);
                 let mut response =
                     (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
                 response.headers_mut().insert(
@@ -886,41 +934,12 @@ async fn create_content(
     Path(record_type): Path<String>,
     Json(payload): Json<CreatePayload>,
 ) -> Response {
-    let user = match authenticate_user(&state, &headers, Action::Create).await {
-        Ok(user) => user,
-        Err(denied) => return *denied,
-    };
-    if payload.publish && !user.role.can(Action::Publish) {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "Forbidden",
-            format!(
-                "Role '{}' does not permit publishing records.",
-                user.role.as_str()
-            ),
-            None,
-        );
-    }
-    if !state
-        .service
-        .can_perform(&record_type, user.role, Action::Create)
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "Forbidden",
-            format!(
-                "Role '{}' does not permit creating '{}' records.",
-                user.role.as_str(),
-                record_type
-            ),
-            None,
-        );
-    }
-    if payload.publish
-        && !state
-            .service
-            .can_perform(&record_type, user.role, Action::Publish)
-    {
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Create).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    if payload.publish && !policy.scope_for(Action::Publish).allows_any() {
         return problem(
             StatusCode::FORBIDDEN,
             "Forbidden",
@@ -932,9 +951,18 @@ async fn create_content(
             None,
         );
     }
+    if let Err(fields) = policy.check_write_data(&payload.data, None) {
+        return forbidden_fields_response(&fields);
+    }
     let record = match state
         .service
-        .create_draft_localized(&record_type, payload.data, payload.locale, payload.base_id)
+        .create_draft_localized_by(
+            &record_type,
+            payload.data,
+            payload.locale,
+            payload.base_id,
+            Some(user.id.clone()),
+        )
         .await
     {
         Ok(record) => record,
@@ -968,7 +996,10 @@ async fn create_content(
             .await;
     }
     match state.service.resolve_record(record).await {
-        Ok(resolved) => (StatusCode::CREATED, Json(RestRecord::from(resolved))).into_response(),
+        Ok(mut resolved) => {
+            resolved.record = policy.filter_read_record(resolved.record);
+            (StatusCode::CREATED, Json(RestRecord::from(resolved))).into_response()
+        }
         Err(error) => map_app_error(error),
     }
 }
@@ -979,43 +1010,13 @@ async fn update_content(
     Path((record_type, id)): Path<(String, String)>,
     Json(payload): Json<UpdatePayload>,
 ) -> Response {
-    let user = match authenticate_user(&state, &headers, Action::Update).await {
-        Ok(user) => user,
-        Err(denied) => return *denied,
-    };
-    if !state
-        .service
-        .can_perform(&record_type, user.role, Action::Update)
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "Forbidden",
-            format!(
-                "Role '{}' does not permit updating '{}' records.",
-                user.role.as_str(),
-                record_type
-            ),
-            None,
-        );
-    }
-    if payload.publish
-        && !state
-            .service
-            .can_perform(&record_type, user.role, Action::Publish)
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "Forbidden",
-            format!(
-                "Role '{}' does not permit publishing '{}' records.",
-                user.role.as_str(),
-                record_type
-            ),
-            None,
-        );
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Update).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1025,7 +1026,36 @@ async fn update_content(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Update,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
     }
+    if payload.publish
+        && !policy.allows_record(
+            Action::Publish,
+            Some(&user.id),
+            existing.created_by.as_deref(),
+        )
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit publishing this '{}' record.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
+    }
+    if let Err(fields) = policy.check_write_data(&payload.data, Some(&existing.data)) {
+        return forbidden_fields_response(&fields);
+    }
+    let merged_data = policy.preserve_unwritable_fields(&payload.data, Some(&existing.data));
     let if_match_revision = headers
         .get(header::IF_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -1034,7 +1064,7 @@ async fn update_content(
     let expected_revision = payload.expected_revision.or(if_match_revision);
     let record = match state
         .service
-        .update_draft_checked(&id, payload.data, expected_revision)
+        .update_draft_checked(&id, merged_data, expected_revision)
         .await
     {
         Ok(record) => record,
@@ -1068,7 +1098,10 @@ async fn update_content(
             .await;
     }
     match state.service.resolve_record(record).await {
-        Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Ok(mut resolved) => {
+            resolved.record = policy.filter_read_record(resolved.record);
+            (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
+        }
         Err(error) => map_app_error(error),
     }
 }
@@ -1078,27 +1111,13 @@ async fn publish_content(
     headers: HeaderMap,
     Path((record_type, id)): Path<(String, String)>,
 ) -> Response {
-    let user = match authenticate_user(&state, &headers, Action::Publish).await {
-        Ok(user) => user,
-        Err(denied) => return *denied,
-    };
-    if !state
-        .service
-        .can_perform(&record_type, user.role, Action::Publish)
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "Forbidden",
-            format!(
-                "Role '{}' does not permit publishing '{}' records.",
-                user.role.as_str(),
-                record_type
-            ),
-            None,
-        );
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Publish).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1108,6 +1127,13 @@ async fn publish_content(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Publish,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
     }
     match state.service.publish(&id).await {
         Ok(true) => {
@@ -1139,27 +1165,13 @@ async fn unpublish_content(
     headers: HeaderMap,
     Path((record_type, id)): Path<(String, String)>,
 ) -> Response {
-    let user = match authenticate_user(&state, &headers, Action::Publish).await {
-        Ok(user) => user,
-        Err(denied) => return *denied,
-    };
-    if !state
-        .service
-        .can_perform(&record_type, user.role, Action::Publish)
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "Forbidden",
-            format!(
-                "Role '{}' does not permit unpublishing '{}' records.",
-                user.role.as_str(),
-                record_type
-            ),
-            None,
-        );
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Publish).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1169,6 +1181,13 @@ async fn unpublish_content(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Publish,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
     }
     match state.service.unpublish(&id).await {
         Ok(true) => (
@@ -1191,11 +1210,13 @@ async fn delete_content(
     headers: HeaderMap,
     Path((record_type, id)): Path<(String, String)>,
 ) -> Response {
-    if let Err(denied) = authenticate_user(&state, &headers, Action::Delete).await {
-        return *denied;
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Delete).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1205,6 +1226,13 @@ async fn delete_content(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Delete,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
     }
     match state.service.delete_draft(&id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -1224,20 +1252,13 @@ async fn save_translation(
     Path((record_type, id, locale)): Path<(String, String, String)>,
     Json(payload): Json<UpdatePayload>,
 ) -> Response {
-    let user = match authenticate_user(&state, &headers, Action::Update).await {
-        Ok(user) => user,
-        Err(denied) => return *denied,
-    };
-    if payload.publish && !user.role.can(Action::Publish) {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "Forbidden",
-            "Your role does not allow publishing content.",
-            None,
-        );
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Update).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1247,6 +1268,30 @@ async fn save_translation(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Update,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
+    }
+    if payload.publish
+        && !policy.allows_record(
+            Action::Publish,
+            Some(&user.id),
+            existing.created_by.as_deref(),
+        )
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "Your role does not allow publishing content.",
+            None,
+        );
+    }
+    if let Err(fields) = policy.check_write_data(&payload.data, Some(&existing.data)) {
+        return forbidden_fields_response(&fields);
     }
     if let Err(error) = state
         .service
@@ -1281,11 +1326,13 @@ async fn publish_translation(
     headers: HeaderMap,
     Path((record_type, id, locale)): Path<(String, String, String)>,
 ) -> Response {
-    if let Err(denied) = authenticate_user(&state, &headers, Action::Publish).await {
-        return *denied;
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Publish).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1295,6 +1342,13 @@ async fn publish_translation(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Publish,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
     }
     match state.service.publish_translation(&id, &locale).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -1313,11 +1367,13 @@ async fn unpublish_translation(
     headers: HeaderMap,
     Path((record_type, id, locale)): Path<(String, String, String)>,
 ) -> Response {
-    if let Err(denied) = authenticate_user(&state, &headers, Action::Publish).await {
-        return *denied;
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Publish).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1327,6 +1383,13 @@ async fn unpublish_translation(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Publish,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
     }
     match state.service.unpublish_translation(&id, &locale).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -1345,11 +1408,13 @@ async fn delete_translation(
     headers: HeaderMap,
     Path((record_type, id, locale)): Path<(String, String, String)>,
 ) -> Response {
-    if let Err(denied) = authenticate_user(&state, &headers, Action::Delete).await {
-        return *denied;
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Delete).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1359,6 +1424,13 @@ async fn delete_translation(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Delete,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
     }
     match state.service.delete_translation(&id, &locale).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -1377,27 +1449,13 @@ async fn list_revisions(
     headers: HeaderMap,
     Path((record_type, id)): Path<(String, String)>,
 ) -> Response {
-    let user = match authenticate_user(&state, &headers, Action::Read).await {
-        Ok(user) => user,
-        Err(denied) => return *denied,
-    };
-    if !state
-        .service
-        .can_perform(&record_type, user.role, Action::Read)
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "Forbidden",
-            format!(
-                "Role '{}' does not permit reading '{}' revisions.",
-                user.role.as_str(),
-                record_type
-            ),
-            None,
-        );
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Read).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1407,9 +1465,21 @@ async fn list_revisions(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(Action::Read, Some(&user.id), existing.created_by.as_deref()) {
+        return forbidden_ownership_response(&user.role, &record_type);
     }
     match state.service.list_revisions(&id).await {
-        Ok(revisions) => (StatusCode::OK, Json(json!({ "items": revisions }))).into_response(),
+        Ok(revisions) => {
+            let items: Vec<_> = revisions
+                .into_iter()
+                .map(|mut rev| {
+                    rev.data = policy.filter_read_data(&rev.data);
+                    rev
+                })
+                .collect();
+            (StatusCode::OK, Json(json!({ "items": items }))).into_response()
+        }
         Err(error) => map_app_error(error),
     }
 }
@@ -1419,27 +1489,13 @@ async fn restore_revision(
     headers: HeaderMap,
     Path((record_type, id, revision)): Path<(String, String, i64)>,
 ) -> Response {
-    let user = match authenticate_user(&state, &headers, Action::Update).await {
-        Ok(user) => user,
-        Err(denied) => return *denied,
-    };
-    if !state
-        .service
-        .can_perform(&record_type, user.role, Action::Update)
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "Forbidden",
-            format!(
-                "Role '{}' does not permit restoring '{}' revisions.",
-                user.role.as_str(),
-                record_type
-            ),
-            None,
-        );
-    }
-    match state.service.preview(&id).await {
-        Ok(Some(existing)) if existing.record_type == record_type => {}
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Update).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
         Ok(_) => {
             return problem(
                 StatusCode::NOT_FOUND,
@@ -1449,6 +1505,13 @@ async fn restore_revision(
             )
         }
         Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Update,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
     }
     let restored = match state.service.restore_revision(&id, revision).await {
         Ok(record) => record,
@@ -1482,7 +1545,7 @@ async fn list_audit_events(
     headers: HeaderMap,
     Query(query): Query<AuditQuery>,
 ) -> Response {
-    let user = match authenticate_user(&state, &headers, Action::Read).await {
+    let user = match authenticate_bearer(&state, &headers).await {
         Ok(user) => user,
         Err(denied) => return *denied,
     };
@@ -3111,5 +3174,142 @@ forms:
             service.count_form_submissions("contact").await.unwrap(),
             (0, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn custom_roles_ownership_and_field_permissions_contract() {
+        let (app, repo, _admin_token, _editor_token, _viewer_token) = setup().await;
+
+        // 1. Define a custom `copywriter` role with own-only access and field rules.
+        repo.upsert_role(storage::RoleDefinition {
+            slug: "copywriter".to_string(),
+            name: "Copywriter".to_string(),
+            description: "Drafts own articles without editing slugs or internal body.".to_string(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+
+        let mut field_rules = std::collections::BTreeMap::new();
+        field_rules.insert("slug".to_string(), storage::FieldAccess::ReadOnly);
+        field_rules.insert("priority".to_string(), storage::FieldAccess::Hidden);
+        repo.upsert_role_permission(storage::RolePermission {
+            role_slug: "copywriter".to_string(),
+            record_type: "articles".to_string(),
+            create_scope: storage::AccessScope::Own,
+            read_scope: storage::AccessScope::Own,
+            update_scope: storage::AccessScope::Own,
+            delete_scope: storage::AccessScope::None,
+            publish_scope: storage::AccessScope::None,
+            field_rules,
+        })
+        .await
+        .unwrap();
+
+        let mut tokens = Vec::new();
+        for (id, username) in [("u-copy-a", "alice_copy"), ("u-copy-b", "bob_copy")] {
+            repo.create_user(&User {
+                id: id.to_string(),
+                username: username.to_string(),
+                password_hash: "unused".to_string(),
+                role: Role::Custom("copywriter".to_string()),
+                active: true,
+                created_at: "1".to_string(),
+                updated_at: "1".to_string(),
+            })
+            .await
+            .unwrap();
+            let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, "rest")
+                .await
+                .unwrap();
+            tokens.push(raw);
+        }
+        let alice_token = &tokens[0];
+        let bob_token = &tokens[1];
+
+        // 2. Alice creates an article (leaving read-only slug unset so auto-slug runs).
+        let (status, _, created) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"data":{"title":"Alice Draft"}}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        assert!(created["data"].get("priority").is_none());
+
+        // 3. Alice can read her own draft; Bob receives 403 due to `read = own`.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{id}?draft=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{id}?draft=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 4. Alice cannot mutate read-only `slug` (403), nor delete or publish (403).
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/content/articles/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Alice Draft","slug":"tampered-slug"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 5. Alice can update `title` while keeping `slug` unchanged.
+        let (status, _, updated) = send_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/content/articles/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"data":{"title":"Alice Revised"}}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {updated}");
+        assert_eq!(updated["data"]["title"], "Alice Revised");
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/content/articles/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

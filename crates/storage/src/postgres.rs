@@ -1,13 +1,13 @@
 use crate::{
-    hierarchy, inspect_active_references, schedule, ApiToken, AppliedMigration, AuditEvent,
-    AuthError, CreateRecord, DuePublication, HierarchyParent, InvalidReference, Publication,
-    Record, RecordRevision, RecordTranslation, ReferenceInspector, RelationReference, Repository,
-    RevisionConflict, Role, Schedule, ScheduleChange, Session, SingletonExists, SortOptions,
-    UpdateRecord, User,
+    hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
+    AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
+    InvalidReference, Publication, Record, RecordRevision, RecordTranslation, ReferenceInspector,
+    RelationReference, Repository, RevisionConflict, Role, RoleDefinition, RolePermission,
+    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -322,6 +322,56 @@ impl PostgresRepository {
 
         client
             .execute(
+                "ALTER TABLE records ADD COLUMN IF NOT EXISTS created_by TEXT",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS roles (
+                    slug TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    is_system BOOLEAN NOT NULL DEFAULT FALSE,
+                    is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS role_permissions (
+                    role_slug TEXT NOT NULL REFERENCES roles(slug) ON DELETE CASCADE,
+                    record_type TEXT NOT NULL,
+                    create_scope TEXT NOT NULL DEFAULT 'none',
+                    read_scope TEXT NOT NULL DEFAULT 'none',
+                    update_scope TEXT NOT NULL DEFAULT 'none',
+                    delete_scope TEXT NOT NULL DEFAULT 'none',
+                    publish_scope TEXT NOT NULL DEFAULT 'none',
+                    field_rules TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (role_slug, record_type)
+                )",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                "INSERT INTO roles (slug, name, description, is_system, is_admin, created_at, updated_at) VALUES
+                    ('admin', 'Administrator', 'Full access to content, schema settings, roles, and user accounts.', TRUE, TRUE, '0', '0'),
+                    ('editor', 'Editor', 'Creates, edits, and publishes content records.', TRUE, FALSE, '0', '0'),
+                    ('viewer', 'Viewer', 'Read-only access to drafts and the editorial workspace.', TRUE, FALSE, '0', '0')
+                 ON CONFLICT (slug) DO NOTHING",
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
                 r#"
             CREATE TABLE IF NOT EXISTS schema_metadata (
                 key TEXT PRIMARY KEY,
@@ -484,8 +534,8 @@ impl Repository for PostgresRepository {
             check_relation_targets(&transaction, references).await?;
         }
         transaction.execute(
-            "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            &[&id, &record.record_type, &data_json, &now, &now, &record.locale, &record.base_id],
+            "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[&id, &record.record_type, &data_json, &now, &now, &record.locale, &record.base_id, &record.created_by],
         ).await?;
         transaction.execute(
             "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, 1, $2, $3)",
@@ -502,13 +552,14 @@ impl Repository for PostgresRepository {
             locale: record.locale.clone(),
             base_id: record.base_id.clone(),
             revision: 1,
+            created_by: record.created_by.clone(),
         })
     }
 
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE id = $1",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE id = $1",
             &[&id],
         ).await?;
 
@@ -523,6 +574,7 @@ impl Repository for PostgresRepository {
                 locale: row.get(5),
                 base_id: row.get(6),
                 revision: i64::from(row.get::<_, i32>(7)),
+                created_by: row.get(8),
             }))
         } else {
             Ok(None)
@@ -609,6 +661,7 @@ impl Repository for PostgresRepository {
             revision: i64::from(next_revision),
             locale: None,
             base_id: None,
+            created_by: None,
         })
     }
 
@@ -892,7 +945,7 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let row = conn
             .query_opt(
-                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
              WHERE r.id = $1",
@@ -910,6 +963,7 @@ impl Repository for PostgresRepository {
                 locale: row.get(5),
                 base_id: row.get(6),
                 revision: i64::from(row.get::<_, i32>(7)),
+                created_by: row.get(8),
             })
         })
         .transpose()
@@ -924,7 +978,7 @@ impl Repository for PostgresRepository {
         let conn = self.conn.lock().await;
         let rows = conn
             .query(
-                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
              WHERE r.type = $1 ORDER BY r.id LIMIT $2 OFFSET $3",
@@ -943,6 +997,7 @@ impl Repository for PostgresRepository {
                     locale: row.get(5),
                     base_id: row.get(6),
                     revision: i64::from(row.get::<_, i32>(7)),
+                    created_by: row.get(8),
                 })
             })
             .collect()
@@ -956,7 +1011,7 @@ impl Repository for PostgresRepository {
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE type = $1 ORDER BY id LIMIT $2 OFFSET $3",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 ORDER BY id LIMIT $2 OFFSET $3",
             &[&record_type, &(limit as i64), &(offset as i64)],
         ).await?;
 
@@ -972,6 +1027,7 @@ impl Repository for PostgresRepository {
                 locale: row.get(5),
                 base_id: row.get(6),
                 revision: i64::from(row.get::<_, i32>(7)),
+                created_by: row.get(8),
             });
         }
 
@@ -1070,7 +1126,7 @@ impl Repository for PostgresRepository {
         };
 
         let sql = format!(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
             where_clause,
             order_clause,
             filter_values.len() / 2 + 2,
@@ -1102,6 +1158,7 @@ impl Repository for PostgresRepository {
                 locale: row.get(5),
                 base_id: row.get(6),
                 revision: i64::from(row.get::<_, i32>(7)),
+                created_by: row.get(8),
             });
         }
 
@@ -1510,6 +1567,238 @@ impl Repository for PostgresRepository {
             )
             .await?;
         Ok(changed > 0)
+    }
+
+    async fn list_roles(&self) -> Result<Vec<RoleDefinition>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let rows = client
+            .query(
+                "SELECT slug, name, description, is_system, is_admin, created_at, updated_at
+                 FROM roles
+                 ORDER BY is_admin DESC, is_system DESC, name ASC",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| RoleDefinition {
+                slug: row.get(0),
+                name: row.get(1),
+                description: row.get(2),
+                is_system: row.get(3),
+                is_admin: row.get(4),
+                created_at: row.get(5),
+                updated_at: row.get(6),
+            })
+            .collect())
+    }
+
+    async fn get_role(
+        &self,
+        slug: &str,
+    ) -> Result<Option<RoleDefinition>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let slug = slug.trim().to_ascii_lowercase();
+        let row = client
+            .query_opt(
+                "SELECT slug, name, description, is_system, is_admin, created_at, updated_at
+                 FROM roles WHERE slug = $1",
+                &[&slug],
+            )
+            .await?;
+        Ok(row.map(|row| RoleDefinition {
+            slug: row.get(0),
+            name: row.get(1),
+            description: row.get(2),
+            is_system: row.get(3),
+            is_admin: row.get(4),
+            created_at: row.get(5),
+            updated_at: row.get(6),
+        }))
+    }
+
+    async fn upsert_role(
+        &self,
+        role: RoleDefinition,
+    ) -> Result<RoleDefinition, Box<dyn Error + Send + Sync>> {
+        if !Role::is_valid_slug(&role.slug) {
+            return Err(Box::new(AuthError::RoleSlugInvalid(role.slug)));
+        }
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "INSERT INTO roles (slug, name, description, is_system, is_admin, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (slug) DO UPDATE SET
+                   name = EXCLUDED.name,
+                   description = EXCLUDED.description,
+                   updated_at = EXCLUDED.updated_at",
+                &[
+                    &role.slug,
+                    &role.name,
+                    &role.description,
+                    &role.is_system,
+                    &role.is_admin,
+                    &role.created_at,
+                    &role.updated_at,
+                ],
+            )
+            .await?;
+        Ok(role)
+    }
+
+    async fn delete_role(&self, slug: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut client = self.conn.lock().await;
+        let slug = slug.trim().to_ascii_lowercase();
+        let tx = client.transaction().await?;
+        let Some(row) = tx
+            .query_opt("SELECT is_system FROM roles WHERE slug = $1", &[&slug])
+            .await?
+        else {
+            return Ok(false);
+        };
+        let is_system: bool = row.get(0);
+        if is_system {
+            return Err(Box::new(AuthError::SystemRoleImmutable(slug)));
+        }
+        let assigned: i64 = tx
+            .query_one("SELECT COUNT(*) FROM users WHERE role = $1", &[&slug])
+            .await?
+            .get(0);
+        if assigned > 0 {
+            return Err(Box::new(AuthError::RoleInUse(slug)));
+        }
+        tx.execute(
+            "DELETE FROM role_permissions WHERE role_slug = $1",
+            &[&slug],
+        )
+        .await?;
+        let deleted = tx
+            .execute("DELETE FROM roles WHERE slug = $1", &[&slug])
+            .await?;
+        tx.commit().await?;
+        Ok(deleted > 0)
+    }
+
+    async fn list_role_permissions(
+        &self,
+        role_slug: &str,
+    ) -> Result<Vec<RolePermission>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let role_slug = role_slug.trim().to_ascii_lowercase();
+        let rows = client
+            .query(
+                "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules
+                 FROM role_permissions
+                 WHERE role_slug = $1
+                 ORDER BY record_type ASC",
+                &[&role_slug],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let rules_json: String = row.get(7);
+                let field_rules: BTreeMap<String, FieldAccess> =
+                    serde_json::from_str(&rules_json).unwrap_or_default();
+                RolePermission {
+                    role_slug: row.get(0),
+                    record_type: row.get(1),
+                    create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
+                    read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
+                    update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
+                    delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
+                    publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
+                    field_rules,
+                }
+            })
+            .collect())
+    }
+
+    async fn get_role_permission(
+        &self,
+        role_slug: &str,
+        record_type: &str,
+    ) -> Result<Option<RolePermission>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let role_slug = role_slug.trim().to_ascii_lowercase();
+        let row = client
+            .query_opt(
+                "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules
+                 FROM role_permissions
+                 WHERE role_slug = $1 AND record_type = $2",
+                &[&role_slug, &record_type],
+            )
+            .await?;
+        Ok(row.map(|row| {
+            let rules_json: String = row.get(7);
+            let field_rules: BTreeMap<String, FieldAccess> =
+                serde_json::from_str(&rules_json).unwrap_or_default();
+            RolePermission {
+                role_slug: row.get(0),
+                record_type: row.get(1),
+                create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
+                read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
+                update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
+                delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
+                publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
+                field_rules,
+            }
+        }))
+    }
+
+    async fn upsert_role_permission(
+        &self,
+        permission: RolePermission,
+    ) -> Result<RolePermission, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let rules_json = serde_json::to_string(&permission.field_rules)?;
+        let create_s = permission.create_scope.as_str();
+        let read_s = permission.read_scope.as_str();
+        let update_s = permission.update_scope.as_str();
+        let delete_s = permission.delete_scope.as_str();
+        let publish_s = permission.publish_scope.as_str();
+        client
+            .execute(
+                "INSERT INTO role_permissions
+                    (role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 ON CONFLICT (role_slug, record_type) DO UPDATE SET
+                    create_scope = EXCLUDED.create_scope,
+                    read_scope = EXCLUDED.read_scope,
+                    update_scope = EXCLUDED.update_scope,
+                    delete_scope = EXCLUDED.delete_scope,
+                    publish_scope = EXCLUDED.publish_scope,
+                    field_rules = EXCLUDED.field_rules",
+                &[
+                    &permission.role_slug,
+                    &permission.record_type,
+                    &create_s,
+                    &read_s,
+                    &update_s,
+                    &delete_s,
+                    &publish_s,
+                    &rules_json,
+                ],
+            )
+            .await?;
+        Ok(permission)
+    }
+
+    async fn delete_role_permission(
+        &self,
+        role_slug: &str,
+        record_type: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let role_slug = role_slug.trim().to_ascii_lowercase();
+        let deleted = client
+            .execute(
+                "DELETE FROM role_permissions WHERE role_slug = $1 AND record_type = $2",
+                &[&role_slug, &record_type],
+            )
+            .await?;
+        Ok(deleted > 0)
     }
 
     async fn list_translations(
@@ -2189,6 +2478,7 @@ mod tests {
                         data: json!({"title": "Survives reopening"}),
                         locale: None,
                         base_id: None,
+                        created_by: None,
                     })
                     .await
                     .unwrap();
@@ -2213,6 +2503,7 @@ mod tests {
                 data: serde_json::json!({"active": true}),
                 locale: None,
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();
@@ -2233,6 +2524,7 @@ mod tests {
                     data: serde_json::json!({"reviewer": target.id}),
                     locale: None,
                     base_id: None,
+                    created_by: None,
                 },
                 references(),
             )
@@ -2302,6 +2594,7 @@ mod tests {
             data: json!({"title": "Test"}),
             locale: None,
             base_id: None,
+            created_by: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -2321,6 +2614,7 @@ mod tests {
             data: json!({"title": "Original"}),
             locale: None,
             base_id: None,
+            created_by: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -2343,6 +2637,7 @@ mod tests {
             data: json!({"title": "Delete me"}),
             locale: None,
             base_id: None,
+            created_by: None,
         };
 
         let record = repo.create(&create).await.unwrap();
@@ -2361,6 +2656,7 @@ mod tests {
                 data: json!({"title": format!("Article {}", i)}),
                 locale: None,
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();

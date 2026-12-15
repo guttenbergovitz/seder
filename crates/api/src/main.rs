@@ -302,9 +302,10 @@ async fn graphql_handler(
         if let Ok(Some(user)) =
             auth::authenticate_bearer_token(state.service.repository().as_ref(), token).await
         {
+            let can_create = user.role.can(application::Action::Create);
             inner = inner
-                .data(AuthenticatedRole(user.role))
-                .data(MutationAccess(user.role.can(application::Action::Create)));
+                .data(AuthenticatedRole::for_user(user.id, user.role))
+                .data(MutationAccess(can_create));
             return state.graphql_schema.execute(inner).await.into();
         }
     }

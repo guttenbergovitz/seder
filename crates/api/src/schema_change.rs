@@ -371,6 +371,7 @@ collections:
                     data: json!({"name": name}),
                     locale: None,
                     base_id: None,
+                    created_by: None,
                 })
                 .await
                 .unwrap();
@@ -402,6 +403,7 @@ collections:
                 data,
                 locale: None,
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();
@@ -425,6 +427,7 @@ taxonomies:
             data: json!({}),
             locale: None,
             base_id: None,
+            created_by: None,
         };
         let a = repository.create(&record).await.unwrap();
         let b = repository.create(&record).await.unwrap();
@@ -577,6 +580,7 @@ taxonomies:
                 data: json!({"title": "About"}),
                 locale: None,
                 base_id: None,
+                created_by: None,
             })
             .await
             .unwrap();

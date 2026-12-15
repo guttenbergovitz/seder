@@ -8,7 +8,10 @@ mod hierarchy;
 pub mod postgres;
 mod schedule;
 pub mod sqlite;
-pub use auth::{Action, ApiToken, AuthError, Role, Session, User};
+pub use auth::{
+    AccessScope, Action, ApiToken, AuthError, FieldAccess, Role, RoleDefinition, RolePermission,
+    Session, User,
+};
 pub use hierarchy::{HierarchyCycle, HierarchyParent};
 pub use schedule::{DuePublication, Schedule, ScheduleChange};
 
@@ -32,6 +35,8 @@ pub struct Record {
     pub locale: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 /// Whether the public API serves a record and how its draft relates to it
@@ -88,6 +93,8 @@ pub struct CreateRecord {
     pub locale: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -569,6 +576,34 @@ pub trait Repository: Send + Sync {
         id: &str,
         revoked_at: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn list_roles(&self) -> Result<Vec<RoleDefinition>, Box<dyn Error + Send + Sync>>;
+    async fn get_role(
+        &self,
+        slug: &str,
+    ) -> Result<Option<RoleDefinition>, Box<dyn Error + Send + Sync>>;
+    async fn upsert_role(
+        &self,
+        role: RoleDefinition,
+    ) -> Result<RoleDefinition, Box<dyn Error + Send + Sync>>;
+    async fn delete_role(&self, slug: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn list_role_permissions(
+        &self,
+        role_slug: &str,
+    ) -> Result<Vec<RolePermission>, Box<dyn Error + Send + Sync>>;
+    async fn get_role_permission(
+        &self,
+        role_slug: &str,
+        record_type: &str,
+    ) -> Result<Option<RolePermission>, Box<dyn Error + Send + Sync>>;
+    async fn upsert_role_permission(
+        &self,
+        permission: RolePermission,
+    ) -> Result<RolePermission, Box<dyn Error + Send + Sync>>;
+    async fn delete_role_permission(
+        &self,
+        role_slug: &str,
+        record_type: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn list_translations(
         &self,
         record_id: &str,
@@ -707,6 +742,7 @@ async fn verify_singleton_creation(first: &dyn Repository, second: &dyn Reposito
         data: serde_json::json!({"name": "Project"}),
         locale: None,
         base_id: None,
+        created_by: None,
     };
     let (a, b) = tokio::join!(
         first.create_checked(&record, Vec::new(), true),
@@ -732,6 +768,7 @@ async fn verify_concurrent_parent_updates(first: &dyn Repository, second: &dyn R
         data: serde_json::json!({}),
         locale: None,
         base_id: None,
+        created_by: None,
     };
     let a = first.create(&record).await.unwrap();
     let b = first.create(&record).await.unwrap();
@@ -763,6 +800,7 @@ async fn verify_scheduled_parent_remains_in_the_graph(repository: &dyn Repositor
         data: serde_json::json!({}),
         locale: None,
         base_id: None,
+        created_by: None,
     };
     let a = repository.create(&source).await.unwrap();
     let b = repository.create(&source).await.unwrap();
@@ -849,6 +887,7 @@ async fn verify_reference_guard_across_connections(
             data,
             locale: None,
             base_id: None,
+            created_by: None,
         }
     }
 
@@ -979,6 +1018,7 @@ pub(crate) async fn check_publication_lifecycle(repo: &dyn Repository) {
             data: json!({"title": "One"}),
             locale: None,
             base_id: None,
+            created_by: None,
         })
         .await
         .unwrap();
@@ -1075,6 +1115,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
             data: json!({"title": title}),
             locale: None,
             base_id: None,
+            created_by: None,
         })
         .await
         .unwrap()

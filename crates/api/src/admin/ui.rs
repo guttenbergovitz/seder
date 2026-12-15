@@ -184,6 +184,7 @@ pub fn admin_page(
     }
     let settings_active = active == Some("/settings/schema")
         || active == Some("/settings/users")
+        || active == Some("/settings/roles")
         || active == Some("/settings/audit")
         || active == Some("/settings/mcp")
         || active.is_some_and(|key| registry.singletons.contains_key(key));
@@ -206,6 +207,21 @@ pub fn admin_page(
             ""
         },
         icon(Icon::User),
+        icon(Icon::ChevronRight),
+    ));
+    body.push_str(&format!(
+        "<a class='nav-link{}' href='/admin/settings/roles' data-tooltip='Roles &amp; permissions'{}>{}<span>Roles &amp; permissions</span>{}</a>",
+        if active == Some("/settings/roles") {
+            " active"
+        } else {
+            ""
+        },
+        if active == Some("/settings/roles") {
+            " aria-current='page'"
+        } else {
+            ""
+        },
+        icon(Icon::Key),
         icon(Icon::ChevronRight),
     ));
     body.push_str(&format!(
