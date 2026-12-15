@@ -6,6 +6,13 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-15
+
+### Fixed
+
+- Updated `docker/Dockerfile.dev` to invoke `cargo run --bin seder` instead of
+  the removed `api` binary target, restoring `task dev` and `task dev:force`.
+
 ## [0.27.0] - 2026-12-15
 
 ### Added
