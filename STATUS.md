@@ -102,6 +102,12 @@ read-only `constants` on content types are implemented across schema validation,
 REST, GraphQL, templates and the admin editor
 ([ADR 0073](documentation/adr/0073-integration-data-and-constants.md)).
 
+Geographic `type: location` fields (validated `lat`/`lng`, optional `label`,
+`address` and OpenStreetMap/Google Maps/Apple Maps `map_url`), keyless
+click-to-load `location` template rendering, and cached Photon forward/reverse
+geocoding (`PHOTON_URL`, `/admin/location-geocode`) are implemented
+([ADR 0074](documentation/adr/0074-location-field.md)).
+
 The registry validates relation targets across record kinds and nested fields.
 Relation fields and component block references use a combobox that searches
 drafts by a record label, set per type as a field or `{field}` pattern, and

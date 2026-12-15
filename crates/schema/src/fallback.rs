@@ -135,6 +135,7 @@ fn scalar(field: &Field) -> bool {
             | Field::Table(_)
             | Field::Video { .. }
             | Field::Json(_)
+            | Field::Location { .. }
             | Field::Set { .. }
             | Field::Collection { .. }
             | Field::Block { .. }

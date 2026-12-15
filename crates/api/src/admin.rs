@@ -252,6 +252,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route("/{record_type}/navigation", get(navigation_records))
         .route("/video-lookup", get(video_lookup))
         .route("/embed-lookup", get(embed_lookup))
+        .route("/location-geocode", get(location_geocode))
         .route("/{record_type}/seo-preview", post(preview_seo))
         .route("/records/{id}/edit", get(edit_record).post(update_record))
         .route("/records/{id}/drawer/edit", get(drawer_edit_record))
@@ -483,6 +484,57 @@ async fn video_lookup(Query(query): Query<VideoQuery>) -> Response {
 }
 
 /// The same for rich text embeds of videos, posts and maps.
+#[derive(Default, Deserialize)]
+struct GeocodeQuery {
+    q: Option<String>,
+    lat: Option<f64>,
+    lng: Option<f64>,
+}
+
+async fn location_geocode(
+    Extension(session): Extension<AuthenticatedSession>,
+    Query(query): Query<GeocodeQuery>,
+) -> Response {
+    if !session.role.can(Action::Read) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let photon_url = std::env::var("PHOTON_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| application::geocode::DEFAULT_PHOTON_URL.to_owned());
+
+    let result = if let Some(q) = query.q.as_deref() {
+        application::geocode::forward_geocode(&photon_url, q).await
+    } else if let (Some(lat), Some(lng)) = (query.lat, query.lng) {
+        application::geocode::reverse_geocode(&photon_url, lat, lng).await
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Provide ?q=<query> or ?lat=<lat>&lng=<lng>." })),
+        )
+            .into_response();
+    };
+
+    match result {
+        Ok(items) => {
+            let results: Vec<Value> = items
+                .iter()
+                .map(application::geocode::GeocodeResult::to_json)
+                .collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "results": results })),
+            )
+                .into_response()
+        }
+        Err(message) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+    }
+}
+
 async fn embed_lookup(Query(query): Query<VideoQuery>) -> Response {
     lookup_response(query.url, |link| {
         let parsed = schema::embed::parse_url(link).map(|embed| embed.to_value(link));

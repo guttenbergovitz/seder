@@ -827,6 +827,50 @@ pub(super) fn render_field_with_fallback(
         }
         return;
     }
+    if matches!(field, Field::Location { .. }) {
+        let lat = current
+            .and_then(|v| v.get("lat"))
+            .and_then(Value::as_f64)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let lng = current
+            .and_then(|v| v.get("lng"))
+            .and_then(Value::as_f64)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let label = current
+            .and_then(|v| v.get("label"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let address = current
+            .and_then(|v| v.get("address"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let map_url = current
+            .and_then(|v| v.get("map_url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let name = escape_html(control.name);
+        let req = if field.is_required() { " required" } else { "" };
+        page.push_str(&format!(
+            "<fieldset class='ui-box ui-stack u-gap-small' data-location-field='{name}'><legend class='field-label'>{}</legend>\
+            <div style='display:grid;grid-template-columns:1fr 1fr;gap:0.75rem'>\
+            <label class='field'><span class='field-label'>Latitude</span><input class='ui-input' type='number' step='any' min='-90' max='90' name='{name}.lat' value='{}'{req}></label>\
+            <label class='field'><span class='field-label'>Longitude</span><input class='ui-input' type='number' step='any' min='-180' max='180' name='{name}.lng' value='{}'{req}></label>\
+            </div>\
+            <label class='field'><span class='field-label'>Place label</span><input class='ui-input' type='text' name='{name}.label' value='{}'></label>\
+            <label class='field'><span class='field-label'>Address</span><input class='ui-input' type='text' name='{name}.address' value='{}'></label>\
+            <label class='field'><span class='field-label'>Map link (OpenStreetMap, Google Maps or Apple Maps)</span><input class='ui-input' type='url' name='{name}.map_url' value='{}' placeholder='https://www.openstreetmap.org/...'></label>\
+            <p class='field-note'>Geocode via <code>/admin/location-geocode?q=...</code> or <code>?lat=...&amp;lng=...</code>.</p></fieldset>",
+            escape_html(control.label),
+            escape_html(&lat),
+            escape_html(&lng),
+            escape_html(label),
+            escape_html(address),
+            escape_html(map_url),
+        ));
+        return;
+    }
     if let Field::Table(table) = field {
         render_rich_text_editor(page, control, table.required, current, Some(table));
         return;

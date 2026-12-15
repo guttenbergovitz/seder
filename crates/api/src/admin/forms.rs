@@ -48,6 +48,12 @@ pub(super) fn record_data(
                 data.insert(name.clone(), Value::Array(items));
                 continue;
             }
+            Field::Location { .. } => {
+                if let Some(loc) = parse_location_fields(name, fields, &mut errors) {
+                    data.insert(name.clone(), loc);
+                }
+                continue;
+            }
             _ => {}
         }
         if let Field::Select { multiple: true, .. } = field {
@@ -378,6 +384,7 @@ pub(super) fn parse_field_input(
                 }
             }
         }
+        Field::Location { .. } => None,
         Field::Set { .. }
         | Field::Richtext { .. }
         | Field::Table(_)
@@ -410,4 +417,68 @@ pub(super) fn parse_field_input(
             None
         }
     }
+}
+
+fn parse_location_fields(
+    name: &str,
+    form: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Option<Value> {
+    let lat_raw = form
+        .get(&format!("{name}.lat"))
+        .map(|s| s.trim())
+        .unwrap_or_default();
+    let lng_raw = form
+        .get(&format!("{name}.lng"))
+        .map(|s| s.trim())
+        .unwrap_or_default();
+    let label = form
+        .get(&format!("{name}.label"))
+        .map(|s| s.trim())
+        .unwrap_or_default();
+    let address = form
+        .get(&format!("{name}.address"))
+        .map(|s| s.trim())
+        .unwrap_or_default();
+    let map_url = form
+        .get(&format!("{name}.map_url"))
+        .map(|s| s.trim())
+        .unwrap_or_default();
+
+    if lat_raw.is_empty()
+        && lng_raw.is_empty()
+        && label.is_empty()
+        && address.is_empty()
+        && map_url.is_empty()
+    {
+        return None;
+    }
+
+    let mut obj = Map::new();
+    match lat_raw.parse::<f64>() {
+        Ok(lat) if lat.is_finite() => {
+            if let Some(num) = serde_json::Number::from_f64(lat) {
+                obj.insert("lat".to_owned(), Value::Number(num));
+            }
+        }
+        _ => errors.push(format!("{name}.lat: expected a valid latitude")),
+    }
+    match lng_raw.parse::<f64>() {
+        Ok(lng) if lng.is_finite() => {
+            if let Some(num) = serde_json::Number::from_f64(lng) {
+                obj.insert("lng".to_owned(), Value::Number(num));
+            }
+        }
+        _ => errors.push(format!("{name}.lng: expected a valid longitude")),
+    }
+    if !label.is_empty() {
+        obj.insert("label".to_owned(), Value::String(label.to_owned()));
+    }
+    if !address.is_empty() {
+        obj.insert("address".to_owned(), Value::String(address.to_owned()));
+    }
+    if !map_url.is_empty() {
+        obj.insert("map_url".to_owned(), Value::String(map_url.to_owned()));
+    }
+    Some(Value::Object(obj))
 }

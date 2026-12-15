@@ -1,4 +1,5 @@
 pub mod embed;
+pub mod geocode;
 pub mod localisation;
 pub mod media;
 pub mod query;
@@ -1637,7 +1638,8 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
             | Field::File(_)
             | Field::Image(_)
             | Field::Table(_)
-            | Field::Json(_) => {}
+            | Field::Json(_)
+            | Field::Location { .. } => {}
         }
     }
 }
@@ -1863,7 +1865,8 @@ fn collect_references(
         | Field::Integer { .. }
         | Field::Boolean { .. }
         | Field::Video { .. }
-        | Field::Json(_) => {}
+        | Field::Json(_)
+        | Field::Location { .. } => {}
     }
 }
 
@@ -1972,6 +1975,20 @@ fn render_with_components(
                 )
             })
     });
+    // Keyless click-to-load map link for `location` field values (ADR 0074).
+    environment.add_filter(
+        "location",
+        |value: minijinja::value::ViaDeserialize<Value>| {
+            schema::location::render_html(&value.0, "location")
+                .map(minijinja::value::Value::from_safe_string)
+                .map_err(|error| {
+                    minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        format!("{}: {}", error.path, error.message),
+                    )
+                })
+        },
+    );
     environment.add_template("record.html", template_source)?;
     let template = environment.get_template("record.html")?;
     let context = minijinja::context! {

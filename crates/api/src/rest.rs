@@ -2452,4 +2452,114 @@ collections:
             .unwrap();
         assert_eq!(rendered, "product-detail:2:W-1");
     }
+
+    #[tokio::test]
+    async fn location_field_rest_graphql_and_template_contract() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  venues:
+    name: Venues
+    singular_name: Venue
+    fields:
+      name: {type: text, required: true}
+      location: {type: location, required: true}
+"#,
+            )
+            .unwrap(),
+        );
+        schema::validate::validate_registry(&registry).unwrap();
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            registry.clone(),
+            repo.clone(),
+        ));
+        let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .finish();
+        let state = AppState::new(
+            service.clone(),
+            registry,
+            graphql_schema,
+            None,
+            None,
+            PathBuf::from("schema.yaml"),
+            false,
+        );
+        let now = "1700000000";
+        repo.create_user(&User {
+            id: "u-loc-1".to_string(),
+            username: "loc-ed".to_string(),
+            password_hash: auth::hash_password("pass-123456".to_string())
+                .await
+                .unwrap(),
+            role: Role::Editor,
+            active: true,
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+        })
+        .await
+        .unwrap();
+        repo.create_api_token(&storage::ApiToken {
+            id: "t-loc-1".to_string(),
+            user_id: "u-loc-1".to_string(),
+            name: "editor".to_string(),
+            token_hash: auth::hash_token("seder_loc_1"),
+            created_at: now.to_string(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+        let app = auth_router(state, false);
+
+        // Out-of-bounds latitude fails with 422.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/venues")
+                .header(header::AUTHORIZATION, "Bearer seder_loc_1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"name":"Bad","location":{"lat":120.0,"lng":18.6}}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Valid location saves, publishes, and renders via the `location` template filter.
+        let (status, _, created) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/venues")
+                .header(header::AUTHORIZATION, "Bearer seder_loc_1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"name":"Town Hall","location":{"lat":54.352,"lng":18.6466,"label":"Gdańsk Town Hall","address":"Długa 46"}},"publish":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap();
+
+        let pub_rec = service.public_record(id).await.unwrap().unwrap();
+        let html = service
+            .render_composition(
+                "{{ record.data.location | location }}",
+                &pub_rec,
+                application::RenderMode::Published,
+            )
+            .await
+            .unwrap();
+        assert!(html.contains("openstreetmap.org/?mlat=54.352000"));
+        assert!(html.contains("Gdańsk Town Hall"));
+        assert!(html.contains("<figcaption>Długa 46</figcaption>"));
+    }
 }

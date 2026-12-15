@@ -1120,6 +1120,11 @@ pub(crate) fn validate_field(
             Field::Json(json_field) => {
                 validate_json_field_value(path, val, json_field, errors);
             }
+            Field::Location { .. } => {
+                if let Err(error) = crate::location::validate(val, path) {
+                    errors.push(error);
+                }
+            }
         },
     }
 }

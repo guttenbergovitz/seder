@@ -7,6 +7,7 @@ pub mod evolution;
 pub mod fallback;
 pub mod label;
 pub mod localisation;
+pub mod location;
 pub mod rich_text;
 pub mod seo;
 pub mod validate;
@@ -431,6 +432,15 @@ pub enum Field {
     },
     /// Integration-managed bounded JSON payload with explicit write policy (ADR 0073).
     Json(JsonField),
+    /// Geographic location with coordinates, optional address/label and map link (ADR 0074).
+    Location {
+        #[serde(default)]
+        required: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        localized: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<FieldAdmin>,
+    },
 }
 
 /// Top-level JSON shape allowed for a `json` field (ADR 0073).
@@ -635,7 +645,8 @@ impl Field {
             | Self::Collection { admin, .. }
             | Self::Block { admin, .. }
             | Self::Relation { admin, .. }
-            | Self::Video { admin, .. } => admin.as_ref(),
+            | Self::Video { admin, .. }
+            | Self::Location { admin, .. } => admin.as_ref(),
             Self::File(asset) | Self::Image(asset) => asset.admin.as_ref(),
             Self::Table(table) => table.admin.as_ref(),
             Self::Json(json) => json.admin.as_ref(),
@@ -697,7 +708,8 @@ impl Field {
             | Self::Collection { localized, .. }
             | Self::Block { localized, .. }
             | Self::Relation { localized, .. }
-            | Self::Video { localized, .. } => *localized,
+            | Self::Video { localized, .. }
+            | Self::Location { localized, .. } => *localized,
             Self::File(asset) | Self::Image(asset) => asset.localized,
             Self::Table(table) => table.localized,
             Self::Json(json) => json.localized,
@@ -725,6 +737,7 @@ impl Field {
             Field::Table(table) => table.required,
             Field::Video { required, .. } => *required,
             Field::Json(json) => json.required,
+            Field::Location { required, .. } => *required,
         }
     }
 
