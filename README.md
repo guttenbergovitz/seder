@@ -2,114 +2,73 @@
 
 **A little order in a world of content.**
 
-**Documentation:** [guttenbergovitz.github.io/seder](https://guttenbergovitz.github.io/seder/) — Quick start, User guide, Content modelling, Field types reference, and API guides.
-
 Seder is a self-hosted, headless-first CMS written in Rust. It compiles to a
-single `seder` binary, runs on SQLite out of the box (with full PostgreSQL
-parity), and pairs a declarative YAML content model with a calm, humanist
-editorial workspace. Consuming applications own the frontend.
+single `seder` binary, runs on SQLite out of the box or on PostgreSQL, and pairs
+a declarative YAML content model with a calm editorial workspace. Your frontend
+stays yours: Seder serves content through REST, GraphQL and MCP, and gets out of
+the way.
 
-## Capabilities (`v0.39.0`)
+**Documentation:** [guttenbergovitz.github.io/seder](https://guttenbergovitz.github.io/seder/)
 
-- **Declarative YAML content model (`contenttypes.yaml`):** define collections,
-  singletons, reusable components, hierarchical or flat taxonomies, and forms
-  in one file or modular YAML imports. Supports publishing scalars (`text`,
-  `textarea`, `slug` with per-type/locale uniqueness, `date`, `datetime`,
-  `number`, `integer`, `boolean`, `email`, `url`), single and multiple
-  `select`, ordered relations with target filters and deletion protection,
-  repeatable `collection` (list or grid display), typed `block` variants,
-  structured ProseMirror `richtext` (tables, library images, click-to-load
-  embeds), `table`, `video`, `location` with geocoding, bounded `json`,
-  read-only `constants`, and an opt-in `seo` preset.
-- **Safe schema evolution:** startup and `task schema:plan` compare semantic
-  schema changes against stored drafts and published snapshots, with explicit
-  data migrations (`seder migrate`) for renames, conversions, and localisation
-  toggles.
-- **Multi-language localisation:** instance-level `locales` and fallback chains
-  with per-content-type policies (`shared`, field-level `fields` overlays, or
-  full `document` editions), independent locale publication, translation
-  completeness tracking, and `hreflang` alternates.
-- **Headless APIs — REST, GraphQL, and native MCP:**
-  - **REST (`/api/v1`):** published reads, slug lookup, authenticated draft
-    CRUD, signed consumer draft-preview URLs, translations, revisions, audit
-    log, locale-aware full-text search & autocomplete, and public form
-    submissions.
-  - **GraphQL (`/graphql`):** public queries, typed filtering/sorting, inverse
-    relation lookups, full-text search, and authenticated mutations.
-  - **Native MCP server (`/mcp`):** Streamable HTTP JSON-RPC 2.0 endpoint for
-    AI agents and layout builders with schema introspection, live dry-run
-    validation (`validate_document`), search, preview, and configurable
-    read-only or draft-authoring policy under **Settings → Agent access (MCP)**.
-- **Native full-text search & autocomplete:** opt-in `searchable: true` fields
-  (including flattened `richtext` bodies) backed by SQLite FTS5 and PostgreSQL
-  `tsvector` + GIN across REST, GraphQL, MCP, and Admin `⌘K` search.
-- **Configurable forms & SMTP mailer:** define `forms:` in YAML reusing the
-  shared field validator, accept submissions via `/api/v1/forms/{key}/submissions`
-  (rate limit, silent honeypot, RFC 9457 validation errors), send non-blocking
-  SMTP email (`lettre`, pure Rust) and webhook notifications, and triage
-  submissions in the **Admin Forms Inbox** with drawers and CSV export.
-- **Custom roles, ownership conditions & field-level permissions:** Directus-style
-  **Settings → Roles & permissions** matrix persisted in SQLite and PostgreSQL
-  with record-level scopes (`all` / `own` / `none`) and field-level rules
-  (`editable` / `readonly` / `hidden`) enforced consistently across Admin,
-  REST, GraphQL, and MCP.
-- **Media library & image variants:** local uploads with alternative text and
-  focal points, drag-and-drop gallery, inline upload drawers in editors, and
-  focal-point derivatives served by embedded
-  [Murklet](https://github.com/guttenbergovitz/murklet).
-- **Humanist editorial workspace & design system:** server-rendered, self-hosted
-  light/dark admin UI with collapsible icon rail, Sanity-style searchable
-  records pane, configurable editor tabs/collapsible sections, revision history
-  and restore, scheduled publication/expiry, `⌘K` command palette, and a live
-  Atomic Design component catalogue at `/design-system` (69 specimens).
+## What you get
 
-See [STATUS.md](STATUS.md) for the verified scope, [CHANGELOG.md](CHANGELOG.md)
-for release history, and the [ADR index](documentation/adr/README.md) for
-accepted architectural decisions.
+- **A content model in one file.** Collections, singletons, components,
+  taxonomies and forms live in `contenttypes.yaml`, or in modular YAML imports.
+  Admin forms, validation, REST, GraphQL and MCP schemas are generated from it.
+- **Safe schema evolution.** `seder schema-plan` shows what a change does to
+  stored data before you start the server. `seder migrate` handles renames,
+  type conversions and localisation toggles explicitly.
+- **Localisation.** Instance-wide locales and fallback chains, per-type policies
+  (shared, field overlays or full regional editions), independent publication
+  per locale, and `hreflang` alternates.
+- **Three headless interfaces.** REST under `/api/v1`, GraphQL at `/graphql`,
+  and a native Model Context Protocol server at `/mcp` for agents.
+- **Search built in.** Full-text search and autocomplete with SQLite FTS5 or
+  PostgreSQL `tsvector`, diacritic-insensitive, across the APIs and the `⌘K`
+  palette.
+- **Forms.** Public submissions declared in YAML, validated on the server,
+  protected by rate limiting and a honeypot, triaged in the Admin inbox, and
+  forwarded by SMTP or webhook.
+- **Roles and permissions.** Custom roles with record scopes (`all`, `own`,
+  `none`) and field rules (`editable`, `readonly`, `hidden`), enforced the same
+  way in Admin, REST, GraphQL and MCP.
+- **Revisions, scheduling and trash.** Every save is a revision. Publishing and
+  expiry can be scheduled. Deleted records go to the Trash and can be restored
+  as drafts.
+- **Media.** Uploads with focal points and crop boxes, and responsive variants
+  rendered by the embedded [Murklet](https://github.com/guttenbergovitz/murklet)
+  engine. No ImageMagick, no sidecar service.
+- **Single sign-on, optionally.** Sign in through any OpenID Connect provider
+  such as Google, Microsoft Entra ID, Keycloak or Authentik. Local passwords
+  keep working as a break-glass route.
 
 ## Quick start
 
-Requirements: Rust `1.100.1` (pinned in `rust-toolchain.toml`),
-[Task](https://taskfile.dev), and a Docker-compatible runtime for `task dev`.
+You need Rust (the version is pinned in `rust-toolchain.toml`). For the
+PostgreSQL workflow you also need [Task](https://taskfile.dev) and a
+Docker-compatible runtime.
 
 ```sh
-task --list        # Discover project tasks
-task dev           # Run Seder + PostgreSQL via Docker Compose
-task check         # Format, Clippy (-D warnings), Rust tests, check & docs
+cargo run --locked --bin seder -- init          # scaffold contenttypes.yaml and .env.example
+ADMIN_USERNAME=admin ADMIN_PASSWORD=change-me-please COOKIE_SECURE=0 \
+  cargo run --locked --bin seder                # serve on port 3000
 ```
 
-With `task dev` running:
+Then open `http://127.0.0.1:3000/`. The welcome page links to the workspace at
+`/admin/dashboard` and to the GraphQL playground at `/graphql`.
 
-- **Admin workspace:** `http://127.0.0.1:3000/admin/login`
-- **GraphQL playground:** `http://127.0.0.1:3000/graphql`
-- **Component catalogue:** `http://127.0.0.1:3000/design-system`
+`ADMIN_USERNAME` and `ADMIN_PASSWORD` create the first administrator only when
+the user table is empty. Afterwards, manage accounts under **Settings → Users &
+access**.
 
-### Running directly (SQLite)
+With Docker and PostgreSQL:
 
 ```sh
-cargo run --locked --bin seder -- init          # Scaffold starter contenttypes.yaml
-ADMIN_USERNAME=admin ADMIN_PASSWORD=change-me \
-  cargo run --locked --bin seder                # Start on 127.0.0.1:3000
+task dev        # Seder and PostgreSQL via Docker Compose, on port 3000
+task --list    # every other task
 ```
 
-Useful CLI subcommands:
-
-- `seder init` — scaffold a starter schema and configuration.
-- `seder schema-plan` — dry-run semantic schema checks against stored records.
-- `seder migrate` — run explicit schema data migrations.
-- `RECOVERY_PASSWORD=... seder reset-admin <username>` — recover administrator access.
-
-[`.env.example`](.env.example) lists every supported environment variable
-(database, auth, `SMTP_*` mailer, `MCP_MODE`, `ENABLE_PUBLIC_HTML`, `TRASH_RETENTION_DAYS`,
-`ENABLE_COMPONENT_CATALOGUE`). Seder reads the process environment only; see
-the [configuration reference](documentation/reference/configuration.md),
-[development guide](documentation/guides/development.md), and
-[deployment guide](documentation/guides/deployment.md).
-
-## Define content and forms
-
-Schemas live in [`contenttypes.yaml`](contenttypes.yaml) (or
-[split across imported YAML files](documentation/reference/contenttypes-yaml.md#splitting-a-schema-into-files)):
+## Define content
 
 ```yaml
 collections:
@@ -117,8 +76,6 @@ collections:
     name: Articles
     singular_name: Article
     seo: true
-    admin:
-      layout: sections
     fields:
       title: {type: text, required: true, max_length: 120, searchable: true}
       slug: {type: slug, uses: title}
@@ -138,58 +95,81 @@ forms:
       message: {type: textarea, required: true, max_length: 2000}
 ```
 
-See the [`contenttypes.yaml` reference](documentation/reference/contenttypes-yaml.md)
-for every field type, presentation option, and localisation policy.
+The [content modelling guide](https://guttenbergovitz.github.io/seder/developer-guide/content-modelling/)
+covers every record kind and option, and the [field types reference](https://guttenbergovitz.github.io/seder/developer-guide/field-types/)
+covers all 22 field types.
 
-## Consume the APIs
+## Use the APIs
 
-- **REST (`/api/v1`):**
-  ```sh
-  curl http://127.0.0.1:3000/api/v1/content/articles
-  curl "http://127.0.0.1:3000/api/v1/search?q=harbour"
-  ```
-  Authenticated writes and draft reads use personal API bearer tokens minted
-  under **My account** (`/admin/account`). See the
-  [REST API reference](documentation/reference/rest-api.md) and
-  [authentication reference](documentation/reference/api-authentication.md).
-- **GraphQL (`/graphql`):**
-  ```graphql
-  query {
-    listDocuments(type: "articles", options: {limit: 10}) { id data }
-  }
-  ```
-  See the [GraphQL reference](documentation/reference/graphql-api.md).
-- **MCP (`/mcp`):** JSON-RPC 2.0 over Streamable HTTP with
-  `Authorization: Bearer <personal-api-token>`. Defaults to `read_only` and can
-  be configured under **Settings → Agent access (MCP)** (ADR 0077).
+```sh
+# Published articles
+curl "http://127.0.0.1:3000/api/v1/content/articles?limit=10&locale=en"
+
+# Full-text search
+curl "http://127.0.0.1:3000/api/v1/search?q=harbour"
+
+# Authenticated write, with a personal API token from My account
+curl -X POST http://127.0.0.1:3000/api/v1/content/articles \
+  -H "Authorization: Bearer $SEDER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"data": {"title": "Harbour notes"}, "publish": false}'
+```
+
+- **REST** (`/api/v1`) serves published content, slug lookups, drafts,
+  revisions, translations, signed previews and form submissions.
+- **GraphQL** (`/graphql`) offers typed queries, filtering, search and
+  mutations. The playground is at `GET /graphql`.
+- **MCP** (`/mcp`) gives agents schema introspection, dry-run validation and
+  search. It is read-only by default. Draft writing is an explicit choice under
+  **Settings → Agent access (MCP)**, and MCP never publishes on its own.
+
+## Configure and operate
+
+The server reads its configuration from environment variables only. The full
+list, with defaults, is in the [configuration reference](https://guttenbergovitz.github.io/seder/getting-started/configuration/).
+[`.env.example`](.env.example) shows the common ones.
+
+Useful commands:
+
+| Command | Purpose |
+| --- | --- |
+| `seder` | Start the server. |
+| `seder init [dir]` | Scaffold a starter schema and `.env.example`. |
+| `seder schema-plan` | Report what the next start does with schema changes. |
+| `seder migrate` | Run explicit data migrations. |
+| `seder backup <file>` | Take a consistent online SQLite backup. |
+| `seder content export\|import` | Move content to and from canonical YAML or JSON files. |
+| `seder roles export\|import` | Move custom roles between instances. |
+| `seder codegen ts\|openapi` | Generate TypeScript types or an OpenAPI 3.1 document. |
+| `RECOVERY_PASSWORD=… seder reset-admin <user>` | Recover administrator access. |
+
+For production, see the [deployment guide](https://guttenbergovitz.github.io/seder/developer-guide/deployment/).
 
 ## Documentation
 
-- [Product charter](documentation/product/charter.md): mission and developer experience principles.
-- [Status](STATUS.md): verified release capabilities, test status, and remaining work.
-- [Roadmap](documentation/ROADMAP.md): completed product slices and next horizons (durable tasks live in Beads).
-- Architecture: [overview](documentation/architecture/00-overview.md), [content model](documentation/architecture/02-content-model.md), [storage](documentation/architecture/03-storage.md), and [admin](documentation/architecture/05-admin.md).
-- [ADR index](documentation/adr/README.md): accepted architectural decisions and proposals.
-- [Design system](documentation/design-system/README.md): tokens, typography, layout primitives, and [component catalogue](documentation/design-system/catalogue.md).
-- [Glossary](GLOSSARY.md): Seder content-model terminology.
-- [Contributor instructions](AGENTS.md): repository workflow, Rust idioms, design-system rules, and Beads conventions.
-- [Changelog](CHANGELOG.md): user-facing release history.
+- [Product charter](documentation/product/charter.md): mission and principles.
+- [Status](STATUS.md): verified capabilities, test status and open work.
+- [Changelog](CHANGELOG.md): release history.
+- [Roadmap](documentation/ROADMAP.md): completed slices and next horizons.
+- [Architecture](documentation/architecture/00-overview.md): overview, content model, storage and admin.
+- [ADR index](documentation/adr/README.md): accepted decisions and proposals.
+- [Design system](documentation/design-system/README.md) and
+  [component catalogue](documentation/design-system/catalogue.md).
+- [Glossary](GLOSSARY.md) and [contributor guide](AGENTS.md).
 
 ## Licence
 
-© 2026 Krzysztof Krzyś. Seder is licensed under either of
+© 2026 Krzysztof Krzyś. Seder is dual-licensed under either of
 
 - [Apache License, Version 2.0](LICENSE-APACHE), or
-- [MIT Licence](LICENSE-MIT),
+- [MIT licence](LICENSE-MIT),
 
-at your option. Unless you explicitly state otherwise, any contribution
-intentionally submitted for inclusion in Seder, as defined in the Apache-2.0
-licence, shall be dual licensed as above, without any additional terms or
-conditions.
+at your option. Unless you state otherwise, any contribution you submit is
+dual-licensed in the same way, without additional terms.
 
-Bundled fonts use the SIL Open Font Licence and icons the Lucide ISC
-licence; their notices are in `crates/api/src/admin/assets`.
+Bundled fonts use the SIL Open Font Licence. Icons use the Lucide ISC licence.
+Their notices are in `crates/api/src/admin/assets`.
 
 ---
 
-In memory of Bob den Otter, creator of Bolt CMS. A focused and kind man.
+In memory of Bob den Otter, creator of Bolt CMS.
