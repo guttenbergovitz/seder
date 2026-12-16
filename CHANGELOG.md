@@ -20,6 +20,8 @@ to the product contract.
     tables and embeds, the REST API, webhooks, errors, the command line, and upgrading
     and migrations. Each page describes the code as it is; known defects are named where
     they affect the reader.
+  - Added an introduction covering the name, the reasons for a headless, self-hosted
+    CMS, the problems addressed for each role, and the role of AI.
 
 ## [0.43.0] - 2026-12-16
 
