@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}{{ page.title }} · {{ config.title }}{% endblock %}
+{% block description %}{{ page.description | default(value=config.description) }}{% endblock %}
+
+{% block layout %}
+<div class="docs-shell">
+  <aside class="docs-sidebar" data-docs-sidebar aria-label="Documentation navigation">
+    {% set groups = ["getting-started", "user-guide", "developer-guide"] %}
+    {% for slug in groups %}
+      {% set sec = get_section(path=slug ~ "/_index.md") %}
+      <div class="docs-nav__group">
+        <a class="docs-nav__heading" href="{{ sec.permalink }}">{{ sec.title }}</a>
+        <ul class="docs-nav__list">
+          {% for item in sec.pages %}
+            <li>
+              <a class="docs-nav__link" href="{{ item.permalink }}"{% if current_path == item.path %} aria-current="page"{% endif %}>{{ item.title }}</a>
+            </li>
+          {% endfor %}
+        </ul>
+      </div>
+    {% endfor %}
+  </aside>
+
+  <main class="docs-main">
+    <article class="docs-prose">
+      {% set parent_path = page.ancestors | last %}
+      {% if parent_path %}
+        {% set parent = get_section(path=parent_path) %}
+        <nav class="ui-breadcrumb" aria-label="Breadcrumb">
+          <a class="ui-link" href="{{ config.base_url }}/">Docs</a>
+          <span aria-hidden="true">/</span>
+          <a class="ui-link" href="{{ parent.permalink }}">{{ parent.title }}</a>
+          <span aria-hidden="true">/</span>
+          <span aria-current="page">{{ page.title }}</span>
+        </nav>
+      {% endif %}
+
+      <h1>{{ page.title }}</h1>
+      {% if page.description %}<p class="docs-lead">{{ page.description }}</p>{% endif %}
+
+      {{ page.content | safe }}
+
+      {% if page.higher or page.lower %}
+        <nav class="docs-pager" aria-label="Page navigation">
+          {% if page.lower %}
+            <a class="docs-pager__link" href="{{ page.lower.permalink }}">
+              <span class="docs-pager__label">← Previous</span>
+              <span class="docs-pager__title">{{ page.lower.title }}</span>
+            </a>
+          {% endif %}
+          {% if page.higher %}
+            <a class="docs-pager__link docs-pager__link--next" href="{{ page.higher.permalink }}">
+              <span class="docs-pager__label">Next →</span>
+              <span class="docs-pager__title">{{ page.higher.title }}</span>
+            </a>
+          {% endif %}
+        </nav>
+      {% endif %}
+    </article>
+  </main>
+
+  {% if page.toc %}
+    <aside class="docs-toc" aria-label="On this page">
+      <p class="docs-toc__title">On this page</p>
+      <ul>
+        {% for h2 in page.toc %}
+          <li><a href="#{{ h2.id }}">{{ h2.title }}</a></li>
+        {% endfor %}
+      </ul>
+    </aside>
+  {% endif %}
+</div>
+{% endblock %}

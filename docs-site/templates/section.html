@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}{{ section.title }} · {{ config.title }}{% endblock %}
+{% block description %}{{ section.description | default(value=config.description) }}{% endblock %}
+
+{% block layout %}
+<div class="docs-shell">
+  <aside class="docs-sidebar" data-docs-sidebar aria-label="Documentation navigation">
+    {% set groups = ["getting-started", "user-guide", "developer-guide"] %}
+    {% for slug in groups %}
+      {% set sec = get_section(path=slug ~ "/_index.md") %}
+      <div class="docs-nav__group">
+        <a class="docs-nav__heading" href="{{ sec.permalink }}">{{ sec.title }}</a>
+        <ul class="docs-nav__list">
+          {% for item in sec.pages %}
+            <li>
+              <a class="docs-nav__link" href="{{ item.permalink }}"{% if current_path == item.path %} aria-current="page"{% endif %}>{{ item.title }}</a>
+            </li>
+          {% endfor %}
+        </ul>
+      </div>
+    {% endfor %}
+  </aside>
+
+  <main class="docs-main">
+    <article class="docs-prose ui-stack">
+      <p class="eyebrow">Section</p>
+      <h1>{{ section.title }}</h1>
+      {% if section.description %}<p class="docs-lead">{{ section.description }}</p>{% endif %}
+      {{ section.content | safe }}
+
+      <div class="ui-grid ui-grid--two">
+        {% for item in section.pages %}
+          <a class="docs-card" href="{{ item.permalink }}">
+            <h3>{{ item.title }}</h3>
+            {% if item.description %}<p>{{ item.description }}</p>{% endif %}
+            <span class="docs-card__cta">Read →</span>
+          </a>
+        {% endfor %}
+      </div>
+    </article>
+  </main>
+</div>
+{% endblock %}

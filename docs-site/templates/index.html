@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+
+{% block layout %}
+<div class="docs-shell docs-shell--home">
+  <main class="docs-main ui-stack u-gap-large">
+    <section class="docs-hero ui-stack">
+      <p class="eyebrow">Seder CMS Handbook · v{{ config.extra.version }}</p>
+      <h1>A little order in a world of content.</h1>
+      <p class="docs-lead">Seder is a self-hosted, headless-first CMS compiled to a single Rust binary. Define your content model in YAML, run on SQLite or PostgreSQL, and serve consuming applications via REST, GraphQL, and native MCP.</p>
+      <div class="ui-cluster u-gap-small">
+        <a class="button button-primary" href="{{ get_url(path='@/getting-started/quick-start.md') }}">Quick start</a>
+        <a class="button button-secondary" href="{{ get_url(path='@/user-guide/_index.md') }}">User guide</a>
+        <a class="button button-secondary" href="{{ get_url(path='@/developer-guide/_index.md') }}">Developer guide</a>
+      </div>
+    </section>
+
+    <section class="ui-grid ui-grid--three" aria-label="Handbook sections">
+      {% set sections = ["getting-started", "user-guide", "developer-guide"] %}
+      {% for slug in sections %}
+        {% set sec = get_section(path=slug ~ "/_index.md") %}
+        <a class="docs-card" href="{{ sec.permalink }}">
+          <h2>{{ sec.title }}</h2>
+          <p>{{ sec.description }}</p>
+          <span class="docs-card__cta">Read {{ sec.title | lower }} →</span>
+        </a>
+      {% endfor %}
+    </section>
+
+    <section class="ui-box ui-stack u-gap-small">
+      <p class="eyebrow">At a glance</p>
+      <div class="ui-stat-grid">
+        <div class="ui-stat">
+          <span class="ui-stat__label">Deployment</span>
+          <strong class="ui-stat__value">1 binary</strong>
+          <span class="ui-stat__note">SQLite default · PostgreSQL parity</span>
+        </div>
+        <div class="ui-stat">
+          <span class="ui-stat__label">Delivery APIs</span>
+          <strong class="ui-stat__value">REST · GQL · MCP</strong>
+          <span class="ui-stat__note">Headless-first, shared domain rules</span>
+        </div>
+        <div class="ui-stat">
+          <span class="ui-stat__label">Access control</span>
+          <strong class="ui-stat__value">Field-level</strong>
+          <span class="ui-stat__note">Custom roles &amp; own-record scopes</span>
+        </div>
+        <div class="ui-stat">
+          <span class="ui-stat__label">Localisation</span>
+          <strong class="ui-stat__value">3 modes</strong>
+          <span class="ui-stat__note">Shared, field overlays, document editions</span>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+{% endblock %}

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en-GB" data-base-url="{{ config.base_url }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% block title %}{{ config.title }}{% endblock %}</title>
+  <meta name="description" content="{% block description %}{{ config.description }}{% endblock %}">
+  <link rel="icon" href="{{ get_url(path='favicon.svg') }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ get_url(path='css/docs.css') }}">
+  <link rel="stylesheet" href="{{ get_url(path='css/components.css') }}">
+  <script>try{document.documentElement.dataset.theme=localStorage.getItem('seder-docs-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}catch{document.documentElement.dataset.theme='light'}</script>
+  <script src="{{ get_url(path='js/docs.js') }}" defer></script>
+</head>
+<body>
+  <header class="docs-topbar">
+    <a class="brand" href="{{ config.base_url }}/">
+      <span class="brand-mark" aria-hidden="true">S</span>
+      <span><strong>Seder</strong><small>Documentation</small></span>
+    </a>
+    <nav class="docs-topbar__nav" aria-label="Primary sections">
+      {% set sections = ["getting-started", "user-guide", "developer-guide"] %}
+      {% for slug in sections %}
+        {% set sec = get_section(path=slug ~ "/_index.md") %}
+        <a class="docs-topbar__link" href="{{ sec.permalink }}"{% if current_path is starting_with("/" ~ slug) %} aria-current="page"{% endif %}>{{ sec.title }}</a>
+      {% endfor %}
+    </nav>
+    <div class="docs-topbar__tools">
+      <span class="badge">v{{ config.extra.version }}</span>
+      <button type="button" class="button button-secondary ui-command-trigger" data-search-open aria-label="Search documentation">
+        <span>Search…</span><kbd class="ui-kbd">⌘K</kbd>
+      </button>
+      <button type="button" class="button button-secondary docs-menu-btn" data-docs-menu aria-expanded="false" aria-label="Toggle navigation">Menu</button>
+      <button type="button" class="theme-toggle" data-theme-toggle aria-label="Toggle colour theme" title="Toggle colour theme">
+        <svg class="icon icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></svg>
+        <svg class="icon icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  {% block layout %}{% endblock %}
+
+  <footer class="docs-footer">
+    <span>Seder CMS v{{ config.extra.version }} · A little order in a world of content.</span>
+    <div class="ui-cluster u-gap-small">
+      <a class="ui-link" href="{{ config.extra.repo_url }}">GitHub</a>
+      <a class="ui-link" href="{{ get_url(path='@/getting-started/_index.md') }}">Getting started</a>
+      <a class="ui-link" href="{{ get_url(path='@/user-guide/_index.md') }}">User guide</a>
+      <a class="ui-link" href="{{ get_url(path='@/developer-guide/_index.md') }}">Developer guide</a>
+    </div>
+  </footer>
+
+  <dialog class="ui-command-dialog" data-search-dialog aria-label="Search documentation">
+    <div class="ui-command-dialog__header">
+      <input class="ui-command-dialog__input" type="search" placeholder="Search documentation…" aria-label="Search documentation" autocomplete="off" data-search-input>
+      <kbd class="ui-kbd">Esc</kbd>
+    </div>
+    <div class="ui-command-dialog__results" data-search-results></div>
+    <div class="ui-command-dialog__footer">
+      <span><kbd class="ui-kbd">⌘K</kbd> Toggle search</span>
+      <span><kbd class="ui-kbd">Esc</kbd> Close</span>
+    </div>
+  </dialog>
+</body>
+</html>

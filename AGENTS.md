@@ -86,6 +86,10 @@ this repository.
   read `documentation/design-system/README.md`, and follow
   `documentation/design-system/catalogue.md` to add or reuse shared primitives
   first, update affected examples, and check them in both themes.
+- For user and developer documentation in `docs-site/` (Zola), follow
+  `.agents/skills/seder-docs-writing/SKILL.md` (humanist, no-nonsense British
+  English styled with Seder's design tokens and `components.css`) and verify
+  with `task docs:build`.
 - For project task tracking, follow `documentation/guides/beads.md`: run
   `bd prime` and `bd ready` before picking work, then claim and close issues
   against their acceptance criteria.

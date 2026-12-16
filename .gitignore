@@ -34,3 +34,6 @@ coverage/
 
 # Browser test output
 crates/api/frontend/test-results/
+
+# Built Zola documentation site
+docs-site/public/

@@ -70,6 +70,16 @@ tasks:
     dir: crates/api/frontend
     cmds: [npm ci, npm run build]
 
+  docs:serve:
+    desc: Serve the Zola user and developer documentation locally with live reload
+    dir: docs-site
+    cmds: [zola serve]
+
+  docs:build:
+    desc: Check and build the Zola user and developer documentation site
+    dir: docs-site
+    cmds: [zola check --skip-external-links, zola build]
+
   clean:
     desc: Clean build artifacts
     cmds:
