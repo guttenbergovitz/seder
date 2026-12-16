@@ -1,0 +1,328 @@
+//! Typeahead, geocoding, embed and navigation lookups for editor fields.
+
+use super::*;
+
+#[derive(Deserialize)]
+pub(super) struct OptionsQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+    filter: Option<String>,
+}
+
+pub(super) const MAX_OPTION_QUERY_CHARS: usize = 200;
+
+#[derive(Deserialize)]
+pub(super) struct VideoQuery {
+    url: String,
+}
+
+/// Recognises a pasted video link and fetches its oEmbed metadata for the
+/// editor (ADR 0056). A provider failure still returns the parsed video.
+pub(super) async fn video_lookup(Query(query): Query<VideoQuery>) -> Response {
+    lookup_response(query.url, |link| {
+        let parsed = schema::video::parse_url(link).map(|video| video.to_value());
+        (application::embed::lookup_video(link), parsed)
+    })
+    .await
+}
+
+/// The same for rich text embeds of videos, posts and maps.
+#[derive(Default, Deserialize)]
+pub(super) struct GeocodeQuery {
+    q: Option<String>,
+    lat: Option<f64>,
+    lng: Option<f64>,
+}
+
+pub(super) async fn location_geocode(
+    Extension(session): Extension<AuthenticatedSession>,
+    Query(query): Query<GeocodeQuery>,
+) -> Response {
+    if !session.role.can(Action::Read) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let photon_url = std::env::var("PHOTON_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| application::geocode::DEFAULT_PHOTON_URL.to_owned());
+
+    let result = if let Some(q) = query.q.as_deref() {
+        application::geocode::forward_geocode(&photon_url, q).await
+    } else if let (Some(lat), Some(lng)) = (query.lat, query.lng) {
+        application::geocode::reverse_geocode(&photon_url, lat, lng).await
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Provide ?q=<query> or ?lat=<lat>&lng=<lng>." })),
+        )
+            .into_response();
+    };
+
+    match result {
+        Ok(items) => {
+            let results: Vec<Value> = items
+                .iter()
+                .map(application::geocode::GeocodeResult::to_json)
+                .collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "results": results })),
+            )
+                .into_response()
+        }
+        Err(message) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn embed_lookup(Query(query): Query<VideoQuery>) -> Response {
+    lookup_response(query.url, |link| {
+        let parsed = schema::embed::parse_url(link).map(|embed| embed.to_value(link));
+        (application::embed::lookup(link), parsed)
+    })
+    .await
+}
+
+pub(super) type Lookup = (
+    Result<Value, application::embed::LookupError>,
+    Option<Value>,
+);
+
+pub(super) async fn lookup_response(link: String, lookup: fn(&str) -> Lookup) -> Response {
+    let result = tokio::task::spawn_blocking(move || lookup(&link)).await;
+    let no_store = [(header::CACHE_CONTROL, "no-store")];
+    match result {
+        Ok((Ok(value), _)) => (no_store, Json(value)).into_response(),
+        Ok((Err(error @ application::embed::LookupError::Unsupported(_)), _)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            no_store,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response(),
+        Ok((Err(error), parsed)) => (
+            StatusCode::BAD_GATEWAY,
+            no_store,
+            Json(serde_json::json!({"error": error.to_string(), "value": parsed})),
+        )
+            .into_response(),
+        Err(error) => internal_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct NavigationQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+pub(super) async fn navigation_records(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(record_type): Path<String>,
+    Query(query): Query<NavigationQuery>,
+) -> Response {
+    if !state.registry.collections.contains_key(&record_type) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    if !policy.scope_for(Action::Read).allows_any() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let limit = query.limit.unwrap_or(30).clamp(1, 50);
+    let search = query.q.trim().to_lowercase();
+    // ponytail: scans up to 1000 drafts in memory for filtering; a repository search query is the upgrade.
+    let records = match state.service.draft_records(&record_type, 1000, 0).await {
+        Ok(records) => records,
+        Err(error) => return internal_error(error),
+    };
+    let mut matching: Vec<_> = records
+        .into_iter()
+        .filter(|record| {
+            policy.allows_record(
+                Action::Read,
+                Some(&session.user_id),
+                record.created_by.as_deref(),
+            )
+        })
+        .map(|record| {
+            let label = state.service.record_label(&record);
+            (record, label)
+        })
+        .filter(|(record, label)| {
+            search.is_empty()
+                || label.to_lowercase().contains(&search)
+                || record.id.to_lowercase().contains(&search)
+        })
+        .collect();
+    let total = matching.len();
+    matching.truncate(limit);
+    let shown = matching.len();
+    let ids: Vec<String> = matching
+        .iter()
+        .map(|(record, _)| record.id.clone())
+        .collect();
+    let publications = match state.service.publication(&ids).await {
+        Ok(map) => map,
+        Err(error) => return internal_error(error),
+    };
+    let mut html =
+        format!("<div class='nav-record-list' data-total='{total}' data-shown='{shown}'>");
+    if matching.is_empty() {
+        let message = if search.is_empty() {
+            "No records yet."
+        } else {
+            "No matching records."
+        };
+        html.push_str(&format!("<p class='nav-record-empty'>{message}</p>"));
+    } else {
+        for (record, label) in matching {
+            let href = format!("/admin/records/{}/edit", record.id);
+            let (status_key, status_label) = match publications.get(&record.id).map(|p| p.status) {
+                Some(PublicationStatus::Published) => ("published", "Published"),
+                Some(PublicationStatus::Changed) => ("changed", "Changed"),
+                Some(PublicationStatus::Draft) | None => ("draft", "Draft"),
+            };
+            html.push_str(&format!(
+                "<a class='nav-record' href='{}'><span class='nav-record__title'>{}</span><span class='nav-record__meta'><span class='nav-record__status nav-record__status--{status_key}'>{status_label}</span><small>{}</small></span></a>",
+                escape_html(&href),
+                escape_html(&label),
+                escape_html(&record.id[..record.id.len().min(8)]),
+            ));
+        }
+        if total > shown {
+            html.push_str(&format!(
+                "<p class='nav-record-more'>Showing {shown} of {total} — refine filter or open full table.</p>"
+            ));
+        }
+    }
+    html.push_str("</div>");
+    Html(html).into_response()
+}
+
+pub(super) async fn record_options(
+    Extension(state): Extension<AppState>,
+    Path(record_type): Path<String>,
+    Query(query): Query<OptionsQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let search: String = query.q.chars().take(MAX_OPTION_QUERY_CHARS).collect();
+    // `media:image` is the editor's target for image fields (ADR 0050).
+    let (target, images_only) = match record_type.strip_suffix(":image") {
+        Some(target) => (target, true),
+        None => (record_type.as_str(), false),
+    };
+    // ponytail: filtering after the limit can return fewer images than asked;
+    // a kind filter in the service query is the upgrade.
+    let scan = if images_only { 50 } else { limit };
+    let filter = match query
+        .filter
+        .as_deref()
+        .map(serde_json::from_str::<Map<String, Value>>)
+        .transpose()
+    {
+        Ok(filter) => filter.unwrap_or_default(),
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match state
+        .service
+        .filtered_record_options(target, &search, scan, &filter)
+        .await
+    {
+        Ok(options) => {
+            let options: Vec<Value> = options
+                .into_iter()
+                .filter(|option| {
+                    !images_only
+                        || option
+                            .mime
+                            .as_deref()
+                            .is_some_and(|mime| mime.starts_with("image/"))
+                })
+                .take(limit)
+                .map(|option| {
+                    let thumbnail = option
+                        .mime
+                        .as_deref()
+                        .filter(|mime| mime.starts_with("image/"))
+                        .map(|_| format!("/admin/media/{}/original", option.id));
+                    {
+                        let mut value = serde_json::json!({"id": option.id, "label": option.label});
+                        if let Some(thumbnail) = thumbnail {
+                            value["thumbnail"] = thumbnail.into();
+                        }
+                        value
+                    }
+                })
+                .collect();
+            ([(header::CACHE_CONTROL, "no-store")], Json(options)).into_response()
+        }
+        Err(ApplicationError::NotFound(_)) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => internal_error(error),
+    }
+}
+
+pub(super) async fn preview_seo(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(record_type): Path<String>,
+    Form(form): Form<MutationForm>,
+) -> Response {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if editable_type(&state.registry, &record_type)
+        .and_then(RecordType::seo_preset)
+        .is_none()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let id = form
+        .fields
+        .get("__seo_record_id")
+        .map(String::as_str)
+        .filter(|id| !id.is_empty());
+    let (data, _) = record_data(&state.registry, &record_type, &form.fields);
+    match state.service.preview_seo(&record_type, id, data).await {
+        Ok(Some(preview)) => ([(header::CACHE_CONTROL, "no-store")], Json(preview)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => internal_error(error),
+    }
+}
+
+pub(super) fn editable_taxonomy<'a>(registry: &'a Registry, key: &str) -> Option<&'a RecordType> {
+    // Older schemas can reuse keys across record kinds. The editor must share
+    // the registry's lookup precedence and keep the existing admin routes.
+    if registry.collections.contains_key(key)
+        || registry.singletons.contains_key(key)
+        || matches!(key, "assets" | "dashboard" | "login" | "logout")
+    {
+        return None;
+    }
+    registry.taxonomies.get(key)
+}
+
+pub(super) fn editable_taxonomies(
+    registry: &Registry,
+) -> impl Iterator<Item = (&String, &RecordType)> {
+    registry
+        .taxonomies
+        .iter()
+        .filter(|(key, _)| editable_taxonomy(registry, key).is_some())
+}
+
+pub(super) fn editable_type<'a>(registry: &'a Registry, key: &str) -> Option<&'a RecordType> {
+    registry
+        .collections
+        .get(key)
+        .or_else(|| registry.components.get(key))
+        .or_else(|| registry.singletons.get(key))
+        .or_else(|| editable_taxonomy(registry, key))
+}

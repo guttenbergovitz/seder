@@ -1,0 +1,2246 @@
+
+use super::*;
+use crate::graphql::{MutationRoot, QueryRoot};
+use async_graphql::{EmptySubscription, Schema};
+use axum::{body::to_bytes, http::Request as HttpRequest};
+use std::sync::atomic::{AtomicU64, Ordering};
+use storage::{sqlite::SqliteRepository, Repository};
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn media_uploads_are_checked_and_originals_follow_publication() {
+    let root = std::env::temp_dir().join(format!("seder-admin-media-{}", std::process::id()));
+    let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      image: {type: relation, to: media}\n      cover: {type: image}\n",
+            )
+            .unwrap(),
+        );
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(
+        application::ContentService::new(registry.clone(), repository).with_media_store(
+            application::media::MediaStore::new(&root, 1024)
+                .with_derivatives(application::media::DEFAULT_PRESETS)
+                .unwrap(),
+        ),
+    );
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry.clone())
+        .data(service.clone())
+        .finish();
+    let password_hash = {
+        use argon2::{
+            password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
+            Argon2,
+        };
+        Argon2::default()
+            .hash_password(b"pw", &SaltString::generate(&mut OsRng))
+            .unwrap()
+            .to_string()
+    };
+    let state = AppState::new(
+        service.clone(),
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    async fn send(router: &Router, request: HttpRequest<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, headers, body.to_vec())
+    }
+    let (_, headers, _) = send(
+        &router,
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/admin/login")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("username=admin&password=pw"))
+            .unwrap(),
+    )
+    .await;
+    let cookie = headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let get = |uri: &str| {
+        HttpRequest::builder()
+            .uri(uri)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _, page) = send(&router, get("/admin/media")).await;
+    assert_eq!(status, StatusCode::OK);
+    let page = String::from_utf8(page).unwrap();
+    assert!(page.contains("action='/admin/media/upload' enctype='multipart/form-data'"));
+    assert!(page.contains("data-nav-group='library'"));
+    let csrf = page
+        .split_once("name='csrf_token' value='")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .unwrap()
+        .0
+        .to_string();
+    let upload = |csrf: &str, name: &str, bytes: &[u8]| {
+        let mut body = format!(
+                "--b\r\ncontent-disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n--b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{name}\"\r\ncontent-type: text/plain\r\n\r\n"
+            )
+            .into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/admin/media/upload")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let png = {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            3,
+            2,
+            image::Rgba([9, 99, 199, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        bytes
+    };
+    let png = png.as_slice();
+
+    let (status, _, _) = send(&router, upload("wrong", "a.png", png)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, headers, _) = send(&router, upload(&csrf, "a.exe", b"MZ")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(headers[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .starts_with("/admin/media?upload_error=Upload%20a%20JPEG"));
+    let (_, _, page) = send(&router, get(headers[header::LOCATION].to_str().unwrap())).await;
+    assert!(String::from_utf8(page)
+        .unwrap()
+        .contains("Upload a JPEG, PNG"));
+    let (_, headers, _) = send(&router, upload(&csrf, "big.png", &[0x89; 2048])).await;
+    assert!(headers[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .contains("larger"));
+
+    // The client's declared type is ignored; the content decides.
+    let (status, headers, _) = send(&router, upload(&csrf, "Łódź map.png", png)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let id = headers[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .strip_prefix("/admin/records/")
+        .and_then(|path| path.strip_suffix("/edit?notice=uploaded"))
+        .unwrap()
+        .to_string();
+    let (_, _, edit) = send(&router, get(&format!("/admin/records/{id}/edit"))).await;
+    let edit = String::from_utf8(edit).unwrap();
+    assert!(edit.contains("data-focal-picker"));
+    assert!(edit.contains(&format!("/media/{id}/original.png")));
+    assert!(!edit.contains("name='mime'"));
+
+    let public = |uri: String| HttpRequest::builder().uri(uri).body(Body::empty()).unwrap();
+    let (status, headers, body) = send(&router, public(format!("/media/{id}/original.png"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, png);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert!(headers[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .contains("filename*=UTF-8''%C5%81%C3%B3d%C5%BA%20map.png"));
+    for missing in [
+        format!("/media/{id}/original.jpg"),
+        "/media/zz/original.png".to_string(),
+    ] {
+        assert_eq!(
+            send(&router, public(missing)).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        send(&router, public(format!("/admin/media/{id}/original")))
+            .await
+            .0,
+        StatusCode::SEE_OTHER
+    );
+
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+    let (_, headers, _) = send(&router, upload(&csrf, "x.svg", svg)).await;
+    let svg_id = headers[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .split('/')
+        .nth(3)
+        .unwrap()
+        .to_string();
+    let (_, headers, _) = send(&router, public(format!("/media/{svg_id}/original.svg"))).await;
+    assert!(headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .starts_with("sandbox"));
+
+    // Derivatives (ADR 0052): format from the extension, validators pass through.
+    let (status, headers, body) = send(&router, public(format!("/media/{id}/card.webp"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
+    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=3600");
+    assert_eq!(image::load_from_memory(&body).unwrap().width(), 800);
+    let etag = headers[header::ETAG].clone();
+    let conditional = HttpRequest::builder()
+        .uri(format!("/media/{id}/card.webp"))
+        .header(header::IF_NONE_MATCH, etag)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&router, conditional).await.0, StatusCode::NOT_MODIFIED);
+    for missing in [
+        format!("/media/{id}/card.gif"),
+        format!("/media/{id}/poster.webp"),
+        format!("/media/{svg_id}/card.webp"),
+    ] {
+        assert_eq!(
+            send(&router, public(missing.clone())).await.0,
+            StatusCode::NOT_FOUND,
+            "{missing}"
+        );
+    }
+    let (_, _, list) = send(&router, get("/admin/media")).await;
+    assert!(String::from_utf8(list)
+        .unwrap()
+        .contains(&format!("/admin/media/{id}/thumb.webp")));
+
+    let (_, headers, _) = send(&router, upload(&csrf, "c.pdf", b"%PDF-1.7\n")).await;
+    let pdf_id = headers[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .split('/')
+        .nth(3)
+        .unwrap()
+        .to_string();
+    let options = |kind: &str| {
+        let router = router.clone();
+        let request = get(&format!("/admin/{kind}/options"));
+        async move {
+            let (status, _, body) = send(&router, request).await;
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice::<Vec<Value>>(&body).unwrap()
+        }
+    };
+    let images = options("media:image").await;
+    assert!(images.iter().all(|option| option["id"] != pdf_id.as_str()));
+    assert!(images.iter().any(|option| option["id"] == id.as_str()
+        && option["thumbnail"] == format!("/admin/media/{id}/original").as_str()));
+    let files = options("media").await;
+    assert!(files
+        .iter()
+        .any(|option| option["id"] == pdf_id.as_str() && option.get("thumbnail").is_none()));
+    let (_, _, new_page) = send(&router, get("/admin/pages/new")).await;
+    let new_page = String::from_utf8(new_page).unwrap();
+    assert!(new_page.contains("data-reference-type='media:image'"));
+    assert!(new_page.contains("data-reference-type='media'"));
+
+    service.unpublish(&id).await.unwrap();
+    assert_eq!(
+        send(&router, public(format!("/media/{id}/original.png")))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&router, public(format!("/media/{id}/card.webp")))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, headers, _) = send(&router, get(&format!("/admin/media/{id}/thumb.webp"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    let (status, headers, _) = send(&router, get(&format!("/admin/media/{id}/original"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(
+        send(&router, get("/admin/media/new")).await.0,
+        StatusCode::SEE_OTHER
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn vocabularies_keep_existing_type_and_route_precedence() {
+    let registry = Registry::from_yaml(
+        r#"
+collections:
+  articles: {name: Articles, singular_name: Article, fields: {}}
+singletons:
+  settings: {name: Settings, singular_name: Settings, fields: {}}
+taxonomies:
+  articles: {name: Article terms, singular_name: Article term, fields: {}}
+  settings: {name: Settings terms, singular_name: Settings term, fields: {}}
+  dashboard: {name: Dashboard terms, singular_name: Dashboard term, fields: {}}
+  assets: {name: Assets, singular_name: Asset, fields: {}}
+  topics: {name: Topics, singular_name: Topic, fields: {}}
+"#,
+    )
+    .unwrap();
+
+    let keys: Vec<_> = editable_taxonomies(&registry)
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(keys, ["topics"]);
+    assert_eq!(
+        editable_type(&registry, "articles").map(|definition| definition.name.as_str()),
+        Some("Articles")
+    );
+    assert_eq!(
+        editable_type(&registry, "settings").map(|definition| definition.name.as_str()),
+        Some("Settings")
+    );
+}
+
+#[test]
+fn rich_text_editor_is_not_wrapped_in_a_label() {
+    // A wrapping label forwards clicks in the editor to the first toolbar button.
+    let mut page = String::new();
+    let value = serde_json::json!({"type": "doc", "content": [{"type": "paragraph"}]});
+    render_editor_field(
+        &mut page,
+        "body",
+        &Field::Richtext {
+            required: false,
+            localized: false,
+            searchable: false,
+            admin: None,
+        },
+        Some(&value),
+        None,
+        &[],
+    );
+    // Only the image panel's own inputs may have labels; nothing wraps the surface.
+    let before_panel = page.split("data-rich-image ").next().unwrap_or_default();
+    assert!(!before_panel.contains("<label"));
+    assert!(!page
+        .split("data-rich-surface")
+        .next()
+        .unwrap_or_default()
+        .contains("<label class='field"));
+    assert!(page.contains("aria-labelledby='body-label'"));
+    assert!(page.contains("&quot;paragraph&quot;"));
+}
+
+#[test]
+fn json_tree_escapes_values_and_folds_deep_containers() {
+    let tree = ui::json_tree(
+        &serde_json::json!({"a<b": "</script>", "list": [1, true, null], "deep": {"x": {}}}),
+        1,
+    );
+    assert!(tree.contains("&quot;a&lt;b&quot;"));
+    assert!(tree.contains("&quot;&lt;/script&gt;&quot;"));
+    assert!(tree.contains("3 items"));
+    assert_eq!(tree.matches("<details class='json-node' open>").count(), 1);
+    assert!(tree.contains("{}"));
+}
+
+#[test]
+fn escape_html_encodes_markup_and_quotes() {
+    assert_eq!(
+        escape_html("<img src='x'>&"),
+        "&lt;img src=&#x27;x&#x27;&gt;&amp;"
+    );
+}
+
+#[test]
+fn timestamps_use_a_readable_utc_date() {
+    assert_eq!(display_timestamp("0"), "01 Jan 1970 · 00:00 UTC");
+    assert_eq!(display_timestamp("1784793293"), "23 Jul 2026 · 07:54 UTC");
+    assert_eq!(display_timestamp("not-a-date"), "not-a-date");
+}
+
+#[test]
+fn csrf_comparison_rejects_mismatch_and_accepts_equal_values() {
+    assert!(csrf_valid("token", "token"));
+    assert!(!csrf_valid("token", "other"));
+}
+
+#[test]
+fn textarea_and_select_forms_round_trip_values_and_escape_option_labels() {
+    let registry = Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      summary:\n        type: textarea\n        max_length: 80\n      status:\n        type: select\n        options:\n          draft: Draft\n          live: 'Live & public'\n        default: draft\n",
+        )
+        .unwrap();
+    let form = HashMap::from([
+        ("summary".to_string(), "First line\nSecond line".to_string()),
+        ("status".to_string(), "live".to_string()),
+    ]);
+    let (data, errors) = record_data(&registry, "articles", &form);
+    assert!(errors.is_empty());
+    assert_eq!(data["summary"], "First line\nSecond line");
+    assert_eq!(data["status"], "live");
+
+    let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
+    assert!(page.contains("<textarea id='summary' name='summary' maxlength='80'>"));
+    assert!(page.contains("value='live' selected>Live &amp; public"));
+}
+
+#[test]
+fn publishing_scalar_forms_parse_render_and_preserve_invalid_values() {
+    let registry = Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n      slug:\n        type: slug\n        uses: title\n        max_length: 80\n      publication_date:\n        type: date\n      published_at:\n        type: datetime\n      rating:\n        type: number\n        min: 0\n        max: 5\n      sections:\n        type: collection\n        fields:\n          slug:\n            type: slug\n          publication_date:\n            type: date\n          rating:\n            type: number\n",
+        )
+        .unwrap();
+    let form = HashMap::from([
+        ("title".to_string(), "Zażółć gęślą jaźń".to_string()),
+        ("slug".to_string(), String::new()),
+        ("publication_date".to_string(), "2026-12-13".to_string()),
+        ("published_at".to_string(), "2026-12-13T10:15".to_string()),
+        ("rating".to_string(), "4.5".to_string()),
+        ("sections.0.__present".to_string(), "true".to_string()),
+        ("sections.0.slug".to_string(), "Déjà vu".to_string()),
+        (
+            "sections.0.publication_date".to_string(),
+            "2026-12-13".to_string(),
+        ),
+        ("sections.0.rating".to_string(), "2.5".to_string()),
+    ]);
+    let (data, errors) = record_data(&registry, "articles", &form);
+    assert!(errors.is_empty());
+    assert_eq!(data["slug"], "");
+    assert_eq!(data["published_at"], "2026-12-13T10:15:00Z");
+    assert_eq!(data["rating"], 4.5);
+    assert_eq!(data["sections"][0]["rating"], 2.5);
+
+    let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
+    assert!(page.contains("data-slug-source='title'"));
+    assert!(page.contains("data-slug-generate hidden><span>Generate from title</span>"));
+    assert!(page.contains("maxlength='80'"));
+    assert!(page.contains("type='date' id='publication_date' name='publication_date'"));
+    assert!(page.contains("type='datetime-local' id='published_at' name='published_at'"));
+    assert!(page.contains("value='2026-12-13T10:15:00'"));
+    assert!(page.contains(
+        "type='number' id='rating' name='rating' value='4.5' step='any' min='0' max='5'"
+    ));
+    assert!(page.contains("(UTC)"));
+    assert!(page.contains(
+        "type='date' id='sections.0.publication_date' name='sections.0.publication_date'"
+    ));
+
+    let invalid = HashMap::from([
+        ("published_at".to_string(), "not-a-date".to_string()),
+        ("rating".to_string(), "not-a-number".to_string()),
+        ("sections.4.__present".to_string(), "true".to_string()),
+        ("sections.4.rating".to_string(), "not-a-score".to_string()),
+    ]);
+    let (data, errors) = record_data(&registry, "articles", &invalid);
+    assert_eq!(errors.len(), 3);
+    assert_eq!(data["published_at"], "not-a-date");
+    assert_eq!(data["rating"], "not-a-number");
+    assert_eq!(data["sections"][0]["rating"], "not-a-score");
+    let page = render_editor(
+        &registry,
+        "articles",
+        Some(&data),
+        None,
+        "csrf",
+        &errors,
+        "",
+    );
+    assert!(page.contains("type='text' id='published_at' name='published_at' value='not-a-date'"));
+    assert!(page.contains("type='text' id='rating' name='rating' value='not-a-number'"));
+    assert!(page.contains("name='sections.0.rating' value='not-a-score' aria-invalid='true' aria-describedby='sections.0.rating-error'"));
+}
+
+#[test]
+fn relation_forms_preserve_order_duplicates_and_optional_shapes() {
+    let registry = Registry::from_yaml(
+        r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      related: {type: relation, to: articles, multiple: true}
+      missing: {type: relation, to: articles, multiple: true}
+      unknown: {type: relation, to: articles, multiple: true}
+      empty: {type: relation, to: articles, multiple: true}
+      body:
+        type: block
+        blocks:
+          text:
+            fields:
+              related: {type: relation, to: articles, multiple: true}
+"#,
+    )
+    .unwrap();
+    let form: HashMap<_, _> = [
+        ("related.__relations", "array"),
+        ("related.8.__present", "true"),
+        ("related.8.__record", "beta"),
+        ("related.2.__present", "true"),
+        ("related.2.__record", "alpha"),
+        ("related.9.__present", "true"),
+        ("related.9.__record", "alpha"),
+        ("related.10.__present", "true"),
+        ("related.10.__record", ""),
+        ("missing.__relations", "absent"),
+        ("unknown.__relations", "null"),
+        ("empty.__relations", "array"),
+        ("body.1.__present", "true"),
+        ("body.1.__type", "text"),
+        ("body.1.data.related.__relations", "array"),
+        ("body.1.data.related.0.__present", "true"),
+        ("body.1.data.related.0.__record", "<invalid ID>"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    let (data, errors) = record_data(&registry, "articles", &form);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        data["related"],
+        serde_json::json!(["alpha", "beta", "alpha"])
+    );
+    assert!(data.get("missing").is_none());
+    assert_eq!(data.get("unknown"), Some(&Value::Null));
+    assert_eq!(data["empty"], serde_json::json!([]));
+    assert_eq!(
+        data["body"][0]["data"]["related"],
+        serde_json::json!(["<invalid ID>"])
+    );
+    let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
+    assert!(page.contains("name='body.0.data.related.0.__record' value='&lt;invalid ID&gt;'"));
+
+    let legacy = HashMap::from([("related".to_string(), r#"["beta","alpha"]"#.to_string())]);
+    let (data, errors) = record_data(&registry, "articles", &legacy);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(data["related"], serde_json::json!(["beta", "alpha"]));
+}
+
+#[test]
+fn multiple_select_forms_preserve_order_and_distinguish_empty_from_omitted() {
+    let registry = Registry::from_yaml(
+        r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      topics:
+        type: select
+        multiple: true
+        options: {news: News, guide: 'Guide & help'}
+        default: [news]
+      sections:
+        type: collection
+        fields:
+          topics:
+            type: select
+            multiple: true
+            options: {news: News, guide: Guide}
+"#,
+    )
+    .unwrap();
+    let form = HashMap::from([
+        ("topics.__choices".to_string(), "true".to_string()),
+        ("topics.__choice.10".to_string(), "news".to_string()),
+        ("topics.__choice.2".to_string(), "guide".to_string()),
+        ("sections.0.__present".to_string(), "true".to_string()),
+        (
+            "sections.0.topics.__choices".to_string(),
+            "true".to_string(),
+        ),
+    ]);
+    let (data, errors) = record_data(&registry, "articles", &form);
+    assert!(errors.is_empty());
+    assert_eq!(data["topics"], serde_json::json!(["guide", "news"]));
+    assert_eq!(data["sections"][0]["topics"], serde_json::json!([]));
+    let page = render_editor(&registry, "articles", Some(&data), None, "csrf", &[], "");
+    assert!(page.contains("name='topics.__choice.0' value='guide' checked"));
+    assert!(page.contains("Guide &amp; help"));
+    assert!(page.contains("name='sections.0.topics.__choice.0' value='news'>"));
+
+    let empty = HashMap::from([("topics.__choices".to_string(), "true".to_string())]);
+    let (data, _) = record_data(&registry, "articles", &empty);
+    assert_eq!(data["topics"], serde_json::json!([]));
+    let (data, _) = record_data(&registry, "articles", &HashMap::new());
+    assert!(data.get("topics").is_none());
+}
+
+#[test]
+fn collection_editor_preserves_order_and_exposes_item_controls() {
+    let registry = Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      sections:\n        type: collection\n        limit: 3\n        fields:\n          heading:\n            type: text\n            required: true\n          featured:\n            type: boolean\n",
+        )
+        .unwrap();
+    let form = HashMap::from([
+        ("sections.1.__present".to_string(), "true".to_string()),
+        ("sections.1.heading".to_string(), "Second".to_string()),
+        ("sections.0.heading".to_string(), "First".to_string()),
+        ("sections.0.__present".to_string(), "true".to_string()),
+        (
+            "sections.0.featured_present".to_string(),
+            "true".to_string(),
+        ),
+        ("sections.0.featured".to_string(), "on".to_string()),
+    ]);
+    let (data, errors) = record_data(&registry, "pages", &form);
+    assert!(errors.is_empty());
+    assert_eq!(data["sections"][0]["heading"], "First");
+    assert_eq!(data["sections"][0]["featured"], true);
+    assert_eq!(data["sections"][1]["heading"], "Second");
+
+    let page = render_editor(&registry, "pages", Some(&data), None, "csrf", &[], "");
+    assert!(page.contains("data-limit='3'"));
+    assert!(page.contains("data-collection-action='add'"));
+    assert!(page.contains("data-collection-action='remove'"));
+    assert!(page.contains("data-collection-action='up'"));
+    assert!(page.contains("data-collection-action='down'"));
+    assert!(page.contains("sections.0.heading"));
+}
+
+#[tokio::test]
+async fn administrator_can_create_preview_publish_and_keep_content_after_restart() {
+    static NEXT_DB: AtomicU64 = AtomicU64::new(1);
+    let database_path = std::env::temp_dir().join(format!(
+        "seder-admin-{}-{}.db",
+        std::process::id(),
+        NEXT_DB.fetch_add(1, Ordering::Relaxed)
+    ));
+    let database_url = database_path.to_string_lossy().into_owned();
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+      featured:
+        type: boolean
+        default: true
+      views:
+        type: integer
+        min: 0
+      email:
+        type: email
+      author: {type: relation, to: authors}
+      contributors: {type: relation, to: authors, multiple: true}
+      sections:
+        type: collection
+        limit: 3
+        fields:
+          heading:
+            type: text
+            required: true
+          website:
+            type: url
+            default: "https://example.com"
+          author: {type: relation, to: authors}
+          contributors: {type: relation, to: authors, multiple: true}
+      body_blocks:
+        type: block
+        blocks:
+          text:
+            fields:
+              content: {type: textarea, required: true}
+          quote:
+            fields:
+              content: {type: textarea, required: true}
+              attribution: {type: text}
+              source: {type: relation, to: authors}
+              contributors: {type: relation, to: authors, multiple: true}
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = SqliteRepository::connect(&database_url).await.unwrap();
+    let repository: Arc<dyn Repository> = Arc::new(repository);
+    let service = Arc::new(application::ContentService::new(
+        registry.clone(),
+        repository.clone(),
+    ));
+    let author = service
+        .create_draft("authors", serde_json::json!({"name": "Ada & <friends>"}))
+        .await
+        .unwrap();
+    let unrelated = service
+        .create_draft("articles", serde_json::json!({"title": "Unrelated draft"}))
+        .await
+        .unwrap();
+    assert!(service.public_record(&author.id).await.unwrap().is_none());
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry.clone())
+        .data(service.clone())
+        .finish();
+    let password_hash = {
+        use argon2::{
+            password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
+            Argon2,
+        };
+        Argon2::default()
+            .hash_password(b"test-admin-password", &SaltString::generate(&mut OsRng))
+            .unwrap()
+            .to_string()
+    };
+    let state = AppState::new(
+        service,
+        registry.clone(),
+        graphql_schema,
+        Some("write-token".to_string()),
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    for (enabled, status) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
+        let catalogue = auth_router(state.clone(), enabled)
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/design-system")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(catalogue.status(), status);
+        if enabled {
+            let page = to_bytes(catalogue.into_body(), usize::MAX).await.unwrap();
+            let page = std::str::from_utf8(&page).unwrap();
+            assert!(page.contains("Component catalogue"));
+            assert!(page.contains("data-story-link"));
+            assert!(page.contains("Copy HTML"));
+            assert!(page.contains("Layout primitives"));
+            assert!(page.contains("data-collection-action='up'"));
+            assert!(!page.contains("<form"));
+        }
+    }
+    let router = auth_router(state, false);
+
+    let unauthenticated = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/articles/new")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::SEE_OTHER);
+
+    let styles = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/assets/admin.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(styles.status(), StatusCode::OK);
+    let styles = to_bytes(styles.into_body(), usize::MAX).await.unwrap();
+    let styles = String::from_utf8(styles.to_vec()).unwrap();
+    assert!(styles.contains("data-theme='dark'"));
+
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=admin&password=test-admin-password"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let dashboard = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/dashboard")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dashboard.status(), StatusCode::OK);
+    let dashboard = to_bytes(dashboard.into_body(), usize::MAX).await.unwrap();
+    let dashboard = String::from_utf8(dashboard.to_vec()).unwrap();
+    assert!(dashboard.contains("/admin/assets/admin.css"));
+    assert!(dashboard.contains("class='admin-shell'"));
+
+    let new_record = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/articles/new")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_record.status(), StatusCode::OK);
+    assert_eq!(new_record.headers()[header::CACHE_CONTROL], "no-store");
+    let page = to_bytes(new_record.into_body(), usize::MAX).await.unwrap();
+    let page = String::from_utf8(page.to_vec()).unwrap();
+    assert!(page.contains("data-collection-action='add'"));
+    assert!(page.contains("name='email' value='' inputmode='email'"));
+    assert!(page.contains("value='https://example.com' inputmode='url'"));
+    assert!(page.contains("data-block-template='quote'"));
+    let author_list = relation_datalist_id("authors");
+    assert_eq!(
+        page.matches(&format!("<datalist id='{author_list}'>"))
+            .count(),
+        1
+    );
+    assert!(page.contains(&format!("name='author' value='' list='{author_list}'")));
+    assert!(page.contains(&format!(
+        "name='sections.__INDEX__.author' value='' list='{author_list}'"
+    )));
+    assert!(page.contains(&format!(
+        "name='body_blocks.__INDEX__.data.source' value='' list='{author_list}'"
+    )));
+    assert!(page.contains(&format!(
+            "name='body_blocks.__INDEX__.data.contributors.__INDEX__.__record' value='' list='{author_list}'"
+        )));
+    assert!(page.contains(&format!(
+        "<option value='{}'>Ada &amp; &lt;friends&gt;</option>",
+        author.id
+    )));
+    assert!(!page.contains("Unrelated draft"));
+    assert!(page.contains("<form method='post' action='/admin/articles' class='editor-grid' id='editor-form' data-editor-form>"));
+    let marker = "name='csrf_token' value='";
+    let csrf_token = page
+        .split_once(marker)
+        .and_then(|(_, tail)| tail.split_once('\''))
+        .map(|(value, _)| value)
+        .unwrap();
+
+    let stale_draft = repository
+        .create(&storage::CreateRecord {
+            record_type: "articles".to_string(),
+            data: serde_json::json!({"title": "Stale draft", "body_blocks": [
+                {"type": "quote", "data": {"content": "Preserve draft", "source": "unavailable"}}
+            ]}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let publish_error = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri(format!("/admin/records/{}/publish", stale_draft.id))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf_token={csrf_token}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(publish_error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let publish_error = to_bytes(publish_error.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let publish_error = std::str::from_utf8(&publish_error).unwrap();
+    assert!(publish_error.contains("body_blocks[0].data.source"));
+    assert!(publish_error.contains("Preserve draft"));
+    assert!(repository
+        .read_published(&stale_draft.id)
+        .await
+        .unwrap()
+        .is_none());
+    drop(repository);
+
+    let invalid_blocks = "body_blocks.3.__present=true&body_blocks.3.__type=text&body_blocks.3.data.content=Opening&body_blocks.6.__present=true&body_blocks.6.__type=quote&body_blocks.6.data.attribution=Ada";
+    let invalid_form = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/admin/articles")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf_token={csrf_token}&title=Invalid&featured_present=true&featured=true&views=-1&email=Editor%20%3Ceditor%40example.com%3E&sections.0.__present=true&sections.0.heading=Intro&sections.0.website=ftp%3A%2F%2Fexample.com&{invalid_blocks}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    assert_eq!(invalid_form.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let invalid_page = to_bytes(invalid_form.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let invalid_page = String::from_utf8(invalid_page.to_vec()).unwrap();
+    assert!(invalid_page.contains("name='featured' value='true' checked"));
+    assert!(invalid_page.contains("email: expected a valid email address"));
+    assert!(invalid_page.contains("sections[0].website: expected an absolute HTTP or HTTPS URL"));
+    assert!(invalid_page.contains("name='email' value='Editor &lt;editor@example.com&gt;'"));
+    assert!(invalid_page.contains("name='sections.0.website' value='ftp://example.com'"));
+    assert!(invalid_page.contains("body_blocks[1].data.content: required field missing"));
+    assert!(invalid_page.contains("name='body_blocks.0.data.content'>Opening"));
+    assert!(invalid_page.contains("name='body_blocks.1.data.attribution' value='Ada'"));
+
+    let invalid_relation = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/articles")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf_token={csrf_token}&title=Invalid+relation&author={}",
+                    unrelated.id
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_relation.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let invalid_relation = to_bytes(invalid_relation.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let invalid_relation = std::str::from_utf8(&invalid_relation).unwrap();
+    assert!(invalid_relation.contains("field &#x27;author&#x27; references"));
+    assert!(invalid_relation.contains(&format!("name='author' value='{}'", unrelated.id)));
+    assert!(invalid_relation.contains("Ada &amp; &lt;friends&gt;"));
+
+    let missing_csrf = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/articles")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf_token=&title=forged"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+    let author_id = &author.id;
+    let valid_blocks = format!("{invalid_blocks}&body_blocks.6.data.content=Keep%20going&body_blocks.6.data.source={author_id}&body_blocks.6.data.contributors.__relations=array&body_blocks.6.data.contributors.4.__present=true&body_blocks.6.data.contributors.4.__record={author_id}&body_blocks.9.__present=true&body_blocks.9.__type=text&body_blocks.9.data.content=Closing");
+    let references = format!("contributors.__relations=array&contributors.0.__present=true&contributors.0.__record={author_id}&sections.0.contributors.__relations=array&sections.0.contributors.2.__present=true&sections.0.contributors.2.__record={author_id}");
+    let create = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/admin/articles")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf_token={csrf_token}&title=%3Cscript%3Ehello%3C%2Fscript%3E&email=Editor%2BNews%40B%C3%BCcher.example&author={author_id}&sections.0.__present=true&sections.0.heading=Intro&sections.0.author={author_id}&sections.0.website=HTTPS%3A%2F%2FB%C3%BCcher.example%2F%C3%9Cber&sections.1.__present=true&sections.1.heading=Details&sections.1.website=&{valid_blocks}&{references}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    assert_eq!(create.status(), StatusCode::SEE_OTHER);
+    let location = create
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let record_id = location
+        .strip_prefix("/admin/records/")
+        .and_then(|path| path.strip_suffix("/edit?notice=saved"))
+        .unwrap();
+
+    let hidden_record_query = serde_json::json!({
+        "query": format!("query {{ getDocument(id: \"{record_id}\") {{ id }} }}")
+    });
+    let hidden_record = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/graphql")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(hidden_record_query.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let hidden_record_body = to_bytes(hidden_record.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let hidden_record_body = String::from_utf8(hidden_record_body.to_vec()).unwrap();
+    assert!(hidden_record_body.contains("\"getDocument\":null"));
+
+    let blocked_mutation = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/graphql")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "query": "mutation { createDocument(type: \"articles\", data: {title: \"unauthorised\"}) { id } }"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    let blocked_body = to_bytes(blocked_mutation.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let blocked_body = String::from_utf8(blocked_body.to_vec()).unwrap();
+    assert!(blocked_body.contains("Bearer token with content write access required"));
+
+    let preview = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(format!("/admin/records/{record_id}/preview"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview_html = to_bytes(preview.into_body(), usize::MAX).await.unwrap();
+    let preview_html = String::from_utf8(preview_html.to_vec()).unwrap();
+    assert!(preview_html.contains("&lt;script&gt;hello"));
+    assert!(preview_html.contains("<p>Opening</p>"));
+    assert!(preview_html.contains("<blockquote>Keep going</blockquote>"));
+    assert!(preview_html.contains("<p>Closing</p>"));
+    assert!(preview_html.find("<p>Opening") < preview_html.find("<blockquote>Keep going"));
+    assert!(preview_html.find("<blockquote>Keep going") < preview_html.find("<p>Closing"));
+
+    let public_before_publish = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(format!("/articles/{record_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(public_before_publish.status(), StatusCode::NOT_FOUND);
+
+    let publish = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri(format!("/admin/records/{record_id}/publish"))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf_token={csrf_token}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(publish.status(), StatusCode::SEE_OTHER);
+
+    let public = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(format!("/articles/{record_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(public.status(), StatusCode::OK);
+    let html = to_bytes(public.into_body(), usize::MAX).await.unwrap();
+    let html = String::from_utf8(html.to_vec()).unwrap();
+    assert!(html.contains("&lt;script&gt;hello"));
+    assert!(!html.contains("<script>hello"));
+
+    let visible_record_query = serde_json::json!({
+        "query": format!("query {{ getDocument(id: \"{record_id}\") {{ id data }} }}")
+    });
+    let visible_record = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/graphql")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(visible_record_query.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let visible_record_body = to_bytes(visible_record.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let visible_record_body = String::from_utf8(visible_record_body.to_vec()).unwrap();
+    assert!(visible_record_body.contains(record_id));
+    assert!(visible_record_body.contains("\"heading\":\"Intro\""));
+    assert!(visible_record_body.contains("\"heading\":\"Details\""));
+    assert!(visible_record_body.find("Intro") < visible_record_body.find("Details"));
+
+    let edit = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(format!("/admin/records/{record_id}/edit"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let edit_body = to_bytes(edit.into_body(), usize::MAX).await.unwrap();
+    let edit_page = String::from_utf8(edit_body.to_vec()).unwrap();
+    assert!(edit_page.contains("name='email' value='Editor+News@Bücher.example'"));
+    assert!(edit_page.contains("name='sections.0.website' value='HTTPS://Bücher.example/Über'"));
+    assert!(edit_page.contains("name='sections.1.website' value='https://example.com'"));
+    assert!(edit_page.contains("name='body_blocks.1.__type' value='quote'"));
+    assert!(edit_page.contains("name='body_blocks.1.data.attribution' value='Ada'"));
+    assert!(edit_page.contains(&format!(
+        "name='author' value='{author_id}' list='{author_list}'"
+    )));
+    assert!(edit_page.contains(&format!(
+        "name='sections.0.author' value='{author_id}' list='{author_list}'"
+    )));
+    assert!(edit_page.contains(&format!(
+        "name='body_blocks.1.data.source' value='{author_id}' list='{author_list}'"
+    )));
+    assert!(edit_page.contains(&format!(
+            "name='body_blocks.1.data.contributors.0.__record' value='{author_id}' list='{author_list}'"
+        )));
+    assert!(edit_page.contains(&format!(
+        "name='sections.0.contributors.0.__record' value='{author_id}' list='{author_list}'"
+    )));
+    assert!(edit_page.contains(&format!(
+            "<script type='application/json' data-reference-labels>{{\"{author_id}\":\"Ada & \\u003cfriends>\"}}</script>"
+        )));
+    assert_eq!(
+        edit_page.matches("data-open-dialog='api-preview'").count(),
+        1
+    );
+    assert!(edit_page.contains("Open draft page (new tab)"));
+    assert!(edit_page.contains("<span class='json-key'>&quot;getDocument&quot;</span>"));
+    assert!(edit_page.contains(&format!("&quot;{author_id}&quot;")));
+    for (uri, authenticated, status) in [
+        ("/admin/authors/options?q=ADA%20%26", true, StatusCode::OK),
+        ("/admin/authors/options?q=nobody", true, StatusCode::OK),
+        ("/admin/unknown/options", true, StatusCode::NOT_FOUND),
+        ("/admin/authors/options", false, StatusCode::SEE_OTHER),
+    ] {
+        let mut request = HttpRequest::builder().uri(uri);
+        if authenticated {
+            request = request.header(header::COOKIE, &cookie);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{uri}");
+        if status == StatusCode::OK {
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let options: Value = serde_json::from_slice(&body).unwrap();
+            let expected = if uri.contains("ADA") {
+                serde_json::json!([{"id": author_id, "label": "Ada & <friends>"}])
+            } else {
+                serde_json::json!([])
+            };
+            assert_eq!(options, expected, "{uri}");
+        }
+    }
+    let edit_csrf = edit_page
+        .split_once(marker)
+        .and_then(|(_, tail)| tail.split_once('\''))
+        .map(|(value, _)| value)
+        .unwrap();
+    let update = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri(format!("/admin/records/{record_id}/edit"))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf_token={edit_csrf}&title=New%20draft"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update.status(), StatusCode::SEE_OTHER);
+    let public_after_edit = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(format!("/articles/{record_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let public_after_edit_body = to_bytes(public_after_edit.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let public_after_edit_html = String::from_utf8(public_after_edit_body.to_vec()).unwrap();
+    assert!(public_after_edit_html.contains("&lt;script&gt;hello"));
+    assert!(public_after_edit_html.contains("<blockquote>Keep going</blockquote>"));
+    assert!(!public_after_edit_html.contains("New draft"));
+
+    // Publishing panel and actions (ADR 0043).
+    async fn send(router: &Router, request: HttpRequest<Body>) -> (StatusCode, String, String) {
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .map(|value| value.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, location, String::from_utf8(body.to_vec()).unwrap())
+    }
+    let get = |uri: String| {
+        HttpRequest::builder()
+            .uri(uri)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let post = |uri: String, body: String| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let graphql = |id: &str| {
+        let query = serde_json::json!({"query": format!(
+            "query {{ getDocument(id: \"{id}\") {{ data firstPublishedAt lastPublishedAt }} }}"
+        )});
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(query.to_string()))
+            .unwrap()
+    };
+
+    let (_, _, changed_page) = send(&router, get(format!("/admin/records/{record_id}/edit"))).await;
+    assert!(changed_page.contains("data-status='changed'"));
+    assert!(changed_page.contains("<span>Publish changes</span>"));
+    assert!(changed_page.contains("data-open-dialog='confirm-discard'"));
+    assert!(changed_page.contains("data-open-dialog='confirm-unpublish'"));
+    assert!(changed_page.contains("<dt>First published</dt>"));
+    let (_, _, published) = send(&router, graphql(record_id)).await;
+    let published: Value = serde_json::from_str(&published).unwrap();
+    let first = published["data"]["getDocument"]["firstPublishedAt"]
+        .as_str()
+        .unwrap();
+    assert!(first.len() == 20 && first.ends_with('Z'), "{first}");
+
+    let (status, location, _) = send(
+        &router,
+        post(
+            format!("/admin/records/{record_id}/discard"),
+            format!("csrf_token={edit_csrf}"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        location,
+        format!("/admin/records/{record_id}/edit?notice=discarded")
+    );
+    let (_, _, discarded_page) =
+        send(&router, get(format!("/admin/records/{record_id}/edit"))).await;
+    assert!(discarded_page.contains("data-status='published'"));
+    let editor_form_html = discarded_page
+        .split("revision-history")
+        .next()
+        .unwrap_or(&discarded_page);
+    assert!(!editor_form_html.contains("New draft"));
+    assert!(discarded_page.contains("ui-diff__old"));
+
+    let (status, location, _) = send(
+        &router,
+        post(
+            "/admin/authors".to_string(),
+            format!("csrf_token={edit_csrf}&__intent=publish&name=Grace"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let grace = location
+        .strip_prefix("/admin/records/")
+        .and_then(|path| path.strip_suffix("/edit?notice=published"))
+        .unwrap()
+        .to_string();
+    let (_, _, visible) = send(&router, graphql(&grace)).await;
+    assert!(visible.contains("\"name\":\"Grace\""), "{visible}");
+
+    let (status, _, _) = send(
+        &router,
+        post(
+            format!("/admin/records/{grace}/unpublish"),
+            "csrf_token=wrong".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, location, _) = send(
+        &router,
+        post(
+            format!("/admin/records/{grace}/unpublish"),
+            format!("csrf_token={edit_csrf}"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        location,
+        format!("/admin/records/{grace}/edit?notice=unpublished"),
+        "{status}"
+    );
+    let (_, _, hidden) = send(&router, graphql(&grace)).await;
+    assert!(hidden.contains("\"getDocument\":null"), "{hidden}");
+    let (_, _, grace_page) = send(&router, get(format!("/admin/records/{grace}/edit"))).await;
+    assert!(grace_page.contains("data-status='draft'"));
+    assert!(grace_page.contains("<span>Publish now</span>"));
+    assert!(grace_page.contains("<dt>First published</dt>"));
+    assert!(!grace_page.contains("confirm-unpublish"));
+
+    drop(router);
+    drop(registry);
+    let reopened: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(&database_url).await.unwrap());
+    let persisted = reopened.read_published(record_id).await.unwrap().unwrap();
+    assert_eq!(persisted.data["title"], "<script>hello</script>");
+    assert_eq!(persisted.data["email"], "Editor+News@Bücher.example");
+    assert_eq!(
+        persisted.data["body_blocks"],
+        serde_json::json!([
+            {"type": "text", "data": {"content": "Opening"}},
+            {"type": "quote", "data": {"content": "Keep going", "attribution": "Ada", "source": author_id, "contributors": [author_id]}},
+            {"type": "text", "data": {"content": "Closing"}}
+        ])
+    );
+    assert_eq!(
+        persisted.data["contributors"],
+        serde_json::json!([author_id])
+    );
+    assert_eq!(
+        persisted.data["sections"][0]["contributors"],
+        serde_json::json!([author_id])
+    );
+    assert_eq!(
+        persisted.data["sections"][0]["website"],
+        "HTTPS://Bücher.example/Über"
+    );
+    drop(reopened);
+    std::fs::remove_file(database_path).unwrap();
+}
+
+#[tokio::test]
+async fn inline_drawers_upload_media_and_save_related_records() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name:
+        type: text
+        required: true
+      active:
+        type: boolean
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+      author:
+        type: relation
+        to: authors
+      cover:
+        type: image
+"#,
+        )
+        .unwrap(),
+    );
+    let repository: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let media_dir =
+        std::env::temp_dir().join(format!("seder-drawer-test-{}", random_token().unwrap()));
+    let service = Arc::new(
+        application::ContentService::new(Arc::clone(&registry), repository).with_media_store(
+            application::media::MediaStore::new(media_dir.clone(), 1024 * 1024),
+        ),
+    );
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry.clone())
+        .data(service.clone())
+        .finish();
+    let password_hash = {
+        use argon2::{
+            password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
+            Argon2,
+        };
+        Argon2::default()
+            .hash_password(b"secret", &SaltString::generate(&mut OsRng))
+            .unwrap()
+            .to_string()
+    };
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+
+    // Sign in and obtain a session cookie + CSRF token.
+    let login_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=admin&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. Load related-record drawer with filter prefill.
+    let new_drawer = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/authors/drawer/new?filter=%7B%22active%22%3Atrue%7D")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_drawer.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        axum::body::to_bytes(new_drawer.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("data-drawer-form"));
+    let csrf = body
+        .split("name='csrf_token' value='")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(body.contains("name='active' value='true' checked"));
+
+    // 2. Invalid drawer submission returns 422 HTML with inline feedback.
+    let invalid = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/authors/drawer")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf_token={csrf}&__intent=draft")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let invalid_body = String::from_utf8(
+        axum::body::to_bytes(invalid.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(invalid_body.contains("aria-invalid='true'"));
+
+    // 3. Valid drawer submission creates and publishes the related record as JSON.
+    let created = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/authors/drawer")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf_token={csrf}&name=Ada+Lovelace&active_present=true&active=true&__intent=publish"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created_json["label"], "Ada Lovelace");
+    assert_eq!(created_json["status"], "published");
+    let author_id = created_json["id"].as_str().unwrap();
+
+    // 4. Quick-edit drawer updates the related record.
+    let updated = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/records/{author_id}/drawer"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf_token={csrf}&name=Augusta+Ada&active_present=true&active=true&__intent=publish"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(updated.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated_json["label"], "Augusta Ada");
+
+    // 5. Inline media upload JSON mode accepts PNG and rejects PDF when kind=image.
+    let boundary = "seder-test-boundary";
+    let png = {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            3,
+            2,
+            image::Rgba([9, 99, 199, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        bytes
+    };
+    let png = png.as_slice();
+    let multipart_body = |kind: &str, filename: &str, content_type: &str, bytes: &[u8]| {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\n{kind}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        out
+    };
+
+    let uploaded = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/media/upload")
+                .header(header::COOKIE, &cookie)
+                .header(header::ACCEPT, "application/json")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart_body(
+                    "image",
+                    "cover.png",
+                    "image/png",
+                    png,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), StatusCode::CREATED);
+    let media_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(uploaded.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(media_json["mime_type"], "image/png");
+    assert!(media_json["id"].as_str().is_some());
+
+    let rejected = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/media/upload")
+                .header(header::COOKIE, &cookie)
+                .header(header::ACCEPT, "application/json")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart_body(
+                    "image",
+                    "doc.pdf",
+                    "application/pdf",
+                    b"%PDF-1.4\n%%EOF",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(media_dir);
+}
+
+#[tokio::test]
+async fn persisted_identities_roles_sessions_and_recovery() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+"#,
+        )
+        .unwrap(),
+    );
+    let db_path =
+        std::env::temp_dir().join(format!("seder-auth-test-{}.db", random_token().unwrap()));
+    let db_url = db_path.to_str().unwrap().to_string();
+    let make_router = |repo: Arc<dyn Repository>, creds: Option<AdminCredentials>| {
+        let service = Arc::new(application::ContentService::new(
+            Arc::clone(&registry),
+            repo,
+        ));
+        let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
+            .finish();
+        let state = AppState::new(
+            service,
+            Arc::clone(&registry),
+            gql,
+            None,
+            creds,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../themes/default/templates/record.html"),
+            false,
+        );
+        auth_router(state, false)
+    };
+
+    let repo: Arc<dyn Repository> = Arc::from(storage::create_repository(&db_url).await.unwrap());
+    let admin_hash = auth::hash_password("initial-secret".to_string())
+        .await
+        .unwrap();
+    let router = make_router(
+        Arc::clone(&repo),
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash: admin_hash,
+        }),
+    );
+
+    let login_as = |app: &Router, user: &str, pass: &str| {
+        let app = app.clone();
+        let body = format!("username={user}&password={pass}");
+        async move {
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/login")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let cookie = res
+                .headers()
+                .get(header::SET_COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.split(';').next().unwrap_or("").to_string());
+            (status, cookie)
+        }
+    };
+
+    // 1. Bootstrap initial admin on first login.
+    let (status, admin_cookie) = login_as(&router, "admin", "initial-secret").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let admin_cookie = admin_cookie.unwrap();
+
+    // 2. Session survives router/process restart against the same DB, and a
+    // different env ADMIN_USERNAME/ADMIN_PASSWORD does not act as a parallel login.
+    drop(router);
+    drop(repo);
+    let reopened: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(&db_url).await.unwrap());
+    let parallel_hash = auth::hash_password("parallel-secret".to_string())
+        .await
+        .unwrap();
+    let router = make_router(
+        Arc::clone(&reopened),
+        Some(AdminCredentials {
+            username: "env-admin".to_string(),
+            password_hash: parallel_hash,
+        }),
+    );
+    let (parallel_status, _) = login_as(&router, "env-admin", "parallel-secret").await;
+    assert_eq!(parallel_status, StatusCode::UNAUTHORIZED);
+
+    let users_page = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/settings/users")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(users_page.status(), StatusCode::OK);
+    let users_html = String::from_utf8(
+        axum::body::to_bytes(users_page.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let admin_csrf = users_html
+        .split("name='csrf_token' value='")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 3. Last active admin cannot be disabled or demoted.
+    let admin_user = reopened
+        .get_user_by_username("admin")
+        .await
+        .unwrap()
+        .unwrap();
+    let demote = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/admin/settings/users/{}/update", admin_user.id))
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf_token={admin_csrf}&role=editor&active=true"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(demote.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Admin creates an Editor and a Viewer (CSRF enforced).
+    let bad_csrf = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/settings/users/create")
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf_token=wrong&username=ed&password=editor-pass&role=editor",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+
+    for (uname, pass, role) in [
+        ("ed", "editor-pass", "editor"),
+        ("vw", "viewer-pass", "viewer"),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/settings/users/create")
+                    .header(header::COOKIE, &admin_cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf_token={admin_csrf}&username={uname}&password={pass}&role={role}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    }
+
+    // 5. Viewer can read dashboard, cannot create records or access Users/Settings.
+    let (vw_status, vw_cookie) = login_as(&router, "vw", "viewer-pass").await;
+    assert_eq!(vw_status, StatusCode::SEE_OTHER);
+    let vw_cookie = vw_cookie.unwrap();
+    let vw_dash = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/dashboard")
+                .header(header::COOKIE, &vw_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vw_dash.status(), StatusCode::OK);
+    let vw_dash_html = String::from_utf8(
+        axum::body::to_bytes(vw_dash.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let vw_csrf = vw_dash_html
+        .split("name='csrf_token' value='")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap()
+        .to_string();
+    let vw_create = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/articles")
+                .header(header::COOKIE, &vw_cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf_token={vw_csrf}&title=Nope")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vw_create.status(), StatusCode::FORBIDDEN);
+    let vw_users = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/settings/users")
+                .header(header::COOKIE, &vw_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vw_users.status(), StatusCode::FORBIDDEN);
+
+    // 6. Editor can create articles, cannot access Users or Schema Settings.
+    let (ed_status, ed_cookie) = login_as(&router, "ed", "editor-pass").await;
+    assert_eq!(ed_status, StatusCode::SEE_OTHER);
+    let ed_cookie = ed_cookie.unwrap();
+    let ed_users = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/settings/users")
+                .header(header::COOKIE, &ed_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ed_users.status(), StatusCode::FORBIDDEN);
+    let ed_schema = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/settings/schema")
+                .header(header::COOKIE, &ed_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ed_schema.status(), StatusCode::FORBIDDEN);
+
+    // 7. Deactivating viewer immediately revokes their session.
+    let vw_user = reopened.get_user_by_username("vw").await.unwrap().unwrap();
+    let disable_vw = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/admin/settings/users/{}/update", vw_user.id))
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf_token={admin_csrf}&role=viewer")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_vw.status(), StatusCode::SEE_OTHER);
+    let vw_revoked = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/dashboard")
+                .header(header::COOKIE, &vw_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vw_revoked.status(), StatusCode::SEE_OTHER);
+
+    // 8. GraphQL user API tokens enforce ADR 0017 roles.
+    let ed_user = reopened.get_user_by_username("ed").await.unwrap().unwrap();
+    let (_, ed_token) = auth::create_user_api_token(reopened.as_ref(), &ed_user.id, "ed-cli")
+        .await
+        .unwrap();
+    let gql_create = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/graphql")
+                    .header(header::AUTHORIZATION, format!("Bearer {ed_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"query":"mutation { createDocument(type: \"articles\", data: {title: \"By editor\"}) { id } }"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    let gql_create_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(gql_create.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let created_id = gql_create_json["data"]["createDocument"]["id"]
+        .as_str()
+        .unwrap();
+    // Editor cannot delete documents via GraphQL.
+    let gql_delete = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/graphql")
+                .header(header::AUTHORIZATION, format!("Bearer {ed_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"query":"mutation {{ deleteDocument(id: \"{created_id}\") }}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let gql_delete_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(gql_delete.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(gql_delete_json["errors"].is_array());
+
+    // 9. Logout revokes admin session.
+    let logout_res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/logout")
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf_token={admin_csrf}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_res.status(), StatusCode::SEE_OTHER);
+    let after_logout = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/dashboard")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::SEE_OTHER);
+
+    // 10. Operator recovery restores login with a new password.
+    auth::recover_admin(reopened.as_ref(), "admin", "recovered-pass".to_string())
+        .await
+        .unwrap();
+    let (rec_status, _) = login_as(&router, "admin", "recovered-pass").await;
+    assert_eq!(rec_status, StatusCode::SEE_OTHER);
+
+    drop(router);
+    drop(reopened);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
+async fn public_html_deprecation_headers_and_opt_out_preserve_apis() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let record = service
+        .create_draft("articles", serde_json::json!({"title": "Headless"}))
+        .await
+        .unwrap();
+    service.publish(&record.id).await.unwrap();
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let base_state = AppState::new(
+        service,
+        registry,
+        gql,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+
+    // Enabled by default: returns 200 with Deprecation + Link headers.
+    let enabled_app = auth_router(base_state.clone(), false);
+    let res = enabled_app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/articles/{}", record.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["deprecation"], "true");
+    assert_eq!(
+        res.headers()[header::LINK],
+        "</api/v1>; rel=\"successor-version\""
+    );
+
+    // Disabled via ENABLE_PUBLIC_HTML=0: public HTML returns 404, REST stays 200.
+    let disabled_app = auth_router(base_state.with_public_html(false), false);
+    let html_res = disabled_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/articles/{}", record.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_res.status(), StatusCode::NOT_FOUND);
+
+    let rest_res = disabled_app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{}", record.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest_res.status(), StatusCode::OK);
+}
+
+#[test]
+fn login_rate_limiter_blocks_after_threshold_and_clears_user_on_success() {
+    let limiter = LoginRateLimiter::new(3, 600);
+    assert!(limiter.check_blocked("ip:1.2.3.4", "user:alice").is_none());
+    limiter.record_failure("ip:1.2.3.4", "user:alice");
+    limiter.record_failure("ip:1.2.3.4", "user:alice");
+    assert!(limiter.check_blocked("ip:1.2.3.4", "user:alice").is_none());
+    limiter.record_failure("ip:1.2.3.4", "user:alice");
+
+    // Both IP and username buckets are now blocked.
+    let retry_after = limiter.check_blocked("ip:1.2.3.4", "user:alice");
+    assert!(retry_after.is_some_and(|secs| (1..=600).contains(&secs)));
+    // Another IP targeting the same username is still blocked.
+    assert!(limiter.check_blocked("ip:5.6.7.8", "user:alice").is_some());
+
+    // Clearing username unblocks a fresh IP while keeping the abusive IP blocked.
+    limiter.clear_user("user:alice");
+    assert!(limiter.check_blocked("ip:5.6.7.8", "user:alice").is_none());
+    assert!(limiter.check_blocked("ip:1.2.3.4", "user:bob").is_some());
+}
+
+#[tokio::test]
+async fn ready_probe_reports_database_ok() {
+    let registry: Registry = serde_yaml::from_str(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: { type: text, required: true }\n",
+        )
+        .unwrap();
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::new(registry.clone()),
+        repo,
+    ));
+    let schema = async_graphql::Schema::build(
+        crate::graphql::QueryRoot,
+        crate::graphql::MutationRoot,
+        async_graphql::EmptySubscription,
+    )
+    .data(service.clone())
+    .finish();
+    let state = AppState::new(
+        service,
+        Arc::new(registry),
+        schema,
+        None,
+        None,
+        PathBuf::from("themes/default/templates/record.html"),
+        false,
+    );
+    let runtime = Arc::new(settings::Runtime::new(state.clone(), None));
+    let app = router(state, runtime, false);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["status"], "ready");
+    assert_eq!(payload["database"], "ok");
+}

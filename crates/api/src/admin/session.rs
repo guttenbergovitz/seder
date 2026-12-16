@@ -1,0 +1,290 @@
+//! Sign-in, sign-out, login rate limiting and the session guard.
+
+use super::*;
+
+#[derive(Deserialize)]
+pub(super) struct LoginForm {
+    username: String,
+    password: String,
+}
+
+pub(super) async fn require_authentication(
+    State(repository): State<Arc<dyn storage::Repository>>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    let Some(token) = cookie_value(request.headers(), "seder_session") else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let token_hash = auth::hash_token(&token);
+    let found = match repository.get_session(&token_hash, auth::now_unix()).await {
+        Ok(found) => found,
+        Err(error) => return internal_error(error),
+    };
+    let Some((session, user)) = found else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    request.extensions_mut().insert(AuthenticatedSession {
+        user_id: user.id,
+        role: user.role,
+        csrf_token: session.csrf_token,
+        token_hash,
+    });
+    next.run(request).await
+}
+
+pub(super) async fn login_page() -> Html<String> {
+    Html(render_login(None))
+}
+
+pub(super) fn render_login(error: Option<&str>) -> String {
+    let error = error.map_or_else(String::new, |message| alert(" login-error", message));
+    let body = format!(
+        "<main class='login-page'><div class='login-theme'>{}</div><section class='login-card'><a class='brand login-brand' href='/admin/login'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><p class='eyebrow'>Your editorial workspace</p><h1>Welcome back.</h1><p class='login-intro'>Sign in to shape something worth reading.</p>{}<form method='post'>{}<input id='username' type='text' name='username' autocomplete='username' required autofocus></div>{}<input id='password' type='password' name='password' autocomplete='current-password' required></div>{}</form><p class='login-footer'>CONTENT, THOUGHTFULLY KEPT.</p></section></main>",
+        theme_toggle(),
+        error,
+        labelled_field("username", "Username", "", ""),
+        labelled_field("password", "Password", "", ""),
+        ui::button(ButtonVariant::Primary, "Sign in", Some(Icon::ChevronRight), true, false)
+    );
+    document("Sign in", &body)
+}
+
+pub(super) const LOGIN_RATE_LIMIT_MAX_ATTEMPTS: usize = 10;
+
+pub(super) const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 900;
+
+pub(super) struct LoginRateLimiter {
+    buckets: std::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>,
+    max_attempts: usize,
+    window: std::time::Duration,
+}
+
+impl LoginRateLimiter {
+    pub(super) fn new(max_attempts: usize, window_secs: u64) -> Self {
+        Self {
+            buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
+            max_attempts,
+            window: std::time::Duration::from_secs(window_secs),
+        }
+    }
+
+    pub(super) fn global() -> &'static Self {
+        static LIMITER: std::sync::OnceLock<LoginRateLimiter> = std::sync::OnceLock::new();
+        LIMITER
+            .get_or_init(|| Self::new(LOGIN_RATE_LIMIT_MAX_ATTEMPTS, LOGIN_RATE_LIMIT_WINDOW_SECS))
+    }
+
+    /// Returns `Some(retry_after_secs)` if either the client IP or username bucket is locked.
+    pub(super) fn check_blocked(&self, ip_key: &str, user_key: &str) -> Option<u64> {
+        let now = std::time::Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return None;
+        };
+        let mut retry_after: Option<u64> = None;
+        for key in [ip_key, user_key] {
+            if let Some(entries) = guard.get_mut(key) {
+                entries.retain(|ts| now.duration_since(*ts) < self.window);
+                if entries.len() >= self.max_attempts {
+                    if let Some(oldest) = entries.first() {
+                        let remaining = self
+                            .window
+                            .saturating_sub(now.duration_since(*oldest))
+                            .as_secs()
+                            .max(1);
+                        retry_after = Some(retry_after.map_or(remaining, |cur| cur.max(remaining)));
+                    }
+                }
+            }
+        }
+        retry_after
+    }
+
+    pub(super) fn record_failure(&self, ip_key: &str, user_key: &str) {
+        let now = std::time::Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return;
+        };
+        for key in [ip_key, user_key] {
+            let entries = guard.entry(key.to_string()).or_default();
+            entries.retain(|ts| now.duration_since(*ts) < self.window);
+            entries.push(now);
+        }
+    }
+
+    pub(super) fn clear_user(&self, user_key: &str) {
+        if let Ok(mut guard) = self.buckets.lock() {
+            guard.remove(user_key);
+        }
+    }
+}
+
+pub(super) fn login_client_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|ip| !ip.is_empty())
+        })
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+pub(super) async fn login(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let trimmed_username = form.username.trim();
+    let ip_key = format!("ip:{}", login_client_ip(&headers));
+    let user_key = format!("user:{}", trimmed_username.to_ascii_lowercase());
+    let limiter = LoginRateLimiter::global();
+
+    if let Some(retry_after) = limiter.check_blocked(&ip_key, &user_key) {
+        state
+            .service
+            .record_audit(
+                None,
+                trimmed_username,
+                "login_rate_limited",
+                "auth",
+                trimmed_username,
+                serde_json::json!({ "retry_after_secs": retry_after }),
+            )
+            .await;
+        let mut response = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Html(render_login(Some(
+                "Too many failed sign-in attempts. Please wait a few minutes and try again.",
+            ))),
+        )
+            .into_response();
+        if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return response;
+    }
+
+    let repository = state.service.repository();
+    let user_count = match repository.count_users().await {
+        Ok(count) => count,
+        Err(error) => return internal_error(error),
+    };
+    if user_count == 0 {
+        if let Some(credentials) = state.admin_credentials.as_ref() {
+            if let Err(error) = auth::bootstrap_initial_admin(
+                repository.as_ref(),
+                &credentials.username,
+                &credentials.password_hash,
+            )
+            .await
+            {
+                return internal_error(error);
+            }
+        } else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Html(render_login(Some(
+                    "Set ADMIN_USERNAME and ADMIN_PASSWORD to provision the initial administrator.",
+                ))),
+            )
+                .into_response();
+        }
+    }
+    let user = match repository.get_user_by_username(trimmed_username).await {
+        Ok(user) => user,
+        Err(error) => return internal_error(error),
+    };
+    let password_valid = match user.as_ref().filter(|user| user.active) {
+        Some(user) => auth::verify_password(user.password_hash.clone(), form.password)
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    let Some(user) = user.filter(|user| user.active && password_valid) else {
+        limiter.record_failure(&ip_key, &user_key);
+        state
+            .service
+            .record_audit(
+                None,
+                trimmed_username,
+                "login_failed",
+                "auth",
+                trimmed_username,
+                serde_json::json!({ "username": trimmed_username }),
+            )
+            .await;
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(render_login(Some(
+                "Invalid username or password. Please try again.",
+            ))),
+        )
+            .into_response();
+    };
+    limiter.clear_user(&user_key);
+    let (token, _) = match auth::create_browser_session(repository.as_ref(), &user.id).await {
+        Ok(tokens) => tokens,
+        Err(error) => return internal_error(error),
+    };
+    let mut response = Redirect::to("/admin/dashboard").into_response();
+    let cookie = session_cookie(&token, true, state.secure_cookie);
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    } else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    response
+}
+
+pub(super) async fn logout(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Form(form): Form<MutationForm>,
+) -> Response {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(error) = state
+        .service
+        .repository()
+        .delete_session(&session.token_hash)
+        .await
+    {
+        return internal_error(error);
+    }
+    let mut response = Redirect::to("/admin/login").into_response();
+    let cookie = session_cookie("", false, state.secure_cookie);
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+pub(super) fn random_token() -> Result<String, getrandom::Error> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes)?;
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(token, "{byte:02x}");
+    }
+    Ok(token)
+}
+
+pub(super) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter_map(|part| part.trim().split_once('='))
+        .find_map(|(key, value)| (key == name).then(|| value.to_string()))
+}
