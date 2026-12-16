@@ -6,6 +6,28 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-16
+
+### Added
+
+- Non-destructive master crop box (`crop_x`, `crop_y`, `crop_w`, `crop_h` in
+  `0.0..=1.0`) on the built-in `media` collection (ADR 0080):
+  - `MediaStore::variant` caches cropped raster sources under
+    `{MEDIA_PATH}/originals/_crops/` and remaps `(focal_x, focal_y)` into the
+    cropped coordinate space before Murklet applies any preset; `purge` cleans
+    cached crops on deletion.
+  - Interactive **Focal point** / **Crop box** mode toggle and **Reset crop**
+    control in the Admin Media editor with dimmed crop overlay.
+  - Exposes `crop_x`, `crop_y`, `crop_w`, and `crop_h` in resolved `asset_json`
+    payloads across REST and GraphQL.
+- Built-in blurred **`lqip`** preset (`width = 32`, `fit = "scale-down"`,
+  `quality = 40`, `blur = "4.0"`) in `DEFAULT_PRESETS`, exposing
+  `/media/{id}/lqip.webp` and `variants.lqip` for smooth blur-in image loading.
+- Expanded Zola handbook (`media-and-murklet.md`, `media-library.md`) with
+  the full Murklet `[presets.<name>]` transform reference (`grayscale`, `blur`,
+  `sharpen`, `dpr`, `bg`, `rotate`, `flip`, `invert`), CropBox workflow, and
+  blur-in HTML/CSS example.
+
 ## [0.36.1] - 2026-12-16
 
 ### Added

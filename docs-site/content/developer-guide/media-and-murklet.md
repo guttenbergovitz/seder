@@ -1,6 +1,6 @@
 +++
 title = "Media and Murklet image processing"
-description = "How Seder stores uploads, enforces content sniffing and visibility, and generates focal-point image variants with embedded Murklet."
+description = "How Seder stores uploads, applies non-destructive crop boxes and focal points, and generates LQIP, greyscale, and responsive image variants with embedded Murklet."
 weight = 7
 +++
 
@@ -26,47 +26,80 @@ Media items follow the same draft-and-published lifecycle as every other content
 
 - **Supported derivative formats:** `.webp`, `.jpg`, `.jpeg`, and `.png`.
 - **Raster only:** derivatives are generated for raster images (JPEG, PNG, WebP, GIF, AVIF). Non-raster uploads such as SVG and PDF are served as originals only; requesting a derivative preset for an SVG or PDF returns `404`.
+- **Preset-only security boundary:** Seder never accepts arbitrary dimensions or effects in URL query parameters. Every derivative must match a named preset configured at startup, protecting the server from cache-exhaustion attacks.
 
 ## Built-in Murklet presets
 
-When `MEDIA_PRESETS` is unset, Seder configures three default presets in embedded Murklet:
+When `MEDIA_PRESETS` is unset, Seder configures four default presets in embedded Murklet:
 
-| Preset | Dimensions | Fit mode | Quality | Typical use |
+| Preset | Dimensions | Fit mode | Quality & effects | Typical use |
 | --- | --- | --- | --- | --- |
-| `thumb` | `320 × 320` | `cover` | `80` | Square thumbnails, avatars, and library previews |
-| `card` | `800 × 600` | `cover` | `80` | Article cards and social/list previews |
-| `large` | `1600` wide (auto height) | `scale-down` | `82` | Full-width hero and editorial body images |
+| `thumb` | `320 × 320` | `cover` | `quality = 80` | Square thumbnails, avatars, and library previews |
+| `card` | `800 × 600` | `cover` | `quality = 80` | Article cards and social/list previews |
+| `large` | `1600` wide (auto height) | `scale-down` | `quality = 82` | Full-width hero and editorial body images |
+| `lqip` | `32` wide (auto height) | `scale-down` | `quality = 40`, `blur = "4.0"` | Blurred low-quality placeholder for smooth blur-in image loading |
 
-### Focal-point cropping
+## Non-destructive crop box and focal point
 
-Each image record stores optional normalised coordinates `focal_x` and `focal_y` (`0.0` to `1.0`), set visually in **Admin → Library → Media**. When Murklet renders a `cover` preset such as `thumb` or `card`, it crops around `(focal_x, focal_y)` so portraits and key subjects remain framed across aspect ratios.
+Every image record in the `media` collection supports two composable framing controls without ever mutating the stored original:
 
-## Custom presets (`MEDIA_PRESETS`)
+- **Focal point (`focal_x`, `focal_y` in `0.0..=1.0`):** marks the subject of the photograph. Murklet passes this point as `gravity=fp:x:y` when rendering `cover` presets (`thumb`, `card`, or custom aspect-ratio presets).
+- **Master crop box (`crop_x`, `crop_y`, `crop_w`, `crop_h` in `0.0..=1.0`):** defines a non-destructive rectangular cut of the original image (for example removing a distracting edge or screenshot chrome). When set, Seder crops the original once into a cached source under `{MEDIA_PATH}/originals/_crops/`, remaps `(focal_x, focal_y)` into the cropped coordinate space, and feeds the result to Murklet for every preset — including `lqip`, `thumb`, `card`, and `large`.
 
-To replace the built-in presets with your own responsive breakpoints, set `MEDIA_PRESETS` to a TOML file containing `[presets.<name>]` tables. Murklet validates the file on startup.
+Clearing the crop fields (or clicking **Reset crop** in Admin) restores the full original frame immediately.
+
+## Custom presets and effects (`MEDIA_PRESETS`)
+
+To replace the built-in presets with your own responsive breakpoints or editorial effects (such as greyscale portraits, Retina `dpr`, or custom blur placeholders), set `MEDIA_PRESETS` to a TOML file containing `[presets.<name>]` tables. Murklet validates every option on startup.
+
+### Supported preset options
+
+| Option | Values | Description |
+| --- | --- | --- |
+| `width` / `height` | integer (`px`) | Target dimensions. Omit one dimension to preserve aspect ratio. |
+| `fit` | `cover` \| `contain` \| `scale-down` \| `fill` | How the image fits within `width` and `height`. |
+| `quality` | `1..=100` | Lossy compression quality for WebP and JPEG output. |
+| `gravity` | `center`, `north`, `south`, `east`, `west`, `fp:x:y` | Default crop anchor when the media record has no focal point set. |
+| `dpr` | `"1.0"`..=`"3.0"` | Device pixel ratio multiplier (for example `"2.0"` for Retina variants). |
+| `bg` | 6-digit hex (e.g. `"f5f3f0"`) | Background fill colour when flattening transparency or padding `contain`. |
+| `grayscale` | `true` \| `false` | Converts the variant to greyscale (useful for monochrome portraits or partner logos). |
+| `blur` | `"0.5"`..=`"20.0"` | Gaussian blur sigma (used by `lqip` for blur-in placeholders). |
+| `sharpen` | `"0.5"`..=`"10.0"` | Unsharp-mask sigma after downscaling. |
+| `rotate` | `0` \| `90` \| `180` \| `270` | Clockwise rotation in degrees. |
+| `flip` | `"h"` \| `"v"` \| `"hv"` | Horizontal and/or vertical mirror flip. |
+| `invert` | `true` \| `false` | Colour inversion filter. |
+
+### Example `media-presets.toml`
 
 ```toml
 # media-presets.toml
+[presets.lqip]
+width = 32
+fit = "scale-down"
+quality = 40
+blur = "4.0"
+
 [presets.thumb]
 width = 320
 height = 320
 fit = "cover"
 quality = 80
 
-[presets.hero_desktop]
-width = 1920
-height = 960
-fit = "cover"
-quality = 82
-
-[presets.hero_mobile]
-width = 768
-height = 512
+[presets.card]
+width = 800
+height = 600
 fit = "cover"
 quality = 80
 
-[presets.article_body]
-width = 1200
+[presets.portrait_bw]
+width = 600
+height = 750
+fit = "cover"
+quality = 82
+grayscale = true
+
+[presets.large]
+width = 1600
 fit = "scale-down"
 quality = 82
 ```
@@ -76,12 +109,12 @@ MEDIA_PRESETS=./media-presets.toml seder
 ```
 
 {% notice() %}
-Murklet caches rendered derivatives on disk under `MEDIA_PATH` and serves them with HTTP cache headers, so each `(id, preset, format)` combination is processed once and reused across requests.
+Murklet caches rendered derivatives on disk under `MEDIA_PATH` and serves them with HTTP cache headers, so each `(id, crop, focal_point, preset, format)` combination is processed once and reused across requests.
 {% end %}
 
-## Consuming media in REST and GraphQL
+## Consuming media and blur-in loading
 
-When a record references a `media` item via an `image` or `file` field, resolved API payloads return a structured asset object containing the original URL, metadata, focal point, and a `variants` map pointing to the `.webp` URL of every configured preset:
+When a record references a `media` item via an `image` or `file` field, resolved API payloads return a structured asset object containing the original URL, metadata, focal point, optional crop box, and a `variants` map pointing to the `.webp` URL of every configured preset:
 
 ```json
 {
@@ -95,12 +128,37 @@ When a record references a `media` item via an `image` or `file` field, resolved
   "height": 1600,
   "focal_x": 0.42,
   "focal_y": 0.35,
+  "crop_x": 0.08,
+  "crop_y": 0.05,
+  "crop_w": 0.84,
+  "crop_h": 0.9,
   "variants": {
-    "thumb": "/media/0194f1c2-.../thumb.webp",
     "card": "/media/0194f1c2-.../card.webp",
-    "large": "/media/0194f1c2-.../large.webp"
+    "large": "/media/0194f1c2-.../large.webp",
+    "lqip": "/media/0194f1c2-.../lqip.webp",
+    "thumb": "/media/0194f1c2-.../thumb.webp"
   }
 }
+```
+
+### Blur-in placeholder pattern
+
+Consuming frontends can pair `variants.lqip` with `variants.large` (or `variants.card`) so the container renders a blurred colour preview immediately while the full image loads:
+
+```html
+<figure
+  class="blur-frame"
+  style="background-image: url('/media/0194f1c2-.../lqip.webp'); background-size: cover;"
+>
+  <img
+    src="/media/0194f1c2-.../large.webp"
+    alt="Timber desk with notebooks and morning light"
+    width="2400"
+    height="1600"
+    loading="lazy"
+    decoding="async"
+  >
+</figure>
 ```
 
 Frontends that need a fallback format (for example JPEG for email clients or Open Graph tags) can swap `.webp` for `.jpg` or `.png` on any preset URL (for example `/media/{id}/card.jpg`).

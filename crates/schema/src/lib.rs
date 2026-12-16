@@ -84,6 +84,10 @@ fields:
   alt: {type: textarea, max_length: 1000}
   focal_x: {type: number, min: 0, max: 1}
   focal_y: {type: number, min: 0, max: 1}
+  crop_x: {type: number, min: 0, max: 1}
+  crop_y: {type: number, min: 0, max: 1}
+  crop_w: {type: number, min: 0, max: 1}
+  crop_h: {type: number, min: 0, max: 1}
   filename: {type: text, required: true, max_length: 255}
   mime: {type: text, required: true, max_length: 100}
   bytes: {type: integer, required: true, min: 1}

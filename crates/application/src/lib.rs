@@ -238,15 +238,9 @@ impl ContentService {
         let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
             return Ok(None);
         };
-        let focal_point = match (
-            record.data["focal_x"].as_f64(),
-            record.data["focal_y"].as_f64(),
-        ) {
-            (None, None) => None,
-            (x, y) => Some((x.unwrap_or(0.5), y.unwrap_or(0.5))),
-        };
+        let framing = media::Framing::from_data(&record.data);
         Ok(store
-            .variant(&record.id, kind, preset, extension, focal_point, headers)
+            .variant(&record.id, kind, preset, extension, framing, headers)
             .await)
     }
 
@@ -2720,7 +2714,7 @@ collections:
         let store = MediaStore::new(&root, 1024 * 1024)
             .with_derivatives(media::DEFAULT_PRESETS)
             .unwrap();
-        assert_eq!(store.preset_names(), ["card", "large", "thumb"]);
+        assert_eq!(store.preset_names(), ["card", "large", "lqip", "thumb"]);
         let service = ContentService::new(registry, repository).with_media_store(store);
 
         // Red on the left half, blue on the right.
@@ -2772,6 +2766,52 @@ collections:
         assert!(
             centre(0.95).await[2] > 150,
             "a right focal point keeps the blue half"
+        );
+
+        // Built-in LQIP preset renders a tiny 32px blurred placeholder (ADR 0080).
+        let lqip_resp = service
+            .media_variant(&media.id, "lqip", "png", true, &headers)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lqip_resp.status(), 200);
+        let lqip_bytes = axum::body::to_bytes(lqip_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let lqip_img = image::load_from_memory(&lqip_bytes).unwrap();
+        assert_eq!(lqip_img.width(), 32);
+
+        // Non-destructive CropBox isolates the blue right half even when focal_x is left.
+        service
+            .update_draft(
+                &media.id,
+                json!({
+                    "title": "Split",
+                    "focal_x": 0.05,
+                    "focal_y": 0.5,
+                    "crop_x": 0.5,
+                    "crop_y": 0.0,
+                    "crop_w": 0.5,
+                    "crop_h": 1.0
+                }),
+            )
+            .await
+            .unwrap();
+        service.publish(&media.id).await.unwrap();
+        let cropped_resp = service
+            .media_variant(&media.id, "thumb", "png", true, &headers)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cropped_resp.status(), 200);
+        let cropped_bytes = axum::body::to_bytes(cropped_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cropped_img = image::load_from_memory(&cropped_bytes).unwrap();
+        let px = cropped_img.get_pixel(160, 160);
+        assert!(
+            px[2] > 150 && px[0] < 80,
+            "crop box isolates the right blue half: got {px:?}"
         );
 
         for (preset, extension) in [("missing", "png"), ("thumb", "gif"), ("thumb", "")] {

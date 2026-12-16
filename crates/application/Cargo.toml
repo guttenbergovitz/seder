@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 imagesize = "0.15"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder", "hostname"] }
 minijinja = { version = "2.12", features = ["serde"] }
@@ -20,5 +21,4 @@ tokio = { version = "1", features = ["fs", "rt"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

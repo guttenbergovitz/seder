@@ -103,3 +103,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0077 | [Native MCP server for schema introspection, dry-run validation and draft authoring](0077-mcp-agent-server.md) | Accepted |
 | 0078 | [Custom roles, record-level conditions, and field-level permissions](0078-custom-roles-and-field-permissions.md) | Accepted |
 | 0079 | [Signed consumer draft-preview URLs for decoupled frontends](0079-signed-consumer-draft-preview.md) | Accepted |
+| 0080 | [Non-destructive media crop box and built-in LQIP preset](0080-media-crop-box-and-lqip-presets.md) | Accepted |

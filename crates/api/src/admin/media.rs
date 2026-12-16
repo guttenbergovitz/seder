@@ -356,8 +356,23 @@ pub(super) fn preview(id: &str, data: &Value) -> String {
     if is_image {
         let x = data["focal_x"].as_f64().unwrap_or(0.5);
         let y = data["focal_y"].as_f64().unwrap_or(0.5);
+        let crop_rect = match (
+            data["crop_x"].as_f64(),
+            data["crop_y"].as_f64(),
+            data["crop_w"].as_f64(),
+            data["crop_h"].as_f64(),
+        ) {
+            (Some(cx), Some(cy), Some(cw), Some(ch)) if cw >= 0.01 && ch >= 0.01 => format!(
+                "<span class='media-crop__rect' data-crop-rect style='left:{:.2}%;top:{:.2}%;width:{:.2}%;height:{:.2}%' aria-hidden='true'></span>",
+                cx * 100.0,
+                cy * 100.0,
+                cw * 100.0,
+                ch * 100.0
+            ),
+            _ => String::from("<span class='media-crop__rect' data-crop-rect hidden aria-hidden='true'></span>"),
+        };
         html.push_str(&format!(
-            "<div class='media-preview__frame'><button class='media-focal' type='button' data-focal-picker aria-label='Set the focal point: click the most important part of the image'><img src='/admin/media/{id_html}/original' alt='{}'><span class='media-focal__marker' data-focal-marker style='left:{:.1}%;top:{:.1}%' aria-hidden='true'></span></button></div><p class='field-note'>Click the image to set the focal point used when crops cut the edges.</p>",
+            "<div class='media-preview__tools' role='group' aria-label='Image framing mode'><button class='button button-secondary' type='button' data-media-mode='focal' aria-pressed='true'>Focal point</button><button class='button button-secondary' type='button' data-media-mode='crop' aria-pressed='false'>Crop box</button><button class='button button-secondary' type='button' data-crop-reset>Reset crop</button></div><div class='media-preview__frame'><button class='media-focal' type='button' data-focal-picker data-mode='focal' aria-label='Set the focal point or drag a crop box'><img src='/admin/media/{id_html}/original' alt='{}' draggable='false'>{crop_rect}<span class='media-focal__marker' data-focal-marker style='left:{:.1}%;top:{:.1}%' aria-hidden='true'></span></button></div><p class='field-note' data-media-mode-hint>Click the image to set the focal point, or switch to Crop box to drag a non-destructive master crop.</p>",
             text("alt"),
             x * 100.0,
             y * 100.0

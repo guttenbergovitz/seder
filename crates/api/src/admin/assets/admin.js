@@ -1057,26 +1057,105 @@ document.querySelectorAll('[data-media-file]').forEach(input => {
   });
 });
 
-// Media focal point: a click on the preview sets focal_x and focal_y.
+// Media focal point & non-destructive crop box (ADR 0049, ADR 0080).
 document.querySelectorAll('[data-focal-picker]').forEach(picker => {
   const form = document.querySelector('[data-editor-form]');
-  const inputs = ['focal_x', 'focal_y'].map(name => form?.querySelector(`[name="${name}"]`));
+  const focalInputs = ['focal_x', 'focal_y'].map(name => form?.querySelector(`[name="${name}"]`));
+  const cropInputs = ['crop_x', 'crop_y', 'crop_w', 'crop_h'].map(name => form?.querySelector(`[name="${name}"]`));
   const marker = picker.querySelector('[data-focal-marker]');
-  if (inputs.some(input => !input)) return;
-  const place = () => {
-    const [x, y] = inputs.map(input => input.value === '' ? 0.5 : Number(input.value));
+  const cropRect = picker.querySelector('[data-crop-rect]');
+  const section = picker.closest('.media-preview');
+  const modeButtons = section ? [...section.querySelectorAll('[data-media-mode]')] : [];
+  const resetBtn = section?.querySelector('[data-crop-reset]');
+  if (focalInputs.some(input => !input)) return;
+
+  const clamp01 = value => Math.min(1, Math.max(0, value));
+  const notify = list => list.forEach(input => input && input.dispatchEvent(new Event('input', { bubbles: true })));
+
+  const placeFocal = () => {
+    const [x, y] = focalInputs.map(input => input.value === '' ? 0.5 : Number(input.value));
     marker.style.left = `${x * 100}%`;
     marker.style.top = `${y * 100}%`;
   };
-  picker.addEventListener('click', event => {
+
+  const placeCrop = () => {
+    if (!cropRect || cropInputs.some(input => !input)) return;
+    if (cropInputs.some(input => input.value === '')) {
+      cropRect.hidden = true;
+      return;
+    }
+    const [x, y, w, h] = cropInputs.map(input => clamp01(Number(input.value)));
+    if (w < 0.01 || h < 0.01) {
+      cropRect.hidden = true;
+      return;
+    }
+    cropRect.hidden = false;
+    cropRect.style.left = `${x * 100}%`;
+    cropRect.style.top = `${y * 100}%`;
+    cropRect.style.width = `${w * 100}%`;
+    cropRect.style.height = `${h * 100}%`;
+  };
+
+  const setMode = mode => {
+    picker.dataset.mode = mode;
+    modeButtons.forEach(btn => btn.setAttribute('aria-pressed', String(btn.dataset.mediaMode === mode)));
+  };
+  modeButtons.forEach(btn => btn.addEventListener('click', () => setMode(btn.dataset.mediaMode)));
+
+  if (resetBtn && cropInputs.every(Boolean)) {
+    resetBtn.addEventListener('click', () => {
+      cropInputs.forEach(input => { input.value = ''; });
+      notify(cropInputs);
+      placeCrop();
+    });
+  }
+
+  let dragStart = null;
+  picker.addEventListener('pointerdown', event => {
+    if (picker.dataset.mode !== 'crop' || cropInputs.some(input => !input)) return;
     const box = picker.querySelector('img').getBoundingClientRect();
-    const clamp = value => Math.min(1, Math.max(0, value)).toFixed(3);
-    inputs[0].value = clamp((event.clientX - box.left) / box.width);
-    inputs[1].value = clamp((event.clientY - box.top) / box.height);
-    inputs.forEach(input => input.dispatchEvent(new Event('input', { bubbles: true })));
-    place();
+    dragStart = {
+      x: clamp01((event.clientX - box.left) / box.width),
+      y: clamp01((event.clientY - box.top) / box.height),
+      box,
+    };
+    picker.setPointerCapture?.(event.pointerId);
   });
-  inputs.forEach(input => input.addEventListener('input', place));
+
+  picker.addEventListener('pointermove', event => {
+    if (!dragStart) return;
+    const curX = clamp01((event.clientX - dragStart.box.left) / dragStart.box.width);
+    const curY = clamp01((event.clientY - dragStart.box.top) / dragStart.box.height);
+    const x = Math.min(dragStart.x, curX);
+    const y = Math.min(dragStart.y, curY);
+    const w = Math.abs(curX - dragStart.x);
+    const h = Math.abs(curY - dragStart.y);
+    if (w >= 0.01 && h >= 0.01) {
+      cropInputs[0].value = x.toFixed(3);
+      cropInputs[1].value = y.toFixed(3);
+      cropInputs[2].value = w.toFixed(3);
+      cropInputs[3].value = h.toFixed(3);
+      placeCrop();
+    }
+  });
+
+  picker.addEventListener('pointerup', () => {
+    if (!dragStart) return;
+    dragStart = null;
+    notify(cropInputs);
+  });
+
+  picker.addEventListener('click', event => {
+    if (picker.dataset.mode === 'crop') return;
+    const box = picker.querySelector('img').getBoundingClientRect();
+    focalInputs[0].value = clamp01((event.clientX - box.left) / box.width).toFixed(3);
+    focalInputs[1].value = clamp01((event.clientY - box.top) / box.height).toFixed(3);
+    notify(focalInputs);
+    placeFocal();
+  });
+
+  focalInputs.forEach(input => input.addEventListener('input', placeFocal));
+  cropInputs.forEach(input => input && input.addEventListener('input', placeCrop));
 });
 
 // Video fields: paste a link, see the provider's title and thumbnail, add a

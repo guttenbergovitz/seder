@@ -143,7 +143,8 @@ pub fn asset_json(
         asset["variants"] = variants.into();
     }
     for key in [
-        "title", "alt", "filename", "width", "height", "focal_x", "focal_y",
+        "title", "alt", "filename", "width", "height", "focal_x", "focal_y", "crop_x", "crop_y",
+        "crop_w", "crop_h",
     ] {
         if let Some(value) = data.get(key).filter(|value| !value.is_null()) {
             asset[key] = value.clone();
@@ -181,7 +182,7 @@ pub fn clean_filename(name: &str) -> String {
     }
 }
 
-/// Presets used when `MEDIA_PRESETS` does not name a file (ADR 0052).
+/// Presets used when `MEDIA_PRESETS` does not name a file (ADR 0052, ADR 0080).
 pub const DEFAULT_PRESETS: &str = r#"
 [presets.thumb]
 width = 320
@@ -199,7 +200,77 @@ quality = 80
 width = 1600
 fit = "scale-down"
 quality = 82
+
+[presets.lqip]
+width = 32
+fit = "scale-down"
+quality = 40
+blur = "4.0"
 "#;
+
+/// Editorial framing extracted from a `media` record (focal point + optional crop box).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Framing {
+    pub focal_point: Option<(f64, f64)>,
+    pub crop: Option<CropBox>,
+}
+
+impl Framing {
+    pub fn from_data(data: &serde_json::Value) -> Self {
+        let focal_point = match (data["focal_x"].as_f64(), data["focal_y"].as_f64()) {
+            (None, None) => None,
+            (x, y) => Some((x.unwrap_or(0.5), y.unwrap_or(0.5))),
+        };
+        Self {
+            focal_point,
+            crop: CropBox::from_data(data),
+        }
+    }
+}
+
+/// Normalised non-destructive crop rectangle (`0.0..=1.0`, ADR 0080).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropBox {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl CropBox {
+    /// Extracts a valid non-full crop rectangle from a media record's data.
+    pub fn from_data(data: &serde_json::Value) -> Option<Self> {
+        let x = data.get("crop_x")?.as_f64()?.clamp(0.0, 1.0);
+        let y = data.get("crop_y")?.as_f64()?.clamp(0.0, 1.0);
+        let w = data.get("crop_w")?.as_f64()?.clamp(0.0, 1.0);
+        let h = data.get("crop_h")?.as_f64()?.clamp(0.0, 1.0);
+        let max_w = (1.0 - x).max(0.0);
+        let max_h = (1.0 - y).max(0.0);
+        let w = w.min(max_w);
+        let h = h.min(max_h);
+        if w < 0.01 || h < 0.01 {
+            return None;
+        }
+        if x <= 0.001 && y <= 0.001 && w >= 0.998 && h >= 0.998 {
+            return None;
+        }
+        Some(Self { x, y, w, h })
+    }
+
+    /// Remaps a full-image focal point into coordinates relative to this crop.
+    pub fn remap_focal(&self, fx: f64, fy: f64) -> (f64, f64) {
+        (
+            ((fx - self.x) / self.w).clamp(0.0, 1.0),
+            ((fy - self.y) / self.h).clamp(0.0, 1.0),
+        )
+    }
+
+    /// Stable filename-safe tag rounded to thousandths (matching focal precision).
+    fn cache_tag(&self) -> String {
+        let q = |v: f64| (v.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        format!("{}-{}-{}-{}", q(self.x), q(self.y), q(self.w), q(self.h))
+    }
+}
 
 /// Output formats a derivative URL may request, by file extension.
 const VARIANT_FORMATS: [(&str, &str); 4] = [
@@ -301,7 +372,7 @@ impl MediaStore {
         kind: MediaKind,
         preset: &str,
         extension: &str,
-        focal_point: Option<(f64, f64)>,
+        framing: Framing,
         headers: &axum::http::HeaderMap,
     ) -> Option<axum::response::Response> {
         let derivatives = self.derivatives.as_ref()?;
@@ -315,11 +386,19 @@ impl MediaStore {
         {
             return None;
         }
-        let mut query = format!(
-            "url=originals/{id}.{}&preset={preset}&f={format}",
-            kind.extension
-        );
-        if let Some((x, y)) = focal_point {
+        let (source_rel, effective_focal) = match framing.crop {
+            Some(rect) => {
+                let rel = self.ensure_cropped_source(id, kind, rect).await?;
+                let remapped = framing.focal_point.map(|(fx, fy)| rect.remap_focal(fx, fy));
+                (rel, remapped)
+            }
+            None => (
+                format!("originals/{id}.{}", kind.extension),
+                framing.focal_point,
+            ),
+        };
+        let mut query = format!("url={source_rel}&preset={preset}&f={format}");
+        if let Some((x, y)) = effective_focal {
             // Murklet accepts at most three decimal places.
             query.push_str(&format!(
                 "&gravity=fp:{:.3}:{:.3}",
@@ -330,8 +409,60 @@ impl MediaStore {
         Some(derivatives.murklet.load(&query, headers).await)
     }
 
-    /// Drops cached variants of an original.
+    /// Crops the stored raster original once into a content-keyed PNG under
+    /// `originals/_crops/` so Murklet can apply any preset on top (ADR 0080).
+    async fn ensure_cropped_source(
+        &self,
+        id: &str,
+        kind: MediaKind,
+        rect: CropBox,
+    ) -> Option<String> {
+        let tag = rect.cache_tag();
+        let rel = format!("originals/_crops/{id}-{tag}.png");
+        let dst = self.root.join(&rel);
+        if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
+            return Some(rel);
+        }
+        let src = self.path(id, kind)?;
+        let cropped_ok = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let bytes = std::fs::read(&src).map_err(|error| error.to_string())?;
+            let decoded = image::load_from_memory(&bytes).map_err(|error| error.to_string())?;
+            let img_w = decoded.width();
+            let img_h = decoded.height();
+            if img_w == 0 || img_h == 0 {
+                return Err("empty image".to_string());
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let px = ((rect.x * f64::from(img_w)).round() as u32).min(img_w - 1);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let py = ((rect.y * f64::from(img_h)).round() as u32).min(img_h - 1);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let pw = ((rect.w * f64::from(img_w)).round() as u32)
+                .max(1)
+                .min(img_w - px);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ph = ((rect.h * f64::from(img_h)).round() as u32)
+                .max(1)
+                .min(img_h - py);
+            let sub = decoded.crop_imm(px, py, pw, ph);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            let tmp = dst.with_extension("partial.png");
+            sub.save_with_format(&tmp, image::ImageFormat::Png)
+                .map_err(|error| error.to_string())?;
+            std::fs::rename(&tmp, &dst).map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .await
+        .ok()?
+        .is_ok();
+        cropped_ok.then_some(rel)
+    }
+
+    /// Drops cached variants and cropped sources of an original.
     pub async fn purge(&self, id: &str, kind: MediaKind) -> Result<(), String> {
+        self.remove_cropped_sources(id).await;
         let Some(derivatives) = &self.derivatives else {
             return Ok(());
         };
@@ -341,6 +472,30 @@ impl MediaStore {
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    async fn remove_cropped_sources(&self, id: &str) {
+        if !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return;
+        }
+        let dir = self.root.join("originals").join("_crops");
+        let prefix = format!("{id}-");
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(&prefix) {
+                    if let Some(derivatives) = &self.derivatives {
+                        let _ = derivatives
+                            .murklet
+                            .purge(&format!("originals/_crops/{name}"))
+                            .await;
+                    }
+                    let _ = tokio::fs::remove_file(entry.path()).await;
+                }
+            }
+        }
     }
 
     /// Starts Murklet's cache eviction sweep when it is configured.

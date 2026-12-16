@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-16
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.36.1
+**Release:** 0.37.0
 
 ## Verified implementation
 
@@ -82,9 +82,11 @@ component catalogue (`/design-system`).
 
 ### Media, admin UX, and design system
 
-- **Media library (ADRs 0012, 0048–0052, 0067):** local uploads with alt text
-  and focal points, drag-and-drop gallery, inline upload/picker drawers in
-  editors, and focal-point derivatives served by embedded Murklet `0.10.0`.
+- **Media library (ADRs 0012, 0048–0052, 0067, 0080):** local uploads with
+  alt text, focal points, and non-destructive master crop boxes, drag-and-drop
+  gallery, inline upload/picker drawers in editors, and Murklet `0.10.0`
+  derivatives (`thumb`, `card`, `large`, blurred `lqip`, and custom TOML
+  presets including `grayscale`, `blur`, `dpr`, and `sharpen`).
 - **Humanist admin workspace & design system (ADRs 0034, 0035):** self-hosted
   light/dark UI, resizable primary sidebar collapsing to a `68px` icon rail
   with floating hover tooltips, Sanity-style searchable/collapsible records
@@ -93,7 +95,7 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.36.0`)
+## Verification baseline (`v0.37.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,

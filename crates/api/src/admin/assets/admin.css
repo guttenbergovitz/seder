@@ -2716,6 +2716,19 @@ html:not([data-choice-ordering]) [data-choice-controls] {
     repeating-conic-gradient(var(--surface-muted) 0 25%, var(--surface-raised) 0 50%) 0 0 / 16px 16px;
 }
 
+.media-preview__tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.media-preview__tools [aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-strong);
+}
+
 .media-focal {
   position: relative;
   display: inline-block;
@@ -2723,7 +2736,17 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   padding: 0;
   border: 0;
   background: none;
+  overflow: hidden;
   cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+}
+
+.media-crop__rect {
+  position: absolute;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px var(--accent), 0 0 0 9999px rgba(0, 0, 0, 0.42);
+  pointer-events: none;
 }
 
 .media-focal img {

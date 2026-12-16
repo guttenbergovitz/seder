@@ -9,7 +9,7 @@ single `seder` binary, runs on SQLite out of the box (with full PostgreSQL
 parity), and pairs a declarative YAML content model with a calm, humanist
 editorial workspace. Consuming applications own the frontend.
 
-## Capabilities (`v0.36.0`)
+## Capabilities (`v0.37.0`)
 
 - **Declarative YAML content model (`contenttypes.yaml`):** define collections,
   singletons, reusable components, hierarchical or flat taxonomies, and forms

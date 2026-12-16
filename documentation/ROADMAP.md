@@ -5,7 +5,7 @@ dependencies, and priorities live in [Beads](guides/beads.md) (`bd ready`).
 The current verified state is in [STATUS.md](../STATUS.md); the historical
 Slice 0 baseline is preserved in the [capability assessment](product/assessment.md).
 
-## Completed slices (`v0.1.0` – `v0.36.0`)
+## Completed slices (`v0.1.0` – `v0.37.0`)
 
 - **Slice 0 — Repository assessment:** baseline audit, Bolt 5.2 research,
   [product charter](product/charter.md), and initial architecture ADRs.
@@ -67,6 +67,11 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   `GET /api/v1/preview/{token}`), per-type `preview_url` or global
   `PREVIEW_URL_TEMPLATE` expansion, and Admin **Live preview ↗** redirects for
   decoupled frontends.
+- **Non-Destructive Media Crop Box & Built-In LQIP Preset (`v0.37.0`, [ADR 0080](adr/0080-media-crop-box-and-lqip-presets.md)):**
+  optional normalised master crop box (`crop_x`, `crop_y`, `crop_w`, `crop_h`)
+  composing with focal-point gravity, interactive **Focal point** / **Crop box**
+  controls in Admin Media, built-in blurred `lqip` placeholder preset, and full
+  Murklet preset transform documentation (`grayscale`, `blur`, `dpr`, `sharpen`).
 
 ## Next horizons
 
