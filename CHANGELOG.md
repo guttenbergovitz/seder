@@ -6,6 +6,33 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-16
+
+### Added
+
+- **Soft delete and Trash ([ADR 0083](documentation/adr/0083-soft-delete-trash-and-retention.md)):**
+  - Deleting a record moves it to the Trash. It is unpublished, its scheduled
+    publication or expiry is cancelled, it leaves the search index, and the
+    `record.deleted` webhook fires. Revisions and translations are kept.
+  - **Settings → Trash** (`/admin/settings/trash`) lists trashed records with
+    who deleted them and when. **Restore** returns a record as a draft and
+    re-checks its slug and relation targets. **Delete permanently** requires a
+    confirmation tick and the type's `delete` permission.
+  - Trashed records do not hold their slug. Restoring one whose slug is now
+    taken fails with a clear message and leaves the record in the Trash.
+  - `TRASH_RETENTION_DAYS` (whole number, at least 1) purges records that have
+    been in the Trash that long, checked hourly. Unset keeps them until purged.
+  - Admin, REST, GraphQL and MCP reads exclude trashed records in SQLite and
+    PostgreSQL. Restores and purges are written to the audit log.
+
+### Changed
+
+- REST `DELETE`, GraphQL delete and admin bulk delete now move records to the
+  Trash instead of removing them. Purge them from the Trash to remove them
+  permanently.
+- Admin bulk delete reports *Moved to Trash* and records the acting user as the
+  deleter.
+
 ## [0.41.0] - 2026-12-16
 
 ### Added
