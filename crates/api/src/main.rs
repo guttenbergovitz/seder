@@ -225,6 +225,17 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         Err(_) => 20 * 1024 * 1024,
     };
     let media_path = env::var("MEDIA_PATH").unwrap_or_else(|_| "./data/media".to_string());
+    // Trash retention window in days (ADR 0083); unset disables automatic purging.
+    let trash_retention_days = match env::var("TRASH_RETENTION_DAYS") {
+        Ok(value) => Some(
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|days| *days >= 1)
+                .ok_or("TRASH_RETENTION_DAYS must be a whole number of days, at least 1")?,
+        ),
+        Err(_) => None,
+    };
     // Image derivatives through embedded Murklet; MEDIA_PRESETS names a
     // TOML file of [presets.<name>] tables that replaces the defaults (ADR 0052).
     let presets = match env::var("MEDIA_PRESETS") {
@@ -331,6 +342,29 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             }
         }
     });
+
+    // TRASH_RETENTION_DAYS purges trashed records once they have been in the
+    // Trash that long (ADR 0083). Unset keeps trashed records until purged by hand.
+    if let Some(retention_days) = trash_retention_days {
+        let service = app_state.service.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                let result = match publication_clock() {
+                    Ok(now) => service
+                        .purge_expired_trash(now, retention_days)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                match result {
+                    Ok(0) => {}
+                    Ok(purged) => println!("Trash retention: purged {purged} expired record(s)"),
+                    Err(error) => eprintln!("Trash retention: {error}"),
+                }
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
     println!("Seder listening on http://{host}:{port}");
