@@ -92,6 +92,16 @@ primary workflow without explanation.
 Danger styling is reserved for genuinely destructive operations. Reordering or
 closing a non-destructive disclosure is not a danger action.
 
+## Inline action forms
+
+Use the shared inline action form (`ui::inline_form`, `.ui-inline-form`) for a
+single server action on one table row, such as Restore or Delete permanently.
+It posts with the session CSRF token and keeps any confirmation control on the
+same line as its button. Secondary emphasis suits a reversible action such as
+Restore. Use the Danger variant only for a permanent delete, and require the
+confirmation checkbox before that button submits. The row wraps on narrow
+screens rather than overflowing the table.
+
 ## Collection cards
 
 Dashboard collection cards introduce a content type and provide a clear route

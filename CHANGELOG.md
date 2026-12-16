@@ -24,6 +24,9 @@ to the product contract.
     been in the Trash that long, checked hourly. Unset keeps them until purged.
   - Admin, REST, GraphQL and MCP reads exclude trashed records in SQLite and
     PostgreSQL. Restores and purges are written to the audit log.
+- **Inline action form (design system):** `ui::inline_form` and `.ui-inline-form`
+  render one row-level POST action with its CSRF token and optional
+  confirmation, used by the Trash page and documented in the component catalogue.
 
 ### Changed
 
