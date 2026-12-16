@@ -58,6 +58,7 @@
   --surface: #faf9f7;
   --surface-raised: #ffffff;
   --surface-muted: #eae8e5;
+  --code-bg: #e7e2dc;
   --text: #5a4a3a;
   --text-strong: #3d332b;
   --muted: #7d7063;
@@ -139,6 +140,7 @@
   --surface: #28282c;
   --surface-raised: #2d2d31;
   --surface-muted: #1d1d20;
+  --code-bg: #17171a;
   --text: #d4be98;
   --text-strong: #e2cda9;
   --muted: #aa9c85;
@@ -165,6 +167,7 @@
   --surface: #382946;
   --surface-raised: #3b2b4a;
   --surface-muted: #281c34;
+  --code-bg: #22172c;
   --text: #e2d2bc;
   --text-strong: #ede0cd;
   --muted: #9c8fa4;
@@ -2476,6 +2479,10 @@ html:not([data-choice-ordering]) [data-choice-controls] {
 
 .json-query pre {
   margin: 10px 0 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--code-bg);
   color: var(--text-strong);
   font-family: var(--font-mono);
   font-size: 12px;
