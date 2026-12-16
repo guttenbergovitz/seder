@@ -1,49 +1,71 @@
 +++
 title = "Quick start"
-description = "Run Seder locally with SQLite or Docker Compose and sign in to the editorial workspace."
+description = "Run Seder locally on SQLite in a few minutes, or on PostgreSQL with Docker Compose, and sign in for the first time."
 weight = 1
 +++
 
-Seder compiles to a single `seder` binary and runs on SQLite with zero external services. You can also run it against PostgreSQL using the included Docker Compose setup.
+Seder is one binary with no external services. This page gets you to a working
+workspace on your own machine. Production advice is in the
+[deployment guide](@/developer-guide/deployment.md).
 
-## Run with SQLite (fastest)
+## Run on SQLite
 
-1. Scaffold a starter `contenttypes.yaml` in your project directory:
+You need a Rust toolchain. The version is pinned in `rust-toolchain.toml`, and
+`rustup` installs it for you.
+
+**1. Scaffold a project.** This writes a starter `contenttypes.yaml` and a
+`.env.example` into the directory you name, or the current one:
 
 ```sh
 cargo run --locked --bin seder -- init
+cp .env.example .env
 ```
 
-2. Start Seder with initial administrator credentials:
+**2. Set an administrator and start the server.** `ADMIN_USERNAME` and
+`ADMIN_PASSWORD` create the first administrator, but only while the user table is
+empty. Use a strong password, then change it under **My account** after you sign
+in.
 
 ```sh
-ADMIN_USERNAME=admin \
-ADMIN_PASSWORD=change-me-please \
-COOKIE_SECURE=0 \
-cargo run --locked --bin seder
+set -a; . ./.env; set +a
+ADMIN_USERNAME=admin ADMIN_PASSWORD='choose-a-strong-one' COOKIE_SECURE=0 \
+  cargo run --locked --bin seder
 ```
 
-3. Open `http://127.0.0.1:3000/` in your browser. The welcome page shows live counts from your schema and links straight to **Open Admin** (`/admin/dashboard`), **GraphQL Playground** (`/graphql`), and **Design system** (`/design-system` when enabled).
+`COOKIE_SECURE=0` lets the session cookie work over plain HTTP on your machine.
+Leave it out in any shared or public environment.
 
-{% notice() %}
-`ADMIN_USERNAME` and `ADMIN_PASSWORD` bootstrap the first administrator only when the database has no users yet. After initial setup, manage accounts and passwords inside **Settings → Users & access** and **My account**.
-{% end %}
+**3. Open the workspace.** Go to `http://127.0.0.1:3000/`. The welcome page shows
+live counts from your schema and links to:
+
+- **Open admin:** `/admin/dashboard`
+- **GraphQL playground:** `/graphql`
+- **Component catalogue:** `/design-system`, when `ENABLE_COMPONENT_CATALOGUE=1`
+
+The database is created at `./data/seder.db` unless you set `DATABASE_URL`.
 
 ## Run with Docker Compose and PostgreSQL
 
-If you have [Task](https://taskfile.dev) and Docker installed:
+With [Task](https://taskfile.dev) and a Docker-compatible runtime installed:
 
 ```sh
 task dev
 ```
 
-This starts PostgreSQL and Seder on `http://127.0.0.1:3000` with the component catalogue enabled at `http://127.0.0.1:3000/design-system`.
+This starts PostgreSQL and Seder on `http://127.0.0.1:3000`, with the component
+catalogue enabled at `/design-system`. Use `task --list` to see the other tasks.
 
-## Useful CLI commands
+## Next steps
+
+- Model your content in [`contenttypes.yaml`](@/developer-guide/content-modelling.md).
+- Learn the workspace in the [user guide](@/user-guide/_index.md).
+- Look up any variable in the [configuration reference](@/getting-started/configuration.md).
+
+## Useful commands
 
 | Command | Purpose |
 | --- | --- |
-| `seder init` | Scaffold a starter `contenttypes.yaml` (`--force` to overwrite). |
-| `seder schema-plan` | Dry-run semantic schema checks against stored records. |
-| `seder migrate` | Run explicit schema data migrations (renames, conversions, localisation toggles). |
-| `RECOVERY_PASSWORD=... seder reset-admin <user>` | Recover or promote an administrator account directly from the server. |
+| `seder init [dir] [--force]` | Scaffold a starter schema and `.env.example`. `--force` overwrites existing files. |
+| `seder schema-plan` | Report what the next start does with schema changes. Changes nothing. |
+| `seder migrate` | Run explicit data migrations for renames, type conversions and localisation toggles. |
+| `RECOVERY_PASSWORD=… seder reset-admin <user>` | Set a new administrator password from the server, if you are locked out. |

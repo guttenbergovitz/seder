@@ -1,111 +1,135 @@
 +++
 title = "Configuration"
-description = "Complete reference of environment variables, media settings, authentication, SMTP, preview tokens, and CLI subcommands."
+description = "Every environment variable Seder reads, with its default and purpose, and the CLI commands that share the same configuration."
 weight = 2
 +++
 
-Seder reads runtime configuration from process environment variables. In local development, copy `.env.example` to `.env` and load it with `set -a; . ./.env; set +a` or `docker run --env-file .env`.
+Seder reads its configuration from environment variables and from nothing else.
+There is no configuration file to keep in sync. Copy `.env.example` (written by
+`seder init`) to `.env` and load it before you start the server:
 
-## Core server and storage
+```sh
+set -a; . ./.env; set +a
+seder
+```
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` in Docker/containers). |
-| `PORT` | `3000` | HTTP listen port. |
-| `DATABASE_URL` | `./data/seder.db` | A `postgres://` or `postgresql://` URI selects PostgreSQL; any other path opens SQLite. |
-| `SCHEMA_PATH` | `./contenttypes.yaml` | Path to the root YAML schema file (which may `imports:` additional files). |
-| `TEMPLATE_PATH` | `./themes/default/templates/record.html` | Template path for legacy built-in HTML routes (only used when `ENABLE_PUBLIC_HTML=1`). |
-| `COOKIE_SECURE` | `1` | Sets the `Secure` attribute on session cookies. Set to `0` **only** for plain HTTP local development. |
-| `PUBLIC_CACHE_MAX_AGE` | `60` | Default `max-age` (seconds) for public REST `Cache-Control` (`stale-while-revalidate` is `5×`). Override per content type with `constants.cache_seconds`; set `0` for `public, no-cache`. |
-| `TRASH_RETENTION_DAYS` | unset | Whole number of days (at least 1) after which trashed records are purged permanently by an hourly sweep. Unset keeps them until purged by hand. |
-| `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL` | unset | Optional single sign-on through an OpenID Connect provider. Set all four together. Local passwords keep working. See the [configuration reference](https://github.com/guttenbergovitz/seder/blob/main/documentation/reference/configuration.md). |
-| `OIDC_AUTO_PROVISION`, `OIDC_DEFAULT_ROLE` | `false`, unset | Create accounts for verified emails that have none yet, with the given non-admin role. Off by default. |
-| `CORS_ALLOWED_ORIGINS` | unset | Comma-separated origins allowed for headless endpoints (`/api/v1`, `/graphql`, `/llms*.txt`, `/media`), or `*` for wildcard public access. Never applies to `/admin`. |
+With Docker, pass the same file with `docker run --env-file .env`.
 
-## Media library
+Variables marked **required** matter only when the feature they belong to is
+switched on. Everything else has a sensible default.
+
+## Server and database
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `MEDIA_PATH` | `./data/media` | Directory for uploaded media originals and cached Murklet image derivatives. |
-| `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Maximum upload size in bytes (hard cap: `104857600` / 100 MiB). |
-| `MEDIA_PRESETS` | unset | Path to a TOML file of `[presets.<name>]` tables replacing the built-in `thumb`, `card`, `large`, and `lqip` image variants. |
-| `MEDIA_S3_BUCKET` | unset | Enables S3-compatible durable media storage (R2, Hetzner, B2, MinIO, AWS S3) when set. |
-| `MEDIA_S3_ENDPOINT` | required with bucket | S3 API endpoint URL (for example `https://<account>.r2.cloudflarestorage.com`). |
-| `MEDIA_S3_REGION` | `auto` | Signing region (`auto` for Cloudflare R2, `eu-central-1`, etc.). |
-| `MEDIA_S3_ACCESS_KEY_ID` / `MEDIA_S3_SECRET_ACCESS_KEY` | required with bucket | AWS SigV4 access credentials for the media bucket. |
-| `MEDIA_S3_PREFIX` | empty | Optional key prefix inside the bucket (for example `prod`). |
-| `MEDIA_S3_FORCE_PATH_STYLE` | `1` | Uses path-style URLs (`endpoint/bucket/key`); set `0` for virtual-hosted style. |
+| `HOST` | `0.0.0.0` | Address to bind. Use `127.0.0.1` to accept local connections only. |
+| `PORT` | `3000` | Listen port. |
+| `DATABASE_URL` | `./data/seder.db` | A `postgres://` or `postgresql://` URL selects PostgreSQL. Any other value is a SQLite file path. `:memory:` gives an ephemeral database. |
+| `SCHEMA_PATH` | `./contenttypes.yaml` | Root schema file. It may `imports:` other files. |
+| `COOKIE_SECURE` | `1` | Adds `Secure` to the session cookie. Set `0` only for plain HTTP on a local machine. |
+| `CORS_ALLOWED_ORIGINS` | unset | Comma-separated origins allowed to call `/api/v1`, `/graphql`, `/llms*.txt` and `/media` from a browser. `*` allows any origin. CORS never applies to `/admin`. |
+| `PUBLIC_CACHE_MAX_AGE` | `60` | `max-age` in seconds for public REST responses. `stale-while-revalidate` is five times this value. Set `0` for `no-cache`. A content type can override it with `constants.cache_seconds`. |
+| `ENABLE_PUBLIC_HTML` | `1` | Set `0` to turn off the deprecated server-rendered routes. Use this when your frontend serves every public URL. |
+| `TEMPLATE_PATH` | `./themes/default/templates/record.html` | Template for the deprecated HTML routes. Read only when `ENABLE_PUBLIC_HTML` is on. |
+| `ENABLE_COMPONENT_CATALOGUE` | `0` | Set `1` to serve the component catalogue at `/design-system`. |
+| `ENABLE_SCHEMA_EDITOR` | `0` | Set `1` to enable the development-only YAML editor under **Settings**. Do not enable it in production. |
+| `ACCEPT_SCHEMA_CHANGE` | `0` | Set `1` to start despite a schema change that leaves removed fields or types in storage. Run `seder schema-plan` first. |
+| `TRASH_RETENTION_DAYS` | unset | Whole number of days, at least 1. An hourly sweep purges trashed records older than this. Unset keeps them until someone purges them by hand. |
 
-## Authentication, APIs, and feature flags
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | unset | Set both to bootstrap the first administrator account on an empty user table. There is no default account. |
-| `RECOVERY_PASSWORD` | unset | Used with `seder reset-admin <username>` to reset an administrator password from the CLI. |
-| `GRAPHQL_ADMIN_TOKEN` | unset | Optional static bearer token for GraphQL mutations (personal API tokens from **My account** are preferred). |
-| `MCP_MODE` | DB setting (`read_only`) | Overrides the database MCP policy on `/mcp`: `disabled`, `read_only`, or `draft_write`. |
-| `ACCEPT_SCHEMA_CHANGE` | `0` | Set to `1` to acknowledge a schema change that leaves removed fields or types dormant in storage. Run `seder schema-plan` first. |
-| `ENABLE_PUBLIC_HTML` | `1` | Set to `0` to disable deprecated public HTML routes (`/{type}/{id}`) for pure headless deployments. |
-| `ENABLE_COMPONENT_CATALOGUE` | `0` | Set to `1` to expose the live Atomic Design catalogue at `/design-system`. |
-| `ENABLE_SCHEMA_EDITOR` | `0` | Set to `1` to enable the development-only YAML schema editor under **Admin → Settings**. |
-
-## SMTP mailer (forms notifications)
-
-Configure these variables to enable non-blocking email delivery for YAML `forms:`:
+## Accounts and sign-in
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `SMTP_HOST` | unset | Mail server hostname. Mailer stays inactive when unset. |
-| `SMTP_PORT` | `587` | SMTP port (`587` for STARTTLS, `465` for implicit TLS, `1025` for local Mailpit/MailHog). |
-| `SMTP_USERNAME` / `SMTP_PASSWORD` | unset | Optional SMTP authentication credentials. |
-| `SMTP_FROM` | required with host | Sender address (for example `Seder <no-reply@example.com>`). |
-| `SMTP_DEFAULT_TO` | unset | Fallback recipient when a form omits `notify.to`. |
-| `SMTP_TLS` | `starttls` | Transport security mode: `starttls`, `tls`, or `none`. |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD` | unset | Create the first administrator when the user table is empty. Set both. There is no default account. |
+| `RECOVERY_PASSWORD` | unset | Used by `seder reset-admin` to set a new administrator password from the command line. |
+| `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL` | unset | Optional single sign-on through an OpenID Connect provider. Set all four or none. Local passwords keep working. |
+| `OIDC_AUTO_PROVISION` | `false` | Create an account for a verified e-mail that has none yet. Off by default. |
+| `OIDC_DEFAULT_ROLE` | unset | **Required** when `OIDC_AUTO_PROVISION` is on. The role given to new accounts. It cannot be `admin`. |
+| `GRAPHQL_ADMIN_TOKEN` | unset | Legacy static token for GraphQL writes. Prefer personal API tokens from **My account**. |
+| `MCP_MODE` | database setting (`read_only`) | Overrides **Settings → Agent access (MCP)**: `disabled`, `read_only` or `draft_write`. |
 
-## Signed draft preview
+Single sign-on is covered in the [SSO guide](@/developer-guide/single-sign-on.md).
+The complete variable reference is in
+[`documentation/reference/configuration.md`](https://github.com/guttenbergovitz/seder/blob/main/documentation/reference/configuration.md).
 
-Configure these variables to enable **Live preview ↗** links from the Admin editor to a decoupled frontend (Next.js, Astro, SvelteKit, Nuxt, etc.):
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `PREVIEW_SECRET` | ephemeral random 32-byte key | HMAC-SHA256 signing secret for preview tokens. Set an explicit secret in multi-instance or persistent deployments. |
-| `PREVIEW_TTL_SECONDS` | `900` (15 minutes) | Lifetime of each signed preview token in seconds (clamped to `60..=86400`). |
-| `PREVIEW_URL_TEMPLATE` | unset | Fallback consumer URL template when a content type omits `preview_url:` in YAML. Placeholders: `{token}`, `{type}`, `{id}`, `{slug}`, `{locale}`. |
-
-## Flat-file boot and optional Git mirror
+## Media
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `CONTENT_DIR` | unset | Loads canonical YAML/JSON files from this directory on startup (pairs with `DATABASE_URL=:memory:` for a frugal Git-only deployment). |
-| `GIT_MIRROR_DIR` | unset | Enables a serialised one-way background mirror exporting published records to this directory on every publish. |
-| `GIT_MIRROR_MARKDOWN` | `0` | Set to `1` to also write `.md` projections alongside canonical `.yaml` files in `GIT_MIRROR_DIR`. |
-| `GIT_AUTO_COMMIT` | `0` | Set to `1` to run `git add -A && git commit` in `GIT_MIRROR_DIR` after each publish. |
-| `GIT_AUTO_PUSH` | `0` | Set to `1` to push mirror commits to `origin` (`GIT_BRANCH` when set). |
-| `GIT_BRANCH` | current branch | Target branch name for `GIT_AUTO_PUSH=1`. |
+| `MEDIA_PATH` | `./data/media` | Directory for originals and cached derivatives. |
+| `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Largest accepted upload. The hard cap is 100 MiB. |
+| `MEDIA_PRESETS` | unset | TOML file of `[presets.<name>]` tables. Replaces the built-in `thumb`, `card`, `large` and `lqip` presets. |
+| `MEDIA_S3_BUCKET` | unset | Turns on S3-compatible storage for originals. The other `MEDIA_S3_*` variables apply once it is set. |
+| `MEDIA_S3_ENDPOINT` | **required** with a bucket | API endpoint, for example `https://<account>.r2.cloudflarestorage.com`. |
+| `MEDIA_S3_ACCESS_KEY_ID`, `MEDIA_S3_SECRET_ACCESS_KEY` | **required** with a bucket | Credentials for the bucket. |
+| `MEDIA_S3_REGION` | `auto` | Signing region. `auto` suits Cloudflare R2. |
+| `MEDIA_S3_PREFIX` | empty | Key prefix inside the bucket, for example `prod`. |
+| `MEDIA_S3_FORCE_PATH_STYLE` | `1` | Path-style URLs (`endpoint/bucket/key`). Set `0` for virtual-hosted style. |
 
-## Optional BYOK AI editorial assistant
-
-Leave these unset (and **Settings → AI assistant** set to `Disabled`) for zero outbound AI requests. Setting `AI_PROVIDER` locks the settings panel to environment configuration:
+## Signed draft previews
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AI_PROVIDER` | DB setting (`disabled`) | Provider: `disabled`, `openai_compatible` (OpenAI, OpenRouter, Ollama, Groq), `anthropic`, or `gemini`. |
-| `AI_ENDPOINT` | provider default | Optional base URL override (for example `http://127.0.0.1:11434/v1` for local Ollama). |
-| `AI_MODEL` | provider default | Model identifier (for example `gpt-4o-mini`, `claude-3-5-sonnet-latest`, `gemini-2.5-flash`, `llama3.2`). |
-| `AI_API_KEY` | unset | Provider API key (optional for local Ollama). Never exposed back to the browser. |
+| `PREVIEW_SECRET` | random per process | HMAC-SHA256 key for preview tokens. Set it explicitly when you run more than one instance or restart often. |
+| `PREVIEW_TTL_SECONDS` | `900` | Token lifetime, clamped to 60 to 86 400 seconds. |
+| `PREVIEW_URL_TEMPLATE` | unset | Fallback preview URL for content types without `preview_url`. Placeholders: `{token}`, `{type}`, `{id}`, `{slug}`, `{locale}`. |
 
-## CLI subcommands
+## Mail (forms)
 
-The single `seder` binary includes operational subcommands alongside the HTTP server:
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SMTP_HOST` | unset | Mail server. The mailer stays off while this is unset. |
+| `SMTP_PORT` | `587` | Port. Use `465` for implicit TLS and `1025` for a local Mailpit. |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | unset | Optional authentication. |
+| `SMTP_FROM` | `Seder <noreply@localhost>` | Sender address. Set it to an address on your own domain. |
+| `SMTP_TLS` | `starttls` | `starttls`, `tls` (also `smtps` or `implicit`) or `none` (also `plain` or `off`). |
+| `SMTP_DEFAULT_TO` | unset | Comma-separated fallback recipients for forms that set no `notify.to`. |
+
+If the mailer is off, submissions are still validated, stored and visible in
+**Admin → Forms**. Only the e-mail is skipped.
+
+## Git mirror and flat-file boot
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CONTENT_DIR` | unset | Load canonical YAML or JSON content from this directory at startup. Pairs well with `DATABASE_URL=:memory:`. |
+| `GIT_MIRROR_DIR` | unset | Export published records to this directory in the background. Setting it turns the mirror on. |
+| `GIT_MIRROR_MARKDOWN` | off | Set `1` to write Markdown files next to the YAML ones. |
+| `GIT_AUTO_COMMIT` | off | Set `1` to commit each export. |
+| `GIT_AUTO_PUSH` | off | Set `1` to push to `origin`. |
+| `GIT_BRANCH` | current branch | Branch to push to. |
+
+Flags accept `1`, `true` or `yes`. Any other value counts as off.
+
+## AI assistant (optional)
+
+Leave these unset to keep Seder from making any outbound AI request. The
+assistant then stays *Disabled* in **Settings**. When `AI_PROVIDER` is set, the
+settings panel is locked to the environment.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AI_PROVIDER` | database setting (`disabled`) | `openai_compatible` (also OpenAI, OpenRouter, Ollama), `anthropic` or `gemini`. |
+| `AI_ENDPOINT` | provider default | Base URL override, for example `http://127.0.0.1:11434/v1` for Ollama. |
+| `AI_MODEL` | provider default | Model name. |
+| `AI_API_KEY` | unset | Provider key. Optional for a local Ollama. It is never sent to the browser. |
+
+## Command-line subcommands
+
+The `seder` binary runs the server and a set of operational commands. All of
+them read the same environment.
 
 | Command | Purpose |
 | --- | --- |
-| `seder` | Starts the HTTP server using the environment variables above. |
-| `seder init` | Scaffolds a starter `contenttypes.yaml` and `.env.example` in the current directory. |
-| `seder schema-plan` | Compares the current YAML schema against stored drafts and published snapshots without modifying data. |
-| `seder migrate` | Executes explicit data migrations for field renames, type conversions, and `localized` toggles. |
-| `seder content export [--dir ./content] [--format yaml\|json] [--published-only] [--with-markdown]` | Exports deterministic, key-sorted canonical content files (plus optional Markdown views) for Git versioning or backup. |
-| `seder content import [--dir ./content] [--dry-run]` | Imports canonical content files (and translations) into the configured database and rebuilds full-text search indexes. |
-| `seder roles export [--format yaml\|json] [--output <file>] [--include-system]` | Exports custom roles and field-level permission matrices to YAML or JSON. |
-| `seder roles import <file> [--dry-run]` | Validates and upserts roles and permission matrices into the target database (protects built-in `admin`). |
-| `RECOVERY_PASSWORD=... seder reset-admin <username>` | Resets an administrator account password and revokes active sessions. |
+| `seder` | Start the server. |
+| `seder init [dir] [--force]` | Scaffold a starter schema and `.env.example`. |
+| `seder schema-plan` | Show what the next start does with schema changes. Changes nothing. |
+| `seder migrate [--dir <d>] [--dry-run]` | Run ordered YAML data migrations. |
+| `seder content export [--dir ./content] [--format yaml\|json] [--published-only] [--with-markdown]` | Export canonical content files. |
+| `seder content import [--dir ./content] [--dry-run]` | Import canonical content and rebuild the search index. |
+| `seder roles export [--format yaml\|json] [--output <file>] [--include-system]` | Export custom roles and their permission matrices. |
+| `seder roles import <file> [--dry-run]` | Import roles. The built-in `admin` role is protected. |
+| `seder codegen ts --out <file>` or `seder codegen openapi --out <file>` | Generate TypeScript types or an OpenAPI 3.1 document. No database needed. |
+| `seder backup <out.db> [--force]` | Take a consistent online copy of a SQLite database. |
+| `RECOVERY_PASSWORD=… seder reset-admin <username>` | Set an administrator's password and sign out their sessions. |
+| `seder --version` | Print the version. |
