@@ -16,6 +16,10 @@ to the product contract.
     and `MASTODON_INSTANCES` variables, and uses the `seder schema-plan` command.
   - Form webhook payload and rate-limit behaviour are described as the code
     implements them.
+  - Added a complete reference for content modelling, every field type, rich text,
+    tables and embeds, the REST API, webhooks, errors, the command line, and upgrading
+    and migrations. Each page describes the code as it is; known defects are named where
+    they affect the reader.
 
 ## [0.43.0] - 2026-12-16
 
