@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -60,6 +60,28 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         }
         Some("codegen") => {
             codegen::run_cli(&args)?;
+            return Ok(());
+        }
+        Some("backup") => {
+            let mut dest: Option<PathBuf> = None;
+            let mut force = false;
+            for arg in args.iter().skip(2) {
+                if arg == "--force" || arg == "-f" {
+                    force = true;
+                } else if dest.is_none() {
+                    dest = Some(PathBuf::from(arg));
+                } else {
+                    return Err(format!("unexpected backup argument '{arg}'").into());
+                }
+            }
+            let dest = dest.ok_or("usage: seder backup <output.db> [--force]")?;
+            let database_url =
+                env::var("DATABASE_URL").unwrap_or_else(|_| "./data/seder.db".to_string());
+            let bytes = storage::sqlite::backup_database(&database_url, &dest, force)?;
+            println!(
+                "Created consistent SQLite backup at '{}' ({bytes} bytes).",
+                dest.display()
+            );
             return Ok(());
         }
         _ => {}

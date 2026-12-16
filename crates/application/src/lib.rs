@@ -1469,6 +1469,39 @@ impl ContentService {
             .map_err(record_write_error)
     }
 
+    /// Lists saved draft records (and their field paths) that reference `(target_type, target_id)`.
+    pub async fn referencing_records(
+        &self,
+        target_type: &str,
+        target_id: &str,
+    ) -> Result<Vec<(Record, String)>, ApplicationError> {
+        let mut results = Vec::new();
+        for (source_type, _) in self.registry.all_types() {
+            if source_type == MEDIA_TYPE {
+                continue;
+            }
+            let records = self
+                .repository
+                .list(source_type, 200, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for record in records {
+                if record.id == target_id {
+                    continue;
+                }
+                if let Some(found) = record_references(&self.registry, source_type, &record.data)
+                    .into_iter()
+                    .find(|reference| {
+                        reference.target_type == target_type && reference.target_id == target_id
+                    })
+                {
+                    results.push((record, found.path));
+                }
+            }
+        }
+        Ok(results)
+    }
+
     pub async fn preview(&self, id: &str) -> Result<Option<Record>, ApplicationError> {
         self.repository
             .read(id)

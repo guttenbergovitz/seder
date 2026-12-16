@@ -281,6 +281,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         )
         .route("/logout", post(logout))
         .route("/{record_type}", get(record_list).post(create_record))
+        .route("/{record_type}/bulk", post(bulk_records))
         .route("/{record_type}/new", get(new_record))
         .route("/{record_type}/drawer/new", get(drawer_new_record))
         .route("/{record_type}/drawer", post(drawer_create_record))
@@ -310,6 +311,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             get(consumer_preview_record),
         )
         .route("/records/{id}/publish", post(publish_record))
+        .route("/records/{id}/duplicate", post(duplicate_record))
         .route("/records/{id}/schedule", post(schedule::change))
         .route("/records/{id}/unpublish", post(unpublish_record))
         .route("/records/{id}/discard", post(discard_record))
@@ -337,6 +339,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             get(move |state: Extension<AppState>| welcome_page(state, catalogue_enabled)),
         )
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/favicon.ico", get(favicon))
         .route("/admin", get(|| async { Redirect::to("/admin/dashboard") }))
         .route("/{record_type}/{id}", get(public_record))
@@ -424,6 +427,32 @@ async fn consumer_preview_record(
 
 async fn health() -> impl IntoResponse {
     (StatusCode::OK, "ok")
+}
+
+async fn ready(Extension(state): Extension<AppState>) -> Response {
+    let version = env!("CARGO_PKG_VERSION");
+    match state.service.repository().count_users().await {
+        Ok(_) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "status": "ready",
+                "database": "ok",
+                "version": version,
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "database": "error",
+                "version": version,
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn welcome_page(
@@ -1538,6 +1567,9 @@ async fn record_list(
     {
         content.push_str(&validation_alert(&[message]));
     }
+    if let Some(bulk_msg) = query.get("bulk").filter(|msg| !msg.trim().is_empty()) {
+        content.push_str(&ui::notice(bulk_msg));
+    }
     if is_media
         && state
             .service
@@ -1686,21 +1718,35 @@ async fn record_list(
                 icon(Icon::File)
             };
             rows.push_str(&format!(
-                "<tr><td><a class='record-title' href='/admin/records/{id}/edit'><span class='record-icon'>{record_icon}</span><span><strong>{label_html}</strong><small>{id}</small></span></a></td><td>{status_badge}{schedule_badge}</td><td><span class='record-date'>{}</span></td><td><div class='record-actions'><a class='icon-button' href='/admin/records/{id}/edit' aria-label='Edit {label_html}' title='Edit record'>{}</a></div></td></tr>",
+                "<tr><td><div class='record-title-cell'><input type='checkbox' name='ids' value='{id}' aria-label='Select {label_html}'><a class='record-title' href='/admin/records/{id}/edit'><span class='record-icon'>{record_icon}</span><span><strong>{label_html}</strong><small>{id}</small></span></a></div></td><td>{status_badge}{schedule_badge}</td><td><span class='record-date'>{}</span></td><td><div class='record-actions'><a class='icon-button' href='/admin/records/{id}/edit' aria-label='Edit {label_html}' title='Edit record'>{}</a></div></td></tr>",
                 escape_html(&display_timestamp(&record.updated_at)),
                 icon(Icon::Edit)
             ));
         }
+        content.push_str(&format!(
+            "<form method='post' action='/admin/{record_type_html}/bulk' data-bulk-form>\
+            <input type='hidden' name='csrf_token' value='{}'>\
+            <div class='ui-bulk-bar' data-bulk-bar hidden>\
+              <span class='badge badge--accent' data-bulk-count>0 selected</span>\
+              <div class='ui-cluster u-gap-small'>\
+                <button type='submit' name='action' value='publish' class='button button-secondary button-small'>Publish</button>\
+                <button type='submit' name='action' value='unpublish' class='button button-secondary button-small'>Unpublish</button>\
+                <button type='submit' name='action' value='delete' class='button button-secondary button-small' data-confirm='Delete selected records permanently? Referenced records will be skipped.'>Delete</button>\
+              </div>\
+            </div>",
+            escape_html(&session.csrf_token),
+        ));
         content.push_str(&data_table(
             "record-table",
             &[
-                "Title",
+                "<label class='ui-bulk-select-all'><input type='checkbox' data-bulk-select-all aria-label='Select all records on this page'><span>Title</span></label>",
                 "Status",
                 "Last modified",
                 "<span class='sr-only'>Actions</span>",
             ],
             &rows,
         ));
+        content.push_str("</form>");
     }
     if total_unfiltered > 0 && total_pages > 1 {
         let page_url = |target: usize| {
@@ -2559,6 +2605,199 @@ async fn discard_record(
         Ok(false) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
         Err(error) => record_action_error(&state, &id, &session.csrf_token, error).await,
     }
+}
+
+async fn duplicate_record(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(id): Path<String>,
+    Form(form): Form<MutationForm>,
+) -> Response {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let record = match state.service.preview(&id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    if record.record_type == MEDIA_TYPE
+        || state.registry.singletons.contains_key(&record.record_type)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Singletons and media items cannot be duplicated.",
+        )
+            .into_response();
+    }
+    let policy = state
+        .service
+        .resolve_policy(&record.record_type, &session.role)
+        .await;
+    if !policy.allows_record(
+        Action::Read,
+        Some(&session.user_id),
+        record.created_by.as_deref(),
+    ) || policy.scope_for(Action::Create) == application::AccessScope::None
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut cloned_data = record.data.clone();
+    if let (Some(def), Some(obj)) = (
+        state.registry.get_type(&record.record_type),
+        cloned_data.as_object_mut(),
+    ) {
+        let short_suffix = &id[..id.len().min(6)];
+        for (field_name, field_def) in &def.fields {
+            match field_def {
+                schema::Field::Slug { max_length, .. } => {
+                    if let Some(existing) = obj.get(field_name).and_then(Value::as_str) {
+                        let base = existing.trim();
+                        if !base.is_empty() {
+                            let mut next = format!("{base}-copy-{short_suffix}");
+                            if let Some(max) = max_length {
+                                next = next.chars().take(*max).collect();
+                            }
+                            obj.insert(field_name.clone(), Value::String(next));
+                        }
+                    }
+                }
+                schema::Field::Text { max_length, .. }
+                    if def.label.as_deref() == Some(field_name.as_str())
+                        || (def.label.is_none()
+                            && (field_name == "title" || field_name == "name")) =>
+                {
+                    if let Some(existing) = obj.get(field_name).and_then(Value::as_str) {
+                        let mut next = format!("{existing} (Copy)");
+                        if let Some(max) = max_length {
+                            next = next.chars().take(*max).collect();
+                        }
+                        obj.insert(field_name.clone(), Value::String(next));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    match state
+        .service
+        .create_draft_by(
+            &record.record_type,
+            cloned_data,
+            Some(session.user_id.clone()),
+        )
+        .await
+    {
+        Ok(created) => {
+            let actor = actor_name(&state, &session).await;
+            state
+                .service
+                .record_audit(
+                    Some(&session.user_id),
+                    &actor,
+                    "record_duplicated",
+                    &record.record_type,
+                    &created.id,
+                    serde_json::json!({ "source_id": id }),
+                )
+                .await;
+            Redirect::to(&format!("/admin/records/{}/edit", created.id)).into_response()
+        }
+        Err(error) => internal_error(error),
+    }
+}
+
+async fn bulk_records(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(record_type): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    if state.registry.get_type(&record_type).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut csrf_token = String::new();
+    let mut bulk_action = String::new();
+    let mut ids: Vec<String> = Vec::new();
+    for (k, v) in pairs {
+        match k.as_str() {
+            "csrf_token" => csrf_token = v,
+            "action" => bulk_action = v,
+            "ids" => {
+                let id = v.trim();
+                if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+                    ids.push(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !csrf_valid(&csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let required_action = match bulk_action.as_str() {
+        "publish" | "unpublish" => Action::Publish,
+        "delete" => Action::Delete,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    let actor = actor_name(&state, &session).await;
+    let mut succeeded = 0usize;
+    let mut skipped = 0usize;
+
+    for id in ids.into_iter().take(100) {
+        let Ok(Some(record)) = state.service.preview(&id).await else {
+            skipped += 1;
+            continue;
+        };
+        if record.record_type != record_type
+            || !policy.allows_record(
+                required_action,
+                Some(&session.user_id),
+                record.created_by.as_deref(),
+            )
+        {
+            skipped += 1;
+            continue;
+        }
+        let ok = match bulk_action.as_str() {
+            "publish" => state.service.publish(&id).await.unwrap_or(false),
+            "unpublish" => state.service.unpublish(&id).await.unwrap_or(false),
+            "delete" => state.service.delete_draft(&id).await.unwrap_or(false),
+            _ => false,
+        };
+        if ok {
+            succeeded += 1;
+            state
+                .service
+                .record_audit(
+                    Some(&session.user_id),
+                    &actor,
+                    &format!("bulk_{bulk_action}"),
+                    &record_type,
+                    &id,
+                    serde_json::json!({}),
+                )
+                .await;
+        } else {
+            skipped += 1;
+        }
+    }
+    let verb = match bulk_action.as_str() {
+        "publish" => "Published",
+        "unpublish" => "Unpublished",
+        _ => "Deleted",
+    };
+    let summary = if skipped > 0 {
+        format!("{verb} {succeeded} record(s); skipped {skipped}.")
+    } else {
+        format!("{verb} {succeeded} record(s).")
+    };
+    let encoded = media::percent_encode(&summary);
+    Redirect::to(&format!("/admin/{record_type}?bulk={encoded}")).into_response()
 }
 
 async fn publish_record(
@@ -4525,7 +4764,12 @@ collections:
         let (_, _, discarded_page) =
             send(&router, get(format!("/admin/records/{record_id}/edit"))).await;
         assert!(discarded_page.contains("data-status='published'"));
-        assert!(!discarded_page.contains("New draft"));
+        let editor_form_html = discarded_page
+            .split("revision-history")
+            .next()
+            .unwrap_or(&discarded_page);
+        assert!(!editor_form_html.contains("New draft"));
+        assert!(discarded_page.contains("ui-diff__old"));
 
         let (status, location, _) = send(
             &router,
@@ -5405,5 +5649,53 @@ collections:
         limiter.clear_user("user:alice");
         assert!(limiter.check_blocked("ip:5.6.7.8", "user:alice").is_none());
         assert!(limiter.check_blocked("ip:1.2.3.4", "user:bob").is_some());
+    }
+
+    #[tokio::test]
+    async fn ready_probe_reports_database_ok() {
+        let registry: Registry = serde_yaml::from_str(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: { type: text, required: true }\n",
+        )
+        .unwrap();
+        let repo: Arc<dyn Repository> =
+            Arc::from(storage::create_repository(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            Arc::new(registry.clone()),
+            repo,
+        ));
+        let schema = async_graphql::Schema::build(
+            crate::graphql::QueryRoot,
+            crate::graphql::MutationRoot,
+            async_graphql::EmptySubscription,
+        )
+        .data(service.clone())
+        .finish();
+        let state = AppState::new(
+            service,
+            Arc::new(registry),
+            schema,
+            None,
+            None,
+            PathBuf::from("themes/default/templates/record.html"),
+            false,
+        );
+        let runtime = Arc::new(settings::Runtime::new(state.clone(), None));
+        let app = router(state, runtime, false);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["status"], "ready");
+        assert_eq!(payload["database"], "ok");
     }
 }

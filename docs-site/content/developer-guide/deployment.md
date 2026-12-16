@@ -19,7 +19,8 @@ task build:musl       # Static x86_64-unknown-linux-musl binary (requires target
 2. **TLS and cookies:** terminate HTTPS in front of Seder (Caddy, Nginx, Cloudflare, or a load balancer) and keep `COOKIE_SECURE=1` (the default).
 3. **Disable deprecated public HTML routes:** set `ENABLE_PUBLIC_HTML=0` when your consuming frontend owns all public URLs.
 4. **Keep development tools off:** leave `ENABLE_COMPONENT_CATALOGUE=0` and `ENABLE_SCHEMA_EDITOR=0` in production.
-5. **Health check:** point your load balancer or container probe at `GET /health` (returns `200 OK` with `ok`).
+5. **Health & readiness probes:** point liveness checks at `GET /health` (`200 OK` with `ok`) and readiness checks at `GET /ready` (`200 OK` JSON verifying live database connectivity, or `503 Service Unavailable`).
+6. **Online SQLite backups:** run `seder backup /var/backups/seder-$(date +%F).db` (uses `VACUUM INTO` for atomic, WAL-safe snapshots without stopping the server; pass `--force` to overwrite an existing file). For PostgreSQL, use `pg_dump`.
 
 ## Frugal cloud patterns (S3 media + Litestream or Git-only)
 

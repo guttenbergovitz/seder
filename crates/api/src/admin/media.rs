@@ -407,7 +407,7 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-fn percent_encode(value: &str) -> String {
+pub(super) fn percent_encode(value: &str) -> String {
     value
         .bytes()
         .map(|byte| {

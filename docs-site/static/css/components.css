@@ -970,3 +970,74 @@
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: var(--space-3);
 }
+
+/* Bulk selection toolbar on record tables (`[data-bulk-form]`). */
+.ui-bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  margin: 0 var(--space-4) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+}
+.ui-bulk-bar[hidden] { display: none; }
+.ui-bulk-select-all,
+.record-title-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.ui-bulk-select-all input,
+.record-title-cell input[type='checkbox'] {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  accent-color: var(--accent-action);
+  cursor: pointer;
+}
+
+/* Field-by-field revision diff inside revision history disclosures. */
+.ui-diff {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.ui-diff__item {
+  display: grid;
+  gap: 4px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+  font-size: var(--type-sm, 0.8125rem);
+}
+.ui-diff__field {
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+.ui-diff__old,
+.ui-diff__new {
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ui-diff__old {
+  background: var(--danger-soft);
+  color: var(--text-strong);
+}
+.ui-diff__new {
+  background: var(--success-soft);
+  color: var(--text-strong);
+}

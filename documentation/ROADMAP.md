@@ -103,6 +103,11 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   brute-force rate limiting, live `GET /api/v1/openapi.json`, database-free
   `seder codegen ts|openapi`, and bounded `?expand=` relation/media hydration
   in REST.
+- **Editorial Ergonomics & Operational Readiness (`v0.41.0`):**
+  Admin bulk actions (publish/unpublish/delete) and one-click record
+  **Duplicate**, collapsible field-by-field visual revision diff, Media &
+  component **Used in** reference panel, `GET /ready` database probe, and
+  WAL-safe online SQLite backups via `seder backup` (`VACUUM INTO`).
 
 ## Next horizons
 

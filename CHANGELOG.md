@@ -6,6 +6,32 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-16
+
+### Added
+
+- **Admin bulk actions and one-click record Duplicate:**
+  - Record tables now include row selection checkboxes, *Select all*, and a
+    `.ui-bulk-bar` toolbar (`POST /admin/{type}/bulk`) for batch **Publish**,
+    **Unpublish**, and **Delete** with per-record `TypePolicy` enforcement,
+    reference-deletion protection, and audit logging.
+  - Non-singleton, non-media records in the editor gain a **Duplicate** button
+    (`POST /admin/records/{id}/duplicate`) that clones the record as a new draft
+    with safe `-copy-...` slugs and redirects straight into the copy.
+- **Visual field-by-field revision diff:**
+  - Revision history rows in the editor now open a collapsible `<details>`
+    `.ui-diff` view comparing historical and current draft field values without
+    requiring JavaScript.
+- **Media and component "Used in" references panel:**
+  - `ContentService::referencing_records` surfaces all draft records referencing
+    a media item or reusable component (with record link, type badge, and field
+    path) directly in the editor.
+- **Operational readiness (`GET /ready` and `seder backup`):**
+  - `GET /ready` verifies live database connectivity (`200 OK` JSON or
+    `503 Service Unavailable`).
+  - `seder backup <output.db> [--force]` creates atomic, WAL-safe online SQLite
+    snapshots via `VACUUM INTO`.
+
 ## [0.40.0] - 2026-12-16
 
 ### Added

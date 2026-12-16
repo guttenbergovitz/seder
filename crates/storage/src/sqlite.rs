@@ -16,6 +16,49 @@ pub struct SqliteRepository {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// Creates a consistent online SQLite snapshot using `VACUUM INTO` (WAL-safe).
+pub fn backup_database(
+    database_url: &str,
+    destination: &std::path::Path,
+    force: bool,
+) -> Result<u64, Box<dyn Error + Send + Sync>> {
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        return Err(
+            "seder backup supports SQLite databases only; use pg_dump for PostgreSQL.".into(),
+        );
+    }
+    let source_path = database_url
+        .strip_prefix("sqlite://")
+        .unwrap_or(database_url);
+    if source_path == ":memory:" {
+        return Err("cannot back up an in-memory SQLite database".into());
+    }
+    if destination.exists() {
+        if force {
+            std::fs::remove_file(destination)?;
+        } else {
+            return Err(format!(
+                "backup destination '{}' already exists (pass --force to overwrite)",
+                destination.display()
+            )
+            .into());
+        }
+    }
+    if let Some(parent) = destination.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let conn = Connection::open(source_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let dest_str = destination
+        .to_str()
+        .ok_or("backup destination path must be valid UTF-8")?;
+    conn.execute("VACUUM INTO ?1", params![dest_str])?;
+    let bytes = std::fs::metadata(destination)?.len();
+    Ok(bytes)
+}
+
 fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     let data_json: String = row.get(2)?;
     let data = serde_json::from_str(&data_json).map_err(|error| {
@@ -2961,5 +3004,47 @@ mod tests {
 
         assert!(repo.delete(&base.id).await.unwrap());
         assert!(repo.list_translations(&base.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn backup_database_creates_consistent_standalone_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "seder-backup-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("live.db");
+        let dst = dir.join("snapshot.db");
+        let repo = crate::create_repository(src.to_str().unwrap())
+            .await
+            .unwrap();
+        let created = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Backed up"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+
+        let bytes = super::backup_database(src.to_str().unwrap(), &dst, false).unwrap();
+        assert!(bytes > 0);
+        // Without --force, overwriting fails.
+        assert!(super::backup_database(src.to_str().unwrap(), &dst, false).is_err());
+        // With --force, overwriting succeeds.
+        assert!(super::backup_database(src.to_str().unwrap(), &dst, true).is_ok());
+
+        let restored = crate::create_repository(dst.to_str().unwrap())
+            .await
+            .unwrap();
+        let fetched = restored.read(&created.id).await.unwrap().unwrap();
+        assert_eq!(fetched.data["title"], "Backed up");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

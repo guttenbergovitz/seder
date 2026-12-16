@@ -254,3 +254,40 @@ document.querySelectorAll('table.ui-table').forEach(table => {
   });
   table.classList.add('ui-table--stacked');
 });
+
+// Bulk selection bar (`[data-bulk-form]`) on record tables.
+document.querySelectorAll('[data-bulk-form]').forEach(form => {
+  const bar = form.querySelector('[data-bulk-bar]');
+  const countEl = form.querySelector('[data-bulk-count]');
+  const selectAll = form.querySelector('[data-bulk-select-all]');
+  const rowChecks = () => [...form.querySelectorAll('input[type="checkbox"][name="ids"]')];
+
+  const sync = () => {
+    const checks = rowChecks();
+    const selected = checks.filter(box => box.checked).length;
+    if (countEl) {
+      countEl.textContent = selected === 1 ? '1 selected' : `${selected} selected`;
+    }
+    if (bar) {
+      bar.hidden = selected === 0;
+    }
+    if (selectAll && checks.length > 0) {
+      selectAll.checked = selected === checks.length;
+      selectAll.indeterminate = selected > 0 && selected < checks.length;
+    }
+  };
+
+  selectAll?.addEventListener('change', () => {
+    const next = Boolean(selectAll.checked);
+    rowChecks().forEach(box => {
+      box.checked = next;
+    });
+    sync();
+  });
+  form.addEventListener('change', event => {
+    if (event.target?.matches?.('input[type="checkbox"][name="ids"]')) {
+      sync();
+    }
+  });
+  sync();
+});

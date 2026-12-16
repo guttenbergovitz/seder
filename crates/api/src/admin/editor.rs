@@ -155,6 +155,19 @@ async fn editor_response_inner(
             revisions = list;
         }
     }
+    let used_in = if let Some(id) = record_id {
+        if record_type == MEDIA_TYPE || state.registry.components.contains_key(record_type) {
+            state
+                .service
+                .referencing_records(record_type, id)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let status = if errors.is_empty() {
         StatusCode::OK
     } else {
@@ -182,6 +195,7 @@ async fn editor_response_inner(
                 schedule_feedback,
                 locale: locale_ctx.as_ref(),
                 has_consumer_preview,
+                used_in: &used_in,
             }),
             csrf_token,
             errors,
@@ -348,6 +362,7 @@ pub(super) struct EditorRecord<'a> {
     pub(super) schedule_feedback: Option<&'a schedule::Feedback<'a>>,
     pub(super) locale: Option<&'a EditorLocaleContext>,
     pub(super) has_consumer_preview: bool,
+    pub(super) used_in: &'a [(storage::Record, String)],
 }
 
 #[cfg(test)]
@@ -388,6 +403,7 @@ pub(super) fn render_editor_with_policy(
     let record_id = record.as_ref().map(|record| record.id);
     let current_revision = record.as_ref().and_then(|record| record.current_revision);
     let revisions = record.as_ref().map_or(&[][..], |record| record.revisions);
+    let used_in = record.as_ref().map_or(&[][..], |record| record.used_in);
     let publication = record.as_ref().and_then(|record| record.publication);
     let locale_ctx = record.as_ref().and_then(|record| record.locale);
     let has_consumer_preview = record
@@ -440,6 +456,18 @@ pub(super) fn render_editor_with_policy(
                 "<a class='button button-secondary' href='/admin/records/{}/consumer-preview{locale_qs}' target='_blank' rel='noopener'>{}<span>Live preview ↗</span></a>",
                 escape_html(id),
                 icon(Icon::Eye),
+            ));
+        }
+        let can_duplicate = record_type != MEDIA_TYPE
+            && !registry.singletons.contains_key(record_type)
+            && policy.is_none_or(|p| {
+                p.scope_for(application::Action::Create) != application::AccessScope::None
+            });
+        if can_duplicate {
+            content.push_str(&format!(
+                "<form method='post' action='/admin/records/{}/duplicate'><input type='hidden' name='csrf_token' value='{}'><button type='submit' class='button button-secondary'>Duplicate</button></form>",
+                escape_html(id),
+                escape_html(csrf_token),
             ));
         }
     }
@@ -827,8 +855,20 @@ pub(super) fn render_editor_with_policy(
                     if changed.is_empty() {
                         String::from("<p class='revision-diff'>Identical to current draft</p>")
                     } else {
+                        let mut diff_items = String::new();
+                        for field_key in &changed {
+                            let old_val = format_diff_value(rev.data.get(field_key));
+                            let new_val =
+                                format_diff_value(active_data.and_then(|cur| cur.get(field_key)));
+                            diff_items.push_str(&format!(
+                                "<div class='ui-diff__item'><span class='ui-diff__field'>{}</span><p class='ui-diff__old'>- {}</p><p class='ui-diff__new'>+ {}</p></div>",
+                                escape_html(field_key),
+                                escape_html(&old_val),
+                                escape_html(&new_val),
+                            ));
+                        }
                         format!(
-                            "<p class='revision-diff'>Differs in: {}</p>",
+                            "<details class='ui-details revision-diff-details'><summary>Differs in: {}</summary><div class='ui-diff'>{diff_items}</div></details>",
                             escape_html(&changed.join(", ")),
                         )
                     }
@@ -855,6 +895,31 @@ pub(super) fn render_editor_with_policy(
                 "<details class='ui-details revision-history'><summary><span>Revision history</span>{}</summary><div class='revision-history__body'>{}</div></details>",
                 ui::badge(&revisions.len().to_string(), ui::BadgeTone::Neutral),
                 ui::data_table("ui-table", &["Revision", "Saved", "Action"], &rows),
+            ));
+        }
+        if record_type == MEDIA_TYPE || registry.components.contains_key(record_type) {
+            let body = if used_in.is_empty() {
+                String::from("<p class='field-note'>Not referenced by any saved draft.</p>")
+            } else {
+                let mut ref_rows = String::new();
+                for (ref_record, field_path) in used_in {
+                    let label = registry
+                        .get_type(&ref_record.record_type)
+                        .and_then(|def| schema::label::record_label(def, &ref_record.data))
+                        .unwrap_or_else(|| ref_record.id.clone());
+                    let type_badge = ui::badge(&ref_record.record_type, ui::BadgeTone::Neutral);
+                    ref_rows.push_str(&format!(
+                        "<tr><td><a class='ui-link' href='/admin/records/{}/edit'><strong>{}</strong></a></td><td>{type_badge}</td><td class='ui-table__cell--mono'><code>{}</code></td></tr>",
+                        escape_html(&ref_record.id),
+                        escape_html(&label),
+                        escape_html(field_path),
+                    ));
+                }
+                ui::data_table("ui-table", &["Record", "Type", "Field"], &ref_rows)
+            };
+            content.push_str(&format!(
+                "<details class='ui-details revision-history' open><summary><span>Used in</span>{}</summary><div class='revision-history__body'>{body}</div></details>",
+                ui::badge(&used_in.len().to_string(), ui::BadgeTone::Neutral),
             ));
         }
     }
@@ -963,6 +1028,23 @@ pub(super) async fn drawer_form_response(
     html.push_str(&datalists);
     html.push_str("</form>");
     (status, [(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
+}
+
+fn format_diff_value(value: Option<&Value>) -> String {
+    const MAX_LEN: usize = 220;
+    let raw = match value {
+        None | Some(Value::Null) => "(empty)".to_string(),
+        Some(Value::String(text)) if text.trim().is_empty() => "(empty)".to_string(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "(value)".to_string()),
+    };
+    let mut chars = raw.chars();
+    let truncated: String = chars.by_ref().take(MAX_LEN).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
 }
 
 fn diff_field_names(active: Option<&Value>, historical: &Value) -> Vec<String> {
