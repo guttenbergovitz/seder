@@ -1347,6 +1347,61 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn get_user_by_email(
+        &self,
+        email: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let email = email.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let user = conn
+                .query_row(
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at, email
+                     FROM users WHERE email = ?1",
+                    [&email],
+                    user_from_row,
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(user)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn set_user_email(
+        &self,
+        id: &str,
+        email: Option<&str>,
+        updated_at: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let id = id.to_string();
+        let email = email.map(str::to_string);
+        let updated_at = updated_at.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let result = conn.execute(
+                "UPDATE users SET email = ?1, updated_at = ?2 WHERE id = ?3",
+                params![email, updated_at, id],
+            );
+            match result {
+                Ok(0) => Err(Box::new(AuthError::NotFound(id)) as Box<dyn Error + Send + Sync>),
+                Ok(_) => Ok(()),
+                Err(rusqlite::Error::SqliteFailure(error, Some(message)))
+                    if error.code == rusqlite::ErrorCode::ConstraintViolation
+                        && message.contains("users.email") =>
+                {
+                    Err(Box::new(AuthError::EmailTaken(email.unwrap_or_default()))
+                        as Box<dyn Error + Send + Sync>)
+                }
+                Err(error) => Err(Box::new(error) as Box<dyn Error + Send + Sync>),
+            }
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn get_user_by_identity(
         &self,
         issuer: &str,
@@ -1448,6 +1503,13 @@ impl Repository for SqliteRepository {
                 ],
             ) {
                 Ok(_) => Ok::<_, Box<dyn Error + Send + Sync>>(user),
+                Err(rusqlite::Error::SqliteFailure(error, Some(message)))
+                    if error.code == rusqlite::ErrorCode::ConstraintViolation
+                        && message.contains("users.email") =>
+                {
+                    Err(Box::new(AuthError::EmailTaken(user.email.unwrap_or_default()))
+                        as Box<dyn Error + Send + Sync>)
+                }
                 Err(rusqlite::Error::SqliteFailure(error, _))
                     if error.code == rusqlite::ErrorCode::ConstraintViolation =>
                 {
@@ -3320,6 +3382,60 @@ mod tests {
         // The same subject from another issuer is a different identity.
         assert!(repo
             .get_user_by_identity("https://other.example", "sub-1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn email_is_unique_and_can_be_set_or_cleared() {
+        let repo = test_repo().await;
+        let user = |id: &str, email: Option<&str>| User {
+            id: id.into(),
+            username: format!("{id}-name"),
+            password_hash: "hash".into(),
+            role: Role::parse("editor").unwrap(),
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+            email: email.map(str::to_string),
+        };
+        repo.create_user(&user("user-1", Some("a@example.com")))
+            .await
+            .unwrap();
+        repo.create_user(&user("user-2", None)).await.unwrap();
+
+        let taken = repo
+            .create_user(&user("user-3", Some("a@example.com")))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            taken.downcast_ref::<AuthError>(),
+            Some(AuthError::EmailTaken(_))
+        ));
+        let taken = repo
+            .set_user_email("user-2", Some("a@example.com"), "2")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            taken.downcast_ref::<AuthError>(),
+            Some(AuthError::EmailTaken(_))
+        ));
+
+        repo.set_user_email("user-2", Some("b@example.com"), "2")
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_user_by_email("b@example.com")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "user-2"
+        );
+        repo.set_user_email("user-2", None, "3").await.unwrap();
+        assert!(repo
+            .get_user_by_email("b@example.com")
             .await
             .unwrap()
             .is_none());

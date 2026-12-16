@@ -1416,6 +1416,50 @@ impl Repository for PostgresRepository {
         row.map(user_from_pg_row).transpose()
     }
 
+    async fn get_user_by_email(
+        &self,
+        email: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT id, username, password_hash, role, active, created_at, updated_at, email
+                 FROM users WHERE email = $1",
+                &[&email],
+            )
+            .await?;
+        row.map(user_from_pg_row).transpose()
+    }
+
+    async fn set_user_email(
+        &self,
+        id: &str,
+        email: Option<&str>,
+        updated_at: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let result = client
+            .execute(
+                "UPDATE users SET email = $1, updated_at = $2 WHERE id = $3",
+                &[&email, &updated_at, &id],
+            )
+            .await;
+        match result {
+            Ok(0) => Err(Box::new(AuthError::NotFound(id.to_string()))),
+            Ok(_) => Ok(()),
+            Err(error)
+                if error
+                    .as_db_error()
+                    .is_some_and(|db| db.constraint() == Some("idx_users_email")) =>
+            {
+                Err(Box::new(AuthError::EmailTaken(
+                    email.unwrap_or_default().to_string(),
+                )))
+            }
+            Err(error) => Err(Box::new(error)),
+        }
+    }
+
     async fn get_user_by_identity(
         &self,
         issuer: &str,
@@ -1509,6 +1553,15 @@ impl Repository for PostgresRepository {
             .await
         {
             Ok(_) => Ok(user.clone()),
+            Err(error)
+                if error
+                    .as_db_error()
+                    .is_some_and(|db| db.constraint() == Some("idx_users_email")) =>
+            {
+                Err(Box::new(AuthError::EmailTaken(
+                    user.email.clone().unwrap_or_default(),
+                )))
+            }
             Err(error)
                 if error
                     .as_db_error()

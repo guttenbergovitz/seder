@@ -271,6 +271,7 @@ pub struct ApiToken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthError {
     UsernameTaken(String),
+    EmailTaken(String),
     LastActiveAdmin,
     NotFound(String),
     RoleSlugInvalid(String),
@@ -283,6 +284,12 @@ impl fmt::Display for AuthError {
         match self {
             Self::UsernameTaken(username) => {
                 write!(formatter, "username '{username}' is already taken")
+            }
+            Self::EmailTaken(email) => {
+                write!(
+                    formatter,
+                    "email '{email}' is already used by another account"
+                )
             }
             Self::LastActiveAdmin => write!(
                 formatter,

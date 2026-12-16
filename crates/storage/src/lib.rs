@@ -566,6 +566,18 @@ pub trait Repository: Send + Sync {
         username: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>>;
     /// Returns the local user linked to an external OIDC identity (ADR 0084).
+    /// Finds the account whose stored (lower-cased) email matches exactly.
+    async fn get_user_by_email(
+        &self,
+        email: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>>;
+    /// Sets or clears an account's email. Fails with `EmailTaken` when another account holds it.
+    async fn set_user_email(
+        &self,
+        id: &str,
+        email: Option<&str>,
+        updated_at: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn get_user_by_identity(
         &self,
         issuer: &str,
