@@ -1416,18 +1416,25 @@ impl ContentService {
         }
     }
 
+    /// Moves a record to the Trash (ADR 0083). The record is unpublished, its
+    /// schedule is cancelled and it disappears from every active read path
+    /// until it is restored or permanently purged.
     pub async fn delete_draft(&self, id: &str) -> Result<bool, ApplicationError> {
-        let pre_delete = if self.media.is_some() || !self.registry.webhooks.is_empty() {
-            self.preview(id).await?
-        } else {
+        self.delete_draft_by(id, None).await
+    }
+
+    pub async fn delete_draft_by(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+    ) -> Result<bool, ApplicationError> {
+        let pre_delete = if self.registry.webhooks.is_empty() {
             None
+        } else {
+            self.preview(id).await?
         };
-        let media_kind = pre_delete
-            .as_ref()
-            .filter(|record| record.record_type == MEDIA_TYPE)
-            .and_then(|record| record.data["mime"].as_str().and_then(MediaKind::from_mime));
-        let deleted = self.delete_record(id).await?;
-        if deleted {
+        let trashed = self.trash_record(id, deleted_by).await?;
+        if trashed {
             let _ = self.repository.delete_search_document(id, None, None).await;
             if let Some(record) = pre_delete {
                 webhooks::dispatch_async(
@@ -1437,7 +1444,81 @@ impl ContentService {
                 );
             }
         }
-        if let (true, Some(store), Some(kind)) = (deleted, &self.media, media_kind) {
+        Ok(trashed)
+    }
+
+    /// Lists trashed records, most recently deleted first.
+    pub async fn list_trash(
+        &self,
+        record_type: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<storage::TrashedRecord>, ApplicationError> {
+        self.repository
+            .list_trashed(record_type, limit, offset)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn read_trashed(
+        &self,
+        id: &str,
+    ) -> Result<Option<storage::TrashedRecord>, ApplicationError> {
+        self.repository
+            .read_trashed(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// Returns a trashed record to the active set as an unpublished draft.
+    /// Restoring re-validates slug uniqueness and relation targets, so a slug
+    /// or target taken in the meantime is reported instead of overwritten.
+    pub async fn restore_record(&self, id: &str) -> Result<Option<Record>, ApplicationError> {
+        let Some(trashed) = self.read_trashed(id).await? else {
+            return Ok(None);
+        };
+        let record = trashed.record;
+        let references = self.validate_shape(&record.record_type, &record.data)?;
+        self.check_slug_uniqueness(
+            &record.record_type,
+            &record.data,
+            record.locale.as_deref(),
+            Some(&record.id),
+        )
+        .await?;
+        let restored = self
+            .repository
+            .restore_checked(id, references)
+            .await
+            .map_err(record_write_error)?;
+        if restored {
+            self.index_record(&record, SearchScope::Draft).await;
+            Ok(Some(record))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Permanently removes a trashed record, its revisions, translations and,
+    /// for media items, the stored original and every derived variant.
+    pub async fn purge_record(&self, id: &str) -> Result<bool, ApplicationError> {
+        let media_kind = match (&self.media, self.read_trashed(id).await?) {
+            (Some(_), Some(trashed)) if trashed.record.record_type == MEDIA_TYPE => {
+                trashed.record.data["mime"]
+                    .as_str()
+                    .and_then(MediaKind::from_mime)
+            }
+            _ => None,
+        };
+        let purged = self
+            .repository
+            .purge_trashed(id)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        if purged {
+            let _ = self.repository.delete_search_document(id, None, None).await;
+        }
+        if let (true, Some(store), Some(kind)) = (purged, &self.media, media_kind) {
             // ponytail: a failed removal leaves an orphaned file, never a
             // dangling reference; a storage sweep can reclaim it later.
             if let Err(error) = store.remove(id, kind).await {
@@ -1447,15 +1528,59 @@ impl ContentService {
                 eprintln!("failed to purge media variants of {id}: {error}");
             }
         }
-        Ok(deleted)
+        Ok(purged)
     }
 
-    async fn delete_record(&self, id: &str) -> Result<bool, ApplicationError> {
+    /// Permanently removes trashed records deleted at least `retention_days`
+    /// before `now` (Unix seconds) and reports how many were purged.
+    pub async fn purge_expired_trash(
+        &self,
+        now: i64,
+        retention_days: u64,
+    ) -> Result<usize, ApplicationError> {
+        const PAGE: usize = 200;
+        let cutoff = now.saturating_sub(
+            i64::try_from(retention_days.saturating_mul(86_400)).unwrap_or(i64::MAX),
+        );
+        let mut expired = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self.list_trash(None, PAGE, offset).await?;
+            let count = page.len();
+            expired.extend(
+                page.into_iter()
+                    .filter(|item| {
+                        item.deleted_at
+                            .parse::<i64>()
+                            .is_ok_and(|deleted_at| deleted_at <= cutoff)
+                    })
+                    .map(|item| item.record.id),
+            );
+            if count < PAGE {
+                break;
+            }
+            offset += PAGE;
+        }
+        let mut purged = 0;
+        for id in expired {
+            if self.purge_record(&id).await? {
+                purged += 1;
+            }
+        }
+        Ok(purged)
+    }
+
+    async fn trash_record(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+    ) -> Result<bool, ApplicationError> {
         let target_id = id.to_string();
         let registry = Arc::clone(&self.registry);
         self.repository
-            .delete_with_reference_check(
+            .trash_checked(
                 id,
+                deleted_by,
                 Some(Box::new(move |target_type, source_type, data| {
                     record_references(&registry, source_type, data)
                         .into_iter()
@@ -2757,6 +2882,13 @@ collections:
             .unwrap()
             .is_some());
         assert!(service.delete_draft(&media.id).await.unwrap());
+        assert!(
+            root.join("originals")
+                .join(format!("{}.png", media.id))
+                .exists(),
+            "trashing keeps the original until the record is purged"
+        );
+        assert!(service.purge_record(&media.id).await.unwrap());
         assert!(!root
             .join("originals")
             .join(format!("{}.png", media.id))
@@ -2968,6 +3100,8 @@ collections:
         assert!(cached_files() > 0);
         service.delete_draft(&media.id).await.unwrap();
         service.delete_draft(&svg.id).await.unwrap();
+        service.purge_record(&media.id).await.unwrap();
+        service.purge_record(&svg.id).await.unwrap();
         assert_eq!(cached_files(), 0, "deleting media purges its variants");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3530,5 +3664,66 @@ collections:
             .await
             .unwrap();
         assert_eq!(overridden.data["slug"], "wlasny-slug");
+    }
+
+    #[tokio::test]
+    async fn trashed_records_leave_active_reads_and_restore_or_purge_cleanly() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      slug: {type: slug}
+"#,
+            )
+            .unwrap(),
+        );
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = ContentService::new(registry, repository);
+        let first = service
+            .create_draft("articles", json!({"title": "One", "slug": "hello"}))
+            .await
+            .unwrap();
+
+        assert!(service
+            .delete_draft_by(&first.id, Some("user-1"))
+            .await
+            .unwrap());
+        assert!(service.preview(&first.id).await.unwrap().is_none());
+        let trashed = service.read_trashed(&first.id).await.unwrap().unwrap();
+        assert_eq!(trashed.deleted_by.as_deref(), Some("user-1"));
+        assert_eq!(service.list_trash(None, 10, 0).await.unwrap().len(), 1);
+
+        // A trashed record does not hold its slug.
+        let replacement = service
+            .create_draft("articles", json!({"title": "Two", "slug": "hello"}))
+            .await
+            .unwrap();
+        // Restoring now collides with the live slug and must fail without overwriting.
+        assert!(matches!(
+            service.restore_record(&first.id).await,
+            Err(ApplicationError::Validation(_))
+        ));
+        assert!(service.read_trashed(&first.id).await.unwrap().is_some());
+
+        assert!(service.delete_draft(&replacement.id).await.unwrap());
+        let restored = service.restore_record(&first.id).await.unwrap().unwrap();
+        assert_eq!(restored.data["slug"], "hello");
+        assert!(service.read_trashed(&first.id).await.unwrap().is_none());
+        assert!(service.preview(&first.id).await.unwrap().is_some());
+
+        // Retention: nothing is old enough at t=0; everything is at a far-future clock.
+        assert!(service.delete_draft(&first.id).await.unwrap());
+        assert_eq!(service.purge_expired_trash(0, 1).await.unwrap(), 0);
+        assert_eq!(service.purge_expired_trash(i64::MAX, 1).await.unwrap(), 2);
+        assert!(service.list_trash(None, 10, 0).await.unwrap().is_empty());
     }
 }
