@@ -22,7 +22,7 @@ to the product contract.
     they affect the reader.
   - Added an introduction covering the name, the reasons for a headless, self-hosted
     CMS, the problems addressed for each role, and the role of AI.
-- **Proposed ADR 0085** for opt-in editorial approval, approval bound to a revision,
+- **Accepted ADR 0085** for opt-in editorial approval, approval bound to a revision,
   and scheduling through GraphQL and REST. No behaviour change yet.
 
 ## [0.43.0] - 2026-12-16

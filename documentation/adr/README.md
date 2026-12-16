@@ -108,4 +108,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0082 | [OpenAPI 3.1 specification, TypeScript codegen, and REST relation expansion](0082-openapi-typescript-codegen-and-rest-expand.md) | Accepted |
 | 0083 | [Soft delete (Trash) and retention lifecycle](0083-soft-delete-trash-and-retention.md) | Accepted |
 | 0084 | [Optional OpenID Connect single sign-on](0084-oidc-single-sign-on.md) | Accepted |
-| 0085 | [Editorial approval and scheduled revisions](0085-editorial-approval-and-scheduled-revisions.md) | Proposed |
+| 0085 | [Editorial approval and scheduled revisions](0085-editorial-approval-and-scheduled-revisions.md) | Accepted |

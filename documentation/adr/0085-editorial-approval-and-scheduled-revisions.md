@@ -1,6 +1,6 @@
 # ADR 0085: Editorial approval and scheduled revisions
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-17
 
 ## Context
