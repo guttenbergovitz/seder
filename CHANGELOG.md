@@ -6,6 +6,33 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.39.2] - 2026-12-16
+
+### Added
+
+- **RFC 9110 HTTP caching on public REST delivery:**
+  - Published single-record endpoints (`GET /api/v1/content/{type}/{id}`,
+    `GET /api/v1/content/{type}/by-slug/{slug}`, and
+    `GET /api/v1/singletons/{type}`) emit `ETag` (distinct JSON `"{rev}"` and
+    Markdown `"{rev}-md"` validators), `Cache-Control`, and `Vary: Accept`, and
+    return `304 Not Modified` on matching `If-None-Match` headers.
+  - Published collection list and search endpoints (`GET /api/v1/content/{type}`,
+    `GET /api/v1/search`, `GET /api/v1/search/suggest`) emit
+    `Cache-Control: public, max-age=..., stale-while-revalidate=...`.
+  - Configurable TTL via `PUBLIC_CACHE_MAX_AGE` (default `60` seconds, clamped
+    to `86400`, `0` switches to `no-cache`) and per-content-type
+    `constants.cache_seconds` in YAML.
+  - Private, draft, preview, and audit endpoints continue to enforce
+    `Cache-Control: private, no-store`.
+
+### Changed
+
+- Darker recessed `--code-bg` surface for code blocks across the Royal, Dark,
+  and Light themes in both the Zola documentation site and the Admin UI.
+- Responsive mobile layout for the Zola documentation site: single-column card
+  grids on narrow screens, compact non-overflowing topbar, scrollable prose
+  tables, and stacked search results.
+
 ## [0.39.1] - 2026-12-16
 
 ### Added

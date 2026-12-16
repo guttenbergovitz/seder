@@ -30,6 +30,8 @@ curl "http://127.0.0.1:3000/llms-full.txt"
 
 Passing `Accept: text/markdown` or `?format=markdown` on any single-record REST endpoint (`/content/{type}/{id}`, `/content/{type}/by-slug/{slug}`, or `/singletons/{type}`) returns deterministic Markdown with YAML frontmatter plus `X-Seder-Revision`, `X-Seder-Content-Hash`, and `Vary: Accept` headers.
 
+All public single-record endpoints emit strong `ETag` headers, `Cache-Control: public, max-age=60, stale-while-revalidate=300` (configurable globally via `PUBLIC_CACHE_MAX_AGE` or per content type via `constants.cache_seconds`), and return `304 Not Modified` on matching `If-None-Match` requests (RFC 9110). Draft and signed-preview responses always emit `Cache-Control: private, no-store`.
+
 ## Authenticated writes and concurrency
 
 Mint a personal API bearer token under **My account** (`/admin/account`) and send `Authorization: Bearer <token>`:

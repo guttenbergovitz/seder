@@ -15,6 +15,97 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+const DEFAULT_PUBLIC_CACHE_MAX_AGE: u64 = 60;
+const MAX_PUBLIC_CACHE_MAX_AGE: u64 = 86_400;
+
+fn public_cache_max_age(state: &AppState, record_type: Option<&str>) -> u64 {
+    if let Some(type_key) = record_type {
+        if let Some(seconds) = state
+            .content_registry
+            .get_type(type_key)
+            .and_then(|def| def.constants.get("cache_seconds"))
+            .and_then(Value::as_u64)
+        {
+            return seconds.min(MAX_PUBLIC_CACHE_MAX_AGE);
+        }
+    }
+    std::env::var("PUBLIC_CACHE_MAX_AGE")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|secs| secs.min(MAX_PUBLIC_CACHE_MAX_AGE))
+        .unwrap_or(DEFAULT_PUBLIC_CACHE_MAX_AGE)
+}
+
+fn public_cache_control(state: &AppState, record_type: Option<&str>) -> HeaderValue {
+    let max_age = public_cache_max_age(state, record_type);
+    if max_age == 0 {
+        HeaderValue::from_static("public, no-cache")
+    } else {
+        let swr = max_age.saturating_mul(5).min(MAX_PUBLIC_CACHE_MAX_AGE);
+        HeaderValue::from_str(&format!(
+            "public, max-age={max_age}, stale-while-revalidate={swr}"
+        ))
+        .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60"))
+    }
+}
+
+/// RFC 9110 §13.1.2 weak comparison for `If-None-Match`.
+fn strip_weak_etag(tag: &str) -> &str {
+    let t = tag.trim();
+    t.strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = strip_weak_etag(etag);
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        value.to_str().ok().is_some_and(|raw| {
+            raw.split(',').any(|candidate| {
+                let c = candidate.trim();
+                c == "*" || strip_weak_etag(c) == target
+            })
+        })
+    })
+}
+
+fn public_record_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    resolved: ResolvedRecord,
+    format_param: Option<&str>,
+) -> Response {
+    let is_markdown = crate::llms::wants_markdown(headers, format_param);
+    let etag = if is_markdown {
+        format!("\"{}-md\"", resolved.record.revision)
+    } else {
+        format!("\"{}\"", resolved.record.revision)
+    };
+    let cache_control = public_cache_control(state, Some(&resolved.record.record_type));
+    if if_none_match_matches(headers, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        let h = response.headers_mut();
+        h.insert(header::CACHE_CONTROL, cache_control);
+        h.insert(header::VARY, HeaderValue::from_static("Accept"));
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, value);
+        }
+        return response;
+    }
+    let mut response = if is_markdown {
+        crate::llms::markdown_record_response(&state.content_registry, &resolved, true)
+    } else {
+        (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
+    };
+    let h = response.headers_mut();
+    h.insert(header::CACHE_CONTROL, cache_control);
+    h.insert(header::VARY, HeaderValue::from_static("Accept"));
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, value);
+    }
+    response
+}
+
 pub fn router() -> Router {
     Router::new()
         .route(
@@ -316,11 +407,16 @@ async fn search_published(
     {
         Ok(results) => {
             let results: Vec<RestSearchHit> = results.into_iter().map(Into::into).collect();
-            Json(serde_json::json!({
+            let mut response = Json(serde_json::json!({
                 "query": query.q.trim(),
                 "results": results,
             }))
-            .into_response()
+            .into_response();
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                public_cache_control(&state, record_type),
+            );
+            response
         }
         Err(error) => map_app_error(error),
     }
@@ -355,11 +451,16 @@ async fn suggest_published(
     {
         Ok(suggestions) => {
             let suggestions: Vec<RestSearchHit> = suggestions.into_iter().map(Into::into).collect();
-            Json(serde_json::json!({
+            let mut response = Json(serde_json::json!({
                 "query": query.q.trim(),
                 "suggestions": suggestions,
             }))
-            .into_response()
+            .into_response();
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                public_cache_control(&state, record_type),
+            );
+            response
         }
         Err(error) => map_app_error(error),
     }
@@ -748,14 +849,19 @@ async fn list_content(
         Ok(records) => {
             let items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
             let count = items.len();
-            (
+            let mut response = (
                 StatusCode::OK,
                 Json(json!({
                     "items": items,
                     "meta": { "limit": limit, "offset": offset, "count": count }
                 })),
             )
-                .into_response()
+                .into_response();
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                public_cache_control(&state, Some(&record_type)),
+            );
+            response
         }
         Err(error) => map_app_error(error),
     }
@@ -787,18 +893,7 @@ async fn get_content_by_slug(
         .await
     {
         Ok(Some(resolved)) => {
-            if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
-                return crate::llms::markdown_record_response(
-                    &state.content_registry,
-                    &resolved,
-                    true,
-                );
-            }
-            let mut response = (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
-            response
-                .headers_mut()
-                .insert(header::VARY, HeaderValue::from_static("Accept"));
-            response
+            public_record_response(&state, &headers, resolved, query.format.as_deref())
         }
         Ok(None) => problem(
             StatusCode::NOT_FOUND,
@@ -878,22 +973,7 @@ async fn get_content(
         .await
     {
         Ok(Some(resolved)) if resolved.record.record_type == record_type => {
-            if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
-                return crate::llms::markdown_record_response(
-                    &state.content_registry,
-                    &resolved,
-                    true,
-                );
-            }
-            let etag = format!("\"{}\"", resolved.record.revision);
-            let mut response = (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
-            response
-                .headers_mut()
-                .insert(header::VARY, HeaderValue::from_static("Accept"));
-            if let Ok(value) = HeaderValue::from_str(&etag) {
-                response.headers_mut().insert(header::ETAG, value);
-            }
-            response
+            public_record_response(&state, &headers, resolved, query.format.as_deref())
         }
         Ok(_) => problem(
             StatusCode::NOT_FOUND,
@@ -979,18 +1059,7 @@ async fn get_singleton(
         .await
     {
         Ok(Some(resolved)) => {
-            if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
-                return crate::llms::markdown_record_response(
-                    &state.content_registry,
-                    &resolved,
-                    true,
-                );
-            }
-            let mut response = (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
-            response
-                .headers_mut()
-                .insert(header::VARY, HeaderValue::from_static("Accept"));
-            response
+            public_record_response(&state, &headers, resolved, query.format.as_deref())
         }
         Ok(None) => problem(
             StatusCode::NOT_FOUND,
@@ -3782,5 +3851,157 @@ collections:
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn public_rest_supports_conditional_304_and_cache_control_constants() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    constants:
+      cache_seconds: 120
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            registry.clone(),
+            repo.clone(),
+        ));
+        let graphql = crate::build_schema(registry.clone(), service.clone());
+        let state = crate::admin::AppState::new(
+            service,
+            registry,
+            graphql,
+            None,
+            None,
+            std::path::PathBuf::from("themes/default/templates/record.html"),
+            false,
+        );
+        let runtime = Arc::new(crate::admin::settings::Runtime::new(state.clone(), None));
+        let app = crate::admin::router(state, runtime, false);
+        repo.create_user(&User {
+            id: "u-editor".into(),
+            username: "editor".into(),
+            password_hash: "hash".into(),
+            role: Role::Editor,
+            active: true,
+            created_at: "0".into(),
+            updated_at: "0".into(),
+        })
+        .await
+        .unwrap();
+        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+            .await
+            .unwrap();
+
+        let (status, _, created) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Cacheable Post","slug":"cacheable-post"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap();
+
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/content/articles/{id}/publish"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 1. Public GET emits ETag, Vary: Accept, and per-type constants.cache_seconds.
+        let (status, headers, _) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content/articles/by-slug/cacheable-post")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "public, max-age=120, stale-while-revalidate=600"
+        );
+        assert_eq!(headers[header::VARY], "Accept");
+        let etag = headers[header::ETAG].to_str().unwrap().to_string();
+
+        // 2. Conditional GET with matching ETag (and weak W/ ETag) returns 304 Not Modified.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/content/articles/by-slug/cacheable-post")
+                    .header(header::IF_NONE_MATCH, format!("W/{etag}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp.headers()[header::ETAG], etag.as_str());
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.is_empty());
+
+        // 3. Updating and re-publishing advances ETag so old If-None-Match gets 200 OK.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/content/articles/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Cacheable Post v2","slug":"cacheable-post"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/content/articles/{id}/publish"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, headers2, body2) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content/articles/by-slug/cacheable-post")
+                .header(header::IF_NONE_MATCH, etag.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body2["data"]["title"], "Cacheable Post v2");
+        assert_ne!(headers2[header::ETAG].to_str().unwrap(), etag);
     }
 }

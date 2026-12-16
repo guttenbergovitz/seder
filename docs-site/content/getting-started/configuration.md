@@ -16,6 +16,7 @@ Seder reads runtime configuration from process environment variables. In local d
 | `SCHEMA_PATH` | `./contenttypes.yaml` | Path to the root YAML schema file (which may `imports:` additional files). |
 | `TEMPLATE_PATH` | `./themes/default/templates/record.html` | Template path for legacy built-in HTML routes (only used when `ENABLE_PUBLIC_HTML=1`). |
 | `COOKIE_SECURE` | `1` | Sets the `Secure` attribute on session cookies. Set to `0` **only** for plain HTTP local development. |
+| `PUBLIC_CACHE_MAX_AGE` | `60` | Default `max-age` (seconds) for public REST `Cache-Control` (`stale-while-revalidate` is `5×`). Override per content type with `constants.cache_seconds`; set `0` for `public, no-cache`. |
 
 ## Media library
 
