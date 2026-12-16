@@ -7,6 +7,7 @@ mod forms;
 mod forms_inbox;
 mod mcp_settings;
 mod media;
+mod oidc;
 mod roles;
 mod schedule;
 mod seo;
@@ -85,6 +86,7 @@ pub struct AppState {
     pub public_html_enabled: bool,
     pub preview: crate::preview_token::PreviewConfig,
     pub git_mirror: Option<crate::content_sync::GitMirror>,
+    pub oidc: Option<Arc<crate::oidc::OidcService>>,
 }
 
 impl AppState {
@@ -109,7 +111,13 @@ impl AppState {
             public_html_enabled: true,
             preview: crate::preview_token::PreviewConfig::from_env(),
             git_mirror: None,
+            oidc: None,
         }
+    }
+
+    pub fn with_oidc(mut self, service: crate::oidc::OidcService) -> Self {
+        self.oidc = Some(Arc::new(service));
+        self
     }
 
     pub fn with_public_html(mut self, enabled: bool) -> Self {
@@ -256,6 +264,8 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
 pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enabled: bool) -> Router {
     let login = Router::new()
         .route("/login", get(login_page).post(login))
+        .route("/oidc/login", get(oidc::start))
+        .route("/oidc/callback", get(oidc::callback))
         .route("/assets/{*path}", get(admin_asset));
     let protected = Router::new()
         .route("/dashboard", get(dashboard))

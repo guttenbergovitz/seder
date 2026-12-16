@@ -15,6 +15,7 @@ mod init;
 mod llms;
 mod mcp;
 mod migrate;
+mod oidc;
 mod preview_token;
 mod rest;
 mod roles_cli;
@@ -298,6 +299,8 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let git_mirror = content_sync::GitMirrorConfig::from_env()
         .map(|cfg| content_sync::GitMirror::spawn(cfg, service.clone(), registry.clone()));
     service.apply_due_schedules(publication_clock()?).await?;
+    // OIDC sign-in is opt-in: set only when the OIDC_* variables are present (ADR 0084).
+    let oidc_config = oidc::OidcConfig::from_env()?;
     let mut app_state = AppState::new(
         service,
         registry,
@@ -321,6 +324,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     );
     if let Some(mirror) = git_mirror {
         app_state = app_state.with_git_mirror(mirror);
+    }
+
+    if let Some(config) = oidc_config {
+        app_state = app_state.with_oidc(oidc::OidcService::new(config));
     }
 
     let editor = if env::var("ENABLE_SCHEMA_EDITOR").as_deref() == Ok("1") {

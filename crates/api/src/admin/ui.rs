@@ -386,6 +386,20 @@ pub fn button(
     )
 }
 
+/// Link styled as a button, for navigation that needs no form or CSRF token.
+pub fn link_button(variant: ButtonVariant, label: &str, href: &str) -> String {
+    let variant = match variant {
+        ButtonVariant::Primary => "primary",
+        ButtonVariant::Secondary => "secondary",
+        ButtonVariant::Danger => "danger",
+    };
+    format!(
+        "<a class='button button-{variant}' href='{}'><span>{}</span></a>",
+        escape_html(href),
+        escape_html(label)
+    )
+}
+
 pub(super) fn form_action(variant: ButtonVariant, label: &str, intent: &str) -> String {
     action(
         variant,

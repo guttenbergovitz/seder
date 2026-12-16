@@ -29,6 +29,8 @@ pub(super) struct CreateUserForm {
     username: String,
     password: String,
     role: String,
+    #[serde(default)]
+    email: String,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +39,56 @@ pub(super) struct UpdateUserForm {
     role: String,
     #[serde(default)]
     active: Option<String>,
+    #[serde(default)]
+    email: String,
+}
+
+/// Trims and lower-cases an optional contact email. Empty input clears it.
+/// Single sign-on matches on this normalised form (ADR 0084).
+fn normalise_email(raw: &str) -> Result<Option<String>, &'static str> {
+    let email = raw.trim().to_ascii_lowercase();
+    if email.is_empty() {
+        return Ok(None);
+    }
+    let valid = email.len() <= 254
+        && !email.contains(' ')
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+        });
+    if valid {
+        Ok(Some(email))
+    } else {
+        Err("Email must be a valid address.")
+    }
+}
+
+/// Renders the users page with the message for a storage conflict or missing account.
+async fn user_error_response(
+    state: &AppState,
+    session: &AuthenticatedSession,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Response {
+    if let Some(auth_error) = error.downcast_ref::<AuthError>() {
+        let message = auth_error.to_string();
+        let status = if matches!(auth_error, AuthError::NotFound(_)) {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return render_users_page(
+            state,
+            session,
+            None,
+            Some(&[message.as_str()]),
+            None,
+            status,
+        )
+        .await;
+    }
+    internal_error(error)
 }
 
 #[derive(Deserialize)]
@@ -481,6 +533,13 @@ pub(super) async fn create(
     if username.is_empty() || username.len() > 80 {
         errors.push("Username must be between 1 and 80 characters.");
     }
+    let email = match normalise_email(&form.email) {
+        Ok(email) => email,
+        Err(message) => {
+            errors.push(message);
+            None
+        }
+    };
     if form.password.len() < MIN_PASSWORD_LEN {
         errors.push("Password must be at least 8 characters long.");
     }
@@ -527,7 +586,7 @@ pub(super) async fn create(
     };
     let now = auth::now_timestamp();
     let user = User {
-        email: None,
+        email,
         id,
         username: username.to_string(),
         password_hash,
@@ -598,14 +657,27 @@ pub(super) async fn update(
         )
         .await;
     }
+    let email = match normalise_email(&form.email) {
+        Ok(email) => email,
+        Err(message) => {
+            return render_users_page(
+                &state,
+                &session,
+                None,
+                Some(&[message]),
+                None,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    };
     let active = form.active.as_deref() == Some("true");
     let now = auth::now_timestamp();
-    match state
-        .service
-        .repository()
-        .update_user(&id, role, active, &now)
-        .await
-    {
+    let repository = state.service.repository();
+    if let Err(error) = repository.set_user_email(&id, email.as_deref(), &now).await {
+        return user_error_response(&state, &session, error).await;
+    }
+    match repository.update_user(&id, role, active, &now).await {
         Ok(_) => Redirect::to(USERS_PATH).into_response(),
         Err(error) => {
             if let Some(auth_error) = error.downcast_ref::<AuthError>() {
@@ -832,6 +904,7 @@ async fn render_users_page(
             "<div class='ui-stack u-gap-large'>\
             <form class='ui-stack' method='post' action='{USERS_PATH}/{id}/update'>\
               <input type='hidden' name='csrf_token' value='{csrf}'>\
+              {}<input id='edit-email-{id}' class='ui-input' type='email' name='email' autocomplete='off' maxlength='254' value='{}'></div>\
               {}\
               <label class='ui-choice'><input type='checkbox' name='active' value='true'{checked}><span>Account active — allow sign-in</span></label>\
               <p class='field-note'>Disabled accounts cannot sign in and any active sessions are revoked.</p>\
@@ -846,6 +919,8 @@ async fn render_users_page(
               <div class='ui-cluster u-gap-small'>{}</div>\
             </form>\
             </div>",
+            labelled_field(&format!("edit-email-{id}"), "Email (single sign-on match)", "", ""),
+            escape_html(user.email.as_deref().unwrap_or("")),
             render_role_radio_cards("role", &user.role, &roles),
             action(ButtonVariant::Primary, "Save changes", Some(Icon::Check), true, "", ""),
             labelled_field(&format!("reset-pw-{id}"), "New password", "", ""),
@@ -880,11 +955,13 @@ async fn render_users_page(
           <input type='hidden' name='csrf_token' value='{csrf}'>\
           {}<input id='new-username' class='ui-input' type='text' name='username' autocomplete='off' placeholder='e.g. ada.lovelace' required maxlength='80'></div>\
           {}<input id='new-password' class='ui-input' type='password' name='password' autocomplete='new-password' placeholder='At least 8 characters' required minlength='{MIN_PASSWORD_LEN}'></div>\
+          {}<input id='new-email' class='ui-input' type='email' name='email' autocomplete='off' placeholder='Optional, for single sign-on' maxlength='254'></div>\
           {}\
           <div class='ui-cluster u-gap-small'>{}<button type='button' class='button button-secondary' data-close-dialog>Cancel</button></div>\
         </form>",
         labelled_field("new-username", "Username", "", ""),
         labelled_field("new-password", "Initial password", "", ""),
+        labelled_field("new-email", "Email (optional)", "", ""),
         render_role_radio_cards("role", &Role::Editor, &roles),
         action(ButtonVariant::Primary, "Create user", Some(Icon::Plus), true, "", ""),
     );
@@ -909,4 +986,32 @@ async fn render_users_page(
         )),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod email_tests {
+    use super::normalise_email;
+
+    #[test]
+    fn email_is_trimmed_lowercased_and_optional() {
+        assert_eq!(
+            normalise_email("  Ada@Example.COM ").unwrap().as_deref(),
+            Some("ada@example.com")
+        );
+        assert_eq!(normalise_email("   ").unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_email_is_rejected() {
+        for bad in [
+            "no-at-sign",
+            "@example.com",
+            "ada@",
+            "ada@localhost",
+            "a b@example.com",
+            "ada@.example.com",
+        ] {
+            assert!(normalise_email(bad).is_err(), "{bad} should be rejected");
+        }
+    }
 }

@@ -3,9 +3,9 @@ use crate::admin::{
     relation_datalist_id, render_block_editor, render_collection_editor, render_editor_field,
     render_publish_panel,
     ui::{
-        badge, button, data_table, icon, icon_action, identity, inline_form, json_tree, media_card,
-        notice, panel_start, secret_banner, setting_section, stat_grid, validation_alert,
-        BadgeTone, ButtonVariant, Icon,
+        badge, button, data_table, icon, icon_action, identity, inline_form, json_tree,
+        link_button, media_card, notice, panel_start, secret_banner, setting_section, stat_grid,
+        validation_alert, BadgeTone, ButtonVariant, Icon,
     },
     EditorField,
 };
@@ -177,6 +177,11 @@ fn molecules() -> Vec<Story> {
                 .replace("<form", "<div")
                 .replace("</form>", "</div>"),
             Control::new("Gap", "class", &[("", "Default"), ("u-gap-small", "Small")])),
+        story!("link-button", "Link button", "Navigate to another page with the button styling, for example Sign in with SSO. Use a form instead when the action changes data.", "Shared renderer",
+            format!("<div class='ui-cluster'>{}{}</div>",
+                link_button(ButtonVariant::Primary, "Sign in with SSO", "#sso"),
+                link_button(ButtonVariant::Secondary, "Open settings", "#settings")),
+            GAP),
         story!("field", "Field feedback", "Show help and server validation next to their control.", "Shared renderer",
             field_feedback_markup(),
             Control::new("State", "variant", &[("help", "Help"), ("invalid", "Validation error")])),

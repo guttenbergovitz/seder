@@ -1771,6 +1771,28 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   text-align: center;
 }
 
+/* Single sign-on alternative under the password form (ADR 0084). */
+.login-sso {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.login-divider {
+  margin: 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.login-sso .button {
+  width: 100%;
+  justify-content: center;
+}
+
 .login-theme {
   position: absolute;
   top: 22px;

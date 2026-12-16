@@ -21,11 +21,14 @@ serde_yaml = "0.9"
 async-graphql = "7"
 async-graphql-axum = "7"
 sha2 = "0.10"
+openidconnect = { version = "4.1", default-features = false, features = ["ureq"] }
 getrandom = "0.3.4"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 schema = { path = "../schema" }
 storage = { path = "../storage" }
 
 [dev-dependencies]
+base64 = "0.22"
+hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 tower = { version = "0.5.3", features = ["util"] }
