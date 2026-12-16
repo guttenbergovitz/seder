@@ -107,13 +107,13 @@ The rule behind all three is the same. A person decides what goes live.
 
 ## Ambition
 
-Seder aims to be the CMS a small team can understand completely in an afternoon, and a
-larger team can trust for years. The long-term goal is a content platform with the
+Seder aims to stay small enough that a small team can understand all of it, and dependable
+enough that a larger team can rely on it for years. The long-term goal is a content platform with the
 simplicity of a text file, the safety of a database with migrations, and the openness of
 a standard API. It is not trying to be an enterprise experience platform, a visual page
 builder, or a multi-tenant SaaS. Those are real needs, and other tools meet them well.
 
-The current release is a solid base: content modelling, editorial workflow, three APIs,
+The current release provides content modelling, draft and publication workflow, three APIs,
 forms, media, search, audit, Trash, single sign-on and a command-line tool. The
 [roadmap](https://github.com/guttenbergovitz/seder/blob/main/documentation/ROADMAP.md)
 records what comes next.
