@@ -363,6 +363,16 @@ impl std::fmt::Display for SingletonExists {
 
 impl std::error::Error for SingletonExists {}
 
+/// A record held in the Trash (ADR 0083): hidden from every active read path
+/// until restored or permanently purged.
+#[derive(Debug, Clone)]
+pub struct TrashedRecord {
+    pub record: Record,
+    /// Unix seconds, like the other record timestamps.
+    pub deleted_at: String,
+    pub deleted_by: Option<String>,
+}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
     async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
@@ -428,6 +438,35 @@ pub trait Repository: Send + Sync {
         id: &str,
         inspector: Option<ReferenceInspector>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Moves a record to the Trash (ADR 0083): unpublishes it, cancels its
+    /// schedule and hides it from active reads. Records still referenced by an
+    /// active (non-trashed) record are refused through `inspector`.
+    async fn trash_checked(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+        inspector: Option<ReferenceInspector>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Returns a trashed record to the active set as an unpublished draft after
+    /// confirming its relation targets still exist.
+    async fn restore_checked(
+        &self,
+        id: &str,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn read_trashed(
+        &self,
+        id: &str,
+    ) -> Result<Option<TrashedRecord>, Box<dyn Error + Send + Sync>>;
+    async fn list_trashed(
+        &self,
+        record_type: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<TrashedRecord>, Box<dyn Error + Send + Sync>>;
+    /// Permanently removes a trashed record with its revisions and translations.
+    /// Active records are never purged.
+    async fn purge_trashed(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn publish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
         self.publish_revision(id, None).await
     }

@@ -3,7 +3,8 @@ use crate::{
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
     InvalidReference, Publication, Record, RecordRevision, RecordTranslation, ReferenceInspector,
     RelationReference, Repository, RevisionConflict, Role, RoleDefinition, RolePermission,
-    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, UpdateRecord, User,
+    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, TrashedRecord, UpdateRecord,
+    User,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -35,7 +36,7 @@ async fn check_relation_targets(
     for reference in references {
         let target = transaction
             .query_opt(
-                "SELECT type, data FROM records WHERE id = $1",
+                "SELECT type, data FROM records WHERE id = $1 AND deleted_at IS NULL",
                 &[&reference.target_id],
             )
             .await?;
@@ -50,6 +51,27 @@ async fn check_relation_targets(
         }
     }
     Ok(())
+}
+
+const TRASH_SELECT: &str = "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by, deleted_at, deleted_by FROM records";
+
+fn trashed_from_row(row: &tokio_postgres::Row) -> Result<TrashedRecord, serde_json::Error> {
+    let data: String = row.get(2);
+    Ok(TrashedRecord {
+        record: Record {
+            id: row.get(0),
+            record_type: row.get(1),
+            data: serde_json::from_str(&data)?,
+            created_at: row.get(3),
+            updated_at: row.get(4),
+            locale: row.get(5),
+            base_id: row.get(6),
+            revision: i64::from(row.get::<_, i32>(7)),
+            created_by: row.get(8),
+        },
+        deleted_at: row.get(9),
+        deleted_by: row.get(10),
+    })
 }
 
 fn parent_graph(
@@ -87,7 +109,7 @@ async fn check_inbound_references(
                 "SELECT r.id, r.type, r.data, v.data
              FROM records r LEFT JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
-             WHERE r.id <> $1 AND ($2::TEXT IS NULL OR r.id > $2)
+             WHERE r.id <> $1 AND r.deleted_at IS NULL AND ($2::TEXT IS NULL OR r.id > $2)
              ORDER BY r.id LIMIT 100",
                 &[&id, &cursor],
             )
@@ -112,7 +134,7 @@ async fn check_inbound_references(
             "SELECT t.record_id, r.type, t.data, t.published_data
              FROM record_translations t
              JOIN records r ON r.id = t.record_id
-             WHERE t.record_id <> $1
+             WHERE t.record_id <> $1 AND r.deleted_at IS NULL
              ORDER BY t.record_id, t.locale",
             &[&id],
         )
@@ -444,7 +466,12 @@ impl PostgresRepository {
                 .await?;
         }
 
-        for column in ["first_published_at", "last_published_at"] {
+        for column in [
+            "first_published_at",
+            "last_published_at",
+            "deleted_at",
+            "deleted_by",
+        ] {
             client
                 .execute(
                     &format!("ALTER TABLE records ADD COLUMN IF NOT EXISTS {column} TEXT"),
@@ -554,7 +581,7 @@ impl Repository for PostgresRepository {
                 .await?;
             let exists: bool = transaction
                 .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM records WHERE type = $1)",
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE type = $1 AND deleted_at IS NULL)",
                     &[&record.record_type],
                 )
                 .await?
@@ -592,7 +619,7 @@ impl Repository for PostgresRepository {
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE id = $1",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE id = $1 AND deleted_at IS NULL",
             &[&id],
         ).await?;
 
@@ -749,6 +776,138 @@ impl Repository for PostgresRepository {
             .await?;
         transaction.commit().await?;
         Ok(affected > 0)
+    }
+
+    async fn trash_checked(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+        inspector: Option<ReferenceInspector>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let now = Self::now()?;
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        if let Some(inspector) = inspector {
+            transaction
+                .execute("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE", &[])
+                .await?;
+            check_inbound_references(&transaction, id, &inspector).await?;
+        } else {
+            transaction
+                .execute("LOCK TABLE records IN ROW EXCLUSIVE MODE", &[])
+                .await?;
+        }
+        let changed = transaction
+            .execute(
+                &format!(
+                    "UPDATE records SET deleted_at = $2, deleted_by = $3, published_revision = NULL, {}
+                     WHERE id = $1 AND deleted_at IS NULL",
+                    schedule::CLEAR
+                ),
+                &[&id, &now, &deleted_by],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(changed > 0)
+    }
+
+    async fn restore_checked(
+        &self,
+        id: &str,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        check_relation_targets(&transaction, references).await?;
+        let changed = transaction
+            .execute(
+                "UPDATE records SET deleted_at = NULL, deleted_by = NULL
+                 WHERE id = $1 AND deleted_at IS NOT NULL",
+                &[&id],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(changed > 0)
+    }
+
+    async fn read_trashed(
+        &self,
+        id: &str,
+    ) -> Result<Option<TrashedRecord>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let row = conn
+            .query_opt(
+                &format!("{TRASH_SELECT} WHERE id = $1 AND deleted_at IS NOT NULL"),
+                &[&id],
+            )
+            .await?;
+        Ok(row.map(|row| trashed_from_row(&row)).transpose()?)
+    }
+
+    async fn list_trashed(
+        &self,
+        record_type: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<TrashedRecord>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn
+            .query(
+                &format!(
+                    "{TRASH_SELECT} WHERE deleted_at IS NOT NULL AND ($1::TEXT IS NULL OR type = $1)
+                     ORDER BY CAST(deleted_at AS BIGINT) DESC, id LIMIT $2 OFFSET $3"
+                ),
+                &[&record_type, &(limit as i64), &(offset as i64)],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(trashed_from_row)
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    async fn purge_trashed(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute("LOCK TABLE records IN ROW EXCLUSIVE MODE", &[])
+            .await?;
+        let trashed = transaction
+            .query_opt(
+                "SELECT id FROM records WHERE id = $1 AND deleted_at IS NOT NULL FOR UPDATE",
+                &[&id],
+            )
+            .await?
+            .is_some();
+        if !trashed {
+            return Ok(false);
+        }
+        transaction
+            .execute(
+                "DELETE FROM record_translations WHERE record_id = $1",
+                &[&id],
+            )
+            .await?;
+        transaction
+            .execute("DELETE FROM record_revisions WHERE record_id = $1", &[&id])
+            .await?;
+        transaction
+            .execute("DELETE FROM records WHERE id = $1", &[&id])
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
     }
 
     async fn publish_checked(
@@ -981,7 +1140,7 @@ impl Repository for PostgresRepository {
                 "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
-             WHERE r.id = $1",
+             WHERE r.id = $1 AND r.deleted_at IS NULL",
                 &[&id],
             )
             .await?;
@@ -1014,7 +1173,7 @@ impl Repository for PostgresRepository {
                 "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
-             WHERE r.type = $1 ORDER BY r.id LIMIT $2 OFFSET $3",
+             WHERE r.type = $1 AND r.deleted_at IS NULL ORDER BY r.id LIMIT $2 OFFSET $3",
                 &[&record_type, &(limit as i64), &(offset as i64)],
             )
             .await?;
@@ -1044,7 +1203,7 @@ impl Repository for PostgresRepository {
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.lock().await;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 ORDER BY id LIMIT $2 OFFSET $3",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 AND deleted_at IS NULL ORDER BY id LIMIT $2 OFFSET $3",
             &[&record_type, &(limit as i64), &(offset as i64)],
         ).await?;
 
@@ -1159,7 +1318,7 @@ impl Repository for PostgresRepository {
         };
 
         let sql = format!(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1{}{} LIMIT ${} OFFSET ${}",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 AND deleted_at IS NULL{}{} LIMIT ${} OFFSET ${}",
             where_clause,
             order_clause,
             filter_values.len() / 2 + 2,

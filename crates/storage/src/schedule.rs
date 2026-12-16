@@ -56,7 +56,7 @@ pub(crate) const DUE: &str = "SELECT r.id, r.schedule_version, r.type, v.data,
        CASE WHEN r.unpublish_at <= ?1 THEN TRUE ELSE FALSE END
      FROM records r LEFT JOIN record_revisions v
        ON v.record_id = r.id AND v.revision = r.scheduled_revision
-     WHERE r.schedule_error IS NULL AND (r.publish_at <= ?1 OR r.unpublish_at <= ?1)
+     WHERE r.deleted_at IS NULL AND r.schedule_error IS NULL AND (r.publish_at <= ?1 OR r.unpublish_at <= ?1)
      ORDER BY CASE WHEN r.publish_at IS NULL THEN r.unpublish_at
                    WHEN r.unpublish_at IS NULL OR r.publish_at < r.unpublish_at THEN r.publish_at
                    ELSE r.unpublish_at END, r.id

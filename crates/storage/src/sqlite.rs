@@ -3,7 +3,8 @@ use crate::{
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
     InvalidReference, Publication, Record, RecordRevision, RecordTranslation, ReferenceInspector,
     RelationReference, Repository, RevisionConflict, Role, RoleDefinition, RolePermission,
-    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, UpdateRecord, User,
+    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, TrashedRecord, UpdateRecord,
+    User,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -77,6 +78,16 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     })
 }
 
+const TRASH_SELECT: &str = "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by, deleted_at, deleted_by FROM records";
+
+fn trashed_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrashedRecord> {
+    Ok(TrashedRecord {
+        record: record_from_row(row)?,
+        deleted_at: row.get(9)?,
+        deleted_by: row.get(10)?,
+    })
+}
+
 fn ensure_record_column(
     connection: &Connection,
     column: &str,
@@ -96,7 +107,8 @@ fn check_relation_targets(
     connection: &Connection,
     references: Vec<RelationReference>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut statement = connection.prepare("SELECT type, data FROM records WHERE id = ?1")?;
+    let mut statement = connection
+        .prepare("SELECT type, data FROM records WHERE id = ?1 AND deleted_at IS NULL")?;
     for reference in references {
         let target: Option<(String, String)> = statement
             .query_row([&reference.target_id], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -149,7 +161,7 @@ fn check_inbound_references(
         "SELECT r.id, r.type, r.data, v.data
          FROM records r LEFT JOIN record_revisions v
            ON v.record_id = r.id AND v.revision = r.published_revision
-         WHERE r.id <> ?1 ORDER BY r.id",
+         WHERE r.id <> ?1 AND r.deleted_at IS NULL ORDER BY r.id",
     )?;
     let mut rows = statement.query([id])?;
     while let Some(row) = rows.next()? {
@@ -166,7 +178,7 @@ fn check_inbound_references(
         "SELECT t.record_id, r.type, t.data, t.published_data
          FROM record_translations t
          JOIN records r ON r.id = t.record_id
-         WHERE t.record_id <> ?1
+         WHERE t.record_id <> ?1 AND r.deleted_at IS NULL
          ORDER BY t.record_id, t.locale",
     )?;
     let mut t_rows = t_stmt.query([id])?;
@@ -352,6 +364,8 @@ impl SqliteRepository {
 
             ensure_record_column(&conn, "first_published_at", "first_published_at TEXT")?;
             ensure_record_column(&conn, "last_published_at", "last_published_at TEXT")?;
+            ensure_record_column(&conn, "deleted_at", "deleted_at TEXT")?;
+            ensure_record_column(&conn, "deleted_by", "deleted_by TEXT")?;
             for (column, declaration) in schedule::COLUMNS {
                 ensure_record_column(&conn, column, &format!("{column} {declaration}"))?;
             }
@@ -453,7 +467,7 @@ impl Repository for SqliteRepository {
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if singleton {
                 let exists: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM records WHERE type = ?1)",
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE type = ?1 AND deleted_at IS NULL)",
                     [&record_type_clone],
                     |row| row.get(0),
                 )?;
@@ -498,7 +512,7 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut stmt = conn.prepare(
-                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE id = ?1"
+                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE id = ?1 AND deleted_at IS NULL"
             )?;
 
             let mut rows = stmt.query(params![&id])?;
@@ -630,6 +644,143 @@ impl Repository for SqliteRepository {
                 transaction.execute("DELETE FROM records WHERE id = ?1", params![&id])?;
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn trash_checked(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+        inspector: Option<ReferenceInspector>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let deleted_by = deleted_by.map(str::to_owned);
+        let now = Self::now()?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(inspector) = inspector {
+                check_inbound_references(&transaction, &id, &inspector)?;
+            }
+            let changed = transaction.execute(
+                &format!(
+                    "UPDATE records SET deleted_at = ?2, deleted_by = ?3, published_revision = NULL, {}
+                     WHERE id = ?1 AND deleted_at IS NULL",
+                    schedule::CLEAR
+                ),
+                params![&id, &now, &deleted_by],
+            )?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn restore_checked(
+        &self,
+        id: &str,
+        references: Vec<RelationReference>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_relation_targets(&transaction, references)?;
+            let changed = transaction.execute(
+                "UPDATE records SET deleted_at = NULL, deleted_by = NULL
+                 WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![&id],
+            )?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn read_trashed(
+        &self,
+        id: &str,
+    ) -> Result<Option<TrashedRecord>, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(&format!(
+                "{TRASH_SELECT} WHERE id = ?1 AND deleted_at IS NOT NULL"
+            ))?;
+            let mut rows = statement.query(params![&id])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(trashed_from_row(row)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_trashed(
+        &self,
+        record_type: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<TrashedRecord>, Box<dyn Error + Send + Sync>> {
+        let record_type = record_type.map(str::to_owned);
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(&format!(
+                "{TRASH_SELECT} WHERE deleted_at IS NOT NULL AND (?1 IS NULL OR type = ?1)
+                 ORDER BY CAST(deleted_at AS INTEGER) DESC, id LIMIT ?2 OFFSET ?3"
+            ))?;
+            let rows =
+                statement.query_map(params![record_type, limit, offset], trashed_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn purge_trashed(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let trashed: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM records WHERE id = ?1 AND deleted_at IS NOT NULL)",
+                params![&id],
+                |row| row.get(0),
+            )?;
+            if !trashed {
+                return Ok(false);
+            }
+            transaction.execute(
+                "DELETE FROM record_translations WHERE record_id = ?1",
+                params![&id],
+            )?;
+            transaction.execute(
+                "DELETE FROM record_revisions WHERE record_id = ?1",
+                params![&id],
+            )?;
+            transaction.execute("DELETE FROM records WHERE id = ?1", params![&id])?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(true)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -887,7 +1038,7 @@ impl Repository for SqliteRepository {
                 "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
                  FROM records r JOIN record_revisions v
                    ON v.record_id = r.id AND v.revision = r.published_revision
-                 WHERE r.id = ?1",
+                 WHERE r.id = ?1 AND r.deleted_at IS NULL",
             )?;
             let mut rows = statement.query(params![id])?;
             let Some(row) = rows.next()? else {
@@ -915,7 +1066,7 @@ impl Repository for SqliteRepository {
                 "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
                  FROM records r JOIN record_revisions v
                    ON v.record_id = r.id AND v.revision = r.published_revision
-                 WHERE r.type = ?1 ORDER BY r.id LIMIT ?2 OFFSET ?3",
+                 WHERE r.type = ?1 AND r.deleted_at IS NULL ORDER BY r.id LIMIT ?2 OFFSET ?3",
             )?;
             let rows = statement.query_map(params![record_type, limit, offset], record_from_row)?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -936,7 +1087,7 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut stmt = conn.prepare(
-                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1 ORDER BY id LIMIT ?2 OFFSET ?3"
+                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1 AND deleted_at IS NULL ORDER BY id LIMIT ?2 OFFSET ?3"
             )?;
 
             let rows = stmt.query_map(params![&record_type, limit, offset], record_from_row)?;
@@ -1071,7 +1222,7 @@ impl Repository for SqliteRepository {
 
             if let Some(fj) = filter_json {
                 let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1{}{} LIMIT ?3 OFFSET ?4",
+                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1 AND deleted_at IS NULL{}{} LIMIT ?3 OFFSET ?4",
                     where_clause,
                     order_clause
                 );
@@ -1082,7 +1233,7 @@ impl Repository for SqliteRepository {
                 }
             } else {
                 let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1{} LIMIT ?2 OFFSET ?3",
+                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1 AND deleted_at IS NULL{} LIMIT ?2 OFFSET ?3",
                     order_clause
                 );
                 let mut stmt = conn.prepare(&sql)?;

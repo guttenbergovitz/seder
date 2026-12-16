@@ -26,7 +26,7 @@ pub(crate) const ACTIVE_EDGES: &str = "
     LEFT JOIN record_revisions p ON p.record_id = r.id AND p.revision = r.published_revision
     LEFT JOIN record_revisions s ON s.record_id = r.id AND s.revision = r.scheduled_revision
         AND r.publish_at IS NOT NULL AND r.schedule_error IS NULL
-    WHERE r.type = ";
+    WHERE r.deleted_at IS NULL AND r.type = ";
 
 pub(crate) fn add_edges(
     graph: &mut HashMap<String, Vec<String>>,
