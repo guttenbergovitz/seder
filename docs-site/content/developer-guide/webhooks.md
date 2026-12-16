@@ -1,0 +1,133 @@
++++
+title = "Webhooks"
+description = "Outbound webhooks for content events and form submissions: configuration, payloads, signatures, retries and delivery guarantees."
+weight = 6
++++
+
+Seder can notify other systems when content changes and when a form is submitted.
+There are two kinds of webhook. They differ in what they send and whether they are
+signed.
+
+| Kind | Declared in | Triggered by | Signed |
+| --- | --- | --- | --- |
+| Content webhook | top-level `webhooks:` | `record.published`, `record.unpublished`, `record.deleted` | Yes, when a secret resolves |
+| Form webhook | `webhook_url` on a form | `form.submitted` | No |
+
+## Content webhooks
+
+```yaml
+webhooks:
+  - name: site-rebuild
+    url: https://hooks.example.com/seder
+    events: [record.published, record.unpublished, record.deleted]
+    types: ["*"]
+    secret: ${SEDER_WEBHOOK_SECRET}
+```
+
+| Key | Required | Rule |
+| --- | --- | --- |
+| `name` | yes | Unique across all webhooks. Not empty. |
+| `url` | yes | An `http` or `https` URL. |
+| `events` | yes | At least one of the three events above. |
+| `types` | yes | `"*"` for every type, or a non-empty list of declared type keys. |
+| `secret` | no | A literal value, or `${ENV_VAR}`. The variable is read at delivery time, so the secret need not appear in the YAML. |
+
+Startup rejects an invalid definition and reports every problem at once.
+
+### Events
+
+| Event | Fires when |
+| --- | --- |
+| `record.published` | A record is published, including by a scheduled publication. |
+| `record.unpublished` | A published record is unpublished, including by a scheduled expiry. |
+| `record.deleted` | A record is moved to the Trash. In Seder, deleting and trashing are the same action. |
+
+A purge from the Trash does not fire an event. The record was already unpublished when
+it was trashed.
+
+### Payload
+
+```json
+{
+  "event": "record.published",
+  "type": "articles",
+  "id": "c819efc284a77b319683362ef19fa3bb",
+  "timestamp": "2026-12-16T14:30:00Z",
+  "data": { "title": "Harbour notes", "slug": "harbour-notes" }
+}
+```
+
+The request is a `POST` with `Content-Type: application/json`. Two headers are added:
+
+| Header | Value |
+| --- | --- |
+| `X-Seder-Event` | The event name. |
+| `X-Seder-Signature` | Lowercase hexadecimal HMAC-SHA256 of the exact request body, keyed with the secret. Present only when a secret resolves. |
+
+### Verifying the signature
+
+Compute the HMAC over the raw body, not over a re-serialised object, and compare in
+constant time:
+
+```python
+import hmac, hashlib
+
+def verify(secret: bytes, body: bytes, header: str) -> bool:
+    expected = hmac.new(secret, body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, header)
+```
+
+If the secret does not resolve at delivery time, the webhook is sent without a
+signature. Set the secret on every production deployment, and reject unsigned requests
+on the receiving side.
+
+### Delivery
+
+- Each attempt has a 10-second timeout.
+- A response in the `2xx` range is success. Any other status, or a network error,
+  counts as a failed attempt.
+- A delivery makes up to three attempts. Seder waits 1 second before the second attempt
+  and 5 seconds before the third.
+- After the last failed attempt, Seder logs the webhook name, the record and the error.
+  The event is not stored and is not retried later.
+
+Delivery is not persisted. If a receiver is down for longer than the retry window, the
+event is lost. To reconcile, use the REST API or the audit log.
+
+## Form webhooks
+
+A form can post each submission to one URL:
+
+```yaml
+forms:
+  contact:
+    name: Contact
+    webhook_url: https://hooks.example.com/contact
+    fields:
+      name: {type: text, required: true}
+      message: {type: textarea, required: true}
+```
+
+The request is a `POST` with a JSON body:
+
+```json
+{
+  "event": "form.submitted",
+  "form": "contact",
+  "submission": {
+    "id": "7d1c0e4a2b9f4a7e8c3d5b6a1f0e9d8c",
+    "submitted_at": "2026-12-16T14:30:00Z",
+    "data": { "name": "Ada", "message": "Hello" }
+  }
+}
+```
+
+Form webhooks have no signature header. They use the same timeout and retry rules as
+content webhooks. Protect the receiving endpoint with a network rule, a secret path, or
+both. See [Forms, e-mail and form webhooks](@/developer-guide/forms-and-mailer.md).
+
+## Operating notes
+
+- Treat the two kinds as different trust boundaries. A content webhook can be
+  authenticated by its signature. A form webhook cannot.
+- Choose `types` deliberately. `"*"` sends every record change, including singletons.

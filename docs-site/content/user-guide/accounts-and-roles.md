@@ -99,7 +99,7 @@ DATABASE_URL=postgres://... seder roles import roles.yaml
 
 ## Interaction with YAML `permissions:`
 
-Content types in `contenttypes.yaml` may also declare static role lists under `permissions:` (see [Content modelling](@/developer-guide/content-modelling.md#yaml-permissions-override)). When a database-managed role policy exists in **Settings → Roles & permissions**, it governs record scopes (`all` / `own` / `none`) and field rules (`editable` / `readonly` / `hidden`) across all surfaces.
+Content types in `contenttypes.yaml` may also declare static role lists under `permissions:` (see [Content modelling](@/developer-guide/content-modelling.md#permissions)). When a database-managed role policy exists in **Settings → Roles & permissions**, it governs record scopes (`all` / `own` / `none`) and field rules (`editable` / `readonly` / `hidden`) across all surfaces.
 
 {% notice() %}
 The built-in `admin` role always retains unrestricted access across all content types and fields and cannot be deleted or locked out. Custom roles start with deny-by-default permissions until you grant access.

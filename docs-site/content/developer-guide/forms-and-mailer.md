@@ -147,7 +147,7 @@ When `webhook_url` is set, Seder posts this JSON to it for each valid submission
 Form webhooks are one-way notifications. They have no signature header, so
 protect the endpoint with an unguessable path, or check the source address at your
 proxy. Content lifecycle webhooks are different: they are signed. See
-[Content modelling](@/developer-guide/content-modelling.md#content-webhooks).
+[Content modelling](@/developer-guide/webhooks.md).
 
 ## The Admin Forms Inbox
 

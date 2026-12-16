@@ -1,48 +1,82 @@
 +++
 title = "Content modelling"
-description = "How collections, singletons, taxonomies, components, forms, and schema options work in contenttypes.yaml."
-weight = 1
+description = "The complete reference for contenttypes.yaml: files and imports, record types, taxonomies, components, singletons, forms, webhooks, validation rules and schema evolution."
+weight = 2
 +++
 
-Seder reads your entire content model from a root YAML file (`SCHEMA_PATH`, defaulting to `contenttypes.yaml`). Admin forms, server-side validation, REST endpoints, GraphQL types, MCP schemas, and full-text search indexes are all generated from this single source of truth.
+Seder's content model lives in YAML. One schema describes every record type, field,
+form and webhook. Seder validates the schema when it starts, and uses it to build
+the editor, the REST and GraphQL types, the MCP tools, the OpenAPI document and
+the search index. There is no second copy to keep in step.
 
-## Top-level schema structure
+This page is the reference. For each field type, see [Field types](@/developer-guide/field-types.md).
+For rich text and tables, see [Rich text, tables and embeds](@/developer-guide/rich-text-and-embeds.md).
 
-A root `contenttypes.yaml` may contain any combination of eight top-level keys. Unknown keys are rejected on startup (`deny_unknown_fields`).
+{% notice() %}
+**Known issue.** The `locales:` section is currently rejected by the schema loader,
+so localisation cannot yet be configured from YAML. The behaviour below describes
+the intended design. See [Localisation architecture](@/developer-guide/localisation-architecture.md).
+{% end %}
 
-| Top-level key | Purpose |
-| --- | --- |
-| `imports` | Optional list of relative YAML file paths merged into the root schema in order. |
-| `locales` | Optional instance-level localisation configuration (`default`, `supported`, `fallbacks`). See [Localisation architecture](@/developer-guide/localisation-architecture.md). |
-| `collections` | Repeatable content types with many records (articles, pages, products, authors). |
-| `singletons` | Content types that hold at most one record (homepage, site settings, navigation). |
-| `taxonomies` | Controlled vocabularies — either flat lists (tags) or hierarchical trees (categories). |
-| `components` | Reusable structured types referenced inside `block` fields across other content types. |
-| `forms` | Public submission schemas validated on the server and triaged in the Admin Forms Inbox. See [Forms and SMTP mailer](@/developer-guide/forms-and-mailer.md). |
-| `webhooks` | Outbound HTTP POST notifications fired asynchronously on `record.published`, `record.unpublished`, and `record.deleted` with optional `X-Seder-Signature` HMAC-SHA256 signing and automatic retries. |
+## Files and imports
 
-### Modular YAML imports
-
-Large schemas can be split into separate files using `imports:` in the root file. Imported files are resolved relative to the file that declares them and merged into the shared registry; duplicate keys across files are rejected on startup.
+Seder reads one root file, `SCHEMA_PATH` (default `./contenttypes.yaml`). A root
+file can pull in other files with `imports:`. Paths are relative to the file that
+declares them.
 
 ```yaml
 imports:
-  - ./schema/locales.yaml
   - ./schema/taxonomies.yaml
   - ./schema/components.yaml
   - ./schema/articles.yaml
   - ./schema/forms.yaml
 ```
 
-## Record kinds explained
+Each imported file may contain the sections `collections`, `singletons`,
+`taxonomies`, `components` and `forms`, plus `webhooks` as a list. A key may appear
+only once across all files. A duplicate fails startup with a message such as
+`Duplicate collections.articles in a.yaml and b.yaml`. Unknown top-level sections
+fail startup.
 
-Every record type belongs to one of four kinds. Choose the kind that matches how editors create and reuse its records.
+| Top-level section | Contents |
+| --- | --- |
+| `imports` | Relative paths of other schema files, merged in order. |
+| `collections` | Record types with many records. |
+| `singletons` | Record types with exactly one record. |
+| `taxonomies` | Controlled vocabularies, flat or hierarchical. |
+| `components` | Reusable record types placed inside `block` fields. |
+| `forms` | Public submission schemas. See [Forms, e-mail and form webhooks](@/developer-guide/forms-and-mailer.md). |
+| `webhooks` | Outbound notifications for content events. See [Webhooks](@/developer-guide/webhooks.md). |
+
+The key `media` is reserved for the built-in media library. Declaring it fails
+startup.
+
+## Record types
+
+Collections, singletons, taxonomies and components share one definition shape.
+The section they sit in decides how Seder treats them.
+
+| Option | Type | Required | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `name` | string | yes | | Plural name, used in navigation and headings. |
+| `singular_name` | string | yes | | Singular name, used in buttons and notices. |
+| `fields` | map | yes | | Ordered map of field key to [field definition](@/developer-guide/field-types.md). |
+| `taxonomies` | list of keys | no | `[]` | Vocabularies to attach. Each adds a relation field under the **Classification** tab. |
+| `label` | string | no | `title` or `name` | A field name, or a `{field}` pattern such as `"{last_name}, {first_name}"`. Used for record pickers. |
+| `admin` | map | no | `{layout: tabs}` | `layout: tabs` or `layout: sections`. |
+| `seo` | `true` or map | no | off | Adds the SEO group. See [SEO](#seo). |
+| `localisation` | map | no | `mode: shared` | Localisation policy. See [Localisation architecture](@/developer-guide/localisation-architecture.md). |
+| `permissions` | map | no | | Role lists per action. See [Permissions](#permissions). |
+| `constants` | map | no | `{}` | Read-only values returned with each record. See [Constants](#constants). |
+| `preview_url` | string | no | | Frontend preview URL template. See [Preview URLs](#preview-urls). |
+| `versioning` | boolean | no | `false` | Accepted for compatibility. It has no effect: revisions are always recorded. |
+
+Every unknown key fails startup.
 
 ### Collections
 
-A **collection** holds zero or more independent records sharing the same fields — for example `articles`, `pages`, `authors`, or `events`. Each record has its own draft, published snapshot, revision history, schedule, and URL slug.
-
-- The key `media` is reserved for the built-in Media Library collection (`title`, `alt`, `focal_x`, `focal_y`, `filename`, `mime`, `bytes`, `width`, `height`). Declaring your own `media` type fails validation.
+A collection holds any number of records. Each record has a draft, an optional
+published version, a revision history, optional scheduled actions, and a slug.
 
 ```yaml
 collections:
@@ -50,10 +84,8 @@ collections:
     name: Articles
     singular_name: Article
     label: title
-    versioning: true
     seo: true
-    taxonomies: [topics, tags]
-    preview_url: https://site.example.com/api/preview?token={token}&type={type}&id={id}&slug={slug}&locale={locale}
+    taxonomies: [topics]
     admin:
       layout: sections
     fields:
@@ -66,30 +98,45 @@ collections:
 
 ### Singletons
 
-A **singleton** holds at most one record for the entire instance — useful for `homepage`, `site_settings`, `header_nav`, or `legal_notice`.
-
-- Uniqueness is enforced atomically in both SQLite and PostgreSQL: attempting to create a second record of a singleton type is rejected.
-- In the Admin sidebar, singletons open straight into the editor for that single record rather than a list view.
+A singleton holds at most one record, such as a site's settings or its homepage.
+It appears in the sidebar under **Settings**. It is read at
+`/api/v1/singletons/{type}`, not through the list endpoint.
 
 ```yaml
 singletons:
-  site_settings:
-    name: Site settings
-    singular_name: Site settings
+  site:
+    name: Site
+    singular_name: Site
     fields:
       site_title: {type: text, required: true, max_length: 80}
       tagline: {type: text, max_length: 160}
-      footer_note: {type: textarea, max_length: 500}
       logo: {type: image}
 ```
 
 ### Taxonomies
 
-A **taxonomy** defines a controlled vocabulary of terms that can be attached to collections, singletons, components, or other taxonomies.
+A taxonomy is a vocabulary of terms. Its records are terms, so they have fields of
+their own, usually a title and a slug.
 
-- **Flat taxonomies** (`hierarchical: false`, the default) work like tags or topics.
-- **Hierarchical taxonomies** (`hierarchical: true`) work like nested categories or product trees. Seder automatically adds a `parent` single-relation field pointing back to the same taxonomy and rejects cyclic parent chains in both SQLite and PostgreSQL.
-- **Attaching a taxonomy:** listing `taxonomies: [topics, tags]` on a content type automatically adds a multi-relation field for each vocabulary (placed under the `Classification` tab in the Admin editor) unless you define that field explicitly yourself.
+```yaml
+taxonomies:
+  topics:
+    name: Topics
+    singular_name: Topic
+    fields:
+      title: {type: text, required: true, max_length: 60}
+      slug: {type: slug, uses: title}
+```
+
+Attach a taxonomy to a record type with `taxonomies: [topics]`. Seder adds a
+multi-value relation field named `topics` under the **Classification** tab, labelled
+with the vocabulary's `name`. If you declare a field with the same key yourself,
+your declaration is used instead.
+
+**Hierarchical vocabularies.** Set `hierarchical: true` on a taxonomy. Seder adds an
+optional single relation named `parent` that points to the same vocabulary. Cycles
+are rejected on save, in both SQLite and PostgreSQL. Declare your own `parent` field
+only if it is a single, optional relation to the same vocabulary.
 
 ```yaml
 taxonomies:
@@ -97,25 +144,15 @@ taxonomies:
     name: Categories
     singular_name: Category
     hierarchical: true
-    label: title
     fields:
-      title: {type: text, required: true, max_length: 80}
-      slug: {type: slug, uses: title}
-      description: {type: textarea, max_length: 300}
-  tags:
-    name: Tags
-    singular_name: Tag
-    fields:
-      title: {type: text, required: true, max_length: 60}
+      title: {type: text, required: true}
       slug: {type: slug, uses: title}
 ```
 
 ### Components
 
-A **component** is a reusable content type designed to be referenced from `block` fields in other types — for example a shared `callout`, `promo_banner`, or `newsletter_cta` managed once and placed on multiple pages.
-
-- Inside a `block` field, a variant can either define inline `fields:` or reference a component with `component: <component_key>`.
-- Component records are protected from deletion while any active draft or published record still references them.
+A component is a reusable record type that appears inside `block` fields. Components
+are managed in their own right, so one callout can appear on many pages.
 
 ```yaml
 components:
@@ -126,57 +163,128 @@ components:
     fields:
       heading: {type: text, required: true, max_length: 100}
       body: {type: textarea, required: true, max_length: 500}
-      link_url: {type: url}
-      link_label: {type: text, max_length: 60}
+      link: {type: url}
 ```
 
-### Forms
+A component cannot contain a block that refers to another component. A component
+record that an active record still references cannot be deleted.
 
-A **form** under top-level `forms:` is not a published content type: it defines a public submission schema validated on `POST /api/v1/forms/{key}/submissions`, stored in `form_submissions`, triaged in **Admin → Forms**, and optionally forwarded via SMTP or webhooks. See [Forms and SMTP mailer](@/developer-guide/forms-and-mailer.md) for the complete reference.
+## Blocks
 
-### Content webhooks
-
-Declare outbound lifecycle notifications under top-level `webhooks:` to trigger static rebuilds, ISR revalidation, or cache purges whenever content is published, unpublished, or deleted:
+A `block` field holds an ordered list of entries. Each entry picks one variant and
+fills in its fields. A variant is either inline (`fields:`) or a reference to a
+component (`component:`).
 
 ```yaml
-webhooks:
-  - name: deploy_trigger
-    url: https://example.com/api/rebuild
-    events: [record.published, record.unpublished, record.deleted]
-    types: [articles, pages]   # or "*" for all content types
-    secret: ${WEBHOOK_DEPLOY_SECRET}
+articles:
+  fields:
+    sections:
+      type: block
+      limit: 20
+      blocks:
+        prose:
+          fields:
+            body: {type: richtext, required: true}
+        callout:
+          component: callout
+        gallery:
+          fields:
+            images: {type: image, multiple: true, limit: 12}
 ```
 
-Deliveries run asynchronously after the database commit, with a 10-second timeout per attempt. Each delivery makes up to three attempts, waiting 1 s and then 5 s between them. Every request carries `X-Seder-Event`. When `secret` resolves, it also carries `X-Seder-Signature`, an HMAC-SHA256 hex digest of the body. The `${ENV_VAR}` form in `secret` is expanded when a delivery is sent, so the secret never has to live in the YAML.
+Rules that the validator enforces:
 
-Moving a record to the Trash fires `record.deleted`, because deleting a record now means trashing it. See [Trash and recovery](@/user-guide/trash.md).
+- A `block` field must be a top-level field of a record type. A block cannot sit
+  inside a `set`, `collection` or another block.
+- At least one variant is required, and variant keys must be non-empty.
+- `limit` is optional and must be between 1 and 100.
+- A `component:` reference must name a declared component.
 
-## Content-type options reference
+## Permissions
 
-Every entry under `collections`, `singletons`, `taxonomies`, or `components` accepts the following keys:
+Each record type can list the roles allowed to perform each action. Use it for static
+rules that belong with the content type.
 
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `name` | string | required | Plural display name shown in navigation and headings. |
-| `singular_name` | string | required | Singular display name used in buttons (*New Article*) and notices. |
-| `fields` | map | required | Ordered map of field keys to field definitions. See [Field types reference](@/developer-guide/field-types.md). |
-| `taxonomies` | list of keys | `[]` | Taxonomy keys attached to this type. Auto-adds multi-relation fields under the `Classification` tab. |
-| `versioning` | boolean | `false` | Enables revision history display and restore controls for this type. |
-| `hierarchical` | boolean | `false` | Valid on `taxonomies`. Automatically adds a cycle-checked `parent` relation to the same taxonomy. |
-| `seo` | boolean or map | unset | Opt-in SEO preset (`true` or custom fallback source mapping). See [SEO preset](#seo-preset) below. |
-| `label` | string | auto | Field name (`title`) or `{field}` template (`"{last_name}, {first_name}"`) used to label records in pickers and lists. Defaults to `title` or `name` when present. |
-| `localisation` | map | `shared` | Per-type localisation policy (`mode: shared \| fields \| document`, `fallback: none \| default \| chain`). See [Localisation architecture](@/developer-guide/localisation-architecture.md). |
-| `permissions` | map | global roles | Optional YAML role lists per action (`create`, `read`, `update`, `delete`, `publish`). Database-managed roles in **Settings → Roles & permissions** override or extend these policies. |
-| `constants` | map | `{}` | Read-only configuration values exposed alongside record data in APIs and templates without being editable by users. |
-| `admin` | map | `{layout: tabs}` | Editor layout options: `layout: tabs` (tabbed groups) or `layout: sections` (stacked collapsible sections). |
-| `preview_url` | string | unset | Consumer frontend draft-preview URL template with `{token}`, `{type}`, `{id}`, `{slug}`, and `{locale}` placeholders. Overrides global `PREVIEW_URL_TEMPLATE`. |
+```yaml
+collections:
+  announcements:
+    name: Announcements
+    singular_name: Announcement
+    permissions:
+      create: [admin, editor]
+      read: [admin, editor, viewer]
+      update: [admin, editor]
+      publish: [admin]
+      delete: [admin]
+```
 
-### SEO preset
+Accepted action keys are `create`, `read`, `update`, `delete` and `publish`. Accepted
+role names in YAML are `admin`, `editor` and `viewer`. A role listed here decides
+the action. A role not listed here is denied. An action without a list keeps the
+default for the role.
 
-Setting `seo: true` on a content type adds a structured `seo` group with seven fields: `title`, `description`, `canonical`, `noindex`, `nofollow`, `og_title`, and `og_description`.
+Database-managed roles in **Settings → Roles & permissions** take priority over YAML.
+They can also restrict record ownership and fields. See
+[Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
 
-- Values left blank by editors are derived at read time from the record's label and first rich-text or text paragraph rather than duplicated in storage.
-- You can pass a mapping instead of `true` to point specific SEO keys at particular fields:
+## Constants
+
+`constants` holds values that belong to the code, not to the editor, for example a
+cache hint or a template variant. They are returned with every record but are never
+editable. A constant may not share a name with a field.
+
+```yaml
+collections:
+  landing_pages:
+    name: Landing pages
+    singular_name: Landing page
+    constants:
+      cache_seconds: 300
+      layout: campaign
+```
+
+Constants are limited to a nesting depth of 8 and 65 536 bytes of JSON. The key
+`cache_seconds` overrides the public cache lifetime for that type. See
+[Configuration](@/getting-started/configuration.md#server-and-database).
+
+## Editor layout
+
+`admin` controls how the editor arranges fields.
+
+| Key | Values | Effect |
+| --- | --- | --- |
+| `admin.layout` | `tabs` (default), `sections` | Tabs group fields by `tab`. Sections stack them as collapsible blocks. |
+
+Each field can also carry an `admin` map. The map changes presentation only. Stored
+data keeps the same shape. The full list of field-level keys is in
+[Field types](@/developer-guide/field-types.md#common-options).
+
+Presentation rules the validator enforces:
+
+- `tab` and `section` names must not be empty, have surrounding spaces, or contain
+  control characters.
+- Only top-level fields can set `placement`, `hidden` or `readonly`.
+- A `sidebar` field cannot belong to a tab or a section.
+- `collapsible` and `collapsed` require `section`.
+- `hidden` and `readonly` cannot both be set.
+- `label` is at most 100 characters and `help` at most 500.
+
+## SEO
+
+`seo: true` adds a group named `seo` with seven keys: `title`, `description`,
+`canonical`, `noindex`, `nofollow`, `og_title` and `og_description`. Blank values are
+filled in when a record is read, so the stored data is not duplicated.
+
+| Key | Derived when blank from |
+| --- | --- |
+| `title` | The record label. |
+| `description` | The `summary` field, otherwise the first `richtext` field. Shortened. |
+| `canonical` | The public path of the record. |
+| `noindex`, `nofollow` | `false`. |
+| `og_title` | The resolved `title`. |
+| `og_description` | The resolved `description`. |
+
+To point keys at other fields, pass a map instead of `true`:
 
 ```yaml
 collections:
@@ -189,72 +297,86 @@ collections:
       og_title: headline
 ```
 
-### Read-only constants
+## Preview URLs
 
-Use `constants:` for code-owned metadata that consuming applications need alongside records (such as a template variant or cache hint) without exposing an editor input:
-
-```yaml
-collections:
-  landing_pages:
-    name: Landing pages
-    singular_name: Landing page
-    constants:
-      cache_seconds: 300
-      layout_family: campaign
-```
-
-### YAML permissions override
-
-For simple static setups, you can list allowed roles directly on a content type:
+`preview_url` tells the editor where to open a draft in your frontend. Placeholders
+are `{token}`, `{type}`, `{id}`, `{slug}` and `{locale}`. Without it, the global
+`PREVIEW_URL_TEMPLATE` applies. See [REST API: signed previews](@/developer-guide/rest-api.md#signed-previews).
 
 ```yaml
 collections:
-  announcements:
-    name: Announcements
-    singular_name: Announcement
-    permissions:
-      create: [admin, editor]
-      update: [admin, editor]
-      publish: [admin]
-      delete: [admin]
+  articles:
+    preview_url: "https://site.example.com/api/preview?token={token}&type={type}&id={id}&slug={slug}&locale={locale}"
 ```
 
-For custom roles, `own`-record ownership scopes, and field-level `editable` / `readonly` / `hidden` rules, manage policies in **Admin → Settings → Roles & permissions**.
+## Labels
 
-## Admin presentation options (`admin:`)
+The label is the name editors see when a record is picked, for example in a
+relation field. It is resolved in this order:
 
-Every field definition accepts an optional `admin:` map controlling how it appears in the Admin editor. None of these options alter the stored JSON shape.
+1. The `label` option of the record type, when it names a field or a `{field}` pattern.
+2. The `title` field, then the `name` field.
+3. The record ID.
 
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `label` | string | derived from key | Human-readable label shown above the input. |
-| `help` | string | unset | Plain-text editorial guidance rendered below the control. |
-| `placement` | `main` \| `sidebar` | `main` | Places the field in the primary editor column or the right-hand publishing sidebar. |
-| `tab` | string | `Content` | Groups top-level fields into named tabs (or top-level sections when `admin.layout: sections`). |
-| `section` | string | unset | Groups fields visually inside a tab. |
-| `collapsible` | boolean | `false` | Renders the named `section` as a collapsible disclosure. |
-| `collapsed` | boolean | `false` | Starts a collapsible section closed (implies `collapsible: true`). |
-| `display` | `table` | list | Valid on `collection` fields containing single-value sub-fields: edits items as a compact grid instead of stacked cards. |
-| `readonly` | boolean | `false` | Shows the stored value without an editable control and preserves it unchanged on save. |
-| `hidden` | boolean | `false` | Omits the field from the editor completely while preserving its stored value on save. |
+## Forms
 
-## Safe schema evolution and migrations
+A form is a public submission schema. It is not a record type: submissions are not
+published, and they are never returned by the content endpoints. See
+[Forms, e-mail and form webhooks](@/developer-guide/forms-and-mailer.md) for the full
+reference.
 
-On startup, Seder compares the semantic meaning of your YAML schema against stored drafts and published snapshots:
+## Webhooks
 
-- **Compatible changes** (adding optional fields, changing labels/help text, reformatting YAML) apply immediately.
-- **Breaking changes** (removing fields or types that still hold stored data, or tightening validation rules so existing records fail) stop startup with a clear report.
+Top-level `webhooks:` declares outbound notifications for `record.published`,
+`record.unpublished` and `record.deleted`. See [Webhooks](@/developer-guide/webhooks.md).
 
-Run a dry-run check at any time without modifying the database:
+## Validation rules
+
+Startup checks the whole schema, and reports every error together. Field options are
+checked against their type, so a mistake in one field does not hide the others.
+
+| Area | Rule |
+| --- | --- |
+| Names | `name` and `singular_name` are required. Unknown keys are errors. |
+| Vocabularies | An attached vocabulary must exist. A vocabulary may be attached once per record type. |
+| Hierarchy | `parent` must be an optional single relation to the same vocabulary. |
+| Components | Keys must be unique and non-empty. A component may not reference another component. |
+| Relations | `to` must name a declared type. A `filter` must use a scalar field of that type and a matching value. |
+| Slugs | `uses` names a top-level `text` or `textarea` field. `uses` and `default` are exclusive. A `default` must be a canonical slug. |
+| Select | At least one option. Option keys are non-empty. `limit` needs `multiple: true` and a value from 1 to 100. |
+| Collection | Cannot contain another collection. `limit` is 1 to 100. Nesting depth is at most 4. |
+| Block | Only at record root. At least one variant. `limit` is 1 to 100. |
+| Assets | `limit` needs `multiple: true`. It is 1 to 100. |
+| Numbers | Bounds and defaults must be finite and consistent. |
+| JSON | `max_bytes` is 1 to 65 536. `max_depth` is 1 to 8. |
+| Forms | `name` is not empty. `honeypot` must not collide with a field. `webhook_url` and `notify.to` must be valid. |
+| Webhooks | Unique names. HTTP or HTTPS URLs. At least one event. `types` is `"*"` or a non-empty list of declared types. |
+
+## Schema evolution
+
+Seder compares the schema you start with against what is stored, so it can tell a
+safe change from a dangerous one.
+
+| Change | Result on start |
+| --- | --- |
+| Add an optional field or type, change a label, help text or layout. | Applied. |
+| Remove a field or type that still holds values. | Startup stops. Set `ACCEPT_SCHEMA_CHANGE=1` to keep the values in storage and continue. |
+| Change a rule so that stored values no longer pass. | Startup stops. `ACCEPT_SCHEMA_CHANGE` does not override this: change the schema or the content first. |
+| Rename a field or change its type. | Treated as a removal plus an addition, or a refusal. Use `seder migrate` to move the data. |
+
+Preview what a change will do before you start the server:
 
 ```sh
 seder schema-plan
 ```
 
-If you intentionally removed a field or type and want to keep existing stored values dormant in the database while starting up, acknowledge the change explicitly with `ACCEPT_SCHEMA_CHANGE=1`.
-
-For structural data transformations — renaming a field, converting a field type, or toggling `localized: true` — use the explicit migration command:
+If you remove a field on purpose, set `ACCEPT_SCHEMA_CHANGE=1` for the next start.
+The stored values stay in the database but are no longer editable. For data
+transformations, use an explicit migration:
 
 ```sh
+seder migrate --dry-run
 seder migrate
 ```
+
+See [Upgrading and migrations](@/getting-started/upgrading.md) for the full procedure.

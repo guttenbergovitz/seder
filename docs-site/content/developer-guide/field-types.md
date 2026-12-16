@@ -1,189 +1,197 @@
 +++
-title = "Field types reference"
-description = "Exhaustive reference of all 22 field types in contenttypes.yaml, their YAML options, validation rules, and stored JSON shapes."
-weight = 2
+title = "Field types"
+description = "Reference for all 22 field types: their options, validation rules, stored JSON shape, editor behaviour and API representation."
+weight = 3
 +++
 
-Seder provides **22 field types** validated identically across the Admin editor, REST API, GraphQL mutations, MCP dry-run validation, and YAML forms. Unknown YAML keys inside any field definition are rejected on startup.
+Seder has 22 field types. Each one defines how a value is validated, how it is stored
+as JSON, how the editor presents it, and what the REST, GraphQL and MCP interfaces
+return. The same validator runs everywhere, so a value that the editor accepts is a
+value the API accepts.
+
+Every field is declared under `fields:` of a record type, and takes a `type` key.
+Unknown keys fail startup.
 
 ## Common options
 
-Every field accepts `type` plus a shared baseline of options:
+These options apply to most field types. The table says where each one is accepted.
 
-| Option | Type | Default | Supported on | Description |
+| Option | Type | Default | Accepted on | Meaning |
 | --- | --- | --- | --- | --- |
-| `type` | string | required | All fields | One of the 22 field type names below. |
-| `required` | boolean | `false` | All fields | Rejects missing or blank values on save and publish. |
-| `localized` | boolean | `false` | All fields | Stores per-locale overlay values when the content type uses `localisation.mode: fields`. |
-| `searchable` | boolean | `false` | `text`, `textarea`, `richtext`, `slug`, `email`, `url` | Indexes the field into SQLite FTS5 / PostgreSQL `tsvector` for search and autocomplete. |
-| `fallback` | string | unset | Scalar fields (`text`, `textarea`, `date`, `datetime`, `email`, `url`, `number`, `integer`, `boolean`, `select`) | Read-time fallback expression (field name or `{field}` pattern) used when a value is blank. |
-| `default` | varies | unset | Scalar fields and `select` | Initial value applied when creating a new record. |
-| `admin` | map | unset | All fields | Presentation options (`label`, `help`, `placement`, `tab`, `section`, `collapsible`, `collapsed`, `display`, `readonly`, `hidden`). See [Content modelling](@/developer-guide/content-modelling.md#admin-presentation-options-admin). |
+| `type` | string | required | all | One of the 22 type names. |
+| `required` | boolean | `false` | all | The field must have a value. See [Required](#required). |
+| `localized` | boolean | `false` | all | Stores a separate value per locale in `fields` localisation mode. |
+| `searchable` | boolean | `false` | `text`, `textarea`, `richtext`, `slug`, `email`, `url` | Adds the value to the full-text index. |
+| `default` | varies | unset | `text`, `textarea`, `slug`, `date`, `datetime`, `email`, `url`, `number`, `integer`, `boolean`, `select` | Value for new records. The default is validated against the field's own rules at startup. |
+| `fallback` | string | unset | `text`, `textarea`, `date`, `datetime`, `email`, `url`, `number`, `integer`, `boolean`, `select` | Read-time fallback, see [Fallback](#fallback). |
+| `admin` | map | unset | all | Editor presentation, see [Admin options](#admin-options). |
 
----
+### Required
+
+`required: true` rejects a missing value (the key is absent, or `null`) on save and
+on publish. A field that declares a `fallback` is never required, because a blank
+value is read from the fallback instead.
+
+{% notice() %}
+**Known issue.** An empty string or a string of spaces counts as a value for
+`required`, so `""` is accepted on save and on publish. Tracked in the issue tracker
+as a P1 bug. Until it is fixed, validate blank strings in your frontend or
+in a publishing step.
+{% end %}
+
+### Fallback
+
+A `fallback` names another field, or a `{field}` pattern, that Seder reads when this
+field is blank. Seder does not copy the value into storage, so the editor's value
+always wins when it is set. Fallbacks apply only to top-level fields.
+
+```yaml
+fields:
+  headline: {type: text, required: true}
+  short_title: {type: text, fallback: headline}
+```
+
+### Admin options
+
+The `admin` map changes how the editor shows a field. It never changes what is stored.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `label` | string | Label above the control. Defaults to the key. |
+| `help` | string | Guidance below the control. At most 500 characters. |
+| `placement` | `main` or `sidebar` | `sidebar` moves the field into the publishing column. Top-level only. |
+| `tab` | string | Groups the field under a tab (or a top-level section with `layout: sections`). |
+| `section` | string | Groups the field inside a tab. |
+| `collapsible` | boolean | Renders the section as a disclosure. Requires `section`. |
+| `collapsed` | boolean | Starts the section closed. Implies `collapsible`. Requires `section`. |
+| `display` | `table` | On `collection` only: shows single-value items as a grid. |
+| `readonly` | boolean | Shows the value without a control. The stored value is kept. Top-level only. |
+| `hidden` | boolean | Leaves the field out of the editor. The stored value is kept. Top-level only. |
+
+`hidden` and `readonly` cannot be set together. `display: table` requires every item
+field to be single-value.
 
 ## Text and identifiers
 
 ### `text`
 
-Single-line plain text string.
+A single line of plain text, measured in Unicode characters.
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `max_length` | integer | Maximum Unicode character count. |
-| `default` | string | Default text value. |
-| `fallback` | string | Read-time fallback field or pattern. |
-| `searchable` | boolean | Include in full-text search index. |
+| Option | Meaning |
+| --- | --- |
+| `max_length` | Maximum characters. |
+| `default` | Initial value. |
+| `fallback`, `searchable`, `required`, `localized`, `admin` | Common options. |
+
+Stored as a JSON string.
 
 ```yaml
-title:
-  type: text
-  required: true
-  max_length: 140
-  searchable: true
-  admin:
-    label: Headline
-    help: Keep under 140 characters for card layouts.
+title: {type: text, required: true, max_length: 140, searchable: true}
 ```
 
 ### `textarea`
 
-Multi-line plain text string (no markup).
+Several lines of plain text. No markup. Same options as `text`.
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `max_length` | integer | Maximum Unicode character count. |
-| `default` | string | Default multi-line text. |
-| `fallback` | string | Read-time fallback field or pattern. |
-| `searchable` | boolean | Include in full-text search index. |
-
-```yaml
-summary:
-  type: textarea
-  max_length: 400
-  searchable: true
-```
+Stored as a JSON string.
 
 ### `slug`
 
-URL-safe identifier automatically normalised to lowercase ASCII segments separated by hyphens. Slugs are enforced as **unique per content type, field, and locale**, and enable direct REST lookups (`GET /api/v1/content/{type}/by-slug/{slug}`).
+A URL segment in canonical form: lowercase ASCII letters, digits and hyphens. Slugs
+are unique per record type and per locale, and they drive
+`GET /api/v1/content/{type}/by-slug/{slug}`.
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `uses` | string | Name of a sibling text field used to auto-generate the slug when left blank. |
-| `max_length` | integer | Maximum character count. |
-| `default` | string | Default slug string. |
-| `searchable` | boolean | Include in full-text search index. |
+| Option | Meaning |
+| --- | --- |
+| `uses` | A top-level `text` or `textarea` field to derive the slug from when the editor leaves it blank. Cannot be combined with `default`. |
+| `default` | A fixed canonical slug. Must be valid and within `max_length`. |
+| `max_length` | Maximum characters. |
+| `searchable`, `required`, `localized`, `admin` | Common options. |
+
+Stored as a JSON string.
 
 ```yaml
-slug:
-  type: slug
-  required: true
-  uses: title
-  max_length: 120
+slug: {type: slug, uses: title, max_length: 120}
 ```
 
 ### `email`
 
-Single email address validated for syntactic well-formedness. Accepts `default`, `fallback`, and `searchable`.
+One e-mail address, checked for a valid syntax. Accepts `default`, `fallback` and
+`searchable`.
 
-```yaml
-contact_email:
-  type: email
-  required: true
-```
+Stored as a JSON string. The default must be a valid address.
 
 ### `url`
 
-Absolute HTTP or HTTPS web URL (`http://` or `https://`). Rejects `javascript:` and non-web schemes. Accepts `default`, `fallback`, and `searchable`.
+An absolute `http` or `https` URL. Other schemes, including `javascript:`, are rejected.
+Accepts `default`, `fallback` and `searchable`.
 
-```yaml
-external_link:
-  type: url
-  admin:
-    help: Include https:// at the start of the address.
-```
+Stored as a JSON string. The default must be an absolute `http` or `https` URL.
 
----
-
-## Numbers, dates, and booleans
+## Numbers, dates and booleans
 
 ### `integer`
 
-Whole 64-bit signed integer (`i64`).
+A whole number, 64-bit signed.
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `min` | integer | Minimum inclusive value. |
-| `max` | integer | Maximum inclusive value. |
-| `default` | integer | Default integer value. |
-| `fallback` | string | Read-time fallback field or pattern. |
+| Option | Meaning |
+| --- | --- |
+| `min`, `max` | Inclusive bounds. |
+| `default` | Initial value, within the bounds. |
 
-```yaml
-reading_minutes:
-  type: integer
-  min: 1
-  max: 180
-  default: 5
-```
+Stored as a JSON number.
 
 ### `number`
 
-Floating-point decimal number (`f64`). Accepts `min`, `max`, `default`, and `fallback`.
+A decimal number. Values must be finite. `min` and `max` must be consistent with each
+other and with `default`.
 
-```yaml
-price_gbp:
-  type: number
-  min: 0
-  max: 100000
-```
+| Option | Meaning |
+| --- | --- |
+| `min`, `max` | Inclusive bounds. |
+| `default` | Initial value, within the bounds. |
+
+Stored as a JSON number.
 
 ### `boolean`
 
-True/false toggle stored as JSON `true` or `false`. Accepts `default` and `fallback`.
+`true` or `false`.
 
-```yaml
-featured:
-  type: boolean
-  default: false
-  admin:
-    placement: sidebar
-```
+| Option | Meaning |
+| --- | --- |
+| `default` | `true` or `false`. |
+
+Stored as a JSON boolean.
 
 ### `date`
 
-Calendar date stored in ISO 8601 `YYYY-MM-DD` format. Accepts `default` and `fallback`.
+A calendar date.
 
-```yaml
-event_date:
-  type: date
-  required: true
-```
+Stored as a string in `YYYY-MM-DD` form. The default must be a valid date in that form.
 
 ### `datetime`
 
-UTC timestamp stored in RFC 3339 format (for example `2026-12-16T14:30:00Z`) and edited via UTC date-time controls in Admin. Accepts `default` and `fallback`.
+An instant in time, in UTC.
 
-```yaml
-doors_open_at:
-  type: datetime
-```
-
----
+Stored as an RFC 3339 string, for example `2026-12-16T14:30:00Z`. The editor uses UTC
+controls.
 
 ## Choices
 
 ### `select`
 
-Closed list of named options. Stored as a single option key string (when `multiple: false`) or an ordered array of option key strings (when `multiple: true`).
+A closed list of options. Each option has a stored key and a label.
 
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `options` | map (`key: Label`) | required | Ordered map of stored keys to human-readable labels. |
-| `multiple` | boolean | `false` | Allows selecting multiple keys in order. |
-| `limit` | integer | unset | Maximum number of selected keys when `multiple: true`. |
-| `default` | string or list | unset | Default key (single) or list of keys (multiple). |
-| `fallback` | string | unset | Read-time fallback field or pattern. |
+| Option | Meaning |
+| --- | --- |
+| `options` | Required. Map of stored key to label. Keys are non-empty. |
+| `multiple` | `true` allows several keys, kept in the order chosen. |
+| `limit` | Maximum selections. Needs `multiple: true`. From 1 to 100. |
+| `default` | A key, or a list of keys when `multiple: true`. Must match an option. |
+| `fallback` | Common option. |
+
+Stored as a key string, or as an array of key strings when `multiple: true`. A value
+outside `options` is rejected.
 
 ```yaml
 tone:
@@ -193,246 +201,230 @@ tone:
   options:
     editorial: Editorial essay
     announcement: Product announcement
-    guide: Technical guide
-
 channels:
   type: select
   multiple: true
   limit: 3
   options:
-    web: Website
-    newsletter: Newsletter
-    rss: RSS feed
+    web: Web
+    email: E-mail
 ```
 
----
-
-## Structured and composite fields
+## Structured fields
 
 ### `set`
 
-Fixed, named group of nested fields stored as a JSON object (`{ "street": "...", "city": "..." }`). Use `set` when a structure appears once per record.
+A fixed group of named fields, stored as one object. It does not repeat.
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `fields` | map | Ordered map of nested field definitions. |
+| Option | Meaning |
+| --- | --- |
+| `fields` | Required. Ordered map of nested field definitions. |
+
+Stored as a JSON object. Nested fields may not be `block` fields. Nesting is limited to
+four levels.
 
 ```yaml
 address:
   type: set
   fields:
-    line_1: {type: text, required: true, max_length: 120}
-    city: {type: text, required: true, max_length: 80}
-    postcode: {type: text, max_length: 20}
+    street: {type: text, max_length: 120}
+    city: {type: text, required: true}
 ```
 
 ### `collection`
 
-Ordered, repeatable list of structured items stored as a JSON array of objects (`[ { ... }, { ... } ]`).
+A repeatable list of items. Each item has the same sub-fields.
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `fields` | map | Ordered map of fields inside each item. |
-| `limit` | integer | Maximum number of items allowed. |
-| `admin.display` | `table` | Optional: renders single-value items as a compact editable grid instead of stacked cards. |
+| Option | Meaning |
+| --- | --- |
+| `fields` | Required. Ordered map of sub-fields. |
+| `limit` | Maximum items. From 1 to 100. |
+| `admin.display` | `table` shows single-value items as a grid. |
+
+Stored as a JSON array of objects. A collection cannot contain another collection.
 
 ```yaml
-specifications:
+speakers:
   type: collection
-  limit: 20
-  admin:
-    display: table
+  limit: 10
   fields:
-    metric: {type: text, required: true, max_length: 60}
-    value: {type: text, required: true, max_length: 120}
+    name: {type: text, required: true}
+    role: {type: text}
 ```
 
 ### `block`
 
-Ordered, polymorphic sequence of typed blocks stored as a JSON array of tagged objects (`[ { "type": "quote", "data": { ... } } ]`). Each variant in `blocks:` is either an **inline field group** (`fields:`) or a **reference to a reusable component** (`component:`).
+A list of heterogeneous entries. Each entry picks one variant. Blocks are described in
+full in [Content modelling](@/developer-guide/content-modelling.md#blocks).
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `blocks` | map | Ordered map of variant keys to `{ fields: ... }` or `{ component: <component_key> }`. |
-| `limit` | integer | Maximum number of blocks allowed. |
+| Option | Meaning |
+| --- | --- |
+| `blocks` | Required. Map of variant key to `fields:` or `component:`. |
+| `limit` | Maximum entries. From 1 to 100. |
 
-```yaml
-sections:
-  type: block
-  limit: 12
-  blocks:
-    prose:
-      fields:
-        heading: {type: text, max_length: 120}
-        body: {type: richtext, required: true}
-    quote:
-      fields:
-        text: {type: textarea, required: true, max_length: 600}
-        attribution: {type: text, max_length: 120}
-    shared_callout:
-      component: callout
+Stored as a JSON array. Each entry is one of:
+
+```json
+{ "type": "prose", "data": { "body": { "type": "doc", "content": [] } } }
+{ "type": "callout", "ref": "c819efc284a77b319683362ef19fa3bb" }
 ```
 
----
+`data` holds the variant's fields. `ref` holds the ID of a component record.
 
-## Rich content and tables
+A `block` field can only sit at the root of a record type.
+
+## Rich content
 
 ### `richtext`
 
-Structured ProseMirror JSON document (never raw arbitrary HTML). Stored as a validated AST so consuming frontends can render it safely in React, Astro, Svelte, Vue, or native apps.
+Structured rich text, edited in ProseMirror. It supports headings, lists, quotes,
+links, emphasis, images, tables and embeds. Its content is a validated document tree,
+not HTML. See [Rich text, tables and embeds](@/developer-guide/rich-text-and-embeds.md)
+for the exact node and mark list.
 
-Supported nodes and marks:
+| Option | Meaning |
+| --- | --- |
+| `searchable` | Adds the flattened text to the search index. |
+| `required`, `localized`, `admin` | Common options. |
 
-- Paragraphs, headings, blockquotes, horizontal rules, ordered and unordered lists.
-- Inline marks: bold, italic, code, and validated links (`http://`, `https://`, `mailto:`, relative paths).
-- Library images referencing `media` IDs with per-use alternative text and captions.
-- Structured tables with merged cells (`colspan` / `rowspan`) and header rows/columns.
-- Click-to-load embeds for allowlisted video providers, social posts (including Mastodon oEmbed allowlist), and interactive maps.
-
-Accepts `required`, `localized`, `searchable` (flattened plain text is indexed automatically), and `admin`.
-
-```yaml
-body:
-  type: richtext
-  required: true
-  searchable: true
-```
+Stored as a JSON object with `"type": "doc"`. Public responses return the tree.
+Your frontend renders it.
 
 ### `table`
 
-Standalone structured table using the same validated cell and merge model as `richtext` tables, with explicit per-field bounds.
+A grid of cells with optional header, caption and per-cell content.
 
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `cells` | list of `text` \| `link` \| `image` | `[text, link]` | Allowed content kinds inside table cells. |
-| `header` | `none` \| `row` \| `column` \| `both` | `row` | Which edges render as semantic header cells. |
-| `max_rows` | integer | built-in limit | Maximum row count. |
-| `max_columns` | integer | built-in limit | Maximum column count. |
-| `caption` | boolean | `false` | Enables an optional table caption. |
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `cells` | `[text, link]` | Allowed cell content: `text`, `link`, `image`. |
+| `header` | `row` | `none`, `row`, `column` or `both`. |
+| `max_rows` | 100 | Maximum rows. |
+| `max_columns` | 20 | Maximum columns. |
+| `caption` | `false` | Allows a caption. |
 
-```yaml
-pricing_matrix:
-  type: table
-  cells: [text, link]
-  header: row
-  max_rows: 15
-  max_columns: 5
-  caption: true
-```
+Stored as a table node. `GraphQL` exposes a `tableGrid` query that expands merged cells
+into a rectangular grid.
 
----
-
-## Relations and taxonomies
+## Relations
 
 ### `relation`
 
-Typed link to one or more records in another collection, singleton, taxonomy, or component. Stored as a record ID string (`multiple: false`) or an ordered array of record ID strings (`multiple: true`).
+A reference to a record of another type.
 
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `to` | string | required | Key of the target content type. |
-| `multiple` | boolean | `false` | Allows linking multiple records in an explicit order. |
-| `filter` | map | `{}` | Optional scalar field filter restricting which target records are eligible (checked on save, publish, and scheduled release). |
+| Option | Meaning |
+| --- | --- |
+| `to` | Required. Key of the target type. It must be declared. |
+| `multiple` | `true` allows several references, kept in order. |
+| `filter` | Map of scalar field to value. Only matching records can be chosen. Checked on save, on publish and on scheduled release. |
 
-- **Deletion protection:** Seder refuses to delete a target record while any active draft or published snapshot still references it.
-- **Inline creation:** in the Admin editor, editors can create or edit related records inside an inline drawer without leaving the current document.
+Stored as a record ID string, or as an array of IDs when `multiple: true`. Deleting a
+referenced record is blocked until the reference is removed.
 
 ```yaml
 author:
   type: relation
-  to: authors
-  required: true
-  filter:
-    active: true
-
-related_articles:
-  type: relation
-  to: articles
-  multiple: true
+  to: people
+  filter: {role: author}
 ```
 
----
+## Media
 
-## Media and external embeds
-
-### `image`
-
-Reference to one or more records in the built-in `media` collection whose uploaded file is a verified image. Stored as a media record ID (or ordered array of IDs with `multiple: true`).
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `multiple` | boolean | `false` | Allows attaching an ordered gallery of images. |
-| `limit` | integer | unset | Maximum number of images when `multiple: true`. |
-
-Images automatically expose focal-point coordinates and cropped derivatives served by embedded Murklet (`/media/{id}/{preset}.webp`). See [Media and Murklet image processing](@/developer-guide/media-and-murklet.md) for built-in presets and custom `MEDIA_PRESETS` configuration.
-
-```yaml
-cover_image:
-  type: image
-  admin:
-    placement: sidebar
-
-gallery:
-  type: image
-  multiple: true
-  limit: 12
-```
+File uploads are records of the built-in `media` type. The fields below store
+references to them. See [Media and Murklet](@/developer-guide/media-and-murklet.md).
 
 ### `file`
 
-Reference to any record in the built-in `media` collection (PDFs, documents, audio, archives, or images). Shares the same `multiple` and `limit` options as `image`.
+A reference to any media item: image, SVG or PDF.
 
-```yaml
-brochure_pdf:
-  type: file
-  admin:
-    label: Downloadable brochure
-```
+| Option | Meaning |
+| --- | --- |
+| `multiple` | Allows several files, kept in order. |
+| `limit` | Maximum files when `multiple: true`. From 1 to 100. |
+
+Stored as a media ID string, or an array of IDs. Resolved reads return an asset object.
+
+### `image`
+
+A reference to a raster or SVG image. Options and storage are as for `file`.
+
+Use `image` for pictures so that editors see the image picker, and so that focal
+points and presets apply.
+
+## Integration fields
 
 ### `video`
 
-Allowlisted external video link (such as YouTube, Vimeo, or Dailymotion) normalised on save with bounded oEmbed metadata (provider, canonical URL, title, thumbnail). Rejects unknown providers and raw embed HTML.
+A link to a video from a supported provider. The editor fetches the provider's oEmbed
+data and stores it.
 
-```yaml
-intro_video:
-  type: video
-```
+Supported providers: **YouTube**, **Vimeo** and **Dailymotion**.
+
+Stored as an object with these keys: `provider`, `url`, `id`, `hash`, `title`,
+`author`, `thumbnail`, `width`, `height`, `caption`. `provider` is one of `youtube`,
+`vimeo` or `dailymotion`. Unknown keys are rejected.
 
 ### `location`
 
-Geographic location storing latitude, longitude, optional label/address, and an escaped OpenStreetMap link. In the Admin editor, editors can search addresses via Photon geocoding or enter coordinates directly.
+A geographic point, with optional label and address. The editor can search by
+address through the geocoder configured in `PHOTON_URL`.
 
-```yaml
-venue:
-  type: location
-  admin:
-    label: Event venue
+Stored as an object:
+
+```json
+{ "lat": 54.3520, "lng": 18.6466, "label": "Harbour", "address": "Długa 46, Gdańsk", "map_url": "https://www.openstreetmap.org/?mlat=54.3520&mlon=18.6466" }
 ```
 
----
+| Key | Rule |
+| --- | --- |
+| `lat` | Finite, between -90 and 90. Required. |
+| `lng` | Finite, between -180 and 180. Required. |
+| `label` | At most 200 characters. |
+| `address` | At most 500 characters. |
+| `map_url` | `https` only, and only from OpenStreetMap, Google Maps or Apple Maps. |
 
-## Integration data
+Unknown keys are rejected. When `map_url` is blank, Seder links to OpenStreetMap at the
+given coordinates.
 
 ### `json`
 
-Bounded JSON payload intended for external integrations, sync metadata, or structured machine data that does not warrant bespoke editorial inputs.
+A bounded JSON value for integrations. Use it for data that a system other than the
+editor writes, such as an external identifier or a payload.
 
-| Option | Type | Default | Description |
+| Option | Default | Limit | Meaning |
 | --- | --- | --- | --- |
-| `shape` | `object` \| `array` \| `any` | `object` | Required top-level JSON value shape. |
-| `write` | `api` \| `all` | `api` | `api`: only API clients may write values (the Admin editor shows a read-only preview and preserves stored data). `all`: both API clients and Admin editors may edit the JSON. |
-| `max_bytes` | integer | `16384` (16 KiB) | Maximum serialised byte size (hard cap: `65536` / 64 KiB). |
-| `max_depth` | integer | `6` | Maximum nesting depth (hard cap: `8`). |
+| `shape` | `object` | | `object`, `array` or `any`. |
+| `write` | `api` | | `api`: only API clients write it, the editor shows it read-only. `all`: the editor may write it too. |
+| `max_bytes` | 16 384 | 65 536 | Largest serialised size. |
+| `max_depth` | 6 | 8 | Deepest nesting. |
 
-```yaml
-external_sync:
-  type: json
-  shape: object
-  write: api
-  max_bytes: 8192
-  max_depth: 4
-```
+Stored as the JSON value itself. A value that breaks the shape, size or depth rules is
+rejected. With `write: api`, saving from the editor keeps the stored value unchanged.
 
-{% notice() %}
-Because `json` fields are untyped, prefer `set`, `collection`, or `block` whenever editors need guided inputs and per-field validation.
-{% end %}
+## Stored value summary
+
+| Type | JSON value | Multiple form |
+| --- | --- | --- |
+| `text`, `textarea`, `slug`, `email`, `url` | string | |
+| `richtext` | document object | |
+| `table` | table object | |
+| `integer`, `number` | number | |
+| `boolean` | boolean | |
+| `date` | `YYYY-MM-DD` string | |
+| `datetime` | RFC 3339 UTC string | |
+| `select` | key string | array of key strings |
+| `set` | object | |
+| `collection` | array of objects | |
+| `block` | array of entries | |
+| `relation` | record ID string | array of IDs |
+| `file`, `image` | media ID string | array of IDs |
+| `video` | object | |
+| `location` | object | |
+| `json` | any JSON value | |
+
+## Validation summary
+
+Every field is checked on save. Publishing repeats the checks and also enforces
+`required`. A scheduled publication checks the same rules before it runs, and records
+an error if the content no longer passes.
+
+The error format is described in [Errors](@/reference/errors.md).

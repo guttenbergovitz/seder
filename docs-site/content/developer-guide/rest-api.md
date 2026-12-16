@@ -1,0 +1,438 @@
++++
+title = "REST API"
+description = "Complete reference for the /api/v1 REST interface: authentication, listing and filtering, reads, writes, publishing, revisions, translations, previews, search, forms, audit and errors."
+weight = 5
++++
+
+Seder's REST API lives under `/api/v1`. It serves published content to anyone, and
+lets authorised clients read drafts and write content. Everything it does is also
+available to the admin interface, and enforced by the same policy engine, so the
+rules described in [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md)
+apply here without exception.
+
+Examples use `http://127.0.0.1:3000`. Replace it with your own origin.
+
+## Authentication
+
+| Request | Credential |
+| --- | --- |
+| Read published content, search, forms | None. |
+| Read drafts, write, publish, read the audit log, mint previews | `Authorization: Bearer <token>`. |
+
+Create a personal API token under **My account** (`/admin/account`). Tokens have the
+form `seder_` followed by 64 hexadecimal characters. Seder shows the token once. It
+stores a SHA-256 hash of it and cannot show it again. Revoke a token there at any
+time. A revoked token stops working on the next request.
+
+A token acts as its owner. Its role decides what it can do, and field and ownership
+rules apply in full. A request with an invalid or revoked token returns `401`. A
+request that the role does not allow returns `403`.
+
+## Content types and addressing
+
+Each collection, singleton, taxonomy and component is addressed by its key from the
+schema. Media items are the built-in `media` type. Unknown keys return `404`.
+
+Records are addressed in three ways:
+
+- by ID, the 32-character hexadecimal string Seder assigns: `/content/articles/{id}`,
+- by slug, within a locale: `/content/articles/by-slug/{slug}`,
+- as a singleton, by type only: `/singletons/site`.
+
+## Record representation
+
+Every record is returned in one envelope:
+
+```json
+{
+  "id": "c819efc284a77b319683362ef19fa3bb",
+  "type": "articles",
+  "data": {
+    "title": "Harbour notes",
+    "slug": "harbour-notes",
+    "featured": true,
+    "rank": 5,
+    "body": { "type": "doc", "content": [] },
+    "seo": {
+      "title": "Harbour notes",
+      "description": "A short one",
+      "canonical": "/articles/c819efc284a77b319683362ef19fa3bb",
+      "noindex": false,
+      "nofollow": false,
+      "og_title": "Harbour notes",
+      "og_description": "A short one"
+    }
+  },
+  "derived_fields": [],
+  "seo_overridden_fields": [],
+  "created_at": "1797460409",
+  "updated_at": "1797460409",
+  "constants": {}
+}
+```
+
+| Member | Meaning |
+| --- | --- |
+| `id` | Record ID. |
+| `type` | Type key. |
+| `data` | Field values, in the shape described in [Field types](@/developer-guide/field-types.md). |
+| `derived_fields` | Names of values that were filled in from a fallback rather than stored. |
+| `seo_overridden_fields` | SEO values that an editor set, rather than the derived default. |
+| `created_at`, `updated_at` | Unix time in seconds, as a string. |
+| `constants` | Values from `constants:` in the schema. |
+| `locale`, `resolved_locale`, `requested_locale`, `field_locales`, `alternates` | Present when localisation is configured. |
+| `_expanded` | Present when `expand` was requested. |
+
+{% notice() %}
+Timestamps are Unix seconds, sent as strings, for example `"1797460409"`. The
+generated OpenAPI document describes them as RFC 3339 `date-time` strings. Use the
+value as an integer after parsing it. This difference is tracked as a documentation
+fix.
+{% end %}
+
+## Listing published records
+
+```http
+GET /api/v1/content/{type}
+```
+
+Returns published records of one type. Drafts are never listed here.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `limit` | `10` | Records to return. Maximum `100`. |
+| `offset` | `0` | Records to skip. |
+| `sort` | unset | Field to sort by. Prefix with `-` for descending order. The field must exist on the type. |
+| `filter` | unset | A JSON object. Each key must be a field of the type, and each value is matched exactly. |
+| `predicates` | unset | A JSON array of conditions, described below. |
+| `references_id` | unset | Only records that reference this record ID. |
+| `locale` | default locale | Locale to read. |
+| `expand` | unset | Relations to include, described in [Expansion](#expansion). |
+
+```sh
+curl "http://127.0.0.1:3000/api/v1/content/articles?limit=5&sort=-rank&filter=%7B%22featured%22%3Atrue%7D"
+```
+
+The response contains the items and a `meta` object:
+
+```json
+{
+  "items": [ { "id": "…", "type": "articles", "data": { } } ],
+  "meta": { "limit": 5, "offset": 0, "count": 1 }
+}
+```
+
+`count` is the number of items in this page, not the total. Page through a list with
+`offset`.
+
+### Predicates
+
+Each predicate is an object with `field`, `operator` and `value`:
+
+| Operator | Accepted on | Matches when |
+| --- | --- | --- |
+| `eq` or `equal` | a scalar field (`text`, `slug`, `integer`, `number`, `boolean`, `date`, `datetime`, `select` with one value, `email`, `url`) | the stored value equals `value` |
+| `contains` | a `relation`, `file` or `image` field with `multiple: true`, or a `select` with `multiple: true` | the array contains `value` |
+
+```sh
+curl -G "http://127.0.0.1:3000/api/v1/content/articles" \
+  --data-urlencode 'predicates=[{"field":"status_choice","operator":"eq","value":"final"}]'
+```
+
+Predicates against a field that does not exist, or with an operator the field does not
+support, return `400` with the reason.
+
+### Sorting and filtering
+
+Sorting and filtering run on the published records of the type, in memory. Pagination
+is applied after both. Two consequences follow:
+
+- Large collections are read in full before the page is cut. Keep types with very large
+  record counts behind an index or a dedicated endpoint.
+- `filter` compares the stored value exactly. It does not match inside arrays. Use
+  `predicates` with `contains` for that.
+
+## Reading one record
+
+| Request | Returns |
+| --- | --- |
+| `GET /api/v1/content/{type}/{id}` | The published record with this ID. |
+| `GET /api/v1/content/{type}/by-slug/{slug}` | The published record with this slug, in the requested locale. |
+| `GET /api/v1/singletons/{type}` | The published singleton. |
+
+All three accept `locale`, `expand`, `format` and `draft`.
+
+| Parameter | Meaning |
+| --- | --- |
+| `draft=true` | Returns the current draft instead of the published version. Requires a token with read access. Responses are `Cache-Control: private, no-store`. |
+| `format=markdown` | Returns Markdown with YAML front matter. The same as `Accept: text/markdown`. |
+
+A record that is not published returns `404`, unless `draft=true` is used with a
+token that can read it.
+
+### Markdown
+
+```sh
+curl -H "Accept: text/markdown" "http://127.0.0.1:3000/api/v1/content/articles/by-slug/harbour-notes"
+```
+
+The Markdown view carries the record as YAML front matter and a deterministic body,
+with a SHA-256 content hash in `X-Seder-Content-Hash` and the revision in
+`X-Seder-Revision`. `Vary: Accept` is set so that caches keep the two forms apart.
+
+### Expansion
+
+`expand` replaces relation IDs with the related records, placed under `_expanded`:
+
+```sh
+curl "http://127.0.0.1:3000/api/v1/content/articles/by-slug/harbour-notes?expand=cover,author.team"
+```
+
+| Limit | Value |
+| --- | --- |
+| Expansion specifications per request | 16 |
+| Items expanded per field | 50 |
+| Depth of a dotted path | 2 |
+
+Expansion is cycle-protected and resolves published targets only. Relations to
+drafts are not included.
+
+## Caching
+
+Public reads carry:
+
+```
+Cache-Control: public, max-age=60, stale-while-revalidate=300
+ETag: "4"
+```
+
+- `max-age` is `PUBLIC_CACHE_MAX_AGE`, default `60`. Set `0` for `no-cache`. A
+  content type can override it with `constants.cache_seconds`.
+- `stale-while-revalidate` is five times `max-age`.
+- `ETag` is the record's revision. A request with a matching `If-None-Match` returns
+  `304 Not Modified`.
+
+Draft reads and previews are always `private, no-store`.
+
+## Writing records
+
+Writes need a token whose role can create or update the type.
+
+### Create
+
+```http
+POST /api/v1/content/{type}
+Content-Type: application/json
+Authorization: Bearer <token>
+```
+
+```json
+{
+  "data": { "title": "Harbour notes", "summary": "A short one" },
+  "locale": "en",
+  "base_id": null,
+  "publish": false
+}
+```
+
+| Member | Required | Meaning |
+| --- | --- | --- |
+| `data` | yes | Field values. Missing fields are filled from defaults. |
+| `locale` | no | Locale for the new record. |
+| `base_id` | no | Base record of a translation. |
+| `publish` | no | `true` publishes immediately. Needs publish permission. Default `false`. |
+
+Returns `201 Created` and the record. A slug is derived from `uses` when the body does
+not set one.
+
+### Update
+
+```http
+PUT /api/v1/content/{type}/{id}
+```
+
+```json
+{
+  "data": { "title": "Harbour notes, revised" },
+  "publish": false,
+  "expected_revision": 3
+}
+```
+
+`data` replaces the values it names. Fields you omit keep their values.
+
+Optimistic concurrency is available in two forms. Use `expected_revision` in the body,
+or `If-Match: "3"` in the header. When the revision on the server is different, Seder
+returns `409 Conflict` and the current revision. Read the record first, and send the
+revision you read.
+
+Returns `200 OK` and the record.
+
+### Delete
+
+```http
+DELETE /api/v1/content/{type}/{id}
+```
+
+Moves the record to the Trash and returns `204 No Content`. The record is unpublished,
+its schedule is cancelled, and it leaves search. Restore and purge are available from
+the admin interface. See [Trash and recovery](@/user-guide/trash.md).
+
+A record that another live record still references cannot be trashed, and returns
+`409`.
+
+## Publishing
+
+| Request | Effect | Returns |
+| --- | --- | --- |
+| `POST /api/v1/content/{type}/{id}/publish` | Publishes the current draft. | `200` with `{"id", "published": true}` |
+| `POST /api/v1/content/{type}/{id}/unpublish` | Takes the record off the public API. The draft is kept. | `200` with `{"id", "published": false}` |
+
+Publishing checks the rules for the whole record, including required fields, and the
+references it uses.
+
+## Revisions
+
+Every save creates a revision. Revisions are never overwritten.
+
+| Request | Returns |
+| --- | --- |
+| `GET /api/v1/content/{type}/{id}/revisions` | `{"items": [...]}`, newest first. Each item holds the revision number and the data at that time. |
+| `POST /api/v1/content/{type}/{id}/revisions/{revision}/restore` | `200` with the record. The restored data becomes the draft. Nothing is published. |
+
+## Translations
+
+Translations exist only where the type's localisation policy allows them. Until
+localisation can be configured from YAML, these endpoints return `422`. See
+[Localisation architecture](@/developer-guide/localisation-architecture.md).
+
+| Request | Effect |
+| --- | --- |
+| `PUT /api/v1/content/{type}/{id}/translations/{locale}` | Saves a draft for the locale. Body as for update. |
+| `POST /api/v1/content/{type}/{id}/translations/{locale}/publish` | Publishes that locale only. |
+| `POST /api/v1/content/{type}/{id}/translations/{locale}/unpublish` | Unpublishes that locale only. |
+| `DELETE /api/v1/content/{type}/{id}/translations/{locale}` | Removes the locale's translation. Returns `204`. |
+
+## Signed previews
+
+A preview token lets your frontend show a draft without holding an API token.
+
+1. Mint a token. It is valid for `PREVIEW_TTL_SECONDS`, 15 minutes by default:
+
+   ```sh
+   curl -X POST "http://127.0.0.1:3000/api/v1/content/articles/{id}/preview-token?locale=en" \
+     -H "Authorization: Bearer $SEDER_TOKEN"
+   ```
+
+   ```json
+   { "token": "…", "expires_at": 1797461780, "preview_api_url": "/api/v1/preview/…" }
+   ```
+
+2. Redeem it from your frontend, with no other credential:
+
+   ```sh
+   curl "http://127.0.0.1:3000/api/v1/preview/<token>"
+   ```
+
+The redemption returns the draft with `Cache-Control: private, no-store`. A tampered or
+expired token returns `401`. Tokens are signed with `PREVIEW_SECRET`. Set it explicitly
+when you run more than one instance.
+
+## Search
+
+| Request | Returns |
+| --- | --- |
+| `GET /api/v1/search?q=…` | `{"query", "results": [...]}` |
+| `GET /api/v1/search/suggest?q=…` | `{"query", "suggestions": [...]}` |
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `q` | required | Query text. Diacritics are ignored. |
+| `type` | all types | Restrict to one type. |
+| `locale` | any | Restrict to one locale. |
+| `limit` | `20` | Results, from 1 to 50. |
+
+Each result has `id`, `type`, `locale`, `title`, `slug`, `rank` and `snippet`. Only
+published records are indexed. Search reads only fields marked `searchable`.
+
+## Forms
+
+| Request | Returns |
+| --- | --- |
+| `GET /api/v1/forms/{key}` | The public form definition: fields, labels, limits, honeypot name and confirmation text. |
+| `POST /api/v1/forms/{key}/submissions` | Submits the form. |
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/v1/forms/contact/submissions \
+  -H 'Content-Type: application/json' \
+  -d '{"data": {"name": "Ada", "email": "ada@example.com", "message": "Hello"}}'
+```
+
+| Status | Meaning |
+| --- | --- |
+| `201` | Stored. Body: `{"id", "form", "message"}`. |
+| `202` | The honeypot field was filled. Body: `{"accepted": true, "message"}`. Nothing is stored. |
+| `404` | Unknown form. |
+| `422` | Validation failed. The body lists `errors`. |
+| `429` | Rate limit reached. See [Forms, e-mail and form webhooks](@/developer-guide/forms-and-mailer.md#rate-limiting). |
+
+Full behaviour is described in [Forms, e-mail and form webhooks](@/developer-guide/forms-and-mailer.md).
+
+## Audit log
+
+```http
+GET /api/v1/audit?limit=50&offset=0
+Authorization: Bearer <token>
+```
+
+Returns recorded events, newest first. Each event has `id`, `timestamp`, `actor_id`,
+`actor_username`, `action`, `resource_type`, `resource_id` and `details`. `limit` is
+at most 500. The log is read-only; events cannot be edited or deleted through the
+API.
+
+## Errors
+
+Every error body is a problem document, as described in RFC 9457, served with
+`Content-Type: application/problem+json`. The format and status codes are described in
+[Errors](@/reference/errors.md).
+
+## OpenAPI
+
+```http
+GET /api/v1/openapi.json
+```
+
+Returns an OpenAPI 3.1 document generated from the loaded schema. It describes the
+list, create, read and slug endpoints for each type, the singletons, the media type,
+form submission and search. It does not yet describe publish, revisions, translations,
+previews, the audit log or the form definition endpoint. Those are documented on this
+page. Generate TypeScript types from the same schema with
+`seder codegen ts`. See the [CLI reference](@/reference/cli.md).
+
+## Endpoint summary
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| GET | `/content/{type}` | public | List published records. |
+| POST | `/content/{type}` | token | Create a draft or publish. |
+| GET | `/content/{type}/{id}` | public, token for drafts | Read by ID. |
+| PUT | `/content/{type}/{id}` | token | Update. |
+| DELETE | `/content/{type}/{id}` | token | Move to Trash. |
+| GET | `/content/{type}/by-slug/{slug}` | public, token for drafts | Read by slug. |
+| POST | `/content/{type}/{id}/publish` | token | Publish. |
+| POST | `/content/{type}/{id}/unpublish` | token | Unpublish. |
+| GET | `/content/{type}/{id}/revisions` | token | List revisions. |
+| POST | `/content/{type}/{id}/revisions/{revision}/restore` | token | Restore a revision as draft. |
+| PUT | `/content/{type}/{id}/translations/{locale}` | token | Save a translation. |
+| DELETE | `/content/{type}/{id}/translations/{locale}` | token | Remove a translation. |
+| POST | `/content/{type}/{id}/translations/{locale}/publish` | token | Publish a translation. |
+| POST | `/content/{type}/{id}/translations/{locale}/unpublish` | token | Unpublish a translation. |
+| POST | `/content/{type}/{id}/preview-token` | token | Mint a preview token. |
+| GET | `/preview/{token}` | token in path | Redeem a preview. |
+| GET | `/singletons/{type}` | public, token for drafts | Read a singleton. |
+| GET | `/search` | public | Full-text search. |
+| GET | `/search/suggest` | public | Autocomplete. |
+| GET | `/forms/{key}` | public | Form definition. |
+| POST | `/forms/{key}/submissions` | public | Submit a form. |
+| GET | `/audit` | token | Audit log. |
+| GET | `/openapi.json` | public | OpenAPI document. |
