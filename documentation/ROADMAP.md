@@ -108,6 +108,10 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   **Duplicate**, collapsible field-by-field visual revision diff, Media &
   component **Used in** reference panel, `GET /ready` database probe, and
   WAL-safe online SQLite backups via `seder backup` (`VACUUM INTO`).
+- **Soft Delete (Trash) & Retention (`v0.42.0`, `seder-aze.73`, [ADR 0083](adr/0083-soft-delete-trash-and-retention.md)):**
+  deletes move records to a restorable Trash that hides them from every
+  public and admin read path, with Admin restore as draft, permanent purge
+  guarded by a confirmation, and optional `TRASH_RETENTION_DAYS` purging.
 
 ## Next horizons
 

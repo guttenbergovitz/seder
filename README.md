@@ -100,7 +100,7 @@ Useful CLI subcommands:
 - `RECOVERY_PASSWORD=... seder reset-admin <username>` — recover administrator access.
 
 [`.env.example`](.env.example) lists every supported environment variable
-(database, auth, `SMTP_*` mailer, `MCP_MODE`, `ENABLE_PUBLIC_HTML`,
+(database, auth, `SMTP_*` mailer, `MCP_MODE`, `ENABLE_PUBLIC_HTML`, `TRASH_RETENTION_DAYS`,
 `ENABLE_COMPONENT_CATALOGUE`). Seder reads the process environment only; see
 the [configuration reference](documentation/reference/configuration.md),
 [development guide](documentation/guides/development.md), and

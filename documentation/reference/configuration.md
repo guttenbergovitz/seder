@@ -23,6 +23,7 @@ process. Schema imports resolve against the file declaring the import.
 | `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Largest accepted upload, from 1 byte to 104857600 (100 MiB). |
 | `MEDIA_PRESETS` | built-in | A TOML file of image variant presets that replaces the defaults (see below). |
 | `ACCEPT_SCHEMA_CHANGE` | unset | `1` acknowledges a schema change that leaves values of removed fields or types in storage ([ADR 0055](../adr/0055-semantic-schema-change-checks.md)). It does not accept invalid content. |
+| `TRASH_RETENTION_DAYS` | unset | Whole number of days, at least 1. Records in the Trash for that long are purged permanently by an hourly sweep ([ADR 0083](../adr/0083-soft-delete-trash-and-retention.md)). Unset keeps trashed records until an administrator or editor purges them. |
 | `ENABLE_SCHEMA_EDITOR` | unset | `1` enables the YAML editor in authenticated admin Settings. Use with a single development process. |
 | `ENABLE_COMPONENT_CATALOGUE` | unset | `1` serves the admin component catalogue at `/design-system`. Intended for development. |
 

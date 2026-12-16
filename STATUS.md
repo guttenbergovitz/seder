@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-16
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.41.0
+**Release:** 0.42.0
 
 ## Verified implementation
 
@@ -45,7 +45,9 @@ component catalogue (`/design-system`).
 - **Editorial lifecycle (ADRs 0043, 0047, 0072):** draft/published/changed
   separation, revision history and restore, optimistic concurrency (`ETag` /
   `If-Match` / `expected_revision`), scheduled publication and expiry, and
-  audit logging (`/admin/settings/audit`).
+  audit logging (`/admin/settings/audit`), and soft delete with a **Trash**
+  (`/admin/settings/trash`): restore as draft, permanent purge, slug release
+  while trashed, and optional `TRASH_RETENTION_DAYS` purging (ADR 0083).
 - **Native full-text search & autocomplete (ADR 0019):** opt-in
   `searchable: true` fields (including flattened `richtext` AST) indexed in
   SQLite FTS5 (`unicode61 remove_diacritics 2`) and PostgreSQL `tsvector` +
