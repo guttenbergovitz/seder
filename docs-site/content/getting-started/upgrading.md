@@ -1,0 +1,108 @@
++++
+title = "Upgrading and migrations"
+description = "How to upgrade Seder safely: the checks on start, how schema changes are classified, the ACCEPT_SCHEMA_CHANGE rule, and how to write and run data migrations."
+weight = 5
++++
+
+Upgrading Seder is three steps: take a backup, check the schema, then start the new
+version. Seder checks the schema on every start, so a change that would lose or corrupt
+data stops the server before it serves a single request.
+
+## Procedure
+
+1. **Back up.** For SQLite, run `seder backup ./backups/before-upgrade.db`. It is safe
+   while the server runs. For PostgreSQL, take a database dump with your usual tools.
+2. **Read the changelog.** The release notes list breaking changes, new settings and
+   removed variables. See the [changelog](https://github.com/guttenbergovitz/seder/blob/main/CHANGELOG.md).
+3. **Check the schema against the data.**
+
+   ```sh
+   seder schema-plan
+   ```
+
+   It reports what startup would do, and writes nothing.
+4. **Apply data migrations**, if the release or your own change needs them. See
+   [Data migrations](#data-migrations).
+5. **Start the new version.** Watch the first lines of output. A refused start prints
+   the reason and exits.
+
+## What startup checks
+
+On every start, Seder compares `SCHEMA_PATH` with the schema it stored last time, and
+with the content in the database. The outcome is one of four:
+
+| Outcome | What it means | Startup |
+| --- | --- | --- |
+| Unchanged | The schema matches. | Starts. |
+| Accepted | Only compatible changes: new optional fields or types, labels, layout, help text. | Starts, and prints a report of the changes. |
+| Needs acknowledgement | A field or type that holds values has been removed. The values stay in storage but are no longer editable. | Stops, unless `ACCEPT_SCHEMA_CHANGE=1` is set. |
+| Refused | Stored values do not fit the new rules, for example a field became required and some records are blank. | Stops. `ACCEPT_SCHEMA_CHANGE` does not override this. |
+
+A first start, or a schema recorded before the current checking rules, is recorded
+without a comparison.
+
+```sh
+ACCEPT_SCHEMA_CHANGE=1 seder
+```
+
+Use `ACCEPT_SCHEMA_CHANGE=1` only once you have decided to keep the removed values in
+storage. Remove the variable afterwards. Seder records the new schema on successful start,
+so the next start compares against it.
+
+## Data migrations
+
+A data migration changes stored values, which a schema change cannot do on its own. Use
+one to rename a field, change the type of a field's values, or toggle localisation.
+
+Migration files are YAML. Each file has a `description` and an ordered list of
+`operations`. Each operation has an `op`:
+
+```yaml
+# migrations/0002-rename-subtitle.yaml
+description: Rename subtitle to standfirst on articles
+operations:
+  - op: rename_field
+    record_type: articles
+    from: subtitle
+    to: standfirst
+
+  - op: convert_field
+    record_type: articles
+    field: rank
+    to: integer
+```
+
+| Operation | Keys | Effect |
+| --- | --- | --- |
+| `rename_field` | `record_type`, `from`, `to` | Moves the stored value across drafts, published snapshots and translations. |
+| `convert_field` | `record_type`, `field`, `to` | Converts stored values to `text`, `integer`, `number`, `boolean`, `string_list` or `single_string`. A value that cannot be converted stops the migration. |
+| `toggle_localized` | `record_type`, `field`, `localized`, optional `prefer_locale` | Changes localisation for a field. When disabling it, `prefer_locale` chooses the locale copied into the base value if that is empty. |
+
+Unknown keys are rejected. Files run in filename order, so prefix them with a number.
+
+Run a migration first without writing:
+
+```sh
+seder migrate --dir ./migrations --dry-run
+seder migrate --dir ./migrations
+```
+
+The `toggle_localized` operation depends on localisation, which is currently blocked by
+the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
+
+## Rolling back
+
+Stop the server and restore the backup:
+
+```sh
+cp ./backups/before-upgrade.db ./data/seder.db
+```
+
+Then start the previous version. Seder does not reverse migrations, so a restore is
+the only way back. This is why the backup comes first.
+
+## Upgrading several instances
+
+Run `seder schema-plan` and `seder migrate` once, against one database, before starting
+any instance. Then start the instances one at a time, with the same `SCHEMA_PATH`. See
+[Deployment](@/developer-guide/deployment.md#running-more-than-one-instance).
