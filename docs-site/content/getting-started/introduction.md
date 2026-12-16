@@ -25,8 +25,8 @@ between sites, and each new project relearns the same editorial workflow. Seder 
 impose a small amount of order on that: content defined once, in a file you can read and
 review, with a predictable path from draft to publication.
 
-Bolt CMS is the primary product reference. Its declarative content model and editorial
-workflow shaped Seder's direction. The charter is dedicated to Bob den Otter, Bolt's
+Bolt CMS is the primary product reference. Its declarative content model, its editorial
+workflow and its dislike of bloat shaped Seder's direction. The charter is dedicated to Bob den Otter, Bolt's
 creator, and Seder is an independent implementation written in Rust.
 
 ## Why another CMS
@@ -64,7 +64,7 @@ an audit trail, scheduled publishing, webhooks, an API, and a way to delete thin
 safely. Each project reimplements these, often badly, and most of the code is the same
 from one site to the next.
 
-Seder's approach is to provide that standard library once, and to keep it small. Each
+Bolt CMS was built on the same allergy to bloat, and Seder takes it on as a principle. Its approach is to provide that standard library once, and to keep it small. Each
 feature is a building block, you turn on the ones you need, and the rest does not
 burden the system. There are no plugins to install and no extension points to learn. The
 trade-off is deliberate: Seder covers the common case well and does not try to cover
