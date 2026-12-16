@@ -249,6 +249,7 @@ struct SearchQuery {
     q: String,
     #[serde(rename = "type")]
     record_type: Option<String>,
+    locale: Option<String>,
     limit: Option<usize>,
 }
 
@@ -257,6 +258,8 @@ struct RestSearchHit {
     id: String,
     #[serde(rename = "type")]
     record_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     slug: Option<String>,
@@ -270,6 +273,7 @@ impl From<application::SearchResult> for RestSearchHit {
         Self {
             id: hit.id,
             record_type: hit.record_type,
+            locale: hit.locale,
             title: hit.title,
             slug: hit.slug,
             rank: hit.rank,
@@ -288,11 +292,17 @@ async fn search_published(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let locale = query
+        .locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     match state
         .service
         .search(
             query.q.trim(),
             record_type,
+            locale,
             application::SearchScope::Published,
             false,
             limit,
@@ -321,11 +331,17 @@ async fn suggest_published(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let locale = query
+        .locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     match state
         .service
         .search(
             query.q.trim(),
             record_type,
+            locale,
             application::SearchScope::Published,
             true,
             limit,
@@ -2984,7 +3000,14 @@ collections:
         assert!(empty_public["results"].as_array().unwrap().is_empty());
 
         let draft_hits = service
-            .search("baltic", None, application::SearchScope::Draft, false, 10)
+            .search(
+                "baltic",
+                None,
+                None,
+                application::SearchScope::Draft,
+                false,
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(draft_hits.len(), 1);
@@ -3311,5 +3334,140 @@ forms:
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn locale_aware_fulltext_search_and_autocomplete_contract() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+    fields:
+      title: {type: text, required: true, localized: true, searchable: true}
+      slug: {type: slug, uses: title, localized: true}
+      summary: {type: textarea, localized: true, searchable: true}
+"#,
+            )
+            .unwrap(),
+        );
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            Arc::clone(&registry),
+            Arc::clone(&repo),
+        ));
+        let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
+            .finish();
+        let state = AppState::new(
+            Arc::clone(&service),
+            Arc::clone(&registry),
+            gql,
+            None,
+            None,
+            PathBuf::new(),
+            false,
+        );
+        let app = auth_router(state, false);
+
+        // 1. Create and publish an English base article.
+        let rec = service
+            .create_draft(
+                "articles",
+                json!({
+                    "title": "Baltic Lighthouse",
+                    "summary": "A coastal guide to northern harbours."
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&rec.id).await.unwrap());
+
+        // 2. Save and publish a Polish translation.
+        service
+            .save_translation(
+                &rec.id,
+                "pl",
+                json!({
+                    "title": "Latarnia Morska w Gdańsku",
+                    "summary": "Przewodnik po portach Bałtyku."
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish_translation(&rec.id, "pl").await.unwrap());
+
+        // 3. Polish search matches Polish translation with Polish title and locale.
+        let (status, _, pl_res) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/search?q=latarnia&locale=pl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {pl_res}");
+        let items = pl_res["results"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["locale"], "pl");
+        assert_eq!(items[0]["title"], "Latarnia Morska w Gdańsku");
+
+        // 4. English search does NOT return Polish-only terms.
+        let (status, _, en_miss) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/search?q=latarnia&locale=en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(en_miss["results"].as_array().unwrap().len(), 0);
+
+        // 5. Diacritic-insensitive prefix autocomplete works for Polish (`gdans` -> `Gdańsku`).
+        let (status, _, suggest) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/search/suggest?q=gdans&locale=pl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {suggest}");
+        let suggestions = suggest["suggestions"].as_array().unwrap();
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0]["title"], "Latarnia Morska w Gdańsku");
+
+        // 6. Unpublishing Polish removes it from published Polish search without affecting English.
+        assert!(service.unpublish_translation(&rec.id, "pl").await.unwrap());
+        let (_, _, after_unpub) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/search?q=latarnia&locale=pl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(after_unpub["results"].as_array().unwrap().len(), 0);
+
+        let (_, _, en_still_ok) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/search?q=lighthouse&locale=en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(en_still_ok["results"].as_array().unwrap().len(), 1);
+        assert_eq!(en_still_ok["results"][0]["title"], "Baltic Lighthouse");
     }
 }

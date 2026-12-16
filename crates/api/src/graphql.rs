@@ -53,6 +53,7 @@ struct SearchDocumentHit {
     id: String,
     #[graphql(name = "type")]
     record_type: String,
+    locale: Option<String>,
     title: String,
     slug: Option<String>,
     rank: f64,
@@ -61,12 +62,13 @@ struct SearchDocumentHit {
 
 #[Object]
 impl QueryRoot {
-    /// Full-text search across published documents, with optional prefix autocomplete (ADR 0019).
+    /// Full-text search across published documents, with optional locale filter and prefix autocomplete (ADR 0019).
     async fn search_documents(
         &self,
         ctx: &Context<'_>,
         query: String,
         #[graphql(name = "type")] type_key: Option<String>,
+        locale: Option<String>,
         limit: Option<i32>,
         autocomplete: Option<bool>,
     ) -> Result<Vec<SearchDocumentHit>> {
@@ -77,6 +79,7 @@ impl QueryRoot {
             .search(
                 query.trim(),
                 type_key.as_deref(),
+                locale.as_deref(),
                 application::SearchScope::Published,
                 prefix,
                 limit,
@@ -87,6 +90,7 @@ impl QueryRoot {
             .map(|hit| SearchDocumentHit {
                 id: hit.id,
                 record_type: hit.record_type,
+                locale: hit.locale,
                 title: hit.title,
                 slug: hit.slug,
                 rank: hit.rank,

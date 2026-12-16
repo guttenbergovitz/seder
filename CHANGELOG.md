@@ -6,6 +6,27 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-16
+
+### Added
+
+- Locale-aware full-text search indexing across SQLite FTS5 (`records_fts`)
+  and PostgreSQL `tsvector` + GIN (`records_search`), indexing
+  `record_translations` drafts and published snapshots automatically and on
+  startup `reindex_search()` (`seder-aze.57`).
+- Optional `locale` filter across `GET /api/v1/search`,
+  `GET /api/v1/search/suggest`, GraphQL `searchDocuments`, and MCP
+  `search_records`, returning localised titles, slugs, and `locale` metadata.
+- Humanist welcome page on `GET /` styled with Seder's design tokens and
+  shared UI primitives, showing live instance counts and direct links to
+  Admin (`/admin/dashboard`), GraphQL Playground (`/graphql`), Design System
+  (`/design-system`), and API endpoints.
+
+### Changed
+
+- Admin `⌘K` Command Palette now searches across all locales and links
+  directly to `/admin/records/{id}/edit?locale={locale}` with locale metadata.
+
 ## [0.34.1] - 2026-12-16
 
 ### Added

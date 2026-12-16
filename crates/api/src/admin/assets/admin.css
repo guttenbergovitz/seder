@@ -1610,6 +1610,80 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   display: none;
 }
 
+.welcome-page {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.welcome-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: var(--space-5) var(--space-6);
+}
+
+.welcome-main {
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-6) var(--space-8);
+}
+
+.welcome-hero {
+  max-width: 68ch;
+  padding: var(--space-4) 0;
+}
+
+.welcome-hero h1 {
+  margin-bottom: var(--space-3);
+}
+
+.welcome-lead {
+  color: var(--muted);
+  font-size: var(--type-lead);
+  line-height: 1.6;
+  margin-bottom: var(--space-2);
+}
+
+.welcome-endpoint {
+  display: inline-block;
+  margin-top: auto;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-muted);
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  overflow-wrap: anywhere;
+}
+
+.welcome-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: var(--type-sm);
+}
+
+@media (max-width: 640px) {
+  .welcome-topbar,
+  .welcome-main {
+    padding-left: var(--space-4);
+    padding-right: var(--space-4);
+  }
+}
+
 .login-page {
   position: relative;
   display: grid;

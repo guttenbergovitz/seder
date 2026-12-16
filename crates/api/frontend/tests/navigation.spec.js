@@ -176,3 +176,14 @@ test('navigation disclosures work without JavaScript', async ({ browser, baseURL
     await context.close();
   }
 });
+
+test('root welcome page renders cleanly and links into Admin and GraphQL', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'A little order in a world of content.' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Open Admin' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'GraphQL Playground' })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.getByRole('link', { name: 'Open Admin' }).click();
+  await expect(page).toHaveURL(/\/admin\/login$/);
+});

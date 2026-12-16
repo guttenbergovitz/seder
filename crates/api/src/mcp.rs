@@ -545,6 +545,11 @@ async fn dispatch_tool(
                 .and_then(Value::as_u64)
                 .map(|n| (n as usize).clamp(1, 50))
                 .unwrap_or(20);
+            let locale = args
+                .get("locale")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
             let own_only = policy.scope_for(Action::Read) == application::AccessScope::Own;
             if !q.is_empty() {
                 match state
@@ -552,6 +557,7 @@ async fn dispatch_tool(
                     .search(
                         q,
                         Some(record_type),
+                        locale,
                         application::SearchScope::Draft,
                         true,
                         if own_only {
@@ -586,6 +592,7 @@ async fn dispatch_tool(
                             items.push(json!({
                                 "id": hit.id,
                                 "type": hit.record_type,
+                                "locale": hit.locale,
                                 "label": hit.title,
                                 "slug": hit.slug,
                                 "rank": hit.rank,

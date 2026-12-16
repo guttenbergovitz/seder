@@ -184,6 +184,7 @@ impl SearchScope {
 pub struct SearchHit {
     pub id: String,
     pub record_type: String,
+    pub locale: Option<String>,
     pub rank: f64,
     pub snippet: Option<String>,
 }
@@ -659,6 +660,7 @@ pub trait Repository: Send + Sync {
         id: &str,
         record_type: &str,
         scope: SearchScope,
+        locale: &str,
         title: &str,
         body: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
@@ -666,11 +668,13 @@ pub trait Repository: Send + Sync {
         &self,
         id: &str,
         scope: Option<SearchScope>,
+        locale: Option<&str>,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn search_documents(
         &self,
         query: &str,
         record_type: Option<&str>,
+        locale: Option<&str>,
         scope: SearchScope,
         prefix: bool,
         limit: usize,

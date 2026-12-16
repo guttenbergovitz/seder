@@ -303,6 +303,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         ));
 
     let router = Router::new()
+        .route(
+            "/",
+            get(move |state: Extension<AppState>| welcome_page(state, catalogue_enabled)),
+        )
         .route("/health", get(health))
         .route("/favicon.ico", get(favicon))
         .route("/admin", get(|| async { Redirect::to("/admin/dashboard") }))
@@ -337,6 +341,99 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
 
 async fn health() -> impl IntoResponse {
     (StatusCode::OK, "ok")
+}
+
+async fn welcome_page(
+    Extension(state): Extension<AppState>,
+    catalogue_enabled: bool,
+) -> Html<String> {
+    let version = env!("CARGO_PKG_VERSION");
+    let collections_count = state
+        .registry
+        .collections
+        .keys()
+        .filter(|key| key.as_str() != MEDIA_TYPE)
+        .count();
+    let taxonomies_count = editable_taxonomies(&state.registry).count();
+    let forms_count = state.registry.forms.len();
+    let locales_value = match &state.registry.locales {
+        Some(cfg) => cfg.supported.join(", "),
+        None => "Default".to_string(),
+    };
+
+    let catalogue_link = if catalogue_enabled {
+        format!(
+            "<a class='button button-secondary' href='/design-system'>{}<span>Design system</span></a>",
+            icon(Icon::Layers),
+        )
+    } else {
+        String::new()
+    };
+
+    let stats = ui::stat_grid(
+        "Instance summary",
+        &[
+            ("Collections", collections_count.to_string(), None),
+            ("Vocabularies", taxonomies_count.to_string(), None),
+            ("Forms", forms_count.to_string(), None),
+            ("Locales", locales_value, None),
+        ],
+    );
+
+    let body = format!(
+        "<div class='welcome-page'>\
+          <header class='welcome-topbar'>\
+            <a class='brand' href='/'><span class='brand-mark'>S</span><span class='brand-text'><strong>Seder</strong><small>A little order.</small></span></a>\
+            <div class='ui-cluster u-gap-small'>\
+              {}\
+              {}\
+            </div>\
+          </header>\
+          <main class='welcome-main ui-stack u-gap-large'>\
+            <section class='welcome-hero ui-stack'>\
+              <p class='eyebrow'>Headless content engine</p>\
+              <h1>A little order in a world of content.</h1>\
+              <p class='welcome-lead'>Your Seder instance is running. Open the editorial workspace to manage content, media, forms, and roles — or connect your consuming application directly via REST, GraphQL, or MCP.</p>\
+              <div class='ui-cluster u-gap-small'>\
+                <a class='button button-primary' href='/admin/dashboard'>{}<span>Open Admin</span></a>\
+                <a class='button button-secondary' href='/graphql'>{}<span>GraphQL Playground</span></a>\
+                {catalogue_link}\
+              </div>\
+            </section>\
+            {stats}\
+            <section class='ui-grid ui-grid--three' aria-label='API endpoints'>\
+              <article class='ui-box ui-stack u-gap-small'>\
+                <div class='ui-cluster u-gap-small'>{}<h3>REST API</h3></div>\
+                <p class='field-note'>Published delivery, full-text search, autocomplete, and public form submissions.</p>\
+                <code class='welcome-endpoint'>GET /api/v1/content/{{type}}</code>\
+              </article>\
+              <article class='ui-box ui-stack u-gap-small'>\
+                <div class='ui-cluster u-gap-small'>{}<h3>GraphQL</h3></div>\
+                <p class='field-note'>Typed queries, relation filtering, inverse lookups, and authenticated mutations.</p>\
+                <code class='welcome-endpoint'>POST /graphql</code>\
+              </article>\
+              <article class='ui-box ui-stack u-gap-small'>\
+                <div class='ui-cluster u-gap-small'>{}<h3>Agent access (MCP)</h3></div>\
+                <p class='field-note'>Native Streamable HTTP JSON-RPC 2.0 server with live dry-run schema validation.</p>\
+                <code class='welcome-endpoint'>POST /mcp</code>\
+              </article>\
+            </section>\
+            <footer class='welcome-footer'>\
+              <span>Seder v{version}</span>\
+              <a class='ui-link' href='/health'>Health check</a>\
+              <a class='ui-link' href='/admin/login'>Sign in</a>\
+            </footer>\
+          </main>\
+        </div>",
+        badge(&format!("v{version}"), BadgeTone::Neutral),
+        theme_toggle(),
+        icon(Icon::Layout),
+        icon(Icon::Code),
+        icon(Icon::File),
+        icon(Icon::Code),
+        icon(Icon::Key),
+    );
+    Html(document("Welcome", &body))
 }
 
 async fn require_authentication(
@@ -2447,7 +2544,7 @@ async fn command_search(
     if !q.is_empty() {
         if let Ok(hits) = state
             .service
-            .search(&q, None, application::SearchScope::Draft, true, 12)
+            .search(&q, None, None, application::SearchScope::Draft, true, 12)
             .await
         {
             for hit in hits {
@@ -2481,10 +2578,20 @@ async fn command_search(
                     .get_type(&hit.record_type)
                     .map(|def| def.name.as_str())
                     .unwrap_or(&hit.record_type);
+                let (href, meta) = match &hit.locale {
+                    Some(loc) => (
+                        format!("/admin/records/{}/edit?locale={loc}", hit.id),
+                        format!("{type_name} · {loc}"),
+                    ),
+                    None => (
+                        format!("/admin/records/{}/edit", hit.id),
+                        type_name.to_string(),
+                    ),
+                };
                 record_items.push(serde_json::json!({
                     "title": hit.title,
-                    "href": format!("/admin/records/{}/edit", hit.id),
-                    "meta": type_name,
+                    "href": href,
+                    "meta": meta,
                 }));
             }
         }

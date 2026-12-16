@@ -275,16 +275,49 @@ impl PostgresRepository {
             )
             .await?;
 
+        // Ensure `records_search` includes the `locale` column in its primary key.
+        // Since it is a derived index rebuilt on startup, recreate if upgrading.
+        let search_exists: bool = client
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = current_schema() AND table_name = 'records_search'
+                )",
+                &[],
+            )
+            .await?
+            .get(0);
+        if search_exists {
+            let has_locale: bool = client
+                .query_one(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'records_search'
+                          AND column_name = 'locale'
+                    )",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if !has_locale {
+                client
+                    .execute("DROP TABLE IF EXISTS records_search", &[])
+                    .await?;
+            }
+        }
+
         client
             .execute(
                 "CREATE TABLE IF NOT EXISTS records_search (
                     record_id TEXT NOT NULL,
                     scope TEXT NOT NULL,
+                    locale TEXT NOT NULL DEFAULT '',
                     record_type TEXT NOT NULL,
                     title TEXT NOT NULL,
                     body TEXT NOT NULL,
                     search_vector tsvector NOT NULL,
-                    PRIMARY KEY (record_id, scope)
+                    PRIMARY KEY (record_id, scope, locale)
                 )",
                 &[],
             )
@@ -2037,6 +2070,7 @@ impl Repository for PostgresRepository {
         id: &str,
         record_type: &str,
         scope: crate::SearchScope,
+        locale: &str,
         title: &str,
         body: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -2044,14 +2078,14 @@ impl Repository for PostgresRepository {
         let client = self.conn.lock().await;
         client
             .execute(
-                "INSERT INTO records_search (record_id, scope, record_type, title, body, search_vector)
-                 VALUES ($1, $2, $3, $4, $5, setweight(to_tsvector('simple', $4), 'A') || setweight(to_tsvector('simple', $5), 'B'))
-                 ON CONFLICT (record_id, scope) DO UPDATE SET
+                "INSERT INTO records_search (record_id, scope, locale, record_type, title, body, search_vector)
+                 VALUES ($1, $2, $3, $4, $5, $6, setweight(to_tsvector('simple', $5), 'A') || setweight(to_tsvector('simple', $6), 'B'))
+                 ON CONFLICT (record_id, scope, locale) DO UPDATE SET
                     record_type = EXCLUDED.record_type,
                     title = EXCLUDED.title,
                     body = EXCLUDED.body,
                     search_vector = EXCLUDED.search_vector",
-                &[&id, &scope, &record_type, &title, &body],
+                &[&id, &scope, &locale, &record_type, &title, &body],
             )
             .await?;
         Ok(())
@@ -2061,20 +2095,41 @@ impl Repository for PostgresRepository {
         &self,
         id: &str,
         scope: Option<crate::SearchScope>,
+        locale: Option<&str>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let client = self.conn.lock().await;
-        if let Some(scope) = scope {
-            let scope = scope.as_str();
-            client
-                .execute(
-                    "DELETE FROM records_search WHERE record_id = $1 AND scope = $2",
-                    &[&id, &scope],
-                )
-                .await?;
-        } else {
-            client
-                .execute("DELETE FROM records_search WHERE record_id = $1", &[&id])
-                .await?;
+        match (scope, locale) {
+            (Some(scope), Some(locale)) => {
+                let scope = scope.as_str();
+                client
+                    .execute(
+                        "DELETE FROM records_search WHERE record_id = $1 AND scope = $2 AND locale = $3",
+                        &[&id, &scope, &locale],
+                    )
+                    .await?;
+            }
+            (Some(scope), None) => {
+                let scope = scope.as_str();
+                client
+                    .execute(
+                        "DELETE FROM records_search WHERE record_id = $1 AND scope = $2",
+                        &[&id, &scope],
+                    )
+                    .await?;
+            }
+            (None, Some(locale)) => {
+                client
+                    .execute(
+                        "DELETE FROM records_search WHERE record_id = $1 AND locale = $2",
+                        &[&id, &locale],
+                    )
+                    .await?;
+            }
+            (None, None) => {
+                client
+                    .execute("DELETE FROM records_search WHERE record_id = $1", &[&id])
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -2083,6 +2138,7 @@ impl Repository for PostgresRepository {
         &self,
         query: &str,
         record_type: Option<&str>,
+        locale: Option<&str>,
         scope: crate::SearchScope,
         prefix: bool,
         limit: usize,
@@ -2093,43 +2149,36 @@ impl Repository for PostgresRepository {
         let scope = scope.as_str();
         let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
         let client = self.conn.lock().await;
-        let rows = if let Some(record_type) = record_type {
-            client
-                .query(
-                    "SELECT record_id, record_type,
-                            ts_rank(search_vector, to_tsquery('simple', $1))::double precision AS rank,
-                            ts_headline('simple', body, to_tsquery('simple', $1), 'StartSel=, StopSel=, MaxWords=20, MinWords=6') AS snippet
-                     FROM records_search
-                     WHERE search_vector @@ to_tsquery('simple', $1)
-                       AND scope = $2
-                       AND record_type = $3
-                     ORDER BY rank DESC
-                     LIMIT $4",
-                    &[&ts_expr, &scope, &record_type, &limit],
-                )
-                .await?
-        } else {
-            client
-                .query(
-                    "SELECT record_id, record_type,
-                            ts_rank(search_vector, to_tsquery('simple', $1))::double precision AS rank,
-                            ts_headline('simple', body, to_tsquery('simple', $1), 'StartSel=, StopSel=, MaxWords=20, MinWords=6') AS snippet
-                     FROM records_search
-                     WHERE search_vector @@ to_tsquery('simple', $1)
-                       AND scope = $2
-                     ORDER BY rank DESC
-                     LIMIT $3",
-                    &[&ts_expr, &scope, &limit],
-                )
-                .await?
-        };
+        let mut sql = String::from(
+            "SELECT record_id, record_type, locale,
+                    ts_rank(search_vector, to_tsquery('simple', $1))::double precision AS rank,
+                    ts_headline('simple', body, to_tsquery('simple', $1), 'StartSel=, StopSel=, MaxWords=20, MinWords=6') AS snippet
+             FROM records_search
+             WHERE search_vector @@ to_tsquery('simple', $1)
+               AND scope = $2",
+        );
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&ts_expr, &scope];
+        if let Some(ref rt) = record_type {
+            params.push(rt);
+            sql.push_str(&format!(" AND record_type = ${}", params.len()));
+        }
+        if let Some(ref loc) = locale {
+            params.push(loc);
+            sql.push_str(&format!(" AND (locale = ${} OR locale = '')", params.len()));
+        }
+        params.push(&limit);
+        sql.push_str(&format!(" ORDER BY rank DESC LIMIT ${}", params.len()));
+
+        let rows = client.query(&sql, &params).await?;
         let mut hits = Vec::with_capacity(rows.len());
         for row in rows {
-            let snippet: String = row.get(3);
+            let loc: String = row.get(2);
+            let snippet: String = row.get(4);
             hits.push(crate::SearchHit {
                 id: row.get(0),
                 record_type: row.get(1),
-                rank: row.get(2),
+                locale: (!loc.is_empty()).then_some(loc),
+                rank: row.get(3),
                 snippet: (!snippet.trim().is_empty()).then_some(snippet),
             });
         }

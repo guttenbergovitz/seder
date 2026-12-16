@@ -222,14 +222,6 @@ impl SqliteRepository {
                     checksum TEXT NOT NULL,
                     applied_at TEXT NOT NULL
                 );
-                CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
-                    record_id UNINDEXED,
-                    record_type UNINDEXED,
-                    scope UNINDEXED,
-                    title,
-                    body,
-                    tokenize='unicode61 remove_diacritics 2'
-                );
                 CREATE TABLE IF NOT EXISTS form_submissions (
                     id TEXT PRIMARY KEY,
                     form_key TEXT NOT NULL,
@@ -270,6 +262,30 @@ impl SqliteRepository {
                  SELECT id, revision, data, updated_at FROM records",
                 [],
             )?;
+
+            // Ensure `records_fts` includes the `locale` column (ADR 0019 + locale-aware search).
+            // Since `records_fts` is a derived index rebuilt on startup, recreate if upgrading.
+            {
+                let mut stmt = conn.prepare("PRAGMA table_info(records_fts)")?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !cols.is_empty() && !cols.iter().any(|c| c == "locale") {
+                    conn.execute("DROP TABLE IF EXISTS records_fts", [])?;
+                }
+                conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
+                        record_id UNINDEXED,
+                        record_type UNINDEXED,
+                        scope UNINDEXED,
+                        locale UNINDEXED,
+                        title,
+                        body,
+                        tokenize='unicode61 remove_diacritics 2'
+                    )",
+                    [],
+                )?;
+            }
 
             let migrated: Option<String> = match conn.query_row(
                     "SELECT value FROM schema_metadata WHERE key = 'publication_migration_v1'",
@@ -2105,12 +2121,14 @@ impl Repository for SqliteRepository {
         id: &str,
         record_type: &str,
         scope: crate::SearchScope,
+        locale: &str,
         title: &str,
         body: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let record_type = record_type.to_string();
         let scope = scope.as_str().to_string();
+        let locale = locale.to_string();
         let title = title.to_string();
         let body = body.to_string();
         let conn = self.conn.clone();
@@ -2119,13 +2137,13 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             conn.execute(
-                "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2",
-                params![&id, &scope],
+                "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2 AND locale = ?3",
+                params![&id, &scope, &locale],
             )?;
             conn.execute(
-                "INSERT INTO records_fts (record_id, record_type, scope, title, body)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![&id, &record_type, &scope, &title, &body],
+                "INSERT INTO records_fts (record_id, record_type, scope, locale, title, body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&id, &record_type, &scope, &locale, &title, &body],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
@@ -2137,21 +2155,38 @@ impl Repository for SqliteRepository {
         &self,
         id: &str,
         scope: Option<crate::SearchScope>,
+        locale: Option<&str>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let scope = scope.map(|s| s.as_str().to_string());
+        let locale = locale.map(str::to_string);
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            if let Some(scope) = scope {
-                conn.execute(
-                    "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2",
-                    params![&id, &scope],
-                )?;
-            } else {
-                conn.execute("DELETE FROM records_fts WHERE record_id = ?1", params![&id])?;
+            match (scope, locale) {
+                (Some(scope), Some(locale)) => {
+                    conn.execute(
+                        "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2 AND locale = ?3",
+                        params![&id, &scope, &locale],
+                    )?;
+                }
+                (Some(scope), None) => {
+                    conn.execute(
+                        "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2",
+                        params![&id, &scope],
+                    )?;
+                }
+                (None, Some(locale)) => {
+                    conn.execute(
+                        "DELETE FROM records_fts WHERE record_id = ?1 AND locale = ?2",
+                        params![&id, &locale],
+                    )?;
+                }
+                (None, None) => {
+                    conn.execute("DELETE FROM records_fts WHERE record_id = ?1", params![&id])?;
+                }
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
@@ -2163,6 +2198,7 @@ impl Repository for SqliteRepository {
         &self,
         query: &str,
         record_type: Option<&str>,
+        locale: Option<&str>,
         scope: crate::SearchScope,
         prefix: bool,
         limit: usize,
@@ -2171,6 +2207,7 @@ impl Repository for SqliteRepository {
             return Ok(Vec::new());
         };
         let record_type = record_type.map(str::to_string);
+        let locale = locale.map(str::to_string);
         let scope = scope.as_str().to_string();
         let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
         let conn = self.conn.clone();
@@ -2179,45 +2216,41 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             // BM25 returns negative values (more negative = better match); negate so higher = better.
+            let mut sql = String::from(
+                "SELECT record_id, record_type, locale,
+                        -bm25(records_fts, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank,
+                        snippet(records_fts, 5, '', '', '…', 18) AS snippet
+                 FROM records_fts
+                 WHERE records_fts MATCH ?1 AND scope = ?2",
+            );
+            let mut bound: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text(match_expr),
+                rusqlite::types::Value::Text(scope),
+            ];
+            if let Some(rt) = record_type {
+                bound.push(rusqlite::types::Value::Text(rt));
+                sql.push_str(&format!(" AND record_type = ?{}", bound.len()));
+            }
+            if let Some(loc) = locale {
+                bound.push(rusqlite::types::Value::Text(loc));
+                sql.push_str(&format!(" AND (locale = ?{} OR locale = '')", bound.len()));
+            }
+            bound.push(rusqlite::types::Value::Integer(limit));
+            sql.push_str(&format!(" ORDER BY rank DESC LIMIT ?{}", bound.len()));
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;
             let mut hits = Vec::new();
-            if let Some(record_type) = record_type {
-                let mut stmt = conn.prepare(
-                    "SELECT record_id, record_type, -bm25(records_fts, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank,
-                            snippet(records_fts, 4, '', '', '…', 18) AS snippet
-                     FROM records_fts
-                     WHERE records_fts MATCH ?1 AND scope = ?2 AND record_type = ?3
-                     ORDER BY rank DESC
-                     LIMIT ?4",
-                )?;
-                let mut rows = stmt.query(params![&match_expr, &scope, &record_type, limit])?;
-                while let Some(row) = rows.next()? {
-                    let snippet: String = row.get(3)?;
-                    hits.push(crate::SearchHit {
-                        id: row.get(0)?,
-                        record_type: row.get(1)?,
-                        rank: row.get(2)?,
-                        snippet: (!snippet.trim().is_empty()).then_some(snippet),
-                    });
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT record_id, record_type, -bm25(records_fts, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank,
-                            snippet(records_fts, 4, '', '', '…', 18) AS snippet
-                     FROM records_fts
-                     WHERE records_fts MATCH ?1 AND scope = ?2
-                     ORDER BY rank DESC
-                     LIMIT ?3",
-                )?;
-                let mut rows = stmt.query(params![&match_expr, &scope, limit])?;
-                while let Some(row) = rows.next()? {
-                    let snippet: String = row.get(3)?;
-                    hits.push(crate::SearchHit {
-                        id: row.get(0)?,
-                        record_type: row.get(1)?,
-                        rank: row.get(2)?,
-                        snippet: (!snippet.trim().is_empty()).then_some(snippet),
-                    });
-                }
+            while let Some(row) = rows.next()? {
+                let loc: String = row.get(2)?;
+                let snippet: String = row.get(4)?;
+                hits.push(crate::SearchHit {
+                    id: row.get(0)?,
+                    record_type: row.get(1)?,
+                    locale: (!loc.is_empty()).then_some(loc),
+                    rank: row.get(3)?,
+                    snippet: (!snippet.trim().is_empty()).then_some(snippet),
+                });
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(hits)
         })

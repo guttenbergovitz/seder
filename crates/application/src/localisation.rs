@@ -551,10 +551,14 @@ impl ContentService {
                 )
                 .await?;
 
-                self.repository
+                let saved = self
+                    .repository
                     .upsert_translation(id, locale, &Value::Object(overlay), Vec::new())
                     .await
-                    .map_err(record_write_error)
+                    .map_err(record_write_error)?;
+                self.index_translation(&current, locale, &saved.data, storage::SearchScope::Draft)
+                    .await;
+                Ok(saved)
             }
             LocalisationMode::Document => {
                 let mut prepared = data;
@@ -578,10 +582,14 @@ impl ContentService {
                     Some(id),
                 )
                 .await?;
-                self.repository
+                let saved = self
+                    .repository
                     .upsert_translation(id, locale, &prepared, references)
                     .await
-                    .map_err(record_write_error)
+                    .map_err(record_write_error)?;
+                self.index_translation(&current, locale, &saved.data, storage::SearchScope::Draft)
+                    .await;
+                Ok(saved)
             }
         }
     }
@@ -649,10 +657,21 @@ impl ContentService {
             }
             LocalisationMode::Shared => Vec::new(),
         };
-        self.repository
+        let published = self
+            .repository
             .publish_translation(id, locale, references)
             .await
-            .map_err(record_write_error)
+            .map_err(record_write_error)?;
+        if published {
+            self.index_translation(
+                &record,
+                locale,
+                &translation.data,
+                storage::SearchScope::Published,
+            )
+            .await;
+        }
+        Ok(published)
     }
 
     /// Unpublishes a non-default locale translation/edition (or the base record for the default locale).
@@ -666,10 +685,18 @@ impl ContentService {
                 return self.unpublish(id).await;
             }
         }
-        self.repository
+        let unpublished = self
+            .repository
             .unpublish_translation(id, locale)
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(ApplicationError::Storage)?;
+        if unpublished {
+            let _ = self
+                .repository
+                .delete_search_document(id, Some(storage::SearchScope::Published), Some(locale))
+                .await;
+        }
+        Ok(unpublished)
     }
 
     /// Removes a non-default locale translation/edition.
@@ -688,10 +715,18 @@ impl ContentService {
                 }]));
             }
         }
-        self.repository
+        let deleted = self
+            .repository
             .delete_translation(id, locale)
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(ApplicationError::Storage)?;
+        if deleted {
+            let _ = self
+                .repository
+                .delete_search_document(id, None, Some(locale))
+                .await;
+        }
+        Ok(deleted)
     }
 
     /// Reports per-locale completeness and publication state for `id`.
