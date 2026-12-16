@@ -3,9 +3,9 @@ use crate::admin::{
     relation_datalist_id, render_block_editor, render_collection_editor, render_editor_field,
     render_publish_panel,
     ui::{
-        badge, button, data_table, icon, icon_action, identity, json_tree, media_card, notice,
-        panel_start, secret_banner, setting_section, stat_grid, validation_alert, BadgeTone,
-        ButtonVariant, Icon,
+        badge, button, data_table, icon, icon_action, identity, inline_form, json_tree, media_card,
+        notice, panel_start, secret_banner, setting_section, stat_grid, validation_alert,
+        BadgeTone, ButtonVariant, Icon,
     },
     EditorField,
 };
@@ -169,6 +169,14 @@ fn molecules() -> Vec<Story> {
             format!("<div class='ui-cluster' role='group' aria-label='Draft actions'>{}{}</div>",
                 button(ButtonVariant::Primary, "Save draft", Some(Icon::Save), false, false),
                 button(ButtonVariant::Secondary, "Preview", Some(Icon::Eye), false, false)), GAP),
+        story!("inline-form", "Inline action form", "Run one row action, such as Restore or Delete permanently, with the session token and an optional confirmation.", "Shared renderer",
+            // Specimen only: rendered as divs so the example never submits.
+            format!("<div class='ui-stack'>{}{}</div>",
+                inline_form("#restore", "sample-token", "", &button(ButtonVariant::Secondary, "Restore", Some(Icon::ArrowUp), true, false)),
+                inline_form("#delete", "sample-token", "<label class='field-note'><input type='checkbox' name='confirm' value='yes'> This cannot be undone</label>", &button(ButtonVariant::Danger, "Delete permanently", Some(Icon::Trash), true, false)))
+                .replace("<form", "<div")
+                .replace("</form>", "</div>"),
+            Control::new("Gap", "class", &[("", "Default"), ("u-gap-small", "Small")])),
         story!("field", "Field feedback", "Show help and server validation next to their control.", "Shared renderer",
             field_feedback_markup(),
             Control::new("State", "variant", &[("help", "Help"), ("invalid", "Validation error")])),

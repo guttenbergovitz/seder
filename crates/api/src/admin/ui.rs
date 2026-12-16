@@ -419,6 +419,17 @@ pub fn action(
     )
 }
 
+/// Row-level POST action that keeps its controls on one line and carries the
+/// session CSRF token. `leading` and `button` are trusted markup from the caller,
+/// for example a confirmation checkbox followed by a button.
+pub fn inline_form(action_url: &str, csrf_token: &str, leading: &str, button: &str) -> String {
+    format!(
+        "<form method='post' action='{}' class='ui-inline-form'><input type='hidden' name='csrf_token' value='{}'>{leading}{button}</form>",
+        escape_html(action_url),
+        escape_html(csrf_token),
+    )
+}
+
 pub fn icon_action(symbol: Icon, label: &str, classes: &str, attributes: &str) -> String {
     let label = escape_html(label);
     format!(

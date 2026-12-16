@@ -8,7 +8,8 @@ use super::{
     internal_error,
     media::percent_encode,
     ui::{
-        action, admin_page, badge, data_table, escape_html, notice, BadgeTone, ButtonVariant, Icon,
+        action, admin_page, badge, data_table, escape_html, inline_form, notice, BadgeTone,
+        ButtonVariant, Icon,
     },
     AppState, AuthenticatedSession,
 };
@@ -95,19 +96,26 @@ pub(super) async fn page(
         };
         let mut actions = String::new();
         if can_restore {
-            actions.push_str(&format!(
-                "<form method='post' action='{TRASH_PATH}/{id}/restore' class='ui-inline-form'><input type='hidden' name='csrf_token' value='{csrf}'>{button}</form>",
-                id = escape_html(&record.id),
-                csrf = escape_html(&session.csrf_token),
-                button = action(ButtonVariant::Secondary, "Restore", Some(Icon::ArrowUp), true, "", ""),
+            actions.push_str(&inline_form(
+                &format!("{TRASH_PATH}/{}/restore", record.id),
+                &session.csrf_token,
+                "",
+                &action(
+                    ButtonVariant::Secondary,
+                    "Restore",
+                    Some(Icon::ArrowUp),
+                    true,
+                    "",
+                    "",
+                ),
             ));
         }
         if can_purge {
-            actions.push_str(&format!(
-                "<form method='post' action='{TRASH_PATH}/{id}/purge' class='ui-inline-form'><input type='hidden' name='csrf_token' value='{csrf}'><label class='field-note'><input type='checkbox' name='confirm' value='yes' required> This cannot be undone</label>{button}</form>",
-                id = escape_html(&record.id),
-                csrf = escape_html(&session.csrf_token),
-                button = action(ButtonVariant::Danger, "Delete permanently", Some(Icon::Trash), true, "", ""),
+            actions.push_str(&inline_form(
+                &format!("{TRASH_PATH}/{}/purge", record.id),
+                &session.csrf_token,
+                "<label class='field-note'><input type='checkbox' name='confirm' value='yes' required> This cannot be undone</label>",
+                &action(ButtonVariant::Danger, "Delete permanently", Some(Icon::Trash), true, "", ""),
             ));
         }
         rows.push_str(&format!(
