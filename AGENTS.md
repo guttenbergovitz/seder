@@ -1,25 +1,50 @@
 # Seder contributor instructions
 
-Seder is a Rust workspace for a headless-first CMS. Use these instructions for
-all code and documentation work in this repository.
+Seder is a Rust workspace for a self-hosted, headless-first CMS compiled to a
+single `seder` binary (`crates/schema`, `crates/storage`, `crates/application`,
+`crates/api`). Use these instructions for all code and documentation work in
+this repository.
+
+## Product direction and boundaries
+
+- **Headless-first, single binary:** consuming applications own public
+  frontends via REST (`/api/v1`), GraphQL (`/graphql`), and native MCP
+  (`/mcp`). Do not expand deprecated public HTML routes (`ENABLE_PUBLIC_HTML`).
+- **YAML schema vs database operational state:** content types, fields,
+  taxonomies, localisation policies, and forms are code-defined in YAML; user
+  accounts, sessions, personal API tokens, custom roles/permissions, MCP mode,
+  and form submissions live in SQLite and PostgreSQL and are managed in Admin.
+- **Storage parity:** any persistence change must be implemented in both
+  `crates/storage/src/sqlite.rs` and `crates/storage/src/postgres.rs` with
+  matching `Repository` trait semantics.
+- **Centralised domain rules:** validation, localisation, search indexing,
+  publication lifecycle, and role/field policy enforcement (`TypePolicy`) belong
+  in `crates/application` so Admin, REST, GraphQL, and MCP never drift.
+- **Design-system-first admin UI:** every reusable admin pattern belongs in
+  `crates/api/src/admin/assets/components.css`, `crates/api/src/admin/ui.rs`,
+  and the live `/design-system` catalogue (`crates/api/src/admin/catalogue/stories.rs`)
+  before use in feature pages. Avoid inline `style=` attributes and verify both
+  light and dark themes.
 
 ## Start and finish
 
 - Read `README.md`, `STATUS.md`, and the relevant architecture or reference
   documents before changing behaviour. Check `git status` first and preserve
   existing work.
-- Use `task --list` to discover project commands. `task check` runs formatting,
-  Clippy, tests, and workspace checks; run the narrowest relevant commands while
-  iterating and `task check` before handing off code changes when practical.
+- Use `task --list` to discover project commands. Run the narrowest relevant
+  checks while iterating; before handing off code changes, run `task check`
+  (formatting, Clippy `-D warnings`, Rust tests, workspace check, docs) and,
+  for admin UI or design-system changes, the Playwright browser suite
+  (`npm --prefix crates/api/frontend run test:browser`).
 - Keep changes minimal: prefer the standard library and existing dependencies;
-  add a crate only for a clear need. Mark a known shortcut's limit where it is
-  introduced, without adding comments that merely restate the code.
+  add a crate only for a clear need. Keep workspace dependencies and
+  `Cargo.lock` in sync (`Cargo.lock` is committed for reproducible builds).
+- Mark a known shortcut's limit where it is introduced, without adding comments
+  that merely restate the code.
 - `rtk` is an optional local wrapper for reducing high-volume CLI output. Use it
   when available for supported commands; run the command directly when exact
   output, shell syntax, or interactivity matters. Do not require it for setup or
   CI.
-- Do not add a dependency without a concrete need. Keep workspace dependencies
-  and `Cargo.lock` in sync; `Cargo.lock` is committed for reproducible builds.
 - Keep code, comments, commits, and repository documentation in British English.
 - Follow `.agents/skills/rust-idioms/SKILL.md`: production code must propagate
   expected failures instead of using `unwrap`, avoid clones and heap ownership
@@ -30,15 +55,15 @@ all code and documentation work in this repository.
 - Treat accepted ADRs as the record of architectural choices. Before a change
   that alters a system boundary, dependency, data model, API contract, or
   operational requirement, add an ADR using
-  `documentation/adr/0000-template.md` and the process in
-  `documentation/adr/README.md`.
-- Update architecture, reference, and status documentation in the same change
-  when implementation or project status changes. Label proposals and planned
-  work clearly; do not describe planned behaviour as implemented.
-- Keep implementation plans in `documentation/ROADMAP.md`; keep research in
-  `documentation/research/` and link decisions that result from it to an ADR.
-- Prefer small, focused changes. Do not silently broaden scope or rewrite
-  accepted ADRs; supersede a decision with a new ADR.
+  `documentation/adr/0000-template.md`, register it in
+  `documentation/adr/README.md`, and follow the process there.
+- Update `README.md`, `STATUS.md`, `documentation/ROADMAP.md`, and reference
+  documentation in the same change when implementation or project status
+  changes. Label proposals and planned work clearly; do not describe planned
+  behaviour as implemented.
+- Keep research in `documentation/research/` and link resulting decisions to an
+  ADR. Prefer small, focused changes; supersede accepted ADRs with a new ADR
+  rather than rewriting history.
 
 ## Git and handoff
 

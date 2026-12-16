@@ -96,8 +96,9 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0070 | [Slug uniqueness and content API lookup](0070-slug-uniqueness-and-lookup.md) | Accepted |
 | 0071 | [Transition and deprecation policy for built-in public HTML routes](0071-public-html-transition.md) | Accepted |
 | 0072 | [Editorial maturity: revisions, optimistic concurrency, permissions and audit log](0072-editorial-maturity.md) | Accepted |
-| 0073 | [Bounded JSON field and read-only content-type constants](0073-json-field-and-constants.md) | Accepted |
-| 0074 | [Geographic location field and geocoding](0074-location-field-and-geocoding.md) | Accepted |
-| 0075 | [Keep structured rich text as the canonical rich-text model](0075-markdown-decision.md) | Accepted |
-| 0076 | [Allowlisted Mastodon post embeds](0076-mastodon-oembed-provider.md) | Accepted |
+| 0073 | [Bounded JSON field and read-only content-type constants](0073-integration-data-and-constants.md) | Accepted |
+| 0074 | [Geographic location field and geocoding](0074-location-field.md) | Accepted |
+| 0075 | [Keep structured rich text as the canonical rich-text model](0075-markdown-evaluation.md) | Accepted |
+| 0076 | [Allowlisted Mastodon post embeds](0076-mastodon-embeds.md) | Accepted |
 | 0077 | [Native MCP server for schema introspection, dry-run validation and draft authoring](0077-mcp-agent-server.md) | Accepted |
+| 0078 | [Custom roles, record-level conditions, and field-level permissions](0078-custom-roles-and-field-permissions.md) | Accepted |
