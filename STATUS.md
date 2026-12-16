@@ -86,11 +86,13 @@ component catalogue (`/design-system`).
 
 ### Media, admin UX, and design system
 
-- **Media library (ADRs 0012, 0048–0052, 0067, 0080):** local uploads with
-  alt text, focal points, and non-destructive master crop boxes, drag-and-drop
-  gallery, inline upload/picker drawers in editors, and Murklet `0.10.0`
-  derivatives (`thumb`, `card`, `large`, blurred `lqip`, and custom TOML
-  presets including `grayscale`, `blur`, `dpr`, and `sharpen`).
+- **Media library (ADRs 0012, 0048–0052, 0067, 0080, 0081):** local uploads or
+  optional S3-compatible durable storage (`MEDIA_S3_*` via pure-Rust AWS SigV4
+  for R2/Hetzner/B2/MinIO/AWS S3) with alt text, focal points, and
+  non-destructive master crop boxes, drag-and-drop gallery, inline
+  upload/picker drawers in editors, and Murklet `0.10.0` derivatives (`thumb`,
+  `card`, `large`, blurred `lqip`, and custom TOML presets including
+  `grayscale`, `blur`, `dpr`, and `sharpen`).
 - **Humanist admin workspace & design system (ADRs 0034, 0035):** self-hosted
   light/dark UI, resizable primary sidebar collapsing to a `68px` icon rail
   with floating hover tooltips, Sanity-style searchable/collapsible records
@@ -125,5 +127,4 @@ Durable tasks and priorities live in Beads (`bd ready`). Current open horizons
 
 | Area | Beads | Scope |
 | --- | --- | --- |
-| S3-compatible media & Litestream | `seder-aze.64` | Optional S3 backend (`MEDIA_S3_*` for R2/Hetzner/B2/S3) in `MediaStore` / Murklet and Litestream SQLite-to-R2 deployment guide. |
 | Optional BYOK AI editorial assistant | `seder-aze.65` | Opt-in **Settings → AI assistant** (provider/model/API key) and schema-validated **Draft with AI** prompt generation in the Admin editor (always human-in-the-loop). |

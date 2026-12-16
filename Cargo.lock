@@ -70,6 +70,7 @@ dependencies = [
  "rustls",
  "schema",
  "serde_json",
+ "sha2 0.10.9",
  "storage",
  "tokio",
  "ureq",

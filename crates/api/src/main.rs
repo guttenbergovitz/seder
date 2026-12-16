@@ -204,8 +204,11 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             .map_err(|error| format!("cannot read MEDIA_PRESETS file {path}: {error}"))?,
         Err(_) => application::media::DEFAULT_PRESETS.to_string(),
     };
-    let media_store = application::media::MediaStore::new(media_path, media_max_bytes)
+    let mut media_store = application::media::MediaStore::new(media_path, media_max_bytes)
         .with_derivatives(&presets)?;
+    if let Some(s3) = application::s3::S3Config::from_env()? {
+        media_store = media_store.with_s3(s3);
+    }
     let _media_sweep = media_store.spawn_eviction_sweep();
     let service = Arc::new(
         ContentService::new(registry.clone(), repository.clone()).with_media_store(media_store),

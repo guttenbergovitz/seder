@@ -88,14 +88,15 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   optional `.md` views), frugal Git-only boot (`DATABASE_URL=:memory:` +
   `CONTENT_DIR`), and optional one-way post-publish Git mirror (`GIT_MIRROR_DIR`,
   `GIT_AUTO_COMMIT`, `GIT_AUTO_PUSH`).
+- **S3-Compatible Media Storage & Frugal Cloud Guide (`seder-aze.64`, [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)):**
+  optional pure-Rust AWS SigV4 S3 backend (`MEDIA_S3_*` for R2/Hetzner/B2/MinIO/S3)
+  in `MediaStore` with transparent local hydration for Murklet, plus Litestream
+  SQLite-to-R2 and flat-file cloud deployment patterns in the handbook.
 
 ## Next horizons (proposed — [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md))
 
 Tracked in Beads under `seder-aze`:
 
-- **S3-compatible media storage & Litestream guide (`seder-aze.64`):** optional
-  S3 backend (`MEDIA_S3_*` for R2/Hetzner/B2/S3) for stateless cloud containers
-  plus a Litestream SQLite-to-R2 frugal-cloud deployment guide.
 - **Optional BYOK AI editorial assistant (`seder-aze.65`):** opt-in
   **Settings → AI assistant** (configure provider, model, and API key) and a
   schema-validated **Draft with AI** prompt helper in the Admin editor (always

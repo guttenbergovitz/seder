@@ -23,7 +23,13 @@ Seder reads runtime configuration from process environment variables. In local d
 | --- | --- | --- |
 | `MEDIA_PATH` | `./data/media` | Directory for uploaded media originals and cached Murklet image derivatives. |
 | `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Maximum upload size in bytes (hard cap: `104857600` / 100 MiB). |
-| `MEDIA_PRESETS` | unset | Path to a TOML file of `[presets.<name>]` tables replacing the built-in `thumb`, `card`, and `large` image variants. |
+| `MEDIA_PRESETS` | unset | Path to a TOML file of `[presets.<name>]` tables replacing the built-in `thumb`, `card`, `large`, and `lqip` image variants. |
+| `MEDIA_S3_BUCKET` | unset | Enables S3-compatible durable media storage (R2, Hetzner, B2, MinIO, AWS S3) when set. |
+| `MEDIA_S3_ENDPOINT` | required with bucket | S3 API endpoint URL (for example `https://<account>.r2.cloudflarestorage.com`). |
+| `MEDIA_S3_REGION` | `auto` | Signing region (`auto` for Cloudflare R2, `eu-central-1`, etc.). |
+| `MEDIA_S3_ACCESS_KEY_ID` / `MEDIA_S3_SECRET_ACCESS_KEY` | required with bucket | AWS SigV4 access credentials for the media bucket. |
+| `MEDIA_S3_PREFIX` | empty | Optional key prefix inside the bucket (for example `prod`). |
+| `MEDIA_S3_FORCE_PATH_STYLE` | `1` | Uses path-style URLs (`endpoint/bucket/key`); set `0` for virtual-hosted style. |
 
 ## Authentication, APIs, and feature flags
 

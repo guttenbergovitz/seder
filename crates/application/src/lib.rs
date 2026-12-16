@@ -5,6 +5,7 @@ pub mod mailer;
 pub mod media;
 pub mod policy;
 pub mod query;
+pub mod s3;
 
 pub use localisation::{LocaleAlternate, LocaleCompleteness};
 pub use policy::TypePolicy;

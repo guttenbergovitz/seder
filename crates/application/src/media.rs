@@ -287,6 +287,7 @@ pub struct MediaStore {
     root: PathBuf,
     max_bytes: usize,
     derivatives: Option<Derivatives>,
+    s3: Option<crate::s3::S3Config>,
 }
 
 #[derive(Clone)]
@@ -330,7 +331,15 @@ impl MediaStore {
             root: root.into(),
             max_bytes,
             derivatives: None,
+            s3: None,
         }
+    }
+
+    /// Attaches an optional S3-compatible object store (Cloudflare R2, Hetzner,
+    /// B2, MinIO, AWS S3) for durable stateless originals (ADR 0081 Pillar 3).
+    pub fn with_s3(mut self, s3: crate::s3::S3Config) -> Self {
+        self.s3 = Some(s3);
+        self
     }
 
     /// Enables image derivatives through an embedded Murklet. `presets` is
@@ -384,6 +393,9 @@ impl MediaStore {
             || !derivatives.presets.iter().any(|name| name == preset)
             || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
+            return None;
+        }
+        if !self.ensure_local_original(id, kind).await {
             return None;
         }
         let (source_rel, effective_focal) = match framing.crop {
@@ -519,7 +531,8 @@ impl MediaStore {
     }
 
     /// Writes through a temporary file and renames it, so a reader never
-    /// sees a partial original.
+    /// sees a partial original. When S3 is configured, also uploads the
+    /// durable copy to S3.
     pub async fn write(&self, id: &str, kind: MediaKind, bytes: &[u8]) -> io::Result<()> {
         let path = self.path(id, kind).ok_or_else(invalid_id)?;
         let directory = path.parent().unwrap_or(Path::new("."));
@@ -530,14 +543,68 @@ impl MediaStore {
             let _ = tokio::fs::remove_file(&temporary).await;
             return Err(error);
         }
+        if let Some(s3) = self.s3.clone() {
+            let key = format!("originals/{id}.{}", kind.extension);
+            let payload = bytes.to_vec();
+            let mime = kind.mime.to_string();
+            tokio::task::spawn_blocking(move || s3.put_object(&key, &payload, &mime))
+                .await
+                .map_err(io::Error::other)??;
+        }
         Ok(())
     }
 
+    async fn ensure_local_original(&self, id: &str, kind: MediaKind) -> bool {
+        let Some(path) = self.path(id, kind) else {
+            return false;
+        };
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return true;
+        }
+        let Some(s3) = self.s3.clone() else {
+            return false;
+        };
+        let key = format!("originals/{id}.{}", kind.extension);
+        let fetched = tokio::task::spawn_blocking(move || s3.get_object(&key))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        let Some(bytes) = fetched else {
+            return false;
+        };
+        if let Some(parent) = path.parent() {
+            if tokio::fs::create_dir_all(parent).await.is_err() {
+                return false;
+            }
+        }
+        let tmp = path.with_extension("hydrate.partial");
+        if tokio::fs::write(&tmp, &bytes).await.is_err() {
+            return false;
+        }
+        tokio::fs::rename(&tmp, &path).await.is_ok()
+    }
+
     pub async fn read(&self, id: &str, kind: MediaKind) -> io::Result<Vec<u8>> {
-        tokio::fs::read(self.path(id, kind).ok_or_else(invalid_id)?).await
+        let path = self.path(id, kind).ok_or_else(invalid_id)?;
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.s3.is_some() => {
+                if self.ensure_local_original(id, kind).await {
+                    tokio::fs::read(&path).await
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn remove(&self, id: &str, kind: MediaKind) -> io::Result<()> {
+        if let Some(s3) = self.s3.clone() {
+            let key = format!("originals/{id}.{}", kind.extension);
+            let _ = tokio::task::spawn_blocking(move || s3.delete_object(&key)).await;
+        }
         match tokio::fs::remove_file(self.path(id, kind).ok_or_else(invalid_id)?).await {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,

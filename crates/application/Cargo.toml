@@ -16,6 +16,7 @@ murklet = { git = "https://github.com/guttenbergovitz/murklet", tag = "v0.10.0",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 schema = { path = "../schema" }
 serde_json = "1"
+sha2 = "0.10"
 storage = { path = "../storage" }
 tokio = { version = "1", features = ["fs", "rt"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
