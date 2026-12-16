@@ -11,6 +11,7 @@ mod graphql;
 mod init;
 mod mcp;
 mod migrate;
+mod preview_token;
 mod rest;
 mod schema_change;
 mod schema_files;

@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-16
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.35.0
+**Release:** 0.36.0
 
 ## Verified implementation
 
@@ -55,7 +55,10 @@ component catalogue (`/design-system`).
 ### APIs, forms, and access control
 
 - **Headless APIs:** REST `/api/v1` (ADR 0069), GraphQL `/graphql` (ADR 0058),
-  and native Streamable HTTP MCP `/mcp` (ADR 0077) with schema introspection,
+  native Streamable HTTP MCP `/mcp` (ADR 0077), and signed consumer draft
+  previews (ADR 0079: short-lived HMAC-SHA256 tokens via
+  `POST /api/v1/content/{type}/{id}/preview-token`, `GET /api/v1/preview/{token}`,
+  and Admin **Live preview ↗** redirects). MCP supports schema introspection,
   live dry-run validation (`validate_document`), search, preview, and
   configurable read-only or draft-authoring policy under **Settings → Agent
   access (MCP)**. Legacy public HTML routes (`/{type}/{id}`) emit
@@ -90,18 +93,19 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.34.1`)
+## Verification baseline (`v0.36.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (38 `api` unit/integration tests, 39
-  GraphQL tests, 24 `application` tests, 24 `schema` tests, 14 SQLite `storage`
-  tests), `cargo check --workspace --all-targets --locked`, and `cargo doc`.
+  `cargo test --workspace --locked` (41 `api` unit/integration tests, 39
+  GraphQL tests, 24 `application` tests, 61 `schema` unit/validation tests, 14
+  SQLite `storage` tests), `cargo check --workspace --all-targets --locked`,
+  `cargo doc`, and `task docs:build` (Zola handbook).
 - **Browser regression suite (`npm --prefix crates/api/frontend run test:browser`):**
-  37 Playwright tests in Chromium covering editorial workflows, rich text,
-  media & inline drawers, localisation, navigation & icon rail, accounts,
-  MCP settings, Forms Inbox, Roles & permissions, and the `/design-system`
-  catalogue across light and dark themes.
+  38 Playwright tests in Chromium covering editorial workflows, rich text,
+  media & inline drawers, localisation, navigation & icon rail, root welcome
+  page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
+  `/design-system` catalogue across light and dark themes.
 - **Ignored live/external tests:** 13 PostgreSQL integration tests in
   `crates/storage` (`TEST_POSTGRES=1 cargo test -p storage -- --ignored`) and 1
   live oEmbed provider test in `crates/application` remain `#[ignore]` for
@@ -113,7 +117,5 @@ Durable tasks and priorities live in Beads (`bd ready`). Current open horizons:
 
 | Area | Beads | Scope |
 | --- | --- | --- |
-| Locale-aware full-text search | `seder-aze.57` | Index `record_translations` per locale in SQLite FTS5 and PostgreSQL `tsvector` so search & autocomplete support `?locale=`. |
-| Consumer draft preview | `seder-aze.59` | Short-lived signed preview URLs so editors can preview drafts rendered by external frontend applications. |
 | PostgreSQL CI coverage | `seder-aze.60` | Run the PostgreSQL `storage` integration suite against a live service container in GitHub Actions. |
 | Roles export / import CLI | `seder-aze.58` | `seder roles export` / `import` (JSON/YAML) for promoting custom roles across environments. |

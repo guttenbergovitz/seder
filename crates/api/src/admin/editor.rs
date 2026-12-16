@@ -160,6 +160,10 @@ async fn editor_response_inner(
     } else {
         StatusCode::UNPROCESSABLE_ENTITY
     };
+    let has_consumer_preview = state
+        .registry
+        .get_type(record_type)
+        .is_some_and(|def| state.preview.has_consumer_url(def.preview_url.as_deref()));
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -174,6 +178,7 @@ async fn editor_response_inner(
                 publication: publication.as_ref(),
                 schedule_feedback,
                 locale: locale_ctx.as_ref(),
+                has_consumer_preview,
             }),
             csrf_token,
             errors,
@@ -338,6 +343,7 @@ pub(super) struct EditorRecord<'a> {
     pub(super) publication: Option<&'a Publication>,
     pub(super) schedule_feedback: Option<&'a schedule::Feedback<'a>>,
     pub(super) locale: Option<&'a EditorLocaleContext>,
+    pub(super) has_consumer_preview: bool,
 }
 
 #[cfg(test)]
@@ -378,6 +384,9 @@ pub(super) fn render_editor_with_policy(
     let revisions = record.as_ref().map_or(&[][..], |record| record.revisions);
     let publication = record.as_ref().and_then(|record| record.publication);
     let locale_ctx = record.as_ref().and_then(|record| record.locale);
+    let has_consumer_preview = record
+        .as_ref()
+        .is_some_and(|record| record.has_consumer_preview);
     let schedule_feedback = record.and_then(|record| record.schedule_feedback);
     let Some(definition) = editable_type(registry, record_type) else {
         return document(
@@ -416,6 +425,17 @@ pub(super) fn render_editor_with_policy(
             action(ButtonVariant::Secondary, "Preview", Some(Icon::Eye), false, "", " data-editor-preview data-open-dialog='api-preview' aria-haspopup='dialog' hidden"),
             escape_html(id),
         ));
+        if has_consumer_preview {
+            let locale_qs = locale_ctx
+                .filter(|ctx| !ctx.is_default)
+                .map(|ctx| format!("?locale={}", escape_html(&ctx.active_locale)))
+                .unwrap_or_default();
+            content.push_str(&format!(
+                "<a class='button button-secondary' href='/admin/records/{}/consumer-preview{locale_qs}' target='_blank' rel='noopener'>{}<span>Live preview ↗</span></a>",
+                escape_html(id),
+                icon(Icon::Eye),
+            ));
+        }
     }
     content.push_str("<button type='button' class='button button-secondary editor-rail-toggle' data-rail-toggle aria-expanded='true' aria-controls='editor-rail'><span data-rail-toggle-label>Hide publishing</span></button><a class='button button-secondary publish-jump' href='#publishing'>Publishing</a></div></div><div data-editor-notice role='status'></div>");
     if let (Some(id), Some(ctx)) = (record_id, locale_ctx) {

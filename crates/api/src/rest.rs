@@ -51,6 +51,11 @@ pub fn router() -> Router {
             "/content/{record_type}/{id}/revisions/{revision}/restore",
             post(restore_revision),
         )
+        .route(
+            "/content/{record_type}/{id}/preview-token",
+            post(create_preview_token),
+        )
+        .route("/preview/{token}", get(get_signed_preview))
         .route("/singletons/{record_type}", get(get_singleton))
         .route("/search", get(search_published))
         .route("/search/suggest", get(suggest_published))
@@ -1546,6 +1551,110 @@ async fn restore_revision(
         .await;
     match state.service.resolve_record(restored).await {
         Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Err(error) => map_app_error(error),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct PreviewTokenPayload {
+    locale: Option<String>,
+}
+
+async fn create_preview_token(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id)): Path<(String, String)>,
+    payload: Option<Json<PreviewTokenPayload>>,
+) -> Response {
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Read).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(Action::Read, Some(&user.id), existing.created_by.as_deref()) {
+        return forbidden_ownership_response(&user.role, &record_type);
+    }
+    let locale = payload
+        .and_then(|Json(body)| body.locale)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let (token, expires_at) =
+        state
+            .preview
+            .sign_now(&existing.id, &existing.record_type, locale.as_deref());
+    let type_override = state
+        .content_registry
+        .get_type(&existing.record_type)
+        .and_then(|def| def.preview_url.as_deref());
+    let slug = existing.data.get("slug").and_then(Value::as_str);
+    let consumer_url = state.preview.render_consumer_url(
+        type_override,
+        &token,
+        &existing.record_type,
+        &existing.id,
+        slug,
+        locale.as_deref(),
+    );
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "token": token,
+            "expires_at": expires_at,
+            "preview_api_url": format!("/api/v1/preview/{token}"),
+            "consumer_url": consumer_url,
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
+async fn get_signed_preview(
+    Extension(state): Extension<AppState>,
+    Path(token): Path<String>,
+) -> Response {
+    let Some(claims) = state.preview.verify_now(&token) else {
+        return problem(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "Preview token is invalid or has expired.",
+            None,
+        );
+    };
+    match state
+        .service
+        .preview_record_view_localized(&claims.sub, claims.loc.as_deref())
+        .await
+    {
+        Ok(Some(resolved)) if resolved.record.record_type == claims.typ => {
+            let mut response = (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            response
+        }
+        Ok(_) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Record '{}' was not found.", claims.sub),
+            None,
+        ),
         Err(error) => map_app_error(error),
     }
 }
@@ -3469,5 +3578,153 @@ collections:
         .await;
         assert_eq!(en_still_ok["results"].as_array().unwrap().len(), 1);
         assert_eq!(en_still_ok["results"][0]["title"], "Baltic Lighthouse");
+    }
+
+    #[tokio::test]
+    async fn signed_consumer_preview_token_and_redemption_contract() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+"#,
+            )
+            .unwrap(),
+        );
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            Arc::clone(&registry),
+            Arc::clone(&repo),
+        ));
+        let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
+            .finish();
+        let state = AppState::new(
+            service,
+            Arc::clone(&registry),
+            gql,
+            None,
+            None,
+            PathBuf::new(),
+            false,
+        )
+        .with_preview(crate::preview_token::PreviewConfig::from_env().with_template(Some(
+            "https://preview.example.com/api/draft?token={token}&type={type}&id={id}&slug={slug}"
+                .into(),
+        )));
+        let app = auth_router(state, false);
+
+        repo.create_user(&User {
+            id: "u-editor".into(),
+            username: "editor".into(),
+            password_hash: "hash".into(),
+            role: Role::Editor,
+            active: true,
+            created_at: "0".into(),
+            updated_at: "0".into(),
+        })
+        .await
+        .unwrap();
+        let (_, editor_tok) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+            .await
+            .unwrap();
+
+        // Create an unpublished draft article.
+        let (status, _, created) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"title":"Upcoming Release","slug":"upcoming-release"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {created}");
+        let id = created["id"].as_str().unwrap();
+
+        // 1. Unauthenticated minting is rejected (401).
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/content/articles/{id}/preview-token"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // 2. Public GET on the unpublished draft is still 404.
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 3. Editor mints a signed preview token and receives expanded consumer_url.
+        let (status, headers, minted) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/content/articles/{id}/preview-token"))
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {minted}");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        let token = minted["token"].as_str().unwrap();
+        assert!(minted["expires_at"].as_i64().unwrap() > 0);
+        assert_eq!(
+            minted["preview_api_url"].as_str().unwrap(),
+            format!("/api/v1/preview/{token}")
+        );
+        let consumer_url = minted["consumer_url"].as_str().unwrap();
+        assert!(consumer_url.starts_with("https://preview.example.com/api/draft?token="));
+        assert!(consumer_url.contains("type=articles"));
+        assert!(consumer_url.contains(&format!("id={id}")));
+        assert!(consumer_url.contains("slug=upcoming-release"));
+
+        // 4. Unauthenticated consumer redeems the signed token and receives the draft.
+        let (status, headers, preview) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/preview/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {preview}");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(preview["id"], id);
+        assert_eq!(preview["data"]["title"], "Upcoming Release");
+
+        // 5. Tampered token is rejected with 401.
+        let tampered = format!("{token}x");
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/preview/{tampered}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

@@ -39,3 +39,13 @@ Configure these variables to enable non-blocking email delivery for YAML forms:
 | `SMTP_FROM` | required with host | Sender address (for example `Seder <no-reply@example.com>`). |
 | `SMTP_DEFAULT_TO` | unset | Fallback recipient when a form's `notify.to` is omitted. |
 | `SMTP_TLS` | `starttls` | Transport security: `starttls`, `tls`, or `none`. |
+
+## Signed draft preview
+
+Configure these variables to enable **Live preview** links from the Admin editor to a decoupled frontend (Next.js, Astro, SvelteKit, etc.):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PREVIEW_SECRET` | ephemeral random 32-byte key | HMAC-SHA256 signing secret for preview tokens. Set an explicit secret in multi-instance or persistent deployments. |
+| `PREVIEW_TTL_SECONDS` | `900` (15 minutes) | Lifetime of each signed preview token in seconds (clamped to `60..=86400`). |
+| `PREVIEW_URL_TEMPLATE` | unset | Fallback consumer URL template when a content type omits `preview_url:` in YAML. Placeholders: `{token}`, `{type}`, `{id}`, `{slug}`, `{locale}`. |

@@ -6,6 +6,32 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-16
+
+### Added
+
+- Stateless HMAC-SHA256 signed consumer draft-preview tokens and URL templates
+  for decoupled frontends (ADR 0079, `seder-aze.59`):
+  - `POST /api/v1/content/{type}/{id}/preview-token` (bearer-authenticated,
+    `TypePolicy` `Action::Read` + `own` ownership checks) minting short-lived
+    tokens (`PREVIEW_SECRET`, `PREVIEW_TTL_SECONDS`, default `900s`) and
+    returning `{ token, expires_at, preview_api_url, consumer_url }`.
+  - `GET /api/v1/preview/{token}` returning the resolved draft `RestRecord`
+    JSON (including locale when present) with `Cache-Control: private, no-store`.
+  - Per-content-type `preview_url` in `contenttypes.yaml` and global
+    `PREVIEW_URL_TEMPLATE` fallback with percent-encoded `{token}`, `{type}`,
+    `{id}`, `{slug}`, and `{locale}` placeholders.
+  - Admin **Live preview ↗** button and `/admin/records/{id}/consumer-preview`
+    redirect when a consumer preview URL is configured.
+- Zola user and developer handbook (`docs-site/`) with GitHub Pages deployment
+  workflow and updated REST & configuration documentation for signed previews.
+
+### Fixed
+
+- Updated `inline_drawers_upload_media_and_save_related_records` test to use
+  `:memory:` instead of `sqlite::memory:` so `cargo test` does not create a
+  stray `crates/api/sqlite::memory:` file.
+
 ## [0.35.0] - 2026-12-16
 
 ### Added

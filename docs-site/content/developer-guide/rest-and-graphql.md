@@ -34,6 +34,35 @@ curl -X POST http://127.0.0.1:3000/api/v1/content/articles \
 - Draft reads (`?draft=true`) return an `ETag` revision header; pass `If-Match: "<revision>"` (or `expected_revision`) on `PUT` to enforce optimistic concurrency.
 - Field-level permissions (`hidden` / `readonly`) and record ownership (`own`) are enforced automatically according to the token owner's role.
 
+## Signed draft preview for decoupled frontends
+
+Seder issues stateless, time-limited HMAC-SHA256 preview tokens scoped to a single record and optional locale so a decoupled frontend can render unpublished drafts without storing an editor API token.
+
+1. Declare a `preview_url` template on a content type in `contenttypes.yaml` (or set `PREVIEW_URL_TEMPLATE` globally):
+
+```yaml
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    preview_url: "https://site.example.com/api/preview?token={token}&type={type}&id={id}&slug={slug}&locale={locale}"
+```
+
+2. Click **Live preview ↗** in the Admin editor (or mint a token via REST with an authenticated bearer token):
+
+```sh
+curl -X POST "http://127.0.0.1:3000/api/v1/content/articles/<id>/preview-token?locale=pl" \
+  -H "Authorization: Bearer $SEDER_TOKEN"
+```
+
+3. Your frontend preview route redeems the token against Seder with no additional authentication header:
+
+```sh
+curl "http://127.0.0.1:3000/api/v1/preview/<token>"
+```
+
+Responses carry `Cache-Control: private, no-store` and return `401` once expired or tampered with.
+
 ## GraphQL (`/graphql`)
 
 Open `GET /graphql` for the built-in interactive playground:

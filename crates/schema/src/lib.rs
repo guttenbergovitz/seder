@@ -204,6 +204,10 @@ pub struct RecordType {
     /// Editor presentation overrides for this content type (e.g. `layout: tabs | sections`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<RecordAdmin>,
+    /// Optional consumer frontend preview URL template (ADR 0079), e.g.
+    /// `https://site.example.com/api/preview?token={token}&type={type}&id={id}&slug={slug}&locale={locale}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
 }
 
 /// How top-level field groups (`tab`) are presented in the admin editor.

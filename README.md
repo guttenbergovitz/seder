@@ -7,7 +7,7 @@ single `seder` binary, runs on SQLite out of the box (with full PostgreSQL
 parity), and pairs a declarative YAML content model with a calm, humanist
 editorial workspace. Consuming applications own the frontend.
 
-## Capabilities (`v0.34.1`)
+## Capabilities (`v0.36.0`)
 
 - **Declarative YAML content model (`contenttypes.yaml`):** define collections,
   singletons, reusable components, hierarchical or flat taxonomies, and forms
@@ -29,8 +29,9 @@ editorial workspace. Consuming applications own the frontend.
   completeness tracking, and `hreflang` alternates.
 - **Headless APIs — REST, GraphQL, and native MCP:**
   - **REST (`/api/v1`):** published reads, slug lookup, authenticated draft
-    CRUD, translations, revisions, audit log, full-text search & autocomplete,
-    and public form submissions.
+    CRUD, signed consumer draft-preview URLs, translations, revisions, audit
+    log, locale-aware full-text search & autocomplete, and public form
+    submissions.
   - **GraphQL (`/graphql`):** public queries, typed filtering/sorting, inverse
     relation lookups, full-text search, and authenticated mutations.
   - **Native MCP server (`/mcp`):** Streamable HTTP JSON-RPC 2.0 endpoint for

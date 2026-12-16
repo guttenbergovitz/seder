@@ -5,7 +5,7 @@ dependencies, and priorities live in [Beads](guides/beads.md) (`bd ready`).
 The current verified state is in [STATUS.md](../STATUS.md); the historical
 Slice 0 baseline is preserved in the [capability assessment](product/assessment.md).
 
-## Completed slices (`v0.1.0` – `v0.34.1`)
+## Completed slices (`v0.1.0` – `v0.36.0`)
 
 - **Slice 0 — Repository assessment:** baseline audit, Bolt 5.2 research,
   [product charter](product/charter.md), and initial architecture ADRs.
@@ -58,17 +58,20 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   Directus-style **Settings → Roles & permissions** matrix with `all` / `own` /
   `none` record scopes and `editable` / `readonly` / `hidden` field rules
   enforced across Admin, REST, GraphQL, and MCP.
+- **Locale-aware Full-Text Search & Zola Handbook (`v0.35.0`, [ADR 0019](adr/0019-search.md)):**
+  per-locale indexing of `record_translations` in SQLite FTS5 and PostgreSQL
+  `tsvector` with `?locale=` filtering across REST, GraphQL, MCP, and Admin
+  `⌘K`, plus the Zola user and developer handbook (`docs-site/`).
+- **Signed Consumer Draft Previews (`v0.36.0`, [ADR 0079](adr/0079-signed-consumer-draft-preview.md)):**
+  short-lived HMAC-SHA256 preview tokens (`POST /api/v1/content/{type}/{id}/preview-token`,
+  `GET /api/v1/preview/{token}`), per-type `preview_url` or global
+  `PREVIEW_URL_TEMPLATE` expansion, and Admin **Live preview ↗** redirects for
+  decoupled frontends.
 
 ## Next horizons
 
 Tracked in Beads under `seder-aze`:
 
-- **Locale-aware full-text search (`seder-aze.57`):** extend FTS5 and
-  PostgreSQL `tsvector` indexing to `record_translations` per locale so
-  `/api/v1/search`, `/suggest`, GraphQL `searchDocuments`, and Admin `⌘K`
-  filter cleanly by `?locale=`.
-- **Consumer draft preview (`seder-aze.59`):** short-lived signed preview URLs
-  for external frontends to render unsaved or saved drafts securely.
 - **PostgreSQL CI verification (`seder-aze.60`):** run the PostgreSQL `storage`
   integration suite against a live service container in GitHub Actions.
 - **Roles export / import CLI (`seder-aze.58`):** `seder roles export` and

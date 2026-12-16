@@ -63,6 +63,7 @@ pub struct AppState {
     pub template_path: PathBuf,
     pub secure_cookie: bool,
     pub public_html_enabled: bool,
+    pub preview: crate::preview_token::PreviewConfig,
 }
 
 impl AppState {
@@ -85,11 +86,19 @@ impl AppState {
             template_path,
             secure_cookie,
             public_html_enabled: true,
+            preview: crate::preview_token::PreviewConfig::from_env(),
         }
     }
 
     pub fn with_public_html(mut self, enabled: bool) -> Self {
         self.public_html_enabled = enabled;
+        self
+    }
+
+    #[allow(dead_code)]
+    #[cfg(test)]
+    pub fn with_preview(mut self, preview: crate::preview_token::PreviewConfig) -> Self {
+        self.preview = preview;
         self
     }
     fn replace_schema(&mut self, registry: Arc<Registry>) {
@@ -284,6 +293,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route("/records/{id}/drawer/edit", get(drawer_edit_record))
         .route("/records/{id}/drawer", post(drawer_update_record))
         .route("/records/{id}/preview", get(preview_record))
+        .route(
+            "/records/{id}/consumer-preview",
+            get(consumer_preview_record),
+        )
         .route("/records/{id}/publish", post(publish_record))
         .route("/records/{id}/schedule", post(schedule::change))
         .route("/records/{id}/unpublish", post(unpublish_record))
@@ -337,6 +350,58 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
     router
         .layer(middleware::from_fn_with_state(runtime, settings::snapshot))
         .merge(settings)
+}
+
+async fn consumer_preview_record(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(id): Path<String>,
+    Query(query): Query<EditLocaleQuery>,
+) -> Response {
+    let record = match state.service.preview(&id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    let policy = state
+        .service
+        .resolve_policy(&record.record_type, &session.role)
+        .await;
+    if !policy.allows_record(
+        Action::Read,
+        Some(&session.user_id),
+        record.created_by.as_deref(),
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let type_override = state
+        .content_registry
+        .get_type(&record.record_type)
+        .and_then(|def| def.preview_url.as_deref());
+    let locale = query
+        .locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (token, _) = state
+        .preview
+        .sign_now(&record.id, &record.record_type, locale);
+    let slug = record.data.get("slug").and_then(Value::as_str);
+    let Some(consumer_url) = state.preview.render_consumer_url(
+        type_override,
+        &token,
+        &record.record_type,
+        &record.id,
+        slug,
+        locale,
+    ) else {
+        return (
+            StatusCode::NOT_FOUND,
+            "No consumer preview URL is configured for this content type.",
+        )
+            .into_response();
+    };
+    Redirect::to(&consumer_url).into_response()
 }
 
 async fn health() -> impl IntoResponse {
@@ -4417,7 +4482,7 @@ collections:
             .unwrap(),
         );
         let repository: Arc<dyn Repository> =
-            Arc::from(storage::create_repository("sqlite::memory:").await.unwrap());
+            Arc::from(storage::create_repository(":memory:").await.unwrap());
         let media_dir =
             std::env::temp_dir().join(format!("seder-drawer-test-{}", random_token().unwrap()));
         let service = Arc::new(
