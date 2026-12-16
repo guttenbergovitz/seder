@@ -1,0 +1,230 @@
+//! Publication, unpublication, scheduling and discard.
+
+use crate::*;
+
+impl ContentService {
+    pub async fn publish(&self, id: &str) -> Result<bool, ApplicationError> {
+        let Some(record) = self
+            .repository
+            .read(id)
+            .await
+            .map_err(ApplicationError::Storage)?
+        else {
+            return Ok(false);
+        };
+        self.publish_snapshot(&record).await?;
+        Ok(true)
+    }
+
+    pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
+        let references = self.validate_shape(&record.record_type, &record.data)?;
+        self.check_slug_uniqueness(
+            &record.record_type,
+            &record.data,
+            record.locale.as_deref(),
+            Some(&record.id),
+        )
+        .await?;
+        if self
+            .repository
+            .publish_checked(&record.id, Some(record.revision), references)
+            .await
+            .map_err(record_write_error)?
+        {
+            self.index_record(record, SearchScope::Published).await;
+            self.index_record(record, SearchScope::Draft).await;
+            webhooks::dispatch_async(
+                &self.registry.webhooks,
+                schema::WebhookEvent::RecordPublished,
+                record,
+            );
+            Ok(())
+        } else {
+            Err(ApplicationError::PublicationConflict)
+        }
+    }
+
+    /// Withdraws the record from the public API and keeps its draft.
+    // ponytail: published hosts that embed an unpublished component omit it;
+    // a guard like ADR 0040's deletion check is the upgrade if that matters.
+    pub async fn unpublish(&self, id: &str) -> Result<bool, ApplicationError> {
+        let unpublished = self
+            .repository
+            .unpublish(id)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        if unpublished {
+            let record_snapshot = self.repository.read(id).await.ok().flatten();
+            let base_locale = record_snapshot
+                .as_ref()
+                .map(|rec| self.base_search_locale(rec).to_string());
+            let _ = self
+                .repository
+                .delete_search_document(id, Some(SearchScope::Published), base_locale.as_deref())
+                .await;
+            if let Some(record) = record_snapshot {
+                webhooks::dispatch_async(
+                    &self.registry.webhooks,
+                    schema::WebhookEvent::RecordUnpublished,
+                    &record,
+                );
+            }
+        }
+        Ok(unpublished)
+    }
+
+    /// Restores the draft to the published revision.
+    pub async fn discard_changes(&self, id: &str) -> Result<bool, ApplicationError> {
+        let Some(published) = self.public_record(id).await? else {
+            return Ok(false);
+        };
+        let references = record_references(&self.registry, &published.record_type, &published.data)
+            .into_iter()
+            .filter(|reference| !reference.filter.is_empty())
+            .collect();
+        let discarded = self
+            .repository
+            .discard_checked(id, Some(published.revision), references)
+            .await
+            .map_err(record_write_error)?;
+        if discarded {
+            self.index_record(&published, SearchScope::Draft).await;
+        }
+        Ok(discarded)
+    }
+
+    pub async fn publication(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, Publication>, ApplicationError> {
+        self.repository
+            .publication(ids)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn change_schedule(
+        &self,
+        id: &str,
+        change: ScheduleChange,
+        now: i64,
+    ) -> Result<(), ApplicationError> {
+        if [change.publish_at, change.unpublish_at]
+            .into_iter()
+            .flatten()
+            .any(|time| time <= now)
+        {
+            return Err(ApplicationError::InvalidSchedule(
+                "Enter a future time in UTC.",
+            ));
+        }
+        if change
+            .publish_at
+            .zip(change.unpublish_at)
+            .is_some_and(|(publish, expire)| expire <= publish)
+        {
+            return Err(ApplicationError::InvalidSchedule(
+                "Expiry must be later than publication.",
+            ));
+        }
+        let current = self
+            .preview(id)
+            .await?
+            .ok_or_else(|| ApplicationError::NotFound(format!("record '{id}' was not found")))?;
+        let publication = self
+            .publication(std::slice::from_ref(&current.id))
+            .await?
+            .remove(id)
+            .ok_or_else(|| ApplicationError::NotFound(format!("record '{id}' was not found")))?;
+        if current.revision != change.revision || publication.schedule.version != change.version {
+            return Err(ApplicationError::ScheduleConflict);
+        }
+        if change.publish_at.is_none()
+            && change.unpublish_at.is_some()
+            && publication.status == PublicationStatus::Draft
+        {
+            return Err(ApplicationError::InvalidSchedule(
+                "Schedule publication before setting an expiry for a draft.",
+            ));
+        }
+        let references = if change.publish_at.is_some() {
+            self.validate_shape(&current.record_type, &current.data)?
+        } else {
+            Vec::new()
+        };
+        if self
+            .repository
+            .change_schedule(id, change, references)
+            .await
+            .map_err(record_write_error)?
+        {
+            Ok(())
+        } else {
+            Err(ApplicationError::ScheduleConflict)
+        }
+    }
+
+    pub async fn apply_due_schedules(&self, now: i64) -> Result<(), ApplicationError> {
+        const BATCH: i64 = 50;
+        loop {
+            let due = self
+                .repository
+                .due_publications(now, BATCH)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            let full = due.len() == BATCH as usize;
+            for action in due {
+                let references = if action.expires {
+                    Ok(Vec::new())
+                } else {
+                    action
+                        .data
+                        .as_ref()
+                        .ok_or(ApplicationError::InvalidSchedule(
+                            "The scheduled revision is unavailable.",
+                        ))
+                        .and_then(|data| self.validate_shape(&action.record_type, data))
+                };
+                let result = match references {
+                    Ok(references) => self
+                        .repository
+                        .apply_due_publication(&action, now, references)
+                        .await
+                        .map_err(record_write_error)
+                        .map(|_| ()),
+                    Err(error) => Err(error),
+                };
+                let message = match result {
+                    Ok(()) => {
+                        if !self.registry.webhooks.is_empty() {
+                            if let Ok(Some(record)) = self.repository.read(&action.id).await {
+                                let event = if action.expires {
+                                    schema::WebhookEvent::RecordUnpublished
+                                } else {
+                                    schema::WebhookEvent::RecordPublished
+                                };
+                                webhooks::dispatch_async(&self.registry.webhooks, event, &record);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(ApplicationError::Validation(errors)) => errors
+                        .into_iter()
+                        .map(|error| format!("{}: {}", error.path, error.message))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    Err(ApplicationError::InvalidRelation(message)) => message,
+                    Err(ApplicationError::InvalidSchedule(message)) => message.to_string(),
+                    Err(error) => return Err(error),
+                };
+                self.repository
+                    .fail_due_publication(&action, &message)
+                    .await
+                    .map_err(ApplicationError::Storage)?;
+            }
+            if !full {
+                return Ok(());
+            }
+        }
+    }
+}

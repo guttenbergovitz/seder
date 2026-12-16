@@ -1,0 +1,213 @@
+//! Full-text indexing and search (ADR 0019).
+
+use crate::*;
+
+impl ContentService {
+    pub(crate) fn base_search_locale<'a>(&'a self, record: &'a Record) -> &'a str {
+        let Some(locales) = self.registry.locales.as_ref() else {
+            return "";
+        };
+        let Some(definition) = self.registry.get_type(&record.record_type) else {
+            return "";
+        };
+        if definition.localisation_policy().mode == schema::localisation::LocalisationMode::Shared {
+            ""
+        } else {
+            record.locale.as_deref().unwrap_or(locales.default.as_str())
+        }
+    }
+
+    pub(crate) async fn index_record(&self, record: &Record, scope: SearchScope) {
+        let Some(definition) = self.registry.get_type(&record.record_type) else {
+            return;
+        };
+        let locale = self.base_search_locale(record);
+        let (title, body) = schema::search::extract_searchable_document(definition, &record.data);
+        if let Err(error) = self
+            .repository
+            .upsert_search_document(
+                &record.id,
+                &record.record_type,
+                scope,
+                locale,
+                &title,
+                &body,
+            )
+            .await
+        {
+            eprintln!("search index update failed for {}: {error}", record.id);
+        }
+    }
+
+    pub(crate) async fn index_translation(
+        &self,
+        base_record: &Record,
+        locale: &str,
+        translation_data: &Value,
+        scope: SearchScope,
+    ) {
+        let Some(definition) = self.registry.get_type(&base_record.record_type) else {
+            return;
+        };
+        let effective = if definition.localisation_policy().mode
+            == schema::localisation::LocalisationMode::Fields
+        {
+            let mut merged = base_record.data.as_object().cloned().unwrap_or_default();
+            if let Some(overlay) = translation_data.as_object() {
+                for (key, value) in overlay {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            Value::Object(merged)
+        } else {
+            translation_data.clone()
+        };
+        let (title, body) = schema::search::extract_searchable_document(definition, &effective);
+        if let Err(error) = self
+            .repository
+            .upsert_search_document(
+                &base_record.id,
+                &base_record.record_type,
+                scope,
+                locale,
+                &title,
+                &body,
+            )
+            .await
+        {
+            eprintln!(
+                "search index update failed for {} ({locale}): {error}",
+                base_record.id
+            );
+        }
+    }
+
+    /// Rebuilds the full-text search index for all existing drafts, published snapshots,
+    /// and persisted locale translations (`record_translations`).
+    pub async fn reindex_search(&self) -> Result<usize, ApplicationError> {
+        let mut count = 0usize;
+        for (key, _) in self.registry.all_types() {
+            let drafts = self
+                .repository
+                .list(key, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for record in &drafts {
+                self.index_record(record, SearchScope::Draft).await;
+                count += 1;
+                if let Ok(translations) = self.repository.list_translations(&record.id).await {
+                    for translation in &translations {
+                        self.index_translation(
+                            record,
+                            &translation.locale,
+                            &translation.data,
+                            SearchScope::Draft,
+                        )
+                        .await;
+                        count += 1;
+                        if let Some(published_data) = &translation.published_data {
+                            self.index_translation(
+                                record,
+                                &translation.locale,
+                                published_data,
+                                SearchScope::Published,
+                            )
+                            .await;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            let published = self
+                .repository
+                .list_published(key, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for record in &published {
+                self.index_record(record, SearchScope::Published).await;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Executes full-text search (or prefix autocomplete when `prefix` is true),
+    /// optionally scoped to a `record_type` and/or `locale` (ADR 0019).
+    pub async fn search(
+        &self,
+        query: &str,
+        record_type: Option<&str>,
+        locale: Option<&str>,
+        scope: SearchScope,
+        prefix: bool,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, ApplicationError> {
+        let locale = locale.map(str::trim).filter(|value| !value.is_empty());
+        let hits = self
+            .repository
+            .search_documents(query, record_type, locale, scope, prefix, limit)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        let mut results = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let hit_locale = hit.locale.clone();
+            let resolved_record = if let Some(ref loc) = hit_locale {
+                match scope {
+                    SearchScope::Published => self
+                        .public_record_view_localized(&hit.id, Some(loc))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|view| view.record),
+                    SearchScope::Draft => self
+                        .preview_record_view_localized(&hit.id, Some(loc))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|view| view.record),
+                }
+            } else {
+                None
+            };
+            let record = match resolved_record {
+                Some(record) => record,
+                None => match scope {
+                    SearchScope::Published => match self
+                        .repository
+                        .read_published(&hit.id)
+                        .await
+                        .map_err(ApplicationError::Storage)?
+                    {
+                        Some(record) => record,
+                        None => continue,
+                    },
+                    SearchScope::Draft => match self
+                        .repository
+                        .read(&hit.id)
+                        .await
+                        .map_err(ApplicationError::Storage)?
+                    {
+                        Some(record) => record,
+                        None => continue,
+                    },
+                },
+            };
+            let title = self.record_label(&record);
+            let slug = record
+                .data
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            results.push(SearchResult {
+                id: record.id,
+                record_type: record.record_type,
+                locale: hit_locale,
+                title,
+                slug,
+                rank: hit.rank,
+                snippet: hit.snippet,
+            });
+        }
+        Ok(results)
+    }
+}

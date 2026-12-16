@@ -1,0 +1,1073 @@
+
+use super::*;
+use serde_json::json;
+
+#[tokio::test]
+async fn filtered_choices_are_rechecked_on_scheduled_release_and_restoration() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      active: {type: boolean}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      reviewer: {type: relation, to: authors, filter: {active: true}}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let target = service
+        .create_draft("authors", json!({"active": true}))
+        .await
+        .unwrap();
+    let data = json!({"reviewer": target.id});
+    let published = service
+        .create_draft("articles", data.clone())
+        .await
+        .unwrap();
+    service.publish_snapshot(&published).await.unwrap();
+    service
+        .update_draft(&published.id, json!({}))
+        .await
+        .unwrap();
+    let pending = service.create_draft("articles", data).await.unwrap();
+    service
+        .change_schedule(
+            &pending.id,
+            ScheduleChange {
+                version: 0,
+                revision: pending.revision,
+                publish_at: Some(200),
+                unpublish_at: None,
+            },
+            100,
+        )
+        .await
+        .unwrap();
+
+    service
+        .update_draft(&target.id, json!({"active": false}))
+        .await
+        .unwrap();
+    service.apply_due_schedules(200).await.unwrap();
+    assert!(service.public_record(&pending.id).await.unwrap().is_none());
+    let state = service
+        .publication(std::slice::from_ref(&pending.id))
+        .await
+        .unwrap();
+    assert!(state[&pending.id]
+        .schedule
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("target filter")));
+    assert!(matches!(
+        service.discard_changes(&published.id).await,
+        Err(ApplicationError::InvalidRelation(_))
+    ));
+    assert_eq!(
+        service.preview(&published.id).await.unwrap().unwrap().data,
+        json!({})
+    );
+}
+
+#[tokio::test]
+async fn stale_saved_revision_cannot_be_published() {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft(
+            "articles",
+            json!({
+                "title": "Article",
+                "body": {"type": "doc", "content": [{"type": "paragraph", "content": [
+                    {"type": "text", "text": "Łódź <tekst>", "marks": [{"type": "bold"}]}
+                ]}]}
+            }),
+        )
+        .await
+        .unwrap();
+    service.publish_snapshot(&article).await.unwrap();
+    let first = service
+        .update_draft(&article.id, json!({"title":"Editor A"}))
+        .await
+        .unwrap();
+    let latest = service
+        .update_draft(&article.id, json!({"title":"Editor B"}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.publish_snapshot(&first).await,
+        Err(ApplicationError::PublicationConflict)
+    ));
+    let public = service.public_record(&article.id).await.unwrap().unwrap();
+    assert_eq!(public.revision, article.revision);
+    let page = service
+        .render_composition(
+            include_str!("../../../themes/default/templates/record.html"),
+            &public,
+            RenderMode::Published,
+        )
+        .await
+        .unwrap();
+    assert!(page.contains("<p><strong>Łódź &lt;tekst&gt;</strong></p>"));
+    service.publish_snapshot(&latest).await.unwrap();
+    assert_eq!(
+        service
+            .public_record(&article.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .data["title"],
+        "Editor B"
+    );
+}
+
+#[tokio::test]
+async fn media_uploads_protect_file_facts_and_follow_reference_rules() {
+    let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      image: {type: relation, to: media}\n",
+            )
+            .unwrap(),
+        );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-media-service-{}", std::process::id()));
+    let service =
+        ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 64));
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+
+    for (name, bytes, message) in [
+        ("empty.png", &b""[..], "Choose a file"),
+        ("big.png", &[0_u8; 65][..], "larger than"),
+        ("page.html", b"<html>", "Upload a JPEG"),
+    ] {
+        let Err(ApplicationError::Validation(errors)) = service.upload_media(name, bytes).await
+        else {
+            panic!("{name} was accepted");
+        };
+        assert_eq!(errors[0].path, "file");
+        assert!(errors[0].message.contains(message), "{}", errors[0].message);
+    }
+    assert!(matches!(
+        service
+            .create_draft(MEDIA_TYPE, json!({"title": "x"}))
+            .await,
+        Err(ApplicationError::Validation(_))
+    ));
+
+    let media = service
+        .upload_media("../Mapa Łodzi.png", png)
+        .await
+        .unwrap();
+    assert_eq!(media.data["title"], "Mapa Łodzi");
+    assert_eq!(media.data["filename"], "Mapa Łodzi.png");
+    assert_eq!(media.data["mime"], "image/png");
+    assert_eq!(media.data["width"], 3);
+    let original = service
+        .media_original(&media.id, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.bytes, png);
+
+    let edited = service
+            .update_draft(
+                &media.id,
+                json!({"title": "Map", "alt": "A map", "focal_x": 0.25, "mime": "text/html", "bytes": 1}),
+            )
+            .await
+            .unwrap();
+    assert_eq!(edited.data["mime"], "image/png");
+    assert_eq!(edited.data["bytes"], png.len());
+    assert_eq!(edited.data["alt"], "A map");
+
+    let page = service
+        .create_draft("pages", json!({"title": "Home", "image": media.id}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.delete_draft(&media.id).await,
+        Err(ApplicationError::RecordReferenced(_))
+    ));
+    service
+        .update_draft(&page.id, json!({"title": "Home"}))
+        .await
+        .unwrap();
+
+    service.unpublish(&media.id).await.unwrap();
+    assert!(service
+        .media_original(&media.id, true)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(service
+        .media_original(&media.id, false)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(service.delete_draft(&media.id).await.unwrap());
+    assert!(
+        root.join("originals")
+            .join(format!("{}.png", media.id))
+            .exists(),
+        "trashing keeps the original until the record is purged"
+    );
+    assert!(service.purge_record(&media.id).await.unwrap());
+    assert!(!root
+        .join("originals")
+        .join(format!("{}.png", media.id))
+        .exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn media_variants_crop_at_the_focal_point_and_follow_publication() {
+    use image::{GenericImageView, ImageFormat, Rgba, RgbaImage};
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-variants-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = MediaStore::new(&root, 1024 * 1024)
+        .with_derivatives(media::DEFAULT_PRESETS)
+        .unwrap();
+    assert_eq!(store.preset_names(), ["card", "large", "lqip", "thumb"]);
+    let service = ContentService::new(registry, repository).with_media_store(store);
+
+    // Red on the left half, blue on the right.
+    let picture = RgbaImage::from_fn(400, 200, |x, _| {
+        if x < 200 {
+            Rgba([220, 20, 20, 255])
+        } else {
+            Rgba([20, 20, 220, 255])
+        }
+    });
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(picture)
+        .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+        .unwrap();
+    let media = service.upload_media("split.png", &png).await.unwrap();
+    let headers = axum::http::HeaderMap::new();
+    let centre = |focal_x: f64| {
+        let service = &service;
+        let id = media.id.clone();
+        let headers = headers.clone();
+        async move {
+            service
+                .update_draft(
+                    &id,
+                    json!({"title": "Split", "focal_x": focal_x, "focal_y": 0.5}),
+                )
+                .await
+                .unwrap();
+            service.publish(&id).await.unwrap();
+            let response = service
+                .media_variant(&id, "thumb", "png", true, &headers)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["content-type"], "image/png");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let variant = image::load_from_memory(&body).unwrap();
+            assert_eq!(variant.dimensions(), (320, 320));
+            variant.get_pixel(160, 160)
+        }
+    };
+    assert!(
+        centre(0.05).await[0] > 150,
+        "a left focal point keeps the red half"
+    );
+    assert!(
+        centre(0.95).await[2] > 150,
+        "a right focal point keeps the blue half"
+    );
+
+    // Built-in LQIP preset renders a tiny 32px blurred placeholder (ADR 0080).
+    let lqip_resp = service
+        .media_variant(&media.id, "lqip", "png", true, &headers)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lqip_resp.status(), 200);
+    let lqip_bytes = axum::body::to_bytes(lqip_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let lqip_img = image::load_from_memory(&lqip_bytes).unwrap();
+    assert_eq!(lqip_img.width(), 32);
+
+    // Non-destructive CropBox isolates the blue right half even when focal_x is left.
+    service
+        .update_draft(
+            &media.id,
+            json!({
+                "title": "Split",
+                "focal_x": 0.05,
+                "focal_y": 0.5,
+                "crop_x": 0.5,
+                "crop_y": 0.0,
+                "crop_w": 0.5,
+                "crop_h": 1.0
+            }),
+        )
+        .await
+        .unwrap();
+    service.publish(&media.id).await.unwrap();
+    let cropped_resp = service
+        .media_variant(&media.id, "thumb", "png", true, &headers)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cropped_resp.status(), 200);
+    let cropped_bytes = axum::body::to_bytes(cropped_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let cropped_img = image::load_from_memory(&cropped_bytes).unwrap();
+    let px = cropped_img.get_pixel(160, 160);
+    assert!(
+        px[2] > 150 && px[0] < 80,
+        "crop box isolates the right blue half: got {px:?}"
+    );
+
+    for (preset, extension) in [("missing", "png"), ("thumb", "gif"), ("thumb", "")] {
+        assert!(service
+            .media_variant(&media.id, preset, extension, true, &headers)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    let svg = service
+        .upload_media("logo.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+        .await
+        .unwrap();
+    assert!(service
+        .media_variant(&svg.id, "thumb", "webp", true, &headers)
+        .await
+        .unwrap()
+        .is_none());
+
+    let assets = service
+        .referenced_media(
+            "articles",
+            &json!({"cover_image": media.id}),
+            RenderMode::Published,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        assets[&media.id]["variants"]["card"],
+        format!("/media/{}/card.webp", media.id)
+    );
+
+    let article = service
+        .create_draft(
+            "articles",
+            json!({"title": "Split", "cover_image": media.id, "body": {"type": "doc", "content": [
+                {"type": "image", "attrs": {"media": media.id, "alt": "Split"}}
+            ]}}),
+        )
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    let public = service.public_record(&article.id).await.unwrap().unwrap();
+    let html = service
+        .render_composition(
+            include_str!("../../../themes/default/templates/record.html"),
+            &public,
+            RenderMode::Published,
+        )
+        .await
+        .unwrap();
+    assert!(
+        html.contains(&format!("/media/{}/large.webp\" alt=\"Split\"", media.id)),
+        "{html}"
+    );
+    assert!(html.contains(&format!("&#x2f;media&#x2f;{}&#x2f;large.webp", media.id)));
+    service.delete_draft(&article.id).await.unwrap();
+
+    service.unpublish(&media.id).await.unwrap();
+    assert!(service
+        .media_variant(&media.id, "thumb", "webp", true, &headers)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(service
+        .media_variant(&media.id, "thumb", "webp", false, &headers)
+        .await
+        .unwrap()
+        .is_some());
+
+    let cached_files = || {
+        fn count(path: &std::path::Path) -> usize {
+            std::fs::read_dir(path).map_or(0, |entries| {
+                entries
+                    .flatten()
+                    .map(|entry| {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            count(&path)
+                        } else {
+                            1
+                        }
+                    })
+                    .sum()
+            })
+        }
+        count(&root.join("cache"))
+    };
+    assert!(cached_files() > 0);
+    service.delete_draft(&media.id).await.unwrap();
+    service.delete_draft(&svg.id).await.unwrap();
+    service.purge_record(&media.id).await.unwrap();
+    service.purge_record(&svg.id).await.unwrap();
+    assert_eq!(cached_files(), 0, "deleting media purges its variants");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn rich_text_images_reference_media_and_render_per_use_text() {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-rich-images-{}", std::process::id()));
+    let service =
+        ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 1024));
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let image = service.upload_media("pier.png", png).await.unwrap();
+    let pdf = service
+        .upload_media("notes.pdf", b"%PDF-1.7\n")
+        .await
+        .unwrap();
+    let body = |media: &str| {
+        json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Before"}]},
+            {"type": "image", "attrs": {"media": media, "alt": "Pier <north>", "caption": "Gdańsk & Sopot"}}
+        ]})
+    };
+    let Err(ApplicationError::Validation(errors)) = service
+        .create_draft("articles", json!({"title": "x", "body": body(&pdf.id)}))
+        .await
+    else {
+        panic!("a PDF was accepted as a rich text image");
+    };
+    assert_eq!(errors[0].path, "body.content[1].attrs.media");
+    assert!(matches!(
+        service
+            .create_draft("articles", json!({"title": "x", "body": body("missing")}))
+            .await,
+        Err(ApplicationError::InvalidRelation(_))
+    ));
+
+    let article = service
+        .create_draft(
+            "articles",
+            json!({"title": "Harbour", "body": body(&image.id)}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        article.data["body"]["content"][1]["attrs"]["media"],
+        image.id
+    );
+    service.publish(&article.id).await.unwrap();
+    assert!(matches!(
+        service.delete_draft(&image.id).await,
+        Err(ApplicationError::RecordReferenced(_))
+    ));
+    let public = service.public_record(&article.id).await.unwrap().unwrap();
+    let template = include_str!("../../../themes/default/templates/record.html");
+    let html = service
+        .render_composition(template, &public, RenderMode::Published)
+        .await
+        .unwrap();
+    assert!(html.contains(&format!(
+            "<figure><img src=\"/media/{}/original.png\" alt=\"Pier &lt;north&gt;\" width=\"3\" height=\"2\" loading=\"lazy\"><figcaption>Gdańsk &amp; Sopot</figcaption></figure>",
+            image.id
+        )), "{html}");
+
+    service.unpublish(&image.id).await.unwrap();
+    let html = service
+        .render_composition(template, &public, RenderMode::Published)
+        .await
+        .unwrap();
+    assert!(
+        !html.contains("<figure><img"),
+        "unpublished media stay out of public pages"
+    );
+    let preview = service
+        .render_composition(template, &public, RenderMode::Draft)
+        .await
+        .unwrap();
+    assert!(preview.contains(&format!("/admin/media/{}/original", image.id)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn table_fields_reference_cell_images_and_render_in_the_default_theme() {
+    let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      prices: {type: table, cells: [text, image]}\n",
+            )
+            .unwrap(),
+        );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-table-field-{}", std::process::id()));
+    let service =
+        ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 1024));
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let image = service.upload_media("ferry.png", png).await.unwrap();
+    let pdf = service
+        .upload_media("fares.pdf", b"%PDF-1.7\n")
+        .await
+        .unwrap();
+    let prices = |media: &str| {
+        json!({"type": "table", "content": [{"type": "tableRow", "content": [
+            {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Ferry <fast>"}]}]},
+            {"type": "tableHeader", "content": [{"type": "image", "attrs": {"media": media, "alt": "Ferry"}}]}
+        ]}]})
+    };
+    let Err(ApplicationError::Validation(errors)) = service
+        .create_draft("pages", json!({"title": "x", "prices": prices(&pdf.id)}))
+        .await
+    else {
+        panic!("a PDF was accepted as a table image");
+    };
+    assert_eq!(
+        errors[0].path,
+        "prices.content[0].content[1].content[0].attrs.media"
+    );
+
+    let page = service
+        .create_draft(
+            "pages",
+            json!({"title": "Fares", "prices": prices(&image.id)}),
+        )
+        .await
+        .unwrap();
+    service.publish(&page.id).await.unwrap();
+    assert!(matches!(
+        service.delete_draft(&image.id).await,
+        Err(ApplicationError::RecordReferenced(_))
+    ));
+    let public = service.public_record(&page.id).await.unwrap().unwrap();
+    let template = include_str!("../../../themes/default/templates/record.html");
+    let html = service
+        .render_composition(template, &public, RenderMode::Published)
+        .await
+        .unwrap();
+    assert!(html.contains(&format!(
+            "<table><tbody><tr><th scope=\"col\"><p>Ferry &lt;fast&gt;</p></th><th scope=\"col\"><figure><img src=\"/media/{}/original.png\" alt=\"Ferry\" width=\"3\" height=\"2\" loading=\"lazy\"></figure></th></tr></tbody></table>",
+            image.id
+        )), "{html}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn asset_fields_check_kinds_limits_and_resolve_published_media() {
+    let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      cover_image: {type: image}\n      download: {type: file}\n      gallery: {type: image, multiple: true, limit: 2}\n",
+            )
+            .unwrap(),
+        );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-asset-fields-{}", std::process::id()));
+    let service =
+        ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 1024));
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let first = service.upload_media("first.png", png).await.unwrap();
+    let second = service.upload_media("second.png", png).await.unwrap();
+    let pdf = service
+        .upload_media("report.pdf", b"%PDF-1.7\n")
+        .await
+        .unwrap();
+    service
+        .update_draft(
+            &first.id,
+            json!({"title": "First", "alt": "A \"quoted\" <harbour>"}),
+        )
+        .await
+        .unwrap();
+    service.publish(&first.id).await.unwrap();
+
+    let Err(ApplicationError::Validation(errors)) = service
+        .create_draft(
+            "pages",
+            json!({"title": "x", "cover_image": pdf.id, "gallery": [first.id, pdf.id]}),
+        )
+        .await
+    else {
+        panic!("a PDF was accepted in an image field");
+    };
+    let paths: Vec<_> = errors.iter().map(|error| error.path.as_str()).collect();
+    assert_eq!(paths, ["cover_image", "gallery[1]"]);
+    assert!(matches!(
+        service
+            .create_draft(
+                "pages",
+                json!({"title": "x", "gallery": [first.id, second.id, first.id]})
+            )
+            .await,
+        Err(ApplicationError::Validation(_))
+    ));
+    assert!(matches!(
+        service
+            .create_draft("pages", json!({"title": "x", "download": "missing"}))
+            .await,
+        Err(ApplicationError::InvalidRelation(_))
+    ));
+
+    let page = service
+            .create_draft(
+                "pages",
+                json!({"title": "Harbour", "cover_image": first.id, "download": pdf.id, "gallery": [second.id, first.id]}),
+            )
+            .await
+            .unwrap();
+    service.publish(&page.id).await.unwrap();
+    let public = service.public_record(&page.id).await.unwrap().unwrap();
+    assert_eq!(public.data["gallery"], json!([second.id, first.id]));
+
+    service.unpublish(&second.id).await.unwrap();
+    let assets = service
+        .referenced_media("pages", &public.data, RenderMode::Published)
+        .await
+        .unwrap();
+    assert_eq!(assets.len(), 2, "unpublished media are left out");
+    assert_eq!(
+        assets[&first.id]["url"],
+        format!("/media/{}/original.png", first.id)
+    );
+    assert_eq!(assets[&pdf.id]["mime"], "application/pdf");
+    let drafts = service
+        .referenced_media("pages", &public.data, RenderMode::Draft)
+        .await
+        .unwrap();
+    assert_eq!(
+        drafts[&second.id]["url"],
+        format!("/admin/media/{}/original", second.id)
+    );
+
+    let html = service
+        .render_composition(
+            include_str!("../../../themes/default/templates/record.html"),
+            &public,
+            RenderMode::Published,
+        )
+        .await
+        .unwrap();
+    assert!(html.contains(&format!(
+            // MiniJinja escapes `/` in attributes; browsers decode it.
+            "<img src=\"&#x2f;media&#x2f;{}&#x2f;original.png\" alt=\"A &quot;quoted&quot; &lt;harbour&gt;\" width=\"3\" height=\"2\"",
+            first.id
+        )));
+    assert_eq!(
+        html.matches("<img").count(),
+        2,
+        "cover and the published gallery image"
+    );
+    assert!(matches!(
+        service.delete_draft(&first.id).await,
+        Err(ApplicationError::RecordReferenced(_))
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn schedules_validate_times_and_record_failed_publications() {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let target = service
+        .create_draft("articles", json!({"title": "Target"}))
+        .await
+        .unwrap();
+    let host = service
+        .create_draft(
+            "articles",
+            json!({"title": "Host", "related_article": target.id}),
+        )
+        .await
+        .unwrap();
+    async fn current(service: &ContentService, id: &str) -> Publication {
+        let mut states = service.publication(&[id.to_string()]).await.unwrap();
+        states.remove(id).unwrap()
+    }
+    let state = current(&service, &host.id).await;
+    let change = |publish_at, unpublish_at, state: &Publication| ScheduleChange {
+        version: state.schedule.version,
+        revision: state.draft_revision,
+        publish_at,
+        unpublish_at,
+    };
+    for (publish_at, unpublish_at) in [(Some(10), None), (Some(200), Some(150)), (None, Some(200))]
+    {
+        assert!(matches!(
+            service
+                .change_schedule(&host.id, change(publish_at, unpublish_at, &state), 100)
+                .await,
+            Err(ApplicationError::InvalidSchedule(_))
+        ));
+    }
+    service
+        .change_schedule(&host.id, change(Some(200), None, &state), 100)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .change_schedule(&host.id, change(Some(300), None, &state), 100)
+            .await,
+        Err(ApplicationError::ScheduleConflict)
+    ));
+
+    // The draft drops the reference, so the target can be deleted, but the
+    // pinned revision still points at it.
+    service
+        .update_draft(&host.id, json!({"title": "Host"}))
+        .await
+        .unwrap();
+    assert!(service.delete_draft(&target.id).await.unwrap());
+    service.apply_due_schedules(200).await.unwrap();
+    assert!(service.public_record(&host.id).await.unwrap().is_none());
+    let failed = current(&service, &host.id).await;
+    assert!(failed
+        .schedule
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("related_article")));
+    service.apply_due_schedules(300).await.unwrap();
+    assert!(service.public_record(&host.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn two_hosts_resolve_the_same_component_at_publication_without_losing_order() {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let template = include_str!("../../../themes/default/templates/record.html");
+    let component = service.create_draft("calls_to_action", json!({
+            "title": "Registration", "label": "Join & learn", "destination": "https://example.com/signup"
+        })).await.unwrap();
+    let inline = json!({"type":"text", "data":{"content":"Local text"}});
+    let reference = json!({"type":"cta", "ref":component.id});
+    let first = service
+        .create_draft(
+            "articles",
+            json!({"title":"First","body_blocks":[inline,reference]}),
+        )
+        .await
+        .unwrap();
+    let second = service
+        .create_draft(
+            "articles",
+            json!({"title":"Second","body_blocks":[reference,inline]}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&first.id).await.unwrap());
+    assert!(service.publish(&second.id).await.unwrap());
+    let first_public = service.public_record(&first.id).await.unwrap().unwrap();
+    let second_public = service.public_record(&second.id).await.unwrap().unwrap();
+    let render = |record, mode| service.render_composition(template, record, mode);
+    assert!(!render(&first_public, RenderMode::Published)
+        .await
+        .unwrap()
+        .contains("Join"));
+    assert!(render(&first, RenderMode::Draft)
+        .await
+        .unwrap()
+        .contains("Join &amp; learn"));
+
+    assert!(service.publish(&component.id).await.unwrap());
+    let first_html = render(&first_public, RenderMode::Published).await.unwrap();
+    let second_html = render(&second_public, RenderMode::Published).await.unwrap();
+    let link = "<a href=\"https:&#x2f;&#x2f;example.com&#x2f;signup\">Join &amp; learn</a>";
+    assert!(
+        first_html.contains(link) && second_html.contains(link),
+        "{first_html}\n{second_html}"
+    );
+    assert!(first_html.find("Local text") < first_html.find(link));
+    assert!(second_html.find(link) < second_html.find("Local text"));
+
+    service.update_draft(&component.id, json!({
+            "title": "Registration", "label": "Register today", "destination": "https://example.com/register"
+        })).await.unwrap();
+    assert!(render(&first_public, RenderMode::Published)
+        .await
+        .unwrap()
+        .contains(link));
+    assert!(render(&second, RenderMode::Draft)
+        .await
+        .unwrap()
+        .contains("Register today"));
+    assert!(service.publish(&component.id).await.unwrap());
+    for host in [&first_public, &second_public] {
+        assert!(render(host, RenderMode::Published)
+            .await
+            .unwrap()
+            .contains("Register today"));
+    }
+
+    let stale = repository
+        .create(&CreateRecord {
+            record_type: "articles".to_string(),
+            data: json!({"title":"Stale","body_blocks":[{"type":"cta","ref":"missing"}]}),
+            locale: Some("pl".to_string()),
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    assert!(render(&stale, RenderMode::Draft)
+        .await
+        .unwrap()
+        .contains("body_blocks[0].ref: component &#x27;missing&#x27; is unavailable for pl"));
+    assert!(!render(&stale, RenderMode::Published)
+        .await
+        .unwrap()
+        .contains("unavailable"));
+}
+
+#[test]
+fn collection_relation_values_keep_indexed_paths() {
+    let registry = Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      sections:\n        type: collection\n        fields:\n          author:\n            type: relation\n            to: authors\n  authors:\n    name: Authors\n    singular_name: Author\n    fields:\n      name:\n        type: text\n",
+        )
+        .unwrap();
+    let field = &registry.collections["articles"].fields["sections"];
+    let mut references = Vec::new();
+
+    collect_relation_references(
+        "sections",
+        field,
+        &json!([{"author": "author-1"}, {"author": "author-2"}]),
+        &mut references,
+    );
+
+    assert_eq!(
+        references,
+        vec![
+            RelationReference {
+                path: "sections[0].author".to_string(),
+                target_type: "authors".to_string(),
+                target_id: "author-1".to_string(),
+                filter: Map::new(),
+            },
+            RelationReference {
+                path: "sections[1].author".to_string(),
+                target_type: "authors".to_string(),
+                target_id: "author-2".to_string(),
+                filter: Map::new(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn draft_preview_and_published_rendering_share_the_same_content_rules() {
+    let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n        required: true\n      published:\n        type: boolean\n        default: false\n      summary:\n        type: textarea\n        default: Draft summary\n      status:\n        type: select\n        options:\n          draft: Draft\n          live: Live\n        default: draft\n      sections:\n        type: collection\n        fields:\n          heading:\n            type: text\n",
+            )
+            .unwrap(),
+        );
+    let repository = storage::create_repository(":memory:").await.unwrap();
+    let service = ContentService::new(registry, Arc::from(repository));
+    let draft = service
+        .create_draft("articles", json!({"title": "<script>alert(1)</script>"}))
+        .await
+        .unwrap();
+
+    assert!(service.public_record(&draft.id).await.unwrap().is_none());
+    assert_eq!(draft.data["published"], false);
+    assert_eq!(draft.data["summary"], "Draft summary");
+    assert_eq!(draft.data["status"], "draft");
+    assert_eq!(draft.data["sections"], json!([]));
+    let preview = service.preview(&draft.id).await.unwrap().unwrap();
+    let html = render_record("<h1>{{ record.data.title }}</h1>", &preview).unwrap();
+    assert!(html.contains("&lt;script&gt;"));
+
+    service.publish(&draft.id).await.unwrap();
+    assert_eq!(
+        service
+            .public_record(&draft.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .data,
+        draft.data
+    );
+}
+
+#[tokio::test]
+async fn publishing_scalar_values_are_prepared_across_the_lifecycle() {
+    let registry = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title:\n        type: text\n        required: true\n      slug:\n        type: slug\n        required: true\n        uses: title\n        max_length: 100\n      publication_date:\n        type: date\n        default: '2026-12-13'\n      published_at:\n        type: datetime\n        default: '2026-12-13T12:15:30+02:00'\n      rating:\n        type: number\n        min: 0\n        max: 5\n        default: 1.5\n      metadata:\n        type: set\n        fields:\n          slug:\n            type: slug\n          published_at:\n            type: datetime\n",
+            )
+            .unwrap(),
+        );
+    let repository = storage::create_repository(":memory:").await.unwrap();
+    let service = ContentService::new(registry, Arc::from(repository));
+    let draft = service
+        .create_draft(
+            "articles",
+            json!({
+                "title": "Zażółć gęślą jaźń",
+                "published_at": "2026-12-13T14:30:00+02:00",
+                "rating": 4.5,
+                "metadata": {
+                    "slug": "Déjà vu",
+                    "published_at": "2026-12-13T12:15:30+02:00"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(draft.data["slug"], "zazolc-gesla-jazn");
+    assert_eq!(draft.data["publication_date"], "2026-12-13");
+    assert_eq!(draft.data["published_at"], "2026-12-13T12:30:00Z");
+    assert_eq!(draft.data["rating"], 4.5);
+    assert_eq!(draft.data["metadata"]["slug"], "deja-vu");
+    assert_eq!(
+        draft.data["metadata"]["published_at"],
+        "2026-12-13T10:15:30Z"
+    );
+
+    let updated = service
+        .update_draft(&draft.id, json!({"title": "A completely different title"}))
+        .await
+        .unwrap();
+    assert_eq!(updated.data["slug"], "zazolc-gesla-jazn");
+    assert_eq!(updated.data["published_at"], "2026-12-13T10:15:30Z");
+
+    let regenerated = service
+        .update_draft(
+            &draft.id,
+            json!({"title": "A completely different title", "slug": ""}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(regenerated.data["slug"], "a-completely-different-title");
+
+    let overridden = service
+        .update_draft(
+            &draft.id,
+            json!({"title": "Ignored for slug", "slug": "Własny Slug"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overridden.data["slug"], "wlasny-slug");
+}
+
+#[tokio::test]
+async fn trashed_records_leave_active_reads_and_restore_or_purge_cleanly() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      slug: {type: slug}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let first = service
+        .create_draft("articles", json!({"title": "One", "slug": "hello"}))
+        .await
+        .unwrap();
+
+    assert!(service
+        .delete_draft_by(&first.id, Some("user-1"))
+        .await
+        .unwrap());
+    assert!(service.preview(&first.id).await.unwrap().is_none());
+    let trashed = service.read_trashed(&first.id).await.unwrap().unwrap();
+    assert_eq!(trashed.deleted_by.as_deref(), Some("user-1"));
+    assert_eq!(service.list_trash(None, 10, 0).await.unwrap().len(), 1);
+
+    // A trashed record does not hold its slug.
+    let replacement = service
+        .create_draft("articles", json!({"title": "Two", "slug": "hello"}))
+        .await
+        .unwrap();
+    // Restoring now collides with the live slug and must fail without overwriting.
+    assert!(matches!(
+        service.restore_record(&first.id).await,
+        Err(ApplicationError::Validation(_))
+    ));
+    assert!(service.read_trashed(&first.id).await.unwrap().is_some());
+
+    assert!(service.delete_draft(&replacement.id).await.unwrap());
+    let restored = service.restore_record(&first.id).await.unwrap().unwrap();
+    assert_eq!(restored.data["slug"], "hello");
+    assert!(service.read_trashed(&first.id).await.unwrap().is_none());
+    assert!(service.preview(&first.id).await.unwrap().is_some());
+
+    // Retention: nothing is old enough at t=0; everything is at a far-future clock.
+    assert!(service.delete_draft(&first.id).await.unwrap());
+    assert_eq!(service.purge_expired_trash(0, 1).await.unwrap(), 0);
+    assert_eq!(service.purge_expired_trash(i64::MAX, 1).await.unwrap(), 2);
+    assert!(service.list_trash(None, 10, 0).await.unwrap().is_empty());
+}

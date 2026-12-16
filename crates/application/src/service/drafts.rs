@@ -1,0 +1,534 @@
+//! Draft creation and updates, revisions, slug rules and shape validation.
+
+use crate::*;
+
+impl ContentService {
+    pub async fn create_draft(
+        &self,
+        record_type: &str,
+        data: Value,
+    ) -> Result<Record, ApplicationError> {
+        self.create_draft_localized_by(record_type, data, None, None, None)
+            .await
+    }
+
+    pub async fn create_draft_by(
+        &self,
+        record_type: &str,
+        data: Value,
+        created_by: Option<String>,
+    ) -> Result<Record, ApplicationError> {
+        self.create_draft_localized_by(record_type, data, None, None, created_by)
+            .await
+    }
+
+    pub async fn create_draft_localized(
+        &self,
+        record_type: &str,
+        data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+    ) -> Result<Record, ApplicationError> {
+        self.create_draft_localized_by(record_type, data, locale, base_id, None)
+            .await
+    }
+
+    pub async fn create_draft_localized_by(
+        &self,
+        record_type: &str,
+        data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+        created_by: Option<String>,
+    ) -> Result<Record, ApplicationError> {
+        if self.registry.singletons.contains_key(record_type)
+            && (locale.is_some() || base_id.is_some())
+        {
+            return Err(ApplicationError::Validation(vec![FieldError {
+                path: String::new(),
+                message: "singleton records do not yet support localisation".to_string(),
+            }]));
+        }
+        if self.registry.components.contains_key(record_type)
+            && (locale.is_some() || base_id.is_some())
+        {
+            return Err(ApplicationError::Validation(vec![FieldError {
+                path: String::new(),
+                message: "component records use shared values until localisation is configured"
+                    .to_string(),
+            }]));
+        }
+        if record_type == MEDIA_TYPE {
+            return Err(upload_error(
+                "Create media by uploading a file.".to_string(),
+            ));
+        }
+        self.insert_draft(record_type, data, locale, base_id, created_by)
+            .await
+    }
+
+    pub(crate) async fn insert_draft(
+        &self,
+        record_type: &str,
+        mut data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+        created_by: Option<String>,
+    ) -> Result<Record, ApplicationError> {
+        let generated_slugs = self.missing_slug_fields(record_type, &data);
+        self.prepare_record(record_type, &mut data);
+        self.disambiguate_generated_slugs(
+            record_type,
+            &mut data,
+            locale.as_deref(),
+            None,
+            &generated_slugs,
+        )
+        .await?;
+        let references = self.validate_shape(record_type, &data)?;
+        self.check_image_references(record_type, &data).await?;
+        self.check_slug_uniqueness(record_type, &data, locale.as_deref(), None)
+            .await?;
+        let record = self
+            .repository
+            .create_checked(
+                &CreateRecord {
+                    record_type: record_type.to_string(),
+                    data,
+                    locale,
+                    base_id,
+                    created_by,
+                },
+                references,
+                self.registry.singletons.contains_key(record_type),
+            )
+            .await
+            .map_err(record_write_error)?;
+        self.index_record(&record, SearchScope::Draft).await;
+        Ok(record)
+    }
+
+    /// Validates a candidate draft payload without writing anything to storage.
+    ///
+    /// Checks schema field types, block variants, rich-text structure, image
+    /// references, slug uniqueness, and relation target existence.
+    pub async fn validate_draft_dry_run(
+        &self,
+        record_type: &str,
+        mut data: Value,
+        locale: Option<&str>,
+        exclude_id: Option<&str>,
+    ) -> Result<Value, ApplicationError> {
+        if self.registry.get_type(record_type).is_none() {
+            return Err(ApplicationError::NotFound(format!(
+                "unknown content type '{record_type}'"
+            )));
+        }
+        self.prepare_record(record_type, &mut data);
+        let references = self.validate_shape(record_type, &data)?;
+        self.check_image_references(record_type, &data).await?;
+        self.check_slug_uniqueness(record_type, &data, locale, exclude_id)
+            .await?;
+        let mut ref_errors = Vec::new();
+        for reference in references {
+            match self.repository.read(&reference.target_id).await {
+                Ok(Some(target)) if target.record_type == reference.target_type => {}
+                Ok(Some(target)) => ref_errors.push(FieldError {
+                    path: reference.path,
+                    message: format!(
+                        "referenced record '{}' has type '{}', expected '{}'",
+                        reference.target_id, target.record_type, reference.target_type
+                    ),
+                }),
+                Ok(None) => ref_errors.push(FieldError {
+                    path: reference.path,
+                    message: format!(
+                        "referenced {} record '{}' does not exist",
+                        reference.target_type, reference.target_id
+                    ),
+                }),
+                Err(error) => return Err(ApplicationError::Storage(error)),
+            }
+        }
+        if !ref_errors.is_empty() {
+            return Err(ApplicationError::Validation(ref_errors));
+        }
+        Ok(data)
+    }
+
+    pub async fn update_draft(&self, id: &str, data: Value) -> Result<Record, ApplicationError> {
+        self.update_draft_checked(id, data, None).await
+    }
+
+    pub async fn update_draft_checked(
+        &self,
+        id: &str,
+        data: Value,
+        expected_revision: Option<i64>,
+    ) -> Result<Record, ApplicationError> {
+        let current = self
+            .repository
+            .read(id)
+            .await
+            .map_err(ApplicationError::Storage)?
+            .ok_or_else(|| ApplicationError::NotFound(format!("record '{id}' was not found")))?;
+        let mut data = data;
+        if current.record_type == MEDIA_TYPE {
+            // Only an upload sets the file facts; edits keep the stored ones.
+            if let Some(object) = data.as_object_mut() {
+                for field in MEDIA_FILE_FIELDS {
+                    match current.data.get(field) {
+                        Some(value) => object.insert(field.to_string(), value.clone()),
+                        None => object.remove(field),
+                    };
+                }
+            }
+        }
+        self.preserve_existing_slugs(&current.record_type, &current.data, &mut data);
+        let generated_slugs = self.missing_slug_fields(&current.record_type, &data);
+        self.prepare_record(&current.record_type, &mut data);
+        self.disambiguate_generated_slugs(
+            &current.record_type,
+            &mut data,
+            current.locale.as_deref(),
+            Some(id),
+            &generated_slugs,
+        )
+        .await?;
+        let references = self.validate_shape(&current.record_type, &data)?;
+        self.check_image_references(&current.record_type, &data)
+            .await?;
+        self.check_slug_uniqueness(
+            &current.record_type,
+            &data,
+            current.locale.as_deref(),
+            Some(id),
+        )
+        .await?;
+        let parent = self
+            .registry
+            .taxonomies
+            .get(&current.record_type)
+            .filter(|definition| definition.hierarchical)
+            .and_then(|_| data.get(TAXONOMY_PARENT))
+            .and_then(Value::as_str)
+            .map(|target_id| HierarchyParent {
+                vocabulary: current.record_type,
+                field: TAXONOMY_PARENT,
+                target_id: target_id.to_owned(),
+            });
+        let record = self
+            .repository
+            .update_checked_revision(
+                id,
+                &UpdateRecord { data },
+                references,
+                parent,
+                expected_revision,
+            )
+            .await
+            .map_err(record_write_error)?;
+        self.index_record(&record, SearchScope::Draft).await;
+        Ok(record)
+    }
+
+    /// Lists stored revisions of `id` in reverse chronological order (ADR 0009, ADR 0072).
+    pub async fn list_revisions(&self, id: &str) -> Result<Vec<RecordRevision>, ApplicationError> {
+        self.repository
+            .list_revisions(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// Restores historical `revision` as a new draft revision without rewriting history (ADR 0009).
+    pub async fn restore_revision(
+        &self,
+        id: &str,
+        revision: i64,
+    ) -> Result<Record, ApplicationError> {
+        let Some(snapshot) = self
+            .repository
+            .get_revision(id, revision)
+            .await
+            .map_err(ApplicationError::Storage)?
+        else {
+            return Err(ApplicationError::NotFound(format!(
+                "revision {revision} for record '{id}' was not found"
+            )));
+        };
+        self.update_draft(id, snapshot.data).await
+    }
+
+    pub(crate) fn missing_slug_fields(&self, record_type: &str, data: &Value) -> Vec<String> {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Vec::new();
+        };
+        definition
+            .fields
+            .iter()
+            .filter(|(_, field)| matches!(field, Field::Slug { uses: Some(_), .. }))
+            .filter(|(name, _)| {
+                data.get(name.as_str())
+                    .and_then(Value::as_str)
+                    .is_none_or(|value| value.trim().is_empty())
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub(crate) async fn disambiguate_generated_slugs(
+        &self,
+        record_type: &str,
+        data: &mut Value,
+        locale: Option<&str>,
+        exclude_id: Option<&str>,
+        generated: &[String],
+    ) -> Result<(), ApplicationError> {
+        if generated.is_empty() {
+            return Ok(());
+        }
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Ok(());
+        };
+        let mut taken: HashMap<&str, std::collections::HashSet<String>> = HashMap::new();
+        const PAGE: usize = 200;
+        for published_only in [false, true] {
+            let mut offset = 0;
+            loop {
+                let records = if published_only {
+                    self.repository
+                        .list_published(record_type, PAGE, offset)
+                        .await
+                } else {
+                    self.repository.list(record_type, PAGE, offset).await
+                }
+                .map_err(ApplicationError::Storage)?;
+                let count = records.len();
+                for other in records {
+                    if exclude_id == Some(other.id.as_str()) || other.locale.as_deref() != locale {
+                        continue;
+                    }
+                    for field_name in generated {
+                        if let Some(value) = other
+                            .data
+                            .get(field_name.as_str())
+                            .and_then(Value::as_str)
+                            .filter(|v| !v.is_empty())
+                        {
+                            taken
+                                .entry(field_name.as_str())
+                                .or_default()
+                                .insert(value.to_string());
+                        }
+                    }
+                }
+                if count < PAGE {
+                    break;
+                }
+                offset += PAGE;
+            }
+        }
+        let Some(object) = data.as_object_mut() else {
+            return Ok(());
+        };
+        for field_name in generated {
+            let Some(used) = taken.get(field_name.as_str()) else {
+                continue;
+            };
+            let Some(base) = object
+                .get(field_name.as_str())
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if !used.contains(&base) {
+                continue;
+            }
+            let max_length = match definition.fields.get(field_name.as_str()) {
+                Some(Field::Slug { max_length, .. }) => *max_length,
+                _ => None,
+            };
+            let mut suffix = 2_usize;
+            loop {
+                let tail = format!("-{suffix}");
+                let candidate = match max_length {
+                    Some(max) if base.chars().count() + tail.chars().count() > max => {
+                        let prefix: String = base
+                            .chars()
+                            .take(max.saturating_sub(tail.chars().count()))
+                            .collect();
+                        format!("{}{tail}", prefix.trim_end_matches('-'))
+                    }
+                    _ => format!("{base}{tail}"),
+                };
+                if !used.contains(&candidate) {
+                    object.insert(field_name.clone(), Value::String(candidate));
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_slug_uniqueness(
+        &self,
+        record_type: &str,
+        data: &Value,
+        locale: Option<&str>,
+        exclude_id: Option<&str>,
+    ) -> Result<(), ApplicationError> {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Ok(());
+        };
+        let slugs: Vec<(&str, &str)> = definition
+            .fields
+            .iter()
+            .filter(|(_, field)| matches!(field, Field::Slug { .. }))
+            .filter_map(|(name, _)| {
+                data.get(name)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| (name.as_str(), value))
+            })
+            .collect();
+        if slugs.is_empty() {
+            return Ok(());
+        }
+        const PAGE: usize = 200;
+        for published_only in [false, true] {
+            let mut offset = 0;
+            loop {
+                let records = if published_only {
+                    self.repository
+                        .list_published(record_type, PAGE, offset)
+                        .await
+                } else {
+                    self.repository.list(record_type, PAGE, offset).await
+                }
+                .map_err(ApplicationError::Storage)?;
+                let count = records.len();
+                for other in records {
+                    if exclude_id == Some(other.id.as_str()) || other.locale.as_deref() != locale {
+                        continue;
+                    }
+                    for &(field_name, candidate) in &slugs {
+                        if other.data.get(field_name).and_then(Value::as_str) == Some(candidate) {
+                            return Err(ApplicationError::Validation(vec![FieldError {
+                                path: field_name.to_string(),
+                                message: format!(
+                                    "slug '{candidate}' is already in use by another record"
+                                ),
+                            }]));
+                        }
+                    }
+                }
+                if count < PAGE {
+                    break;
+                }
+                offset += PAGE;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects `image` field values that point at media without an image
+    /// original. A media item's type is fixed at upload, so this holds once
+    /// checked; missing records are reported by the storage reference check.
+    pub(crate) async fn check_image_references(
+        &self,
+        record_type: &str,
+        data: &Value,
+    ) -> Result<(), ApplicationError> {
+        let mut errors = Vec::new();
+        for reference in image_references(&self.registry, record_type, data) {
+            if let Some(target) = self.preview(&reference.target_id).await? {
+                let is_image = target.record_type == MEDIA_TYPE
+                    && target.data["mime"]
+                        .as_str()
+                        .is_some_and(|mime| mime.starts_with("image/"));
+                if !is_image {
+                    errors.push(FieldError {
+                        path: reference.path,
+                        message: "expected an image from the media library".to_string(),
+                    });
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ApplicationError::Validation(errors))
+        }
+    }
+
+    pub(crate) fn validate_shape(
+        &self,
+        record_type: &str,
+        data: &Value,
+    ) -> Result<Vec<RelationReference>, ApplicationError> {
+        validate(record_type, data, &self.registry).map_err(ApplicationError::Validation)?;
+        Ok(record_references(&self.registry, record_type, data))
+    }
+
+    pub(crate) fn prepare_record(&self, record_type: &str, data: &mut Value) {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return;
+        };
+        let Some(object) = data.as_object_mut() else {
+            return;
+        };
+        prepare_fields(&definition.fields, object, true);
+        if definition.seo_preset().is_some() {
+            seo::clean_overrides(object);
+        }
+        for (name, field) in &definition.fields {
+            let Field::Slug {
+                uses: Some(source), ..
+            } = field
+            else {
+                continue;
+            };
+            let missing = object
+                .get(name)
+                .is_none_or(|value| value.as_str() == Some(""));
+            if !missing {
+                continue;
+            }
+            let generated = object
+                .get(source)
+                .and_then(Value::as_str)
+                .map(slugify)
+                .filter(|slug| !slug.is_empty());
+            if let Some(slug) = generated {
+                object.insert(name.clone(), Value::String(slug));
+            } else {
+                object.remove(name);
+            }
+        }
+    }
+
+    pub(crate) fn preserve_existing_slugs(
+        &self,
+        record_type: &str,
+        current: &Value,
+        incoming: &mut Value,
+    ) {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return;
+        };
+        let (Some(current), Some(incoming)) = (current.as_object(), incoming.as_object_mut())
+        else {
+            return;
+        };
+        for (name, field) in &definition.fields {
+            if matches!(field, Field::Slug { uses: Some(_), .. }) && !incoming.contains_key(name) {
+                if let Some(value) = current.get(name) {
+                    incoming.insert(name.clone(), value.clone());
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,587 @@
+//! Public, preview and resolved reads, options and published queries.
+
+use crate::*;
+
+impl ContentService {
+    /// Looks up a single published record by its primary top-level `slug` field
+    /// scoped to `(record_type, locale)` (ADR 0070).
+    pub async fn public_record_by_slug(
+        &self,
+        record_type: &str,
+        slug: &str,
+        locale: Option<&str>,
+    ) -> Result<Option<ResolvedRecord>, ApplicationError> {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Err(ApplicationError::NotFound(format!(
+                "unknown content type '{record_type}'"
+            )));
+        };
+        let slug_field = definition
+            .fields
+            .get("slug")
+            .filter(|field| matches!(field, Field::Slug { .. }))
+            .map(|_| "slug")
+            .or_else(|| {
+                definition
+                    .fields
+                    .iter()
+                    .find(|(_, field)| matches!(field, Field::Slug { .. }))
+                    .map(|(name, _)| name.as_str())
+            })
+            .ok_or_else(|| {
+                ApplicationError::InvalidQuery(format!(
+                    "content type '{record_type}' has no top-level slug field"
+                ))
+            })?;
+        let uses_policy_localisation = self.registry.locales.is_some()
+            && definition.localisation_policy().mode
+                != schema::localisation::LocalisationMode::Shared;
+        if uses_policy_localisation {
+            let records = self
+                .repository
+                .list(record_type, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for record in records {
+                if let Some(resolved) = self
+                    .public_record_view_localized(&record.id, locale)
+                    .await?
+                {
+                    if resolved.record.data.get(slug_field).and_then(Value::as_str) == Some(slug) {
+                        return Ok(Some(resolved));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        let mut offset = 0;
+        const PAGE: usize = 200;
+        loop {
+            let records = self
+                .repository
+                .list_published(record_type, PAGE, offset)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            let count = records.len();
+            for record in records {
+                if record.locale.as_deref() == locale
+                    && record.data.get(slug_field).and_then(Value::as_str) == Some(slug)
+                {
+                    return self.resolve_record(record).await.map(Some);
+                }
+            }
+            if count < PAGE {
+                return Ok(None);
+            }
+            offset += PAGE;
+        }
+    }
+
+    /// Lists saved draft records (and their field paths) that reference `(target_type, target_id)`.
+    pub async fn referencing_records(
+        &self,
+        target_type: &str,
+        target_id: &str,
+    ) -> Result<Vec<(Record, String)>, ApplicationError> {
+        let mut results = Vec::new();
+        for (source_type, _) in self.registry.all_types() {
+            if source_type == MEDIA_TYPE {
+                continue;
+            }
+            let records = self
+                .repository
+                .list(source_type, 200, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for record in records {
+                if record.id == target_id {
+                    continue;
+                }
+                if let Some(found) = record_references(&self.registry, source_type, &record.data)
+                    .into_iter()
+                    .find(|reference| {
+                        reference.target_type == target_type && reference.target_id == target_id
+                    })
+                {
+                    results.push((record, found.path));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub async fn preview(&self, id: &str) -> Result<Option<Record>, ApplicationError> {
+        self.repository
+            .read(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn public_record(&self, id: &str) -> Result<Option<Record>, ApplicationError> {
+        self.repository
+            .read_published(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn resolve_record(&self, record: Record) -> Result<ResolvedRecord, ApplicationError> {
+        let publication = if self.uses_publication_fallback(&record) {
+            self.publication(std::slice::from_ref(&record.id))
+                .await?
+                .remove(&record.id)
+        } else {
+            None
+        };
+        Ok(self.resolve_with_publication(record, publication.as_ref()))
+    }
+
+    pub fn resolve_with_publication(
+        &self,
+        mut record: Record,
+        publication: Option<&Publication>,
+    ) -> ResolvedRecord {
+        let mut derived_fields = Vec::new();
+        let mut seo_overridden_fields = Vec::new();
+        if let Some(definition) = self.registry.get_type(&record.record_type) {
+            let first = publication.and_then(|state| state.first_published_at.as_deref());
+            let derived = fallback::values(definition, &record.data, first);
+            if let Some(data) = record.data.as_object_mut() {
+                for (name, field) in &definition.fields {
+                    if field.fallback().is_some() && data.get(name).is_some_and(fallback::is_blank)
+                    {
+                        data.remove(name);
+                    }
+                }
+                derived_fields.extend(derived.keys().cloned());
+                derived_fields.sort_unstable();
+                data.extend(derived);
+            }
+            if definition.seo_preset().is_some() {
+                let path = seo::public_path(&record.record_type, &record.id);
+                if let Some(resolved) = seo::resolve(definition, &record.data, Some(&path)) {
+                    if let Some(data) = record.data.as_object_mut() {
+                        data.insert("seo".to_string(), Value::Object(resolved.values));
+                        seo_overridden_fields = resolved.overridden_fields;
+                    }
+                }
+            }
+        }
+        let constants: BTreeMap<String, Value> = self
+            .registry
+            .get_type(&record.record_type)
+            .map(|definition| {
+                definition
+                    .constants
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ResolvedRecord {
+            record,
+            derived_fields,
+            seo_overridden_fields,
+            requested_locale: None,
+            resolved_locale: None,
+            field_locales: BTreeMap::new(),
+            alternates: Vec::new(),
+            constants,
+        }
+    }
+
+    pub async fn preview_seo(
+        &self,
+        record_type: &str,
+        record_id: Option<&str>,
+        mut data: Value,
+    ) -> Result<Option<seo::Resolved>, ApplicationError> {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Ok(None);
+        };
+        if definition.seo_preset().is_none() {
+            return Ok(None);
+        }
+        let publication = match record_id {
+            Some(id) if fallback::uses_first_publication(definition) => {
+                self.publication(&[id.to_string()]).await?.remove(id)
+            }
+            _ => None,
+        };
+        let first = publication
+            .as_ref()
+            .and_then(|state| state.first_published_at.as_deref());
+        self.prepare_record(record_type, &mut data);
+        let derived = fallback::values(definition, &data, first);
+        if let Some(object) = data.as_object_mut() {
+            object.extend(derived);
+        }
+        let path = record_id.map(|id| seo::public_path(record_type, id));
+        Ok(seo::resolve(definition, &data, path.as_deref()))
+    }
+
+    pub(crate) fn uses_publication_fallback(&self, record: &Record) -> bool {
+        self.registry
+            .get_type(&record.record_type)
+            .is_some_and(fallback::uses_first_publication)
+    }
+
+    pub async fn render_composition(
+        &self,
+        template_source: &str,
+        record: &Record,
+        mode: RenderMode,
+    ) -> Result<String, Box<dyn Error + Send + Sync>> {
+        let mut components = BTreeMap::new();
+        let mut unresolved = Vec::new();
+        let mut cache: HashMap<&str, Option<Record>> = HashMap::new();
+        if let Some(definition) = self.registry.get_type(&record.record_type) {
+            for (name, field) in &definition.fields {
+                let Field::Block { blocks, limit, .. } = field else {
+                    continue;
+                };
+                let Some(items) = record.data.get(name).and_then(Value::as_array) else {
+                    continue;
+                };
+                let limit = limit.unwrap_or(MAX_COLLECTION_ITEMS);
+                let mut placements = Vec::with_capacity(items.len().min(limit));
+                for (index, item) in items.iter().take(limit).enumerate() {
+                    let variant = item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .and_then(|key| blocks.get(key));
+                    let mut data = None;
+                    if let Some(BlockVariant::Reference { component }) = variant {
+                        let id = item.get("ref").and_then(Value::as_str).unwrap_or_default();
+                        if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(id) {
+                            let target = match mode {
+                                RenderMode::Draft => self
+                                    .preview_record_view_localized(id, record.locale.as_deref())
+                                    .await?
+                                    .map(|resolved| resolved.record),
+                                RenderMode::Published => self
+                                    .public_record_view_localized(id, record.locale.as_deref())
+                                    .await?
+                                    .map(|resolved| resolved.record),
+                            };
+                            entry.insert(target);
+                        }
+                        data = cache
+                            .get(id)
+                            .and_then(Option::as_ref)
+                            .filter(|target| target.record_type == *component)
+                            .map(|target| target.data.clone());
+                        if data.is_none() && mode == RenderMode::Draft {
+                            let locale = record
+                                .locale
+                                .as_deref()
+                                .map_or_else(String::new, |locale| format!(" for {locale}"));
+                            unresolved.push(format!(
+                                "{name}[{index}].ref: component '{id}' is unavailable{locale}"
+                            ));
+                        }
+                    }
+                    placements.push(data);
+                }
+                components.insert(name.as_str(), placements);
+            }
+        }
+        let resolved;
+        let record = if self
+            .registry
+            .get_type(&record.record_type)
+            .is_some_and(|definition| {
+                definition.seo_preset().is_some()
+                    || definition
+                        .fields
+                        .values()
+                        .any(|field| field.fallback().is_some())
+            }) {
+            resolved = self.resolve_record(record.clone()).await?;
+            &resolved.record
+        } else {
+            record
+        };
+        let assets = self
+            .referenced_media(&record.record_type, &record.data, mode)
+            .await?;
+        let constants: BTreeMap<String, Value> = self
+            .registry
+            .get_type(&record.record_type)
+            .map(|definition| {
+                definition
+                    .constants
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        render_with_components(
+            template_source,
+            record,
+            &components,
+            &unresolved,
+            &assets,
+            &constants,
+        )
+    }
+
+    pub async fn public_records(&self, record_type: &str) -> Result<Vec<Record>, ApplicationError> {
+        self.repository
+            .list_published(record_type, 50, 0)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn draft_records(
+        &self,
+        record_type: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Record>, ApplicationError> {
+        self.repository
+            .list(record_type, limit, offset)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// The record's configured label, falling back to its ID.
+    pub fn record_label(&self, record: &Record) -> String {
+        self.registry
+            .get_type(&record.record_type)
+            .and_then(|definition| schema::label::record_label(definition, &record.data))
+            .unwrap_or_else(|| record.id.clone())
+    }
+
+    /// Draft records of `record_type` whose label contains `query`, ignoring
+    /// case, or whose ID equals it.
+    pub async fn record_options(
+        &self,
+        record_type: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RecordOption>, ApplicationError> {
+        self.filtered_record_options(record_type, query, limit, &Map::new())
+            .await
+    }
+
+    pub async fn filtered_record_options(
+        &self,
+        record_type: &str,
+        query: &str,
+        limit: usize,
+        filter: &Map<String, Value>,
+    ) -> Result<Vec<RecordOption>, ApplicationError> {
+        if self.registry.get_type(record_type).is_none() {
+            return Err(ApplicationError::NotFound(format!(
+                "unknown record type '{record_type}'"
+            )));
+        }
+        // ponytail: scans at most 10,000 drafts in memory, like GraphQL lists;
+        // a storage-level label search replaces this for larger types.
+        let query = query.trim().to_lowercase();
+        let scan = if query.is_empty() && filter.is_empty() {
+            limit
+        } else {
+            MAX_OPTION_SCAN
+        };
+        let records = self.draft_records(record_type, scan, 0).await?;
+        Ok(records
+            .iter()
+            .filter(|record| {
+                filter
+                    .iter()
+                    .all(|(field, value)| record.data.get(field) == Some(value))
+            })
+            .map(|record| RecordOption {
+                label: self.record_label(record),
+                id: record.id.clone(),
+                mime: (record.record_type == MEDIA_TYPE)
+                    .then(|| record.data["mime"].as_str().map(str::to_string))
+                    .flatten(),
+            })
+            .filter(|option| {
+                query.is_empty()
+                    || option.id == query
+                    || option.label.to_lowercase().contains(&query)
+            })
+            .take(limit)
+            .collect())
+    }
+
+    /// Media referenced anywhere in `data`, described by
+    /// [`media::asset_json`] and keyed by record ID. Published mode only
+    /// resolves published media; unavailable items are omitted.
+    pub async fn referenced_media(
+        &self,
+        record_type: &str,
+        data: &Value,
+        mode: RenderMode,
+    ) -> Result<BTreeMap<String, Value>, ApplicationError> {
+        let mut assets = BTreeMap::new();
+        for reference in record_references(&self.registry, record_type, data) {
+            if reference.target_type != MEDIA_TYPE || assets.contains_key(&reference.target_id) {
+                continue;
+            }
+            let published = mode == RenderMode::Published;
+            let record = if published {
+                self.public_record(&reference.target_id).await?
+            } else {
+                self.preview(&reference.target_id).await?
+            };
+            if let Some(asset) = record
+                .filter(|record| record.record_type == MEDIA_TYPE)
+                .and_then(|record| {
+                    let presets = self
+                        .media
+                        .as_ref()
+                        .map_or(&[][..], MediaStore::preset_names);
+                    media::asset_json(&record.id, &record.data, published, presets)
+                })
+            {
+                assets.insert(reference.target_id, asset);
+            }
+        }
+        Ok(assets)
+    }
+
+    /// Labels for the records that `data` references, keyed by record ID.
+    /// Missing records are omitted.
+    pub async fn reference_labels(
+        &self,
+        record_type: &str,
+        data: &Value,
+    ) -> Result<HashMap<String, String>, ApplicationError> {
+        let mut labels = HashMap::new();
+        for reference in record_references(&self.registry, record_type, data) {
+            if labels.contains_key(&reference.target_id) {
+                continue;
+            }
+            if let Some(record) = self.preview(&reference.target_id).await? {
+                labels.insert(reference.target_id, self.record_label(&record));
+            }
+        }
+        Ok(labels)
+    }
+
+    pub async fn query_published(
+        &self,
+        record_type: &str,
+        query: PublishedQuery<'_>,
+    ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
+        let definition = self.registry.get_type(record_type).ok_or_else(|| {
+            ApplicationError::Validation(vec![FieldError {
+                path: String::new(),
+                message: format!("unknown type '{record_type}'"),
+            }])
+        })?;
+        let legacy_filter = query.validate(record_type, definition)?;
+        let target = match query.references_id {
+            Some(id) => match self.public_record(id).await? {
+                Some(record) => Some(record),
+                None => return Ok(Vec::new()),
+            },
+            None => None,
+        };
+        let uses_policy_localisation = self.registry.locales.is_some()
+            && definition.localisation_policy().mode
+                != schema::localisation::LocalisationMode::Shared;
+        let mut records: Vec<ResolvedRecord> = if uses_policy_localisation {
+            let all_records = self
+                .repository
+                .list(record_type, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            let mut resolved_list = Vec::new();
+            for record in all_records {
+                if let Some(resolved) = self
+                    .public_record_view_localized(&record.id, query.locale)
+                    .await?
+                {
+                    if let Some(target) = &target {
+                        let has_ref =
+                            record_references(&self.registry, record_type, &resolved.record.data)
+                                .iter()
+                                .any(|reference| {
+                                    reference.target_id == target.id
+                                        && reference.target_type == target.record_type
+                                });
+                        if !has_ref {
+                            continue;
+                        }
+                    }
+                    resolved_list.push(resolved);
+                }
+            }
+            resolved_list
+        } else {
+            let mut raw = self
+                .repository
+                .list_published(record_type, 10_000, 0)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            if let Some(locale) = query.locale {
+                raw.retain(|record| record.locale.as_deref() == Some(locale));
+            }
+            if let Some(target) = target {
+                raw.retain(|source| {
+                    record_references(&self.registry, record_type, &source.data)
+                        .iter()
+                        .any(|reference| {
+                            reference.target_id == target.id
+                                && reference.target_type == target.record_type
+                        })
+                });
+            }
+            let ids: Vec<_> = raw
+                .iter()
+                .filter(|record| self.uses_publication_fallback(record))
+                .map(|record| record.id.clone())
+                .collect();
+            let publications = if ids.is_empty() {
+                HashMap::new()
+            } else {
+                self.publication(&ids).await?
+            };
+            raw.into_iter()
+                .map(|record| {
+                    let publication = publications.get(&record.id);
+                    self.resolve_with_publication(record, publication)
+                })
+                .collect()
+        };
+        records.retain(|record| {
+            let data = &record.record.data;
+            legacy_filter.is_none_or(|fields| {
+                fields
+                    .iter()
+                    .all(|(field, expected)| data.get(field) == Some(expected))
+            }) && query
+                .predicates
+                .iter()
+                .all(|predicate| predicate.matches(data))
+        });
+        if let Some(sort) = query.sort {
+            let integer = matches!(
+                definition.fields.get(sort.field),
+                Some(Field::Integer { .. })
+            );
+            records.sort_by(|left, right| {
+                let left_value = left.record.data.get(sort.field);
+                let right_value = right.record.data.get(sort.field);
+                let ordering = compare_json_values(left_value, right_value, integer);
+                let ordering = match sort.direction {
+                    Direction::Ascending => ordering,
+                    Direction::Descending => ordering.reverse(),
+                };
+                ordering.then_with(|| left.record.id.cmp(&right.record.id))
+            });
+        } else {
+            records.sort_by(|left, right| left.record.id.cmp(&right.record.id));
+        }
+        Ok(records
+            .into_iter()
+            .skip(query.offset)
+            .take(query.limit.min(100))
+            .collect())
+    }
+}

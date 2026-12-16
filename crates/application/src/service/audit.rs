@@ -1,0 +1,95 @@
+//! Audit trail and form submission persistence.
+
+use crate::*;
+
+impl ContentService {
+    /// Appends an audit event best-effort (ADR 0072).
+    pub async fn record_audit(
+        &self,
+        actor_id: Option<&str>,
+        actor_username: &str,
+        action: &str,
+        resource_type: &str,
+        resource_id: &str,
+        details: Value,
+    ) {
+        static AUDIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = AUDIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = publication_clock().unwrap_or(0);
+        let id = format!("{now:010}-{seq:08x}");
+        let event = AuditEvent {
+            id,
+            timestamp: now.to_string(),
+            actor_id: actor_id.map(str::to_owned),
+            actor_username: actor_username.to_owned(),
+            action: action.to_owned(),
+            resource_type: resource_type.to_owned(),
+            resource_id: resource_id.to_owned(),
+            details,
+        };
+        let _ = self.repository.append_audit_event(&event).await;
+    }
+
+    /// Lists recent audit events in reverse chronological order.
+    pub async fn list_audit_events(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<AuditEvent>, ApplicationError> {
+        self.repository
+            .list_audit_events(limit, offset)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn create_form_submission(
+        &self,
+        submission: &FormSubmission,
+    ) -> Result<(), ApplicationError> {
+        self.repository
+            .create_form_submission(submission)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn list_form_submissions(
+        &self,
+        form_key: &str,
+        status: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<FormSubmission>, ApplicationError> {
+        self.repository
+            .list_form_submissions(form_key, status, limit, offset)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn count_form_submissions(
+        &self,
+        form_key: &str,
+    ) -> Result<(usize, usize), ApplicationError> {
+        self.repository
+            .count_form_submissions(form_key)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn set_form_submission_status(
+        &self,
+        id: &str,
+        status: &str,
+    ) -> Result<bool, ApplicationError> {
+        self.repository
+            .set_form_submission_status(id, status)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn delete_form_submission(&self, id: &str) -> Result<bool, ApplicationError> {
+        self.repository
+            .delete_form_submission(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+}

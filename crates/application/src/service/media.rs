@@ -1,0 +1,122 @@
+//! Media upload, variant rendering and original delivery.
+
+use crate::*;
+
+impl ContentService {
+    /// Stores an uploaded original and publishes its media record (ADR 0049).
+    pub async fn upload_media(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<Record, ApplicationError> {
+        let store = self.media.as_ref().ok_or_else(|| {
+            upload_error("Media uploads are not configured on this server.".to_string())
+        })?;
+        if bytes.is_empty() {
+            return Err(upload_error("Choose a file to upload.".to_string()));
+        }
+        if bytes.len() > store.max_bytes() {
+            return Err(upload_error(format!(
+                "The file is larger than the {} MiB limit.",
+                store.max_bytes() / (1024 * 1024)
+            )));
+        }
+        let kind = MediaKind::sniff(bytes).ok_or_else(|| {
+            upload_error("Upload a JPEG, PNG, GIF, WebP, AVIF, SVG or PDF file.".to_string())
+        })?;
+        let filename = media::clean_filename(filename);
+        let title = filename
+            .rsplit_once('.')
+            .map_or(filename.as_str(), |(stem, _)| stem)
+            .trim();
+        let mut data = serde_json::json!({
+            "title": if title.is_empty() { filename.as_str() } else { title },
+            "filename": filename,
+            "mime": kind.mime,
+            "bytes": bytes.len(),
+        });
+        if let Some((width, height)) = media::dimensions(kind, bytes) {
+            data["width"] = width.into();
+            data["height"] = height.into();
+        }
+        let record = self
+            .insert_draft(MEDIA_TYPE, data, None, None, None)
+            .await?;
+        if let Err(error) = store.write(&record.id, kind, bytes).await {
+            // Without its original the record is useless; remove it again.
+            let _ = self.repository.delete(&record.id).await;
+            return Err(ApplicationError::Storage(Box::new(error)));
+        }
+        self.repository
+            .publish(&record.id)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        Ok(record)
+    }
+
+    /// A preset derivative of a media record's image, through Murklet
+    /// (ADR 0052). `None` when the record, preset or format does not exist;
+    /// with `published_only`, also while the record is unpublished.
+    pub async fn media_variant(
+        &self,
+        id: &str,
+        preset: &str,
+        extension: &str,
+        published_only: bool,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Option<axum::response::Response>, ApplicationError> {
+        let Some(store) = &self.media else {
+            return Ok(None);
+        };
+        let record = if published_only {
+            self.public_record(id).await?
+        } else {
+            self.preview(id).await?
+        };
+        let Some(record) = record.filter(|record| record.record_type == MEDIA_TYPE) else {
+            return Ok(None);
+        };
+        let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
+            return Ok(None);
+        };
+        let framing = media::Framing::from_data(&record.data);
+        Ok(store
+            .variant(&record.id, kind, preset, extension, framing, headers)
+            .await)
+    }
+
+    /// The stored original for a media record; with `published_only`, only
+    /// while the record is published.
+    pub async fn media_original(
+        &self,
+        id: &str,
+        published_only: bool,
+    ) -> Result<Option<MediaOriginal>, ApplicationError> {
+        let Some(store) = &self.media else {
+            return Ok(None);
+        };
+        let record = if published_only {
+            self.public_record(id).await?
+        } else {
+            self.preview(id).await?
+        };
+        let Some(record) = record.filter(|record| record.record_type == MEDIA_TYPE) else {
+            return Ok(None);
+        };
+        let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
+            return Ok(None);
+        };
+        match store.read(&record.id, kind).await {
+            Ok(bytes) => Ok(Some(MediaOriginal {
+                bytes,
+                kind,
+                filename: record.data["filename"]
+                    .as_str()
+                    .unwrap_or("upload")
+                    .to_string(),
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ApplicationError::Storage(Box::new(error))),
+        }
+    }
+}

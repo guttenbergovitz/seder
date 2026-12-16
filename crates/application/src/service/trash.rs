@@ -1,0 +1,183 @@
+//! Soft delete, restore and purge of records (ADR 0083).
+
+use crate::*;
+
+impl ContentService {
+    /// Moves a record to the Trash (ADR 0083). The record is unpublished, its
+    /// schedule is cancelled and it disappears from every active read path
+    /// until it is restored or permanently purged.
+    pub async fn delete_draft(&self, id: &str) -> Result<bool, ApplicationError> {
+        self.delete_draft_by(id, None).await
+    }
+
+    pub async fn delete_draft_by(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+    ) -> Result<bool, ApplicationError> {
+        let pre_delete = if self.registry.webhooks.is_empty() {
+            None
+        } else {
+            self.preview(id).await?
+        };
+        let trashed = self.trash_record(id, deleted_by).await?;
+        if trashed {
+            let _ = self.repository.delete_search_document(id, None, None).await;
+            if let Some(record) = pre_delete {
+                webhooks::dispatch_async(
+                    &self.registry.webhooks,
+                    schema::WebhookEvent::RecordDeleted,
+                    &record,
+                );
+            }
+        }
+        Ok(trashed)
+    }
+
+    /// Lists trashed records, most recently deleted first.
+    pub async fn list_trash(
+        &self,
+        record_type: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<storage::TrashedRecord>, ApplicationError> {
+        self.repository
+            .list_trashed(record_type, limit, offset)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    pub async fn read_trashed(
+        &self,
+        id: &str,
+    ) -> Result<Option<storage::TrashedRecord>, ApplicationError> {
+        self.repository
+            .read_trashed(id)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// Returns a trashed record to the active set as an unpublished draft.
+    /// Restoring re-validates slug uniqueness and relation targets, so a slug
+    /// or target taken in the meantime is reported instead of overwritten.
+    pub async fn restore_record(&self, id: &str) -> Result<Option<Record>, ApplicationError> {
+        let Some(trashed) = self.read_trashed(id).await? else {
+            return Ok(None);
+        };
+        let record = trashed.record;
+        let references = self.validate_shape(&record.record_type, &record.data)?;
+        self.check_slug_uniqueness(
+            &record.record_type,
+            &record.data,
+            record.locale.as_deref(),
+            Some(&record.id),
+        )
+        .await?;
+        let restored = self
+            .repository
+            .restore_checked(id, references)
+            .await
+            .map_err(record_write_error)?;
+        if restored {
+            self.index_record(&record, SearchScope::Draft).await;
+            Ok(Some(record))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Permanently removes a trashed record, its revisions, translations and,
+    /// for media items, the stored original and every derived variant.
+    pub async fn purge_record(&self, id: &str) -> Result<bool, ApplicationError> {
+        let media_kind = match (&self.media, self.read_trashed(id).await?) {
+            (Some(_), Some(trashed)) if trashed.record.record_type == MEDIA_TYPE => {
+                trashed.record.data["mime"]
+                    .as_str()
+                    .and_then(MediaKind::from_mime)
+            }
+            _ => None,
+        };
+        let purged = self
+            .repository
+            .purge_trashed(id)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        if purged {
+            let _ = self.repository.delete_search_document(id, None, None).await;
+        }
+        if let (true, Some(store), Some(kind)) = (purged, &self.media, media_kind) {
+            // ponytail: a failed removal leaves an orphaned file, never a
+            // dangling reference; a storage sweep can reclaim it later.
+            if let Err(error) = store.remove(id, kind).await {
+                eprintln!("failed to remove media original {id}: {error}");
+            }
+            if let Err(error) = store.purge(id, kind).await {
+                eprintln!("failed to purge media variants of {id}: {error}");
+            }
+        }
+        Ok(purged)
+    }
+
+    /// Permanently removes trashed records deleted at least `retention_days`
+    /// before `now` (Unix seconds) and reports how many were purged.
+    pub async fn purge_expired_trash(
+        &self,
+        now: i64,
+        retention_days: u64,
+    ) -> Result<usize, ApplicationError> {
+        const PAGE: usize = 200;
+        let cutoff = now.saturating_sub(
+            i64::try_from(retention_days.saturating_mul(86_400)).unwrap_or(i64::MAX),
+        );
+        let mut expired = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self.list_trash(None, PAGE, offset).await?;
+            let count = page.len();
+            expired.extend(
+                page.into_iter()
+                    .filter(|item| {
+                        item.deleted_at
+                            .parse::<i64>()
+                            .is_ok_and(|deleted_at| deleted_at <= cutoff)
+                    })
+                    .map(|item| item.record.id),
+            );
+            if count < PAGE {
+                break;
+            }
+            offset += PAGE;
+        }
+        let mut purged = 0;
+        for id in expired {
+            if self.purge_record(&id).await? {
+                purged += 1;
+            }
+        }
+        Ok(purged)
+    }
+
+    pub(crate) async fn trash_record(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+    ) -> Result<bool, ApplicationError> {
+        let target_id = id.to_string();
+        let registry = Arc::clone(&self.registry);
+        self.repository
+            .trash_checked(
+                id,
+                deleted_by,
+                Some(Box::new(move |target_type, source_type, data| {
+                    record_references(&registry, source_type, data)
+                        .into_iter()
+                        .find(|reference| {
+                            reference.target_type == target_type && reference.target_id == target_id
+                        })
+                        .map(|reference| reference.path)
+                })),
+            )
+            .await
+            .map_err(record_write_error)
+    }
+}
