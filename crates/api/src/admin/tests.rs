@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::graphql::{MutationRoot, QueryRoot};
 use async_graphql::{EmptySubscription, Schema};
