@@ -6,6 +6,17 @@ to the product contract.
 
 ## [Unreleased]
 
+### Changed
+
+- **Documentation rewritten.** README, the Zola site and `.env.example` now match
+  the code, and the Zola site covers single sign-on in its own guide. No behaviour
+  changes.
+  - Corrected the `HOST` default (`0.0.0.0`) and the `SMTP_FROM` default.
+  - `.env.example` now lists the SMTP, `MCP_MODE`, `RECOVERY_PASSWORD`, `PHOTON_URL`
+    and `MASTODON_INSTANCES` variables, and uses the `seder schema-plan` command.
+  - Form webhook payload and rate-limit behaviour are described as the code
+    implements them.
+
 ## [0.43.0] - 2026-12-16
 
 ### Added
