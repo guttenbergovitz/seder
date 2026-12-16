@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-16
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.42.1
+**Release:** 0.43.0
 
 ## Verified implementation
 
@@ -48,6 +48,10 @@ component catalogue (`/design-system`).
   audit logging (`/admin/settings/audit`), and soft delete with a **Trash**
   (`/admin/settings/trash`): restore as draft, permanent purge, slug release
   while trashed, and optional `TRASH_RETENTION_DAYS` purging (ADR 0083).
+- **OpenID Connect single sign-on (ADR 0084):** opt-in through `OIDC_*`, Authorization
+  Code with PKCE, library-verified ID tokens, accounts matched by verified email,
+  optional auto-provisioning (off by default, never `admin`), audited sign-ins, and
+  local passwords kept as break-glass. Password reset (SMTP) and TOTP 2FA follow.
 - **Native full-text search & autocomplete (ADR 0019):** opt-in
   `searchable: true` fields (including flattened `richtext` AST) indexed in
   SQLite FTS5 (`unicode61 remove_diacritics 2`) and PostgreSQL `tsvector` +

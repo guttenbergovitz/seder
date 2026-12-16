@@ -18,6 +18,8 @@ Seder reads runtime configuration from process environment variables. In local d
 | `COOKIE_SECURE` | `1` | Sets the `Secure` attribute on session cookies. Set to `0` **only** for plain HTTP local development. |
 | `PUBLIC_CACHE_MAX_AGE` | `60` | Default `max-age` (seconds) for public REST `Cache-Control` (`stale-while-revalidate` is `5×`). Override per content type with `constants.cache_seconds`; set `0` for `public, no-cache`. |
 | `TRASH_RETENTION_DAYS` | unset | Whole number of days (at least 1) after which trashed records are purged permanently by an hourly sweep. Unset keeps them until purged by hand. |
+| `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL` | unset | Optional single sign-on through an OpenID Connect provider. Set all four together. Local passwords keep working. See the [configuration reference](https://github.com/guttenbergovitz/seder/blob/main/documentation/reference/configuration.md). |
+| `OIDC_AUTO_PROVISION`, `OIDC_DEFAULT_ROLE` | `false`, unset | Create accounts for verified emails that have none yet, with the given non-admin role. Off by default. |
 | `CORS_ALLOWED_ORIGINS` | unset | Comma-separated origins allowed for headless endpoints (`/api/v1`, `/graphql`, `/llms*.txt`, `/media`), or `*` for wildcard public access. Never applies to `/admin`. |
 
 ## Media library

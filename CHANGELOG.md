@@ -6,6 +6,32 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-16
+
+### Added
+
+- **Optional OpenID Connect single sign-on ([ADR 0084](documentation/adr/0084-oidc-single-sign-on.md)).**
+  - Configure with `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and
+    `OIDC_REDIRECT_URL`. With none of them set, nothing changes.
+  - Authorization Code with PKCE, `state` and `nonce`. ID tokens are verified
+    with the `openidconnect` crate (signature, issuer, audience, expiry, nonce).
+  - Accounts are matched by a verified email, stored as a link to the provider
+    subject. Settings → Users & access has a new optional **Email** field that
+    sets the match.
+  - `OIDC_AUTO_PROVISION` (default `false`) and `OIDC_DEFAULT_ROLE` create
+    accounts for unknown verified emails. A provider claim never grants `admin`.
+  - Successful and failed sign-ins write `oidc_login` and `oidc_login_failed`
+    audit events. Failures share the login rate limiter.
+  - Local passwords and `seder reset-admin` stay available when the provider is down.
+- Shared `ui::link_button` primitive for navigation styled as a button, with a
+  catalogue example and a component-spec section.
+
+### Changed
+
+- User emails are stored lower-cased. Two accounts cannot share an email.
+- Existing SQLite and PostgreSQL databases gain the `users.email` column and
+  the `user_identities` table on start-up. No data is rewritten.
+
 ## [0.42.1] - 2026-12-16
 
 ### Changed

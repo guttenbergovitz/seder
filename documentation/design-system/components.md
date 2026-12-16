@@ -102,6 +102,13 @@ Restore. Use the Danger variant only for a permanent delete, and require the
 confirmation checkbox before that button submits. The row wraps on narrow
 screens rather than overflowing the table.
 
+## Link buttons
+
+Use `ui::link_button` for navigation that changes no data, such as starting
+single sign-on. It renders an anchor with the same `.button` classes as
+`ui::button`, so the two look identical side by side. Use a form when the
+action writes something, because a link carries no CSRF token.
+
 ## Collection cards
 
 Dashboard collection cards introduce a content type and provide a clear route
