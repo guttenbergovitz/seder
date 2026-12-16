@@ -1,8 +1,8 @@
 +++
 title = "User guide"
-description = "Practical guides for editors, content leads, and workspace administrators."
+description = "Guides for editors, content leads and administrators: working in the workspace, publishing, media, translations, forms, accounts and recovery."
 sort_by = "weight"
 weight = 2
 +++
 
-Learn how to navigate the editorial workspace, draft and schedule content, organise media, manage translations, triage form submissions, and configure custom roles.
+Learn to find your way around the workspace, draft and schedule content, organise media, manage translations, handle form submissions, restore deleted records, and manage accounts and roles.

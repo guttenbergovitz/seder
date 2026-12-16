@@ -18,9 +18,21 @@ Available to every signed-in user regardless of role:
 Available to administrators:
 
 - Create accounts via the **Add user** drawer and assign any built-in (`Administrator`, `Editor`, `Viewer`) or custom role.
+- Give each account an **Email** address. It is optional, but single sign-on needs it to match a person to an account. See [Sign-in with SSO](#sign-in-with-sso).
 - Open **Manage** on any user to change their role, deactivate their account (revoking sessions immediately), or reset their password.
 - Seder prevents disabling or demoting the last active administrator.
 - If an operator loses administrator access, reset the password from the CLI with `RECOVERY_PASSWORD=... seder reset-admin <username>`.
+
+## Sign-in with SSO
+
+If your instance uses single sign-on, the login page shows **Sign in with SSO**
+above the password form. Choose it to sign in with your organisation's account.
+Seder matches you to an account by the e-mail your provider has verified, so the
+address stored on your account must be the same one. If no account matches, ask an
+administrator to create one, or to check the address on your account. Your
+password still works, so keep it safe.
+
+The setup is covered in the [SSO guide](@/developer-guide/single-sign-on.md).
 
 ## Roles & permissions (`/admin/settings/roles`)
 

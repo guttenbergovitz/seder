@@ -147,7 +147,9 @@ webhooks:
     secret: ${WEBHOOK_DEPLOY_SECRET}
 ```
 
-Deliveries run asynchronously after the database commit with a 10-second timeout, up to 3 attempts with exponential backoff (`1s`, `5s`), `X-Seder-Event`, and an HMAC-SHA256 hex digest in `X-Seder-Signature` when `secret` resolves.
+Deliveries run asynchronously after the database commit, with a 10-second timeout per attempt. Each delivery makes up to three attempts, waiting 1 s and then 5 s between them. Every request carries `X-Seder-Event`. When `secret` resolves, it also carries `X-Seder-Signature`, an HMAC-SHA256 hex digest of the body. The `${ENV_VAR}` form in `secret` is expanded when a delivery is sent, so the secret never has to live in the YAML.
+
+Moving a record to the Trash fires `record.deleted`, because deleting a record now means trashing it. See [Trash and recovery](@/user-guide/trash.md).
 
 ## Content-type options reference
 

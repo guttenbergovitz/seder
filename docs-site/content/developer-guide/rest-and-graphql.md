@@ -98,3 +98,8 @@ query {
   }
 }
 ```
+
+Public queries need no credentials and return published content. Mutations need a
+personal API token in the `Authorization: Bearer` header. The token's role must
+allow the action. The older `GRAPHQL_ADMIN_TOKEN` still works for writes, but it is
+a legacy shared secret with no user behind it, so prefer personal tokens.

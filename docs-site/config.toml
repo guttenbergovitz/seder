@@ -1,6 +1,6 @@
 base_url = "https://guttenbergovitz.github.io/seder"
 title = "Seder CMS Documentation"
-description = "User and developer handbook for Seder — a self-hosted, headless-first CMS in Rust."
+description = "User and developer handbook for Seder, a self-hosted, headless-first CMS written in Rust."
 default_language = "en"
 compile_sass = false
 build_search_index = true
@@ -18,5 +18,5 @@ include_content = true
 truncate_content_length = 240
 
 [extra]
-version = "0.41.0"
+version = "0.43.0"
 repo_url = "https://github.com/guttenbergovitz/seder"

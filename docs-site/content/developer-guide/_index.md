@@ -1,8 +1,8 @@
 +++
 title = "Developer guide"
-description = "Model schemas in YAML, consume REST, GraphQL, and MCP APIs, configure mailers, and deploy Seder."
+description = "Model content in YAML, integrate through REST, GraphQL and MCP, configure forms and single sign-on, and run Seder in production."
 sort_by = "weight"
 weight = 3
 +++
 
-Technical reference and practical integration patterns for engineers building on Seder.
+Reference and integration guides for engineers. Start with content modelling, then the field types and the APIs. Deployment and sign-in cover running Seder.

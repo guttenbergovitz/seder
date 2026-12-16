@@ -1,12 +1,16 @@
 +++
-title = "Forms and SMTP mailer"
-description = "Complete reference for YAML forms, server-side validation, spam protection, SMTP email, webhooks, and the Admin Forms Inbox."
+title = "Forms, e-mail and form webhooks"
+description = "Declare public forms in YAML, accept validated submissions over REST, protect them from spam, and forward them by SMTP or webhook."
 weight = 6
 +++
 
-Forms let consuming frontends submit structured user input — contact enquiries, event registrations, feedback, or applications — without adding a separate backend service. Forms are declared in `contenttypes.yaml` (or an imported file) under `forms:` and reuse Seder's shared [field types](@/developer-guide/field-types.md) and server-side validator.
+A form lets a public frontend send structured input (an enquiry, a registration,
+a piece of feedback) to Seder without a separate backend. You declare the form in
+YAML under `forms:`. Seder then validates submissions with the same field types and
+validator it uses for content, stores them, shows them in **Admin → Forms**, and
+can forward them by e-mail or webhook.
 
-## Define a form in YAML
+## Declare a form
 
 ```yaml
 forms:
@@ -14,16 +18,13 @@ forms:
     name: Contact enquiries
     description: General enquiries from the public website.
     submit_label: Send message
-    confirmation: Thank you — we will reply within two working days.
+    confirmation: Thank you. We will reply within two working days.
     honeypot: website
-    retention_days: 365
+    webhook_url: https://hooks.example.com/seder-contact
     notify:
-      to:
-        - team@example.com
-        - triage@example.com
+      to: [team@example.com, triage@example.com]
       subject: "New enquiry from {{ name }}"
       reply_to: "{{ email }}"
-    webhook_url: https://hooks.example.com/seder-contact
     fields:
       name: {type: text, required: true, max_length: 120}
       email: {type: email, required: true}
@@ -32,46 +33,49 @@ forms:
         required: true
         options:
           general: General question
-          press: Press & media
+          press: Press and media
           support: Technical support
       message: {type: textarea, required: true, max_length: 2000}
 ```
 
-## Form options reference
+Form definitions reject unknown keys at startup, as content types do.
 
-Every entry under `forms:` accepts the following keys (`deny_unknown_fields` applies):
+### Form options
 
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `name` | string | required | Human-readable form title shown in the Admin Forms Inbox and public schema endpoint. |
-| `description` | string | unset | Optional summary exposed in the public schema endpoint. |
-| `submit_label` | string | `"Submit"` | Suggested submit button label for consuming frontends. |
-| `confirmation` | string | unset | Confirmation message returned to the client after a valid submission. |
-| `honeypot` | string | unset | Optional hidden trap field name. If a client submits a non-empty value for this key, Seder returns a silent `202 Accepted` without storing data or sending notifications. |
-| `retention_days` | integer | unset | Documented retention period in days for operational hygiene. |
-| `notify` | map | unset | Email notification settings (see table below). |
-| `webhook_url` | string | unset | Optional HTTP(S) URL that receives an asynchronous JSON `POST` on every valid submission. |
-| `fields` | map | required | Ordered map of field definitions using Seder's standard [field types](@/developer-guide/field-types.md). |
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `name` | required | Title in the Admin inbox and the public schema. |
+| `description` | unset | Summary in the public schema. |
+| `submit_label` | `Submit` | Suggested button label for your frontend. |
+| `confirmation` | unset | Message returned after a valid submission. |
+| `honeypot` | unset | Name of a hidden field that bots tend to fill in. See [Spam protection](#spam-protection). |
+| `retention_days` | unset | Recorded in the schema for your own retention policy. Seder does not delete submissions by itself. |
+| `webhook_url` | unset | Receives a JSON `POST` for each valid submission. |
+| `notify` | unset | E-mail settings, below. |
+| `fields` | required | The fields, using the standard [field types](@/developer-guide/field-types.md). |
 
-### `notify:` options
+### `notify` options
 
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `to` | list of strings | `SMTP_DEFAULT_TO` | One or more recipient email addresses. |
-| `subject` | string | derived from form name | MiniJinja template interpolated with submitted field values (for example `"Enquiry from {{ name }}"`). |
-| `reply_to` | string | unset | MiniJinja template for the `Reply-To` header (for example `"{{ email }}"`). |
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `to` | `SMTP_DEFAULT_TO` | Recipient addresses. |
+| `subject` | derived from the form name | MiniJinja template filled from the submitted values. |
+| `reply_to` | unset | MiniJinja template for the `Reply-To` header. |
 
-## Public REST contract
+## The public contract
 
-### 1. Fetch form schema
+### Read the schema
 
 ```sh
 curl https://cms.example.com/api/v1/forms/contact
 ```
 
-Returns the public definition (`key`, `name`, `description`, `submit_label`, `confirmation`, `honeypot`, and `fields` with types, labels, options, and validation limits) so your frontend can render matching inputs and client-side hints.
+The response has the form's `key`, `name`, `description`, `submit_label`,
+`confirmation`, `honeypot` and its fields, with types, labels, options and limits.
+Use it to build the form and to show hints, but never as your only check. The
+server validates again on submission.
 
-### 2. Submit a form
+### Submit
 
 ```sh
 curl -X POST https://cms.example.com/api/v1/forms/contact/submissions \
@@ -86,27 +90,68 @@ curl -X POST https://cms.example.com/api/v1/forms/contact/submissions \
   }'
 ```
 
-### Response codes and protections
-
 | Status | Meaning |
 | --- | --- |
-| `201 Created` | Submission validated and saved to `form_submissions`; SMTP and webhook notifications queued in the background. |
-| `202 Accepted` | The configured `honeypot` field was filled. Returned silently to avoid tipping off bots; nothing is stored or emailed. |
-| `404 Not Found` | No form with that key is declared in `contenttypes.yaml`. |
-| `422 Unprocessable Entity` | Validation failed. Returns an RFC 9457 Problem Details JSON body listing per-field errors. |
-| `429 Too Many Requests` | The caller exceeded the per-IP rate limit (`10` submissions per `60` seconds). |
+| `201 Created` | The submission is valid and stored. E-mail and webhook delivery start in the background. |
+| `202 Accepted` | The honeypot field had a value. Nothing is stored or sent. The response looks like success, so bots learn nothing. |
+| `404 Not Found` | No form with that key is declared. |
+| `422 Unprocessable Entity` | Validation failed. The body is an RFC 9457 problem document with the errors for each field. |
+| `429 Too Many Requests` | The rate limit was reached. See [Rate limiting](#rate-limiting). |
 
-## Asynchronous SMTP and webhook delivery
+## Spam protection
 
-After persisting a valid submission, Seder dispatches notifications in a background task so slow mail servers or downstream webhooks never block your frontend's HTTP response:
+- **Honeypot.** Give `honeypot` a field name that your form hides with CSS. Humans
+  leave it empty. A bot that fills it gets a silent `202`.
+- **Rate limiting.** At most 10 submissions per form in any 60-second window, per
+  client address. Seder keeps these counters in memory.
+- **Validation.** Every field goes through the same validator as content, including
+  length, format and option limits. Unknown fields are rejected.
 
-- **SMTP mailer (`lettre`, pure Rust, rustls):** enable by setting `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and optional `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_TLS` (`starttls`, `tls`, or `none`). See [Configuration](@/getting-started/configuration.md#smtp-mailer-forms-notifications).
-- **Webhooks:** when `webhook_url` is configured, Seder sends a JSON `POST` payload containing the submission `id`, `form_key`, `submitted_at` timestamp, and validated `data` object.
+### Rate limiting
 
-{% notice() %}
-If `SMTP_HOST` is unset, submissions are still validated, saved to the database, and visible in **Admin → Forms** without failing the HTTP request.
-{% end %}
+Seder takes the client address from the first entry of the `X-Forwarded-For`
+header. Two consequences follow:
 
-## Managing submissions in Admin
+- **Behind a reverse proxy,** make sure the proxy sets this header and overwrites
+  any value the client sends. Otherwise a client can choose its own address and
+  bypass the limit.
+- **Without the header,** every request shares one bucket. Ten submissions from
+  anyone, in a minute, will block everyone else for that form. Run a proxy that
+  sets the header, or accept this behaviour for a low-traffic site.
 
-All accepted submissions appear under **Admin → Forms** (the Forms Inbox), where authorised editors can filter by form, inspect individual entries in a slide-over drawer, mark submissions as read or archived, and export filtered rows to CSV. See [Forms inbox](@/user-guide/forms-inbox.md) for the editorial workflow.
+## E-mail
+
+After a valid submission is stored, Seder sends the e-mail in the background, so a
+slow mail server never delays the response. Set the SMTP variables in
+[Configuration](@/getting-started/configuration.md#mail-forms) to turn it on.
+
+If `SMTP_HOST` is not set, submissions are still stored and shown in **Admin →
+Forms**. Only the e-mail is skipped.
+
+## Webhooks
+
+When `webhook_url` is set, Seder posts this JSON to it for each valid submission:
+
+```json
+{
+  "event": "form.submitted",
+  "form": "contact",
+  "submission": {
+    "id": "0194f1c2-…",
+    "submitted_at": "2026-12-16T14:30:00Z",
+    "data": { "name": "Ada Lovelace", "email": "ada@example.com", "topic": "general", "message": "Hello from the website." }
+  }
+}
+```
+
+Form webhooks are one-way notifications. They have no signature header, so
+protect the endpoint with an unguessable path, or check the source address at your
+proxy. Content lifecycle webhooks are different: they are signed. See
+[Content modelling](@/developer-guide/content-modelling.md#content-webhooks).
+
+## The Admin Forms Inbox
+
+Each form has a page under **Admin → Forms**. Submissions are either **unread** or
+**read**. Open one in the drawer, then mark it read or unread. Filter by status,
+and export the current view to CSV from `/admin/forms/{key}/export.csv`. For the
+editorial workflow, see [Forms inbox](@/user-guide/forms-inbox.md).
