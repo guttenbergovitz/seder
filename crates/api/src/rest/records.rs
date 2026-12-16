@@ -1,0 +1,649 @@
+//! Content listing, reads, creation and updates.
+
+use super::*;
+
+#[derive(Serialize)]
+pub(super) struct RestAlternate {
+    pub(super) locale: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) slug: Option<String>,
+    pub(super) is_default: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct RestRecord {
+    pub(super) id: String,
+    #[serde(rename = "type")]
+    pub(super) record_type: String,
+    pub(super) data: Value,
+    pub(super) derived_fields: Vec<String>,
+    pub(super) seo_overridden_fields: Vec<&'static str>,
+    pub(super) created_at: String,
+    pub(super) updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) locale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) base_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) requested_locale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) resolved_locale: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) field_locales: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) alternates: Vec<RestAlternate>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) constants: std::collections::BTreeMap<String, Value>,
+    #[serde(
+        rename = "_expanded",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub(super) expanded: std::collections::BTreeMap<String, Value>,
+}
+
+impl From<ResolvedRecord> for RestRecord {
+    fn from(view: ResolvedRecord) -> Self {
+        Self {
+            id: view.record.id,
+            record_type: view.record.record_type,
+            data: view.record.data,
+            derived_fields: view.derived_fields,
+            seo_overridden_fields: view.seo_overridden_fields,
+            created_at: view.record.created_at,
+            updated_at: view.record.updated_at,
+            locale: view.record.locale,
+            base_id: view.record.base_id,
+            requested_locale: view.requested_locale,
+            resolved_locale: view.resolved_locale,
+            field_locales: view.field_locales,
+            alternates: view
+                .alternates
+                .into_iter()
+                .map(|item| RestAlternate {
+                    locale: item.locale,
+                    slug: item.slug,
+                    is_default: item.is_default,
+                })
+                .collect(),
+            constants: view.constants,
+            expanded: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ListQuery {
+    pub(super) limit: Option<usize>,
+    pub(super) offset: Option<usize>,
+    pub(super) locale: Option<String>,
+    pub(super) sort: Option<String>,
+    pub(super) references_id: Option<String>,
+    pub(super) filter: Option<String>,
+    pub(super) predicates: Option<String>,
+    pub(super) expand: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PredicateInput {
+    pub(super) field: String,
+    pub(super) operator: String,
+    pub(super) value: Value,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct ReadQuery {
+    #[serde(default)]
+    pub(super) draft: bool,
+    pub(super) locale: Option<String>,
+    pub(super) format: Option<String>,
+    pub(super) expand: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreatePayload {
+    pub(super) data: Value,
+    pub(super) locale: Option<String>,
+    pub(super) base_id: Option<String>,
+    #[serde(default)]
+    pub(super) publish: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdatePayload {
+    pub(super) data: Value,
+    #[serde(default)]
+    pub(super) publish: bool,
+    pub(super) expected_revision: Option<i64>,
+}
+
+pub(super) async fn list_content(
+    Extension(state): Extension<AppState>,
+    Path(record_type): Path<String>,
+    Query(query): Query<ListQuery>,
+) -> Response {
+    if !known_collection_or_taxonomy(&state, &record_type) {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Unknown content type '{record_type}'."),
+            None,
+        );
+    }
+    let filter_value = match query.filter.as_deref() {
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid filter",
+                    format!("Invalid filter JSON: {error}"),
+                    None,
+                )
+            }
+        },
+        None => None,
+    };
+    let predicates = match query.predicates.as_deref() {
+        Some(raw) => match serde_json::from_str::<Vec<PredicateInput>>(raw) {
+            Ok(inputs) => {
+                let mut parsed = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    let operator = match input.operator.to_ascii_lowercase().as_str() {
+                        "eq" | "equal" => Operator::Equal,
+                        "contains" => Operator::Contains,
+                        other => {
+                            return problem(
+                                StatusCode::BAD_REQUEST,
+                                "Invalid predicate",
+                                format!("Unsupported predicate operator '{other}'."),
+                                None,
+                            )
+                        }
+                    };
+                    parsed.push(Predicate {
+                        field: input.field,
+                        operator,
+                        value: input.value,
+                    });
+                }
+                parsed
+            }
+            Err(error) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid predicates",
+                    format!("Invalid predicates JSON: {error}"),
+                    None,
+                )
+            }
+        },
+        None => Vec::new(),
+    };
+    let sort = query.sort.as_deref().and_then(|raw| {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(field) = raw.strip_prefix('-') {
+            Some(Sort {
+                field,
+                direction: Direction::Descending,
+            })
+        } else {
+            Some(Sort {
+                field: raw,
+                direction: Direction::Ascending,
+            })
+        }
+    });
+    let limit = query.limit.unwrap_or(10).min(100);
+    let offset = query.offset.unwrap_or(0);
+    match state
+        .service
+        .query_published(
+            &record_type,
+            PublishedQuery {
+                legacy_filter: filter_value.as_ref(),
+                predicates: &predicates,
+                locale: query.locale.as_deref(),
+                references_id: query.references_id.as_deref(),
+                sort,
+                limit,
+                offset,
+            },
+        )
+        .await
+    {
+        Ok(records) => {
+            let mut items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
+            let expand_specs = parse_expand_param(query.expand.as_deref());
+            if !expand_specs.is_empty() {
+                for item in &mut items {
+                    expand_rest_record(&state, item, query.locale.as_deref(), &expand_specs).await;
+                }
+            }
+            let count = items.len();
+            let mut response = (
+                StatusCode::OK,
+                Json(json!({
+                    "items": items,
+                    "meta": { "limit": limit, "offset": offset, "count": count }
+                })),
+            )
+                .into_response();
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                public_cache_control(&state, Some(&record_type)),
+            );
+            response
+        }
+        Err(error) => map_app_error(error),
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct SlugQuery {
+    pub(super) locale: Option<String>,
+    pub(super) format: Option<String>,
+    pub(super) expand: Option<String>,
+}
+
+pub(super) async fn get_content_by_slug(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, slug)): Path<(String, String)>,
+    Query(query): Query<SlugQuery>,
+) -> Response {
+    if !known_collection_or_taxonomy(&state, &record_type) {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Unknown content type '{record_type}'."),
+            None,
+        );
+    }
+    match state
+        .service
+        .public_record_by_slug(&record_type, &slug, query.locale.as_deref())
+        .await
+    {
+        Ok(Some(resolved)) => {
+            public_record_response(
+                &state,
+                &headers,
+                resolved,
+                query.format.as_deref(),
+                query.locale.as_deref(),
+                query.expand.as_deref(),
+            )
+            .await
+        }
+        Ok(None) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Published record with slug '{slug}' was not found in '{record_type}'."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+pub(super) async fn get_content(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id)): Path<(String, String)>,
+    Query(query): Query<ReadQuery>,
+) -> Response {
+    if !known_collection_or_taxonomy(&state, &record_type) {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Unknown content type '{record_type}'."),
+            None,
+        );
+    }
+    if query.draft {
+        let (user, policy) =
+            match authenticate_type_policy(&state, &headers, &record_type, Action::Read).await {
+                Ok(pair) => pair,
+                Err(denied) => return *denied,
+            };
+        return match state
+            .service
+            .preview_record_view_localized(&id, query.locale.as_deref())
+            .await
+        {
+            Ok(Some(mut resolved)) if resolved.record.record_type == record_type => {
+                if !policy.allows_record(
+                    Action::Read,
+                    Some(&user.id),
+                    resolved.record.created_by.as_deref(),
+                ) {
+                    return forbidden_ownership_response(&user.role, &record_type);
+                }
+                resolved.record = policy.filter_read_record(resolved.record);
+                if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
+                    return crate::llms::markdown_record_response(
+                        &state.content_registry,
+                        &resolved,
+                        false,
+                    );
+                }
+                let etag = format!("\"{}\"", resolved.record.revision);
+                let mut response =
+                    (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+                if let Ok(value) = HeaderValue::from_str(&etag) {
+                    response.headers_mut().insert(header::ETAG, value);
+                }
+                response
+            }
+            Ok(_) => problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            ),
+            Err(error) => map_app_error(error),
+        };
+    }
+    match state
+        .service
+        .public_record_view_localized(&id, query.locale.as_deref())
+        .await
+    {
+        Ok(Some(resolved)) if resolved.record.record_type == record_type => {
+            public_record_response(
+                &state,
+                &headers,
+                resolved,
+                query.format.as_deref(),
+                query.locale.as_deref(),
+                query.expand.as_deref(),
+            )
+            .await
+        }
+        Ok(_) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Published record '{id}' was not found in '{record_type}'."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+pub(super) async fn get_singleton(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path(record_type): Path<String>,
+    Query(query): Query<ReadQuery>,
+) -> Response {
+    if !state.content_registry.singletons.contains_key(&record_type) {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Unknown singleton '{record_type}'."),
+            None,
+        );
+    }
+    if query.draft {
+        let (user, policy) =
+            match authenticate_type_policy(&state, &headers, &record_type, Action::Read).await {
+                Ok(pair) => pair,
+                Err(denied) => return *denied,
+            };
+        let draft = match state.service.repository().list(&record_type, 1, 0).await {
+            Ok(records) => match records.into_iter().next() {
+                Some(record) => record,
+                None => {
+                    return problem(
+                        StatusCode::NOT_FOUND,
+                        "Not found",
+                        format!("Singleton '{record_type}' has no saved draft."),
+                        None,
+                    )
+                }
+            },
+            Err(error) => return map_app_error(ApplicationError::Storage(error)),
+        };
+        if !policy.allows_record(Action::Read, Some(&user.id), draft.created_by.as_deref()) {
+            return forbidden_ownership_response(&user.role, &record_type);
+        }
+        return match state
+            .service
+            .preview_record_view_localized(&draft.id, query.locale.as_deref())
+            .await
+        {
+            Ok(Some(mut resolved)) => {
+                resolved.record = policy.filter_read_record(resolved.record);
+                if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
+                    return crate::llms::markdown_record_response(
+                        &state.content_registry,
+                        &resolved,
+                        false,
+                    );
+                }
+                let mut response =
+                    (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+                response
+            }
+            Ok(None) => problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Singleton '{record_type}' has no saved draft for the requested locale."),
+                None,
+            ),
+            Err(error) => map_app_error(error),
+        };
+    }
+    match state
+        .service
+        .public_singleton_view_localized(&record_type, query.locale.as_deref())
+        .await
+    {
+        Ok(Some(resolved)) => {
+            public_record_response(
+                &state,
+                &headers,
+                resolved,
+                query.format.as_deref(),
+                query.locale.as_deref(),
+                query.expand.as_deref(),
+            )
+            .await
+        }
+        Ok(None) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Singleton '{record_type}' is not published."),
+            None,
+        ),
+        Err(error) => map_app_error(error),
+    }
+}
+
+pub(super) async fn create_content(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path(record_type): Path<String>,
+    Json(payload): Json<CreatePayload>,
+) -> Response {
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Create).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    if payload.publish && !policy.scope_for(Action::Publish).allows_any() {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit publishing '{}' records.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
+    }
+    if let Err(fields) = policy.check_write_data(&payload.data, None) {
+        return forbidden_fields_response(&fields);
+    }
+    let record = match state
+        .service
+        .create_draft_localized_by(
+            &record_type,
+            payload.data,
+            payload.locale,
+            payload.base_id,
+            Some(user.id.clone()),
+        )
+        .await
+    {
+        Ok(record) => record,
+        Err(error) => return map_app_error(error),
+    };
+    state
+        .service
+        .record_audit(
+            Some(&user.id),
+            &user.username,
+            "create",
+            &record_type,
+            &record.id,
+            json!({ "revision": record.revision }),
+        )
+        .await;
+    if payload.publish {
+        if let Err(error) = state.service.publish_snapshot(&record).await {
+            return map_app_error(error);
+        }
+        state
+            .service
+            .record_audit(
+                Some(&user.id),
+                &user.username,
+                "publish",
+                &record_type,
+                &record.id,
+                json!({ "revision": record.revision }),
+            )
+            .await;
+    }
+    match state.service.resolve_record(record).await {
+        Ok(mut resolved) => {
+            resolved.record = policy.filter_read_record(resolved.record);
+            (StatusCode::CREATED, Json(RestRecord::from(resolved))).into_response()
+        }
+        Err(error) => map_app_error(error),
+    }
+}
+
+pub(super) async fn update_content(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Path((record_type, id)): Path<(String, String)>,
+    Json(payload): Json<UpdatePayload>,
+) -> Response {
+    let (user, policy) =
+        match authenticate_type_policy(&state, &headers, &record_type, Action::Update).await {
+            Ok(pair) => pair,
+            Err(denied) => return *denied,
+        };
+    let existing = match state.service.preview(&id).await {
+        Ok(Some(existing)) if existing.record_type == record_type => existing,
+        Ok(_) => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found in '{record_type}'."),
+                None,
+            )
+        }
+        Err(error) => return map_app_error(error),
+    };
+    if !policy.allows_record(
+        Action::Update,
+        Some(&user.id),
+        existing.created_by.as_deref(),
+    ) {
+        return forbidden_ownership_response(&user.role, &record_type);
+    }
+    if payload.publish
+        && !policy.allows_record(
+            Action::Publish,
+            Some(&user.id),
+            existing.created_by.as_deref(),
+        )
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(
+                "Role '{}' does not permit publishing this '{}' record.",
+                user.role.as_str(),
+                record_type
+            ),
+            None,
+        );
+    }
+    if let Err(fields) = policy.check_write_data(&payload.data, Some(&existing.data)) {
+        return forbidden_fields_response(&fields);
+    }
+    let merged_data = policy.preserve_unwritable_fields(&payload.data, Some(&existing.data));
+    let if_match_revision = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|raw| raw.trim().trim_matches('"'))
+        .and_then(|raw| raw.parse::<i64>().ok());
+    let expected_revision = payload.expected_revision.or(if_match_revision);
+    let record = match state
+        .service
+        .update_draft_checked(&id, merged_data, expected_revision)
+        .await
+    {
+        Ok(record) => record,
+        Err(error) => return map_app_error(error),
+    };
+    state
+        .service
+        .record_audit(
+            Some(&user.id),
+            &user.username,
+            "update",
+            &record_type,
+            &record.id,
+            json!({ "revision": record.revision }),
+        )
+        .await;
+    if payload.publish {
+        if let Err(error) = state.service.publish_snapshot(&record).await {
+            return map_app_error(error);
+        }
+        state
+            .service
+            .record_audit(
+                Some(&user.id),
+                &user.username,
+                "publish",
+                &record_type,
+                &record.id,
+                json!({ "revision": record.revision }),
+            )
+            .await;
+    }
+    match state.service.resolve_record(record).await {
+        Ok(mut resolved) => {
+            resolved.record = policy.filter_read_record(resolved.record);
+            (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
+        }
+        Err(error) => map_app_error(error),
+    }
+}

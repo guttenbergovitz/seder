@@ -1,0 +1,44 @@
+//! Audit event listing.
+
+use super::*;
+
+#[derive(Default, Deserialize)]
+pub(super) struct AuditQuery {
+    pub(super) limit: Option<usize>,
+    pub(super) offset: Option<usize>,
+}
+
+pub(super) async fn list_audit_events(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    let user = match authenticate_bearer(&state, &headers).await {
+        Ok(user) => user,
+        Err(denied) => return *denied,
+    };
+    if !user.role.can_manage_users() {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "Administrator role is required to view audit events.",
+            None,
+        );
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0);
+    match state.service.list_audit_events(limit, offset).await {
+        Ok(events) => {
+            let count = events.len();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "items": events,
+                    "meta": { "limit": limit, "offset": offset, "count": count }
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => map_app_error(error),
+    }
+}
