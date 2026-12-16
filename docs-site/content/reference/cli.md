@@ -1,0 +1,157 @@
++++
+title = "Command line"
+description = "Reference for the seder binary: running the server and every subcommand for scaffolding, schema checks, content and roles, code generation, backups and recovery."
+weight = 1
++++
+
+The `seder` binary runs the server and provides the operational commands. With no
+arguments it starts the HTTP server. Every other command runs once and exits.
+
+```text
+seder                                 Start the HTTP server
+seder init [dir] [--force]            Scaffold a starter project
+seder migrate [--dir <d>] [--dry-run] Run ordered YAML data migrations
+seder schema-plan                     Compare the schema with stored data
+seder content export|import           Export or import canonical content files
+seder codegen ts|openapi              Generate TypeScript types or an OpenAPI 3.1 document
+seder backup <out.db> [--force]       Take a consistent SQLite backup
+seder roles export|import             Export or import custom roles and permissions
+seder reset-admin <username>          Reset or promote an administrator
+seder --version                       Print the version
+```
+
+Commands read the same environment variables as the server, in particular
+`DATABASE_URL` and `SCHEMA_PATH`. Set them before you run a command. See
+[Configuration](@/getting-started/configuration.md).
+
+## Server
+
+```sh
+seder
+```
+
+Listens on `HOST:PORT`, by default `0.0.0.0:3000`. The server runs the publication
+scheduler every 5 seconds, and the Trash purge hourly when `TRASH_RETENTION_DAYS` is
+set. On start it checks the schema against stored data. See
+[Upgrading and migrations](@/getting-started/upgrading.md).
+
+## `seder init`
+
+```sh
+seder init ./my-site
+```
+
+Writes `contenttypes.yaml`, `.env.example` and `README.md` into the directory. It does
+not overwrite existing files unless you pass `--force`.
+
+{% notice() %}
+**Known issue.** The scaffolded `contenttypes.yaml` uses a top-level `locales:` section,
+which the schema loader currently rejects. A freshly scaffolded project does not start
+until that section is removed. See [Quick start](@/getting-started/quick-start.md).
+{% end %}
+
+## `seder migrate`
+
+```sh
+seder migrate --dir ./migrations --dry-run
+seder migrate --dir ./migrations
+```
+
+Runs the ordered YAML data migrations in the directory. `--dry-run` reports what would
+change without writing. See [Upgrading and migrations](@/getting-started/upgrading.md#data-migrations).
+
+## `seder schema-plan`
+
+```sh
+seder schema-plan
+```
+
+Compares the current `SCHEMA_PATH` with the stored schema and with stored values. It
+writes nothing. It prints `The stored schema matches.` when there is no change, or a
+report of what startup would do. Exit status is `2` when startup would need
+`ACCEPT_SCHEMA_CHANGE=1`.
+
+## `seder content`
+
+```sh
+seder content export --dir ./content --format yaml --with-markdown
+seder content import --dir ./content --dry-run
+```
+
+| Command and option | Meaning |
+| --- | --- |
+| `export --dir <d>` / `-d` | Target directory. |
+| `export --format yaml\|json` / `-f` | Canonical file format. |
+| `export --published-only` | Export only published records. |
+| `export --with-markdown` | Also write a Markdown view of each record. |
+| `import --dir <d>` | Source directory. |
+| `import --dry-run` | Validate and report without writing. |
+
+Export writes one canonical file per record, which is the form used for version control.
+Import validates each file against the current schema before it writes.
+
+## `seder codegen`
+
+```sh
+seder codegen ts --out ./types.d.ts
+seder codegen openapi --out ./openapi.json
+```
+
+| Command | Output |
+| --- | --- |
+| `ts` | TypeScript declarations for each record type. |
+| `openapi` | An OpenAPI 3.1 document. See [REST API: OpenAPI](@/developer-guide/rest-api.md#openapi) for its coverage. |
+
+Both accept `--out <path>` and `--schema <path>`. Without `--schema`, `SCHEMA_PATH` is
+used.
+
+## `seder backup`
+
+```sh
+seder backup ./backups/seder-2026-12-16.db
+seder backup ./backups/seder.db --force
+```
+
+Creates a consistent SQLite copy while the server runs, using `VACUUM INTO`. It refuses
+to overwrite an existing file unless `--force` is given. Backups are supported for
+SQLite only. For PostgreSQL, use the database's own tools. See
+[Deployment: backups](@/developer-guide/deployment.md#backups).
+
+## `seder roles`
+
+```sh
+seder roles export --output ./roles.yaml
+seder roles export --format json --include-system
+seder roles import ./roles.yaml --dry-run
+```
+
+| Command and option | Meaning |
+| --- | --- |
+| `export --output <file>` / `-o` | Write to a file rather than standard output. |
+| `export --format yaml\|json` / `-f` | File format. |
+| `export --include-system` | Include the built-in roles. Off by default. |
+| `import <file>` | Load roles from a file. |
+| `import --dry-run` | Validate and report without writing. |
+
+Roles are exported in the format described in [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
+
+## `seder reset-admin`
+
+```sh
+RECOVERY_PASSWORD='…' seder reset-admin admin
+```
+
+Sets a new password for the named administrator, or promotes that user to
+administrator, and ends that user's existing sessions. The command requires
+`RECOVERY_PASSWORD` in the environment, and uses it as the new password. It does not
+read a password from the command line, so it does not appear in shell history. See
+[Deployment: emergency admin recovery](@/developer-guide/deployment.md#emergency-admin-recovery).
+
+## `seder --version`
+
+Prints `seder` followed by the version, for example `seder 0.43.0`.
+
+## Exit status
+
+Commands exit `0` on success. A failed check, such as a schema that would be refused,
+exits non-zero and prints the report on standard error.
