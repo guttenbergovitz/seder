@@ -51,7 +51,7 @@ different part of it.
 
 | Role | Common pain | What Seder gives |
 | --- | --- | --- |
-| **Project owner** | Vendor lock-in, unclear cost, and a platform that grows harder to leave every year. | Your content is YAML and a SQLite file, both yours. Seder itself has no licence fee or usage charge, and you can export the whole content set as files under version control. |
+| **Project owner** | Vendor lock-in, unclear cost, and a platform that grows harder to leave every year. | Your content is YAML and a SQLite file, both yours. Seder has no licence fee or usage charge. One binary means fewer servers, fewer services and less update work, so both the up-front build and the running cost can fall. |
 | **Project manager** | Editorial work stalls at review, and nobody is sure which version is live. | Every save is a revision, drafts are separate from what is published, and scheduled publication and expiry are built in. Roles limit who can publish and who can only edit. |
 | **Content editor** | Forms that do not match the content, lost work, and fields that break the front end. | Fields are typed and validated in the editor, with the same rules the API enforces. Rich text is structured, so it cannot carry stray markup. Undo is a revision, and deleted records go to the Trash first. |
 | **Developer** | Writing a new content type means writing code, and each API is shaped differently. | Content types are declared in YAML and become REST, GraphQL and OpenAPI surfaces without extra code. Webhooks, signed previews and typed TypeScript output are included. |
@@ -64,8 +64,8 @@ an audit trail, scheduled publishing, webhooks, an API, and a way to delete thin
 safely. Each project reimplements these, often badly, and most of the code is the same
 from one site to the next.
 
-Bolt CMS was built on the same allergy to bloat, and Seder takes it on as a principle. Its approach is to provide that standard library once, and to keep it small. Each
-feature is a building block, you turn on the ones you need, and the rest does not
+Bolt CMS was built on the same allergy to bloat, and Seder takes it on as a principle. Its approach is no-nonsense: provide that standard library once, without ceremony, and
+ship only what is needed. Each feature is a building block, you turn on the ones you need, and the rest does not
 burden the system. There are no plugins to install and no extension points to learn. The
 trade-off is deliberate: Seder covers the common case well and does not try to cover
 every case. Anything it does not do, your application does, and the content API is the
