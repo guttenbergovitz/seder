@@ -104,3 +104,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0078 | [Custom roles, record-level conditions, and field-level permissions](0078-custom-roles-and-field-permissions.md) | Accepted |
 | 0079 | [Signed consumer draft-preview URLs for decoupled frontends](0079-signed-consumer-draft-preview.md) | Accepted |
 | 0080 | [Non-destructive media crop box and built-in LQIP preset](0080-media-crop-box-and-lqip-presets.md) | Accepted |
+| 0081 | [Frugal cloud architecture, optional Git/S3 layers, and LLM-native editorial workflows](0081-frugal-cloud-git-s3-and-llm-native-cms.md) | Proposed |

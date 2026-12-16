@@ -5,7 +5,7 @@ dependencies, and priorities live in [Beads](guides/beads.md) (`bd ready`).
 The current verified state is in [STATUS.md](../STATUS.md); the historical
 Slice 0 baseline is preserved in the [capability assessment](product/assessment.md).
 
-## Completed slices (`v0.1.0` – `v0.37.0`)
+## Completed slices (`v0.1.0` – `v0.38.0`)
 
 - **Slice 0 — Repository assessment:** baseline audit, Bolt 5.2 research,
   [product charter](product/charter.md), and initial architecture ADRs.
@@ -72,16 +72,29 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   composing with focal-point gravity, interactive **Focal point** / **Crop box**
   controls in Admin Media, built-in blurred `lqip` placeholder preset, and full
   Murklet preset transform documentation (`grayscale`, `blur`, `dpr`, `sharpen`).
+- **PostgreSQL CI Verification & Roles CLI Promotion (`v0.38.0`, `seder-aze.60`, `seder-aze.58`):**
+  live PostgreSQL `16` service container job in `.github/workflows/ci.yml`
+  running all 13 `storage` integration tests, plus `seder roles export` and
+  `seder roles import` (YAML/JSON, `--dry-run`) for promoting custom role
+  matrices between environments.
 
-## Next horizons
+## Next horizons (proposed — [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md))
 
 Tracked in Beads under `seder-aze`:
 
-- **PostgreSQL CI verification (`seder-aze.60`):** run the PostgreSQL `storage`
-  integration suite against a live service container in GitHub Actions.
-- **Roles export / import CLI (`seder-aze.58`):** `seder roles export` and
-  `seder roles import` for promoting custom roles and permission matrices
-  between environments.
+- **LLM-friendly delivery (`seder-aze.62`):** optional `/llms.txt`,
+  deterministic Markdown + YAML frontmatter projection (`Accept: text/markdown`),
+  and MCP Resources (`seder://...`) with revision provenance.
+- **Canonical Git export/import & frugal Git-only mode (`seder-aze.63`):**
+  deterministic `seder content export` / `import`, ephemeral SQLite `:memory:`
+  boot from `CONTENT_DIR`, and optional one-way post-publish Git mirror.
+- **S3-compatible media storage & Litestream guide (`seder-aze.64`):** optional
+  S3 backend (`MEDIA_S3_*` for R2/Hetzner/B2/S3) for stateless cloud containers
+  plus a Litestream SQLite-to-R2 frugal-cloud deployment guide.
+- **Optional BYOK AI editorial assistant (`seder-aze.65`):** opt-in
+  **Settings → AI assistant** (configure provider, model, and API key) and a
+  schema-validated **Draft with AI** prompt helper in the Admin editor (always
+  saving as a draft for human review).
 
 ## Governance
 

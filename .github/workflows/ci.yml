@@ -48,3 +48,30 @@ jobs:
       - name: Test editorial workflows in Chromium
         working-directory: crates/api/frontend
         run: npm run test:browser
+
+  postgres:
+    name: PostgreSQL storage integration tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: seder_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d seder_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Run PostgreSQL storage integration tests
+        run: cargo test -p storage --locked -- --ignored --test-threads=1
+        env:
+          TEST_POSTGRES: '1'
+          DATABASE_URL: host=localhost port=5432 user=postgres password=postgres dbname=seder_test

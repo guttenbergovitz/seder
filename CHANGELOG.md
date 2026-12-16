@@ -6,6 +6,26 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-16
+
+### Added
+
+- CLI promotion for custom roles and field-level permission matrices
+  (`seder-aze.58`):
+  - `seder roles export [--format yaml|json] [--output <file>] [--include-system]`
+    for deterministic, diff-friendly exports.
+  - `seder roles import <file> [--dry-run]` to validate and upsert custom roles
+    and permission rules into staging or production while protecting the
+    built-in `admin` role.
+- Live PostgreSQL `16` service container job (`postgres`) in
+  `.github/workflows/ci.yml` running all 13 `crates/storage` PostgreSQL
+  integration tests on every push and pull request (`seder-aze.60`).
+- Proposed **ADR 0081** (*Frugal cloud architecture, optional Git/S3 layers,
+  and LLM-native editorial workflows*) and tracked roadmap slices
+  (`seder-aze.62`–`seder-aze.65`) covering `/llms.txt` & Markdown delivery,
+  canonical Git export/import & frugal Git-only boot, S3-compatible media
+  storage & Litestream guide, and an optional BYOK AI editorial assistant.
+
 ## [0.37.0] - 2026-12-16
 
 ### Added

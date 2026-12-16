@@ -72,6 +72,19 @@ An editorial lead who reviews and publishes drafts across the whole workspace wi
 | **Delete** | `Own records` (or `No access`) |
 | **Fields** | All fields `Editable` |
 
+## Promoting roles across environments (CLI)
+
+To copy custom roles and field-level permission matrices from staging to production, export them to YAML or JSON and import them on the target instance:
+
+```sh
+# Export custom roles from staging
+DATABASE_URL=./staging.db seder roles export --output roles.yaml
+
+# Dry-run and apply on production
+DATABASE_URL=postgres://... seder roles import roles.yaml --dry-run
+DATABASE_URL=postgres://... seder roles import roles.yaml
+```
+
 ## Interaction with YAML `permissions:`
 
 Content types in `contenttypes.yaml` may also declare static role lists under `permissions:` (see [Content modelling](@/developer-guide/content-modelling.md#yaml-permissions-override)). When a database-managed role policy exists in **Settings → Roles & permissions**, it governs record scopes (`all` / `own` / `none`) and field rules (`editable` / `readonly` / `hidden`) across all surfaces.

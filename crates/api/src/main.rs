@@ -13,6 +13,7 @@ mod mcp;
 mod migrate;
 mod preview_token;
 mod rest;
+mod roles_cli;
 mod schema_change;
 mod schema_files;
 use admin::{AdminCredentials, AppState};
@@ -31,7 +32,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -67,6 +68,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
 
     let repository: Arc<dyn Repository> =
         Arc::from(storage::create_repository(&database_url).await?);
+    if args.get(1).map(String::as_str) == Some("roles") {
+        roles_cli::run_cli(repository.as_ref(), &args).await?;
+        return Ok(());
+    }
     if env::args().nth(1).as_deref() == Some("reset-admin") {
         // Explicit operator recovery path (ADR 0066).
         let username = env::args()

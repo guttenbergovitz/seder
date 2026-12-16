@@ -71,4 +71,6 @@ The single `seder` binary includes operational subcommands alongside the HTTP se
 | `seder init` | Scaffolds a starter `contenttypes.yaml` and `.env.example` in the current directory. |
 | `seder schema-plan` | Compares the current YAML schema against stored drafts and published snapshots without modifying data. |
 | `seder migrate` | Executes explicit data migrations for field renames, type conversions, and `localized` toggles. |
+| `seder roles export [--format yaml\|json] [--output <file>] [--include-system]` | Exports custom roles and field-level permission matrices to YAML or JSON. |
+| `seder roles import <file> [--dry-run]` | Validates and upserts roles and permission matrices into the target database (protects built-in `admin`). |
 | `RECOVERY_PASSWORD=... seder reset-admin <username>` | Resets an administrator account password and revokes active sessions. |

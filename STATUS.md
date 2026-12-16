@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-16
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.37.0
+**Release:** 0.38.0
 
 ## Verified implementation
 
@@ -78,7 +78,8 @@ component catalogue (`/design-system`).
   **Roles & permissions** (`/admin/settings/roles`) with custom roles,
   record-level ownership scopes (`all` / `own` / `none`), and field-level rules
   (`editable` / `readonly` / `hidden`) enforced across Admin, REST, GraphQL,
-  and MCP.
+  and MCP, plus CLI promotion via `seder roles export` and
+  `seder roles import` (YAML/JSON).
 
 ### Media, admin UX, and design system
 
@@ -95,7 +96,7 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.37.0`)
+## Verification baseline (`v0.38.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
@@ -108,16 +109,20 @@ component catalogue (`/design-system`).
   media & inline drawers, localisation, navigation & icon rail, root welcome
   page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
   `/design-system` catalogue across light and dark themes.
-- **Ignored live/external tests:** 13 PostgreSQL integration tests in
-  `crates/storage` (`TEST_POSTGRES=1 cargo test -p storage -- --ignored`) and 1
-  live oEmbed provider test in `crates/application` remain `#[ignore]` for
-  offline runs.
+- **PostgreSQL integration tests:** 13 PostgreSQL tests in `crates/storage`
+  (`TEST_POSTGRES=1 cargo test -p storage -- --ignored --test-threads=1`) run
+  automatically against a live `postgres:16-alpine` service container in GitHub
+  Actions (`.github/workflows/ci.yml`), while remaining `#[ignore]` for offline
+  local runs alongside 1 live oEmbed provider test in `crates/application`.
 
-## Remaining work
+## Remaining work (planned / proposed)
 
-Durable tasks and priorities live in Beads (`bd ready`). Current open horizons:
+Durable tasks and priorities live in Beads (`bd ready`). Current open horizons
+(proposed in [ADR 0081](documentation/adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)):
 
 | Area | Beads | Scope |
 | --- | --- | --- |
-| PostgreSQL CI coverage | `seder-aze.60` | Run the PostgreSQL `storage` integration suite against a live service container in GitHub Actions. |
-| Roles export / import CLI | `seder-aze.58` | `seder roles export` / `import` (JSON/YAML) for promoting custom roles across environments. |
+| LLM-friendly delivery | `seder-aze.62` | Optional `/llms.txt`, deterministic Markdown projection (`Accept: text/markdown`), and MCP Resources with revision provenance. |
+| Canonical Git export & frugal mode | `seder-aze.63` | Deterministic `seder content export` / `import` (YAML/JSON + Markdown), ephemeral SQLite `:memory:` boot from `CONTENT_DIR`, and optional one-way post-publish Git mirror. |
+| S3-compatible media & Litestream | `seder-aze.64` | Optional S3 backend (`MEDIA_S3_*` for R2/Hetzner/B2/S3) in `MediaStore` / Murklet and Litestream SQLite-to-R2 deployment guide. |
+| Optional BYOK AI editorial assistant | `seder-aze.65` | Opt-in **Settings → AI assistant** (provider/model/API key) and schema-validated **Draft with AI** prompt generation in the Admin editor (always human-in-the-loop). |
