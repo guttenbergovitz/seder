@@ -240,6 +240,8 @@ pub enum Action {
 pub struct User {
     pub id: String,
     pub username: String,
+    /// Optional contact address; used to link verified OIDC identities (ADR 0084).
+    pub email: Option<String>,
     pub password_hash: String,
     pub role: Role,
     pub active: bool,

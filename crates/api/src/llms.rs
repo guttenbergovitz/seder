@@ -482,6 +482,7 @@ collections:
         let app = admin::router(state, runtime, false);
 
         repo.create_user(&User {
+            email: None,
             id: "u-admin".into(),
             username: "admin".into(),
             password_hash: "hash".into(),

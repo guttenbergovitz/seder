@@ -408,6 +408,7 @@ mod tests {
             false,
         );
         let admin_user = storage::User {
+            email: None,
             id: "admin-test".into(),
             username: "admin".into(),
             password_hash: "hash".into(),

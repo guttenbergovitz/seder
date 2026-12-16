@@ -1030,6 +1030,7 @@ collections:
             .await
             .unwrap();
         let editor = User {
+            email: None,
             id: "u-editor".into(),
             username: "alice".into(),
             password_hash: hash.clone(),
@@ -1039,6 +1040,7 @@ collections:
             updated_at: now.clone(),
         };
         let viewer = User {
+            email: None,
             id: "u-viewer".into(),
             username: "bob".into(),
             password_hash: hash,

@@ -527,6 +527,7 @@ pub(super) async fn create(
     };
     let now = auth::now_timestamp();
     let user = User {
+        email: None,
         id,
         username: username.to_string(),
         password_hash,

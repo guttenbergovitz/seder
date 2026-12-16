@@ -67,6 +67,7 @@ singletons:
         ("u-viewer", "viewer", Role::Viewer),
     ] {
         repo.create_user(&User {
+            email: None,
             id: id.into(),
             username: name.into(),
             password_hash: "hash".into(),
@@ -605,6 +606,7 @@ singletons:
 
     let now = "1700000000";
     let editor = User {
+        email: None,
         id: "u-loc-editor".to_string(),
         username: "loc-editor".to_string(),
         password_hash: auth::hash_password("editor-pass-123".to_string())
@@ -852,6 +854,7 @@ collections:
         ),
     ] {
         repo.create_user(&User {
+            email: None,
             id: id.to_string(),
             username: username.to_string(),
             password_hash: auth::hash_password("pass-123456".to_string())
@@ -1096,6 +1099,7 @@ collections:
 
     let now = "1700000000";
     repo.create_user(&User {
+        email: None,
         id: "u-json-ed".to_string(),
         username: "json-ed".to_string(),
         password_hash: auth::hash_password("pass-123456".to_string())
@@ -1259,6 +1263,7 @@ collections:
     );
     let now = "1700000000";
     repo.create_user(&User {
+        email: None,
         id: "u-loc-1".to_string(),
         username: "loc-ed".to_string(),
         password_hash: auth::hash_password("pass-123456".to_string())
@@ -1635,6 +1640,7 @@ async fn custom_roles_ownership_and_field_permissions_contract() {
     let mut tokens = Vec::new();
     for (id, username) in [("u-copy-a", "alice_copy"), ("u-copy-b", "bob_copy")] {
         repo.create_user(&User {
+            email: None,
             id: id.to_string(),
             username: username.to_string(),
             password_hash: "unused".to_string(),
@@ -1913,6 +1919,7 @@ collections:
     let app = auth_router(state, false);
 
     repo.create_user(&User {
+        email: None,
         id: "u-editor".into(),
         username: "editor".into(),
         password_hash: "hash".into(),
@@ -2051,6 +2058,7 @@ collections:
     let runtime = Arc::new(crate::admin::settings::Runtime::new(state.clone(), None));
     let app = crate::admin::router(state, runtime, false);
     repo.create_user(&User {
+        email: None,
         id: "u-editor".into(),
         username: "editor".into(),
         password_hash: "hash".into(),
@@ -2218,6 +2226,7 @@ collections:
     let runtime = Arc::new(crate::admin::settings::Runtime::new(state.clone(), None));
     let app = crate::admin::router(state, runtime, false);
     repo.create_user(&User {
+        email: None,
         id: "u-editor".into(),
         username: "editor".into(),
         password_hash: "hash".into(),

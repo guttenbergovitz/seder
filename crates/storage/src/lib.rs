@@ -565,6 +565,20 @@ pub trait Repository: Send + Sync {
         &self,
         username: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>>;
+    /// Returns the local user linked to an external OIDC identity (ADR 0084).
+    async fn get_user_by_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>>;
+    /// Links an external OIDC identity to a local user. An existing link is kept.
+    async fn link_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+        user_id: &str,
+        linked_at: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
     /// Inserts the initial administrator only when the user store is empty.
     async fn bootstrap_admin(&self, user: &User) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn create_user(&self, user: &User) -> Result<User, Box<dyn Error + Send + Sync>>;
@@ -1277,6 +1291,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
 #[cfg(test)]
 pub(crate) async fn verify_auth_lifecycle(repo: &dyn Repository) {
     let admin = User {
+        email: None,
         id: "u-admin".into(),
         username: "admin".into(),
         password_hash: "hash-1".into(),
@@ -1288,6 +1303,7 @@ pub(crate) async fn verify_auth_lifecycle(repo: &dyn Repository) {
     assert!(repo.bootstrap_admin(&admin).await.unwrap());
     // Second bootstrap is a no-op and never overwrites credentials.
     let second_boot = User {
+        email: None,
         id: "u-other".into(),
         username: "other".into(),
         password_hash: "hash-2".into(),
@@ -1322,6 +1338,7 @@ pub(crate) async fn verify_auth_lifecycle(repo: &dyn Repository) {
 
     // Create editor and session, verify expiry and revocation on deactivation.
     let editor = User {
+        email: None,
         id: "u-editor".into(),
         username: "editor".into(),
         password_hash: "hash-ed".into(),

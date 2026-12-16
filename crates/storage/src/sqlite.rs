@@ -103,6 +103,21 @@ fn ensure_record_column(
     Ok(())
 }
 
+fn ensure_user_column(
+    connection: &Connection,
+    column: &str,
+    declaration: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut statement = connection.prepare("PRAGMA table_info(users)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|name| name == column) {
+        connection.execute(&format!("ALTER TABLE users ADD COLUMN {declaration}"), [])?;
+    }
+    Ok(())
+}
+
 fn check_relation_targets(
     connection: &Connection,
     references: Vec<RelationReference>,
@@ -390,7 +405,8 @@ impl SqliteRepository {
                     role TEXT NOT NULL,
                     active INTEGER NOT NULL,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    email TEXT
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
                     token_hash TEXT PRIMARY KEY,
@@ -400,6 +416,13 @@ impl SqliteRepository {
                     created_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS user_identities (
+                    issuer TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    linked_at TEXT NOT NULL,
+                    PRIMARY KEY (issuer, subject)
+                );
                 CREATE TABLE IF NOT EXISTS api_tokens (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -409,6 +432,10 @@ impl SqliteRepository {
                     revoked_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id);",
+            )?;
+            ensure_user_column(&conn, "email", "email TEXT")?;
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL",
             )?;
 
             Ok::<_, Box<dyn Error + Send + Sync>>(Self {
@@ -1265,7 +1292,7 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
-                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                  FROM users ORDER BY username",
             )?;
             let rows = stmt.query_map([], user_from_row)?;
@@ -1286,7 +1313,7 @@ impl Repository for SqliteRepository {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let user = conn
                 .query_row(
-                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                      FROM users WHERE id = ?1",
                     [&id],
                     user_from_row,
@@ -1308,13 +1335,63 @@ impl Repository for SqliteRepository {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let user = conn
                 .query_row(
-                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                      FROM users WHERE username = ?1",
                     [&username],
                     user_from_row,
                 )
                 .optional()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(user)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_user_by_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let issuer = issuer.to_string();
+        let subject = subject.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let user = conn
+                .query_row(
+                    "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
+                     FROM user_identities i JOIN users u ON u.id = i.user_id
+                     WHERE i.issuer = ?1 AND i.subject = ?2",
+                    [&issuer, &subject],
+                    user_from_row,
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(user)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn link_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+        user_id: &str,
+        linked_at: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let issuer = issuer.to_string();
+        let subject = subject.to_string();
+        let user_id = user_id.to_string();
+        let linked_at = linked_at.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO user_identities (issuer, subject, user_id, linked_at)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(issuer, subject) DO NOTHING",
+                params![issuer, subject, user_id, linked_at],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -1331,8 +1408,8 @@ impl Repository for SqliteRepository {
                 return Ok::<_, Box<dyn Error + Send + Sync>>(false);
             }
             tx.execute(
-                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at, email)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     user.id,
                     user.username,
@@ -1341,6 +1418,7 @@ impl Repository for SqliteRepository {
                     i64::from(user.active),
                     user.created_at,
                     user.updated_at,
+                    user.email,
                 ],
             )?;
             tx.commit()?;
@@ -1356,8 +1434,8 @@ impl Repository for SqliteRepository {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             match conn.execute(
-                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at, email)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     user.id,
                     user.username,
@@ -1366,6 +1444,7 @@ impl Repository for SqliteRepository {
                     i64::from(user.active),
                     user.created_at,
                     user.updated_at,
+                    user.email,
                 ],
             ) {
                 Ok(_) => Ok::<_, Box<dyn Error + Send + Sync>>(user),
@@ -1397,7 +1476,7 @@ impl Repository for SqliteRepository {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(existing) = tx
                 .query_row(
-                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                      FROM users WHERE id = ?1",
                     [&id],
                     user_from_row,
@@ -1426,7 +1505,7 @@ impl Repository for SqliteRepository {
                 tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
             }
             let updated = tx.query_row(
-                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                  FROM users WHERE id = ?1",
                 [&id],
                 user_from_row,
@@ -1483,7 +1562,7 @@ impl Repository for SqliteRepository {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = tx
                 .query_row(
-                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                      FROM users WHERE username = ?1",
                     [&username],
                     user_from_row,
@@ -1496,7 +1575,7 @@ impl Repository for SqliteRepository {
                 )?;
                 tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&existing.id])?;
                 tx.query_row(
-                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                      FROM users WHERE id = ?1",
                     [&existing.id],
                     user_from_row,
@@ -1508,7 +1587,7 @@ impl Repository for SqliteRepository {
                     params![id, username, password_hash, now, now],
                 )?;
                 tx.query_row(
-                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                      FROM users WHERE id = ?1",
                     [&id],
                     user_from_row,
@@ -1555,7 +1634,7 @@ impl Repository for SqliteRepository {
             let found = conn
                 .query_row(
                     "SELECT s.token_hash, s.user_id, s.csrf_token, s.expires_at, s.created_at,
-                            u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at
+                            u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
                      FROM sessions s JOIN users u ON u.id = s.user_id
                      WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1",
                     params![token_hash, now],
@@ -1577,6 +1656,7 @@ impl Repository for SqliteRepository {
                                 created_at: row.get(4)?,
                             },
                             User {
+                                email: row.get(12)?,
                                 id: row.get(5)?,
                                 username: row.get(6)?,
                                 password_hash: row.get(7)?,
@@ -1687,7 +1767,7 @@ impl Repository for SqliteRepository {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let user = conn
                 .query_row(
-                    "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at
+                    "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
                      FROM api_tokens t JOIN users u ON u.id = t.user_id
                      WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.active = 1",
                     [&token_hash],
@@ -2785,6 +2865,7 @@ fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         active: row.get::<_, i64>(4)? != 0,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+        email: row.get(7)?,
     })
 }
 
@@ -3197,5 +3278,50 @@ mod tests {
         assert_eq!(fetched.data["title"], "Backed up");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn identity_links_keep_the_first_user_and_respect_issuer() {
+        let repo = test_repo().await;
+        let user = |id: &str, email: Option<&str>| User {
+            id: id.into(),
+            username: format!("{id}-name"),
+            password_hash: "hash".into(),
+            role: Role::parse("editor").unwrap(),
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+            email: email.map(str::to_string),
+        };
+        repo.create_user(&user("user-1", Some("editor@example.com")))
+            .await
+            .unwrap();
+        repo.create_user(&user("user-2", None)).await.unwrap();
+
+        assert!(repo
+            .get_user_by_identity("https://idp.example", "sub-1")
+            .await
+            .unwrap()
+            .is_none());
+        repo.link_identity("https://idp.example", "sub-1", "user-1", "2")
+            .await
+            .unwrap();
+        // A second link for the same identity is ignored, so it cannot move to another account.
+        repo.link_identity("https://idp.example", "sub-1", "user-2", "3")
+            .await
+            .unwrap();
+        let linked = repo
+            .get_user_by_identity("https://idp.example", "sub-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.id, "user-1");
+        assert_eq!(linked.email.as_deref(), Some("editor@example.com"));
+        // The same subject from another issuer is a different identity.
+        assert!(repo
+            .get_user_by_identity("https://other.example", "sub-1")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

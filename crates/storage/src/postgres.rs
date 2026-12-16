@@ -192,6 +192,13 @@ impl PostgresRepository {
             )
             .await?;
 
+        // Email is nullable; the partial unique index keeps linked addresses unique (ADR 0084).
+        client
+            .batch_execute(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;",
+            )
+            .await?;
         // ponytail: ALTER TABLE for existing DBs - safe to run, errors ignored
         let _ = client
             .execute(
@@ -518,6 +525,13 @@ impl PostgresRepository {
                     created_at BIGINT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS user_identities (
+                    issuer TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    linked_at TEXT NOT NULL,
+                    PRIMARY KEY (issuer, subject)
+                );
                 CREATE TABLE IF NOT EXISTS api_tokens (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1367,7 +1381,7 @@ impl Repository for PostgresRepository {
         let client = self.conn.lock().await;
         let rows = client
             .query(
-                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                  FROM users ORDER BY username",
                 &[],
             )
@@ -1379,7 +1393,7 @@ impl Repository for PostgresRepository {
         let client = self.conn.lock().await;
         let row = client
             .query_opt(
-                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                  FROM users WHERE id = $1",
                 &[&id],
             )
@@ -1394,12 +1408,47 @@ impl Repository for PostgresRepository {
         let client = self.conn.lock().await;
         let row = client
             .query_opt(
-                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                  FROM users WHERE username = $1",
                 &[&username],
             )
             .await?;
         row.map(user_from_pg_row).transpose()
+    }
+
+    async fn get_user_by_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
+                 FROM user_identities i JOIN users u ON u.id = i.user_id
+                 WHERE i.issuer = $1 AND i.subject = $2",
+                &[&issuer, &subject],
+            )
+            .await?;
+        row.map(user_from_pg_row).transpose()
+    }
+
+    async fn link_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+        user_id: &str,
+        linked_at: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "INSERT INTO user_identities (issuer, subject, user_id, linked_at)
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (issuer, subject) DO NOTHING",
+                &[&issuer, &subject, &user_id, &linked_at],
+            )
+            .await?;
+        Ok(())
     }
 
     async fn bootstrap_admin(&self, user: &User) -> Result<bool, Box<dyn Error + Send + Sync>> {
@@ -1421,8 +1470,8 @@ impl Repository for PostgresRepository {
         }
         let role = user.role.as_str();
         tx.execute(
-            "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at, email)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
                 &user.id,
                 &user.username,
@@ -1431,6 +1480,7 @@ impl Repository for PostgresRepository {
                 &user.active,
                 &user.created_at,
                 &user.updated_at,
+            &user.email,
             ],
         )
         .await?;
@@ -1443,8 +1493,8 @@ impl Repository for PostgresRepository {
         let role = user.role.as_str();
         match client
             .execute(
-                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at, email)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                 &[
                     &user.id,
                     &user.username,
@@ -1453,6 +1503,7 @@ impl Repository for PostgresRepository {
                     &user.active,
                     &user.created_at,
                     &user.updated_at,
+                &user.email,
                 ],
             )
             .await
@@ -1486,7 +1537,7 @@ impl Repository for PostgresRepository {
             .await?;
         let Some(existing_row) = tx
             .query_opt(
-                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                  FROM users WHERE id = $1",
                 &[&id],
             )
@@ -1521,7 +1572,7 @@ impl Repository for PostgresRepository {
         }
         let updated = user_from_pg_row(
             tx.query_one(
-                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                  FROM users WHERE id = $1",
                 &[&id],
             )
@@ -1567,7 +1618,7 @@ impl Repository for PostgresRepository {
             .await?;
         let existing = tx
             .query_opt(
-                "SELECT id, username, password_hash, role, active, created_at, updated_at
+                "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                  FROM users WHERE username = $1",
                 &[&username],
             )
@@ -1583,7 +1634,7 @@ impl Repository for PostgresRepository {
                 .await?;
             user_from_pg_row(
                 tx.query_one(
-                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                      FROM users WHERE id = $1",
                     &[&existing.id],
                 )
@@ -1598,7 +1649,7 @@ impl Repository for PostgresRepository {
             .await?;
             user_from_pg_row(
                 tx.query_one(
-                    "SELECT id, username, password_hash, role, active, created_at, updated_at
+                    "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                      FROM users WHERE id = $1",
                     &[&id],
                 )
@@ -1636,7 +1687,7 @@ impl Repository for PostgresRepository {
         let row = client
             .query_opt(
                 "SELECT s.token_hash, s.user_id, s.csrf_token, s.expires_at, s.created_at,
-                        u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at
+                        u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.active = TRUE",
                 &[&token_hash, &now],
@@ -1656,6 +1707,7 @@ impl Repository for PostgresRepository {
                 created_at: row.get(4),
             },
             User {
+                email: row.get(12),
                 id: row.get(5),
                 username: row.get(6),
                 password_hash: row.get(7),
@@ -1737,7 +1789,7 @@ impl Repository for PostgresRepository {
         let client = self.conn.lock().await;
         let row = client
             .query_opt(
-                "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at
+                "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
                  FROM api_tokens t JOIN users u ON u.id = t.user_id
                  WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND u.active = TRUE",
                 &[&token_hash],
@@ -2608,6 +2660,7 @@ fn user_from_pg_row(row: tokio_postgres::Row) -> Result<User, Box<dyn Error + Se
         active: row.get(4),
         created_at: row.get(5),
         updated_at: row.get(6),
+        email: row.get(7),
     })
 }
 

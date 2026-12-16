@@ -87,6 +87,7 @@ pub async fn bootstrap_initial_admin(
     }
     let now = now_timestamp();
     let user = User {
+        email: None,
         id: random_hex(16)?,
         username: username.to_string(),
         password_hash: password_hash.to_string(),
