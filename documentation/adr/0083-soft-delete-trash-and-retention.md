@@ -1,6 +1,6 @@
 # ADR 0083: Soft delete (Trash) and retention lifecycle
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-16
 
 ## Context
