@@ -61,6 +61,17 @@ Configure these variables to enable **Live preview ↗** links from the Admin ed
 | `PREVIEW_TTL_SECONDS` | `900` (15 minutes) | Lifetime of each signed preview token in seconds (clamped to `60..=86400`). |
 | `PREVIEW_URL_TEMPLATE` | unset | Fallback consumer URL template when a content type omits `preview_url:` in YAML. Placeholders: `{token}`, `{type}`, `{id}`, `{slug}`, `{locale}`. |
 
+## Flat-file boot and optional Git mirror
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CONTENT_DIR` | unset | Loads canonical YAML/JSON files from this directory on startup (pairs with `DATABASE_URL=:memory:` for a frugal Git-only deployment). |
+| `GIT_MIRROR_DIR` | unset | Enables a serialised one-way background mirror exporting published records to this directory on every publish. |
+| `GIT_MIRROR_MARKDOWN` | `0` | Set to `1` to also write `.md` projections alongside canonical `.yaml` files in `GIT_MIRROR_DIR`. |
+| `GIT_AUTO_COMMIT` | `0` | Set to `1` to run `git add -A && git commit` in `GIT_MIRROR_DIR` after each publish. |
+| `GIT_AUTO_PUSH` | `0` | Set to `1` to push mirror commits to `origin` (`GIT_BRANCH` when set). |
+| `GIT_BRANCH` | current branch | Target branch name for `GIT_AUTO_PUSH=1`. |
+
 ## CLI subcommands
 
 The single `seder` binary includes operational subcommands alongside the HTTP server:
@@ -71,6 +82,8 @@ The single `seder` binary includes operational subcommands alongside the HTTP se
 | `seder init` | Scaffolds a starter `contenttypes.yaml` and `.env.example` in the current directory. |
 | `seder schema-plan` | Compares the current YAML schema against stored drafts and published snapshots without modifying data. |
 | `seder migrate` | Executes explicit data migrations for field renames, type conversions, and `localized` toggles. |
+| `seder content export [--dir ./content] [--format yaml\|json] [--published-only] [--with-markdown]` | Exports deterministic, key-sorted canonical content files (plus optional Markdown views) for Git versioning or backup. |
+| `seder content import [--dir ./content] [--dry-run]` | Imports canonical content files (and translations) into the configured database and rebuilds full-text search indexes. |
 | `seder roles export [--format yaml\|json] [--output <file>] [--include-system]` | Exports custom roles and field-level permission matrices to YAML or JSON. |
 | `seder roles import <file> [--dry-run]` | Validates and upserts roles and permission matrices into the target database (protects built-in `admin`). |
 | `RECOVERY_PASSWORD=... seder reset-admin <username>` | Resets an administrator account password and revokes active sessions. |

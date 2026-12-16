@@ -1,0 +1,729 @@
+//! Canonical Git-friendly content export/import (`seder content export|import`),
+//! frugal flat-file boot (`CONTENT_DIR`), and optional one-way post-publish Git
+//! mirror (`GIT_MIRROR_DIR`) (ADR 0081 Pillar 2, `seder-aze.63`).
+
+use application::ContentService;
+use schema::{Registry, MEDIA_TYPE};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    collections::BTreeMap,
+    env,
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
+use tokio::sync::mpsc;
+
+const FILE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Yaml,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonicalRecordFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    pub id: String,
+    #[serde(rename = "type")]
+    pub record_type: String,
+    #[serde(default)]
+    pub published: bool,
+    pub data: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub translations: BTreeMap<String, CanonicalTranslation>,
+}
+
+fn default_version() -> u32 {
+    FILE_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonicalTranslation {
+    #[serde(default)]
+    pub published: bool,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportSummary {
+    pub files_written: usize,
+    pub markdown_written: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub records_imported: usize,
+    pub records_published: usize,
+    pub translations_imported: usize,
+}
+
+pub async fn run_cli(
+    service: &ContentService,
+    registry: &Registry,
+    args: &[String],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    match args.get(2).map(String::as_str) {
+        Some("export") => {
+            let mut dir = PathBuf::from("./content");
+            let mut format = ExportFormat::Yaml;
+            let mut published_only = false;
+            let mut with_markdown = false;
+            let mut idx = 3;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--dir" | "-d" => {
+                        idx += 1;
+                        let value = args.get(idx).ok_or("missing path after --dir")?;
+                        dir = PathBuf::from(value);
+                    }
+                    "--format" | "-f" => {
+                        idx += 1;
+                        let value = args
+                            .get(idx)
+                            .ok_or("missing value after --format (expected 'yaml' or 'json')")?;
+                        format = match value.trim().to_ascii_lowercase().as_str() {
+                            "yaml" | "yml" => ExportFormat::Yaml,
+                            "json" => ExportFormat::Json,
+                            other => {
+                                return Err(format!(
+                                    "unsupported format '{other}' (expected 'yaml' or 'json')"
+                                )
+                                .into())
+                            }
+                        };
+                    }
+                    "--published-only" => published_only = true,
+                    "--with-markdown" => with_markdown = true,
+                    other => {
+                        return Err(
+                            format!("unknown option for `seder content export`: {other}").into(),
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            let summary =
+                export_dir(service, registry, &dir, format, published_only, with_markdown).await?;
+            println!(
+                "Exported {} canonical content file(s){} into '{}'.",
+                summary.files_written,
+                if summary.markdown_written > 0 {
+                    format!(" and {} Markdown view(s)", summary.markdown_written)
+                } else {
+                    String::new()
+                },
+                dir.display()
+            );
+            Ok(())
+        }
+        Some("import") => {
+            let mut dir = PathBuf::from("./content");
+            let mut dry_run = false;
+            let mut idx = 3;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--dir" | "-d" => {
+                        idx += 1;
+                        let value = args.get(idx).ok_or("missing path after --dir")?;
+                        dir = PathBuf::from(value);
+                    }
+                    "--dry-run" => dry_run = true,
+                    other if !other.starts_with('-') => {
+                        dir = PathBuf::from(other);
+                    }
+                    other => {
+                        return Err(
+                            format!("unknown option for `seder content import`: {other}").into(),
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            let summary = import_dir(service, registry, &dir, dry_run).await?;
+            if dry_run {
+                println!(
+                    "Dry run OK: would import {} record(s) ({} published) and {} translation(s) from '{}'.",
+                    summary.records_imported,
+                    summary.records_published,
+                    summary.translations_imported,
+                    dir.display()
+                );
+            } else {
+                println!(
+                    "Imported {} record(s) ({} published) and {} translation(s) from '{}'.",
+                    summary.records_imported,
+                    summary.records_published,
+                    summary.translations_imported,
+                    dir.display()
+                );
+            }
+            Ok(())
+        }
+        _ => Err(
+            "usage:\n  seder content export [--dir ./content] [--format yaml|json] [--published-only] [--with-markdown]\n  seder content import [--dir ./content] [--dry-run]"
+                .into(),
+        ),
+    }
+}
+
+/// Recursively sorts every JSON object key so YAML/JSON exports are
+/// byte-for-byte deterministic for clean Git diffs.
+pub fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted: Vec<(&String, &Value)> = map.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.clone(), canonicalize_json(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn safe_stem(record_id: &str, data: &Value) -> String {
+    if let Some(slug) = data
+        .get("slug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean: String = slug
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(80)
+            .collect();
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    record_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect()
+}
+
+fn atomic_write(path: &Path, content: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Exports all non-media content types into deterministic files under `dir`.
+pub async fn export_dir(
+    service: &ContentService,
+    registry: &Registry,
+    dir: &Path,
+    format: ExportFormat,
+    published_only: bool,
+    with_markdown: bool,
+) -> Result<ExportSummary, Box<dyn Error + Send + Sync>> {
+    let repo = service.repository();
+    let mut files_written = 0;
+    let mut markdown_written = 0;
+
+    let mut types: Vec<&str> = registry
+        .all_types()
+        .map(|(k, _)| k)
+        .filter(|k| *k != MEDIA_TYPE)
+        .collect();
+    types.sort_unstable();
+
+    for record_type in types {
+        let mut records = repo.list(record_type, 10_000, 0).await?;
+        records.sort_by(|a, b| a.id.cmp(&b.id));
+        for record in records {
+            let public_view = service
+                .public_record_view_localized(&record.id, None)
+                .await?;
+            let is_published = public_view.is_some();
+            if published_only && !is_published {
+                continue;
+            }
+            let effective_data = if published_only {
+                public_view
+                    .as_ref()
+                    .map_or(&record.data, |view| &view.record.data)
+            } else {
+                &record.data
+            };
+
+            let mut translations = BTreeMap::new();
+            for tr in repo.list_translations(&record.id).await? {
+                let tr_published = tr.published_data.is_some();
+                if published_only && !tr_published {
+                    continue;
+                }
+                let tr_data = if published_only {
+                    tr.published_data.as_ref().unwrap_or(&tr.data)
+                } else {
+                    &tr.data
+                };
+                translations.insert(
+                    tr.locale,
+                    CanonicalTranslation {
+                        published: tr_published,
+                        data: canonicalize_json(tr_data),
+                    },
+                );
+            }
+
+            let file = CanonicalRecordFile {
+                version: FILE_VERSION,
+                id: record.id.clone(),
+                record_type: record.record_type.clone(),
+                published: is_published,
+                data: canonicalize_json(effective_data),
+                translations,
+            };
+
+            let stem = safe_stem(&record.id, effective_data);
+            let ext = match format {
+                ExportFormat::Yaml => "yaml",
+                ExportFormat::Json => "json",
+            };
+            let dest = dir.join(record_type).join(format!("{stem}.{ext}"));
+            let rendered = match format {
+                ExportFormat::Yaml => serde_yaml::to_string(&file)?,
+                ExportFormat::Json => {
+                    let mut out = serde_json::to_string_pretty(&file)?;
+                    out.push('\n');
+                    out
+                }
+            };
+            atomic_write(&dest, &rendered)?;
+            files_written += 1;
+
+            if with_markdown {
+                if let Some(view) = public_view.as_ref() {
+                    let (md, _) = crate::llms::render_record_markdown(registry, view);
+                    let md_dest = dir.join(record_type).join(format!("{stem}.md"));
+                    atomic_write(&md_dest, &md)?;
+                    markdown_written += 1;
+                }
+            }
+        }
+    }
+
+    Ok(ExportSummary {
+        files_written,
+        markdown_written,
+    })
+}
+
+/// Imports canonical YAML/JSON content files from `dir` in deterministic order
+/// (taxonomies and components first, then collections and singletons) and
+/// refreshes the full-text search index.
+pub async fn import_dir(
+    service: &ContentService,
+    registry: &Registry,
+    dir: &Path,
+    dry_run: bool,
+) -> Result<ImportSummary, Box<dyn Error + Send + Sync>> {
+    if !dir.exists() {
+        return Err(format!("content directory '{}' does not exist", dir.display()).into());
+    }
+
+    // Load taxonomies and components first so relation targets exist before collections.
+    let mut ordered_types: Vec<&str> = registry
+        .taxonomies
+        .keys()
+        .chain(registry.components.keys())
+        .chain(registry.collections.keys())
+        .chain(registry.singletons.keys())
+        .map(String::as_str)
+        .filter(|k| *k != MEDIA_TYPE)
+        .collect();
+    ordered_types.dedup();
+
+    let mut parsed_files: Vec<CanonicalRecordFile> = Vec::new();
+    for record_type in ordered_types {
+        let type_dir = dir.join(record_type);
+        if !type_dir.is_dir() {
+            continue;
+        }
+        let mut paths: Vec<PathBuf> = fs::read_dir(&type_dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    matches!(ext.to_ascii_lowercase().as_str(), "yaml" | "yml" | "json")
+                })
+            })
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            let raw = fs::read_to_string(&path)?;
+            let is_json = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            let item: CanonicalRecordFile = if is_json {
+                serde_json::from_str(&raw)?
+            } else {
+                serde_yaml::from_str(&raw)?
+            };
+            if item.version != FILE_VERSION {
+                return Err(format!(
+                    "unsupported content file version {} in '{}'",
+                    item.version,
+                    path.display()
+                )
+                .into());
+            }
+            if item.record_type != record_type {
+                return Err(format!(
+                    "record type '{}' in '{}' does not match directory '{}'",
+                    item.record_type,
+                    path.display(),
+                    record_type
+                )
+                .into());
+            }
+            parsed_files.push(item);
+        }
+    }
+
+    let mut records_imported = 0;
+    let mut records_published = 0;
+    let mut translations_imported = 0;
+
+    if dry_run {
+        for item in &parsed_files {
+            records_imported += 1;
+            if item.published {
+                records_published += 1;
+            }
+            translations_imported += item.translations.len();
+        }
+        return Ok(ImportSummary {
+            records_imported,
+            records_published,
+            translations_imported,
+        });
+    }
+
+    let repo = service.repository();
+    for item in parsed_files {
+        let existing_id = if repo.read(&item.id).await?.is_some() {
+            Some(item.id.clone())
+        } else if registry.singletons.contains_key(&item.record_type) {
+            repo.list(&item.record_type, 1, 0)
+                .await?
+                .into_iter()
+                .next()
+                .map(|r| r.id)
+        } else {
+            None
+        };
+
+        let target_id = match existing_id {
+            Some(id) => {
+                service.update_draft(&id, item.data).await?;
+                id
+            }
+            None => service.create_draft(&item.record_type, item.data).await?.id,
+        };
+        records_imported += 1;
+
+        if item.published {
+            service.publish(&target_id).await?;
+            records_published += 1;
+        }
+
+        for (locale, tr) in item.translations {
+            service
+                .save_translation(&target_id, &locale, tr.data)
+                .await?;
+            translations_imported += 1;
+            if tr.published {
+                service.publish_translation(&target_id, &locale).await?;
+            }
+        }
+    }
+
+    let _ = service.reindex_search().await;
+    Ok(ImportSummary {
+        records_imported,
+        records_published,
+        translations_imported,
+    })
+}
+
+/// Runtime configuration for the optional one-way post-publish Git mirror
+/// (`GIT_MIRROR_DIR`, `GIT_AUTO_COMMIT`, `GIT_AUTO_PUSH`, `GIT_BRANCH`,
+/// `GIT_MIRROR_MARKDOWN`).
+#[derive(Debug, Clone)]
+pub struct GitMirrorConfig {
+    pub dir: PathBuf,
+    pub auto_commit: bool,
+    pub auto_push: bool,
+    pub branch: Option<String>,
+    pub with_markdown: bool,
+}
+
+impl GitMirrorConfig {
+    pub fn from_env() -> Option<Self> {
+        let dir = env::var("GIT_MIRROR_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())?;
+        let flag = |key: &str| {
+            env::var(key)
+                .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+                .unwrap_or(false)
+        };
+        let branch = env::var("GIT_BRANCH")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Some(Self {
+            dir: PathBuf::from(dir),
+            auto_commit: flag("GIT_AUTO_COMMIT"),
+            auto_push: flag("GIT_AUTO_PUSH"),
+            branch,
+            with_markdown: flag("GIT_MIRROR_MARKDOWN"),
+        })
+    }
+}
+
+/// Handle to a single serialised background worker that mirrors published
+/// content changes to disk and optionally commits/pushes to Git.
+#[derive(Clone)]
+pub struct GitMirror {
+    tx: mpsc::UnboundedSender<String>,
+}
+
+impl GitMirror {
+    pub fn spawn(
+        config: GitMirrorConfig,
+        service: Arc<ContentService>,
+        registry: Arc<Registry>,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(reason) = rx.recv().await {
+                // Coalesce bursty events into one clean snapshot commit.
+                while rx.try_recv().is_ok() {}
+                if let Err(error) = export_dir(
+                    &service,
+                    &registry,
+                    &config.dir,
+                    ExportFormat::Yaml,
+                    true,
+                    config.with_markdown,
+                )
+                .await
+                {
+                    eprintln!("Git mirror export failed: {error}");
+                    continue;
+                }
+                if config.auto_commit {
+                    let dir = config.dir.clone();
+                    let branch = config.branch.clone();
+                    let auto_push = config.auto_push;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        run_git_commit(&dir, &reason, auto_push, branch.as_deref());
+                    })
+                    .await;
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    pub fn notify(&self, reason: impl Into<String>) {
+        let _ = self.tx.send(reason.into());
+    }
+}
+
+fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&str>) {
+    let add = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["add", "-A"])
+        .status();
+    if !matches!(add, Ok(s) if s.success()) {
+        eprintln!("Git mirror: `git add -A` failed in {}", dir.display());
+        return;
+    }
+    let has_diff = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "--cached", "--quiet"])
+        .status();
+    if matches!(has_diff, Ok(s) if s.success()) {
+        return;
+    }
+    let commit = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["commit", "-m", message])
+        .status();
+    if !matches!(commit, Ok(s) if s.success()) {
+        eprintln!("Git mirror: `git commit` failed in {}", dir.display());
+        return;
+    }
+    if auto_push {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dir).arg("push").arg("origin");
+        if let Some(b) = branch {
+            cmd.arg(b);
+        }
+        if !matches!(cmd.status(), Ok(s) if s.success()) {
+            eprintln!("Git mirror: `git push` failed in {}", dir.display());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use storage::{sqlite::SqliteRepository, Repository};
+
+    #[tokio::test]
+    async fn canonical_export_is_deterministic_and_boots_ephemeral_sqlite_with_search() {
+        let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, required: true, localized: true, searchable: true}
+      slug: {type: slug, uses: title, localized: true}
+      summary: {type: textarea, localized: true, searchable: true}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let src_repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let src_service = ContentService::new(registry.clone(), src_repo);
+
+        let created = src_service
+            .create_draft(
+                "articles",
+                json!({
+                    "title": "Frugal Cloud Guide",
+                    "slug": "frugal-cloud-guide",
+                    "summary": "Run Seder from Git files."
+                }),
+            )
+            .await
+            .unwrap();
+        src_service.publish(&created.id).await.unwrap();
+        src_service
+            .save_translation(
+                &created.id,
+                "pl",
+                json!({
+                    "title": "Oszczędna chmura",
+                    "slug": "oszczedna-chmura",
+                    "summary": "Uruchom Sedera z plików Git."
+                }),
+            )
+            .await
+            .unwrap();
+        src_service
+            .publish_translation(&created.id, "pl")
+            .await
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("seder-content-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // First export (YAML + Markdown).
+        let first = export_dir(
+            &src_service,
+            &registry,
+            &tmp,
+            ExportFormat::Yaml,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.files_written, 1);
+        assert_eq!(first.markdown_written, 1);
+        let yaml_path = tmp.join("articles").join("frugal-cloud-guide.yaml");
+        let md_path = tmp.join("articles").join("frugal-cloud-guide.md");
+        assert!(yaml_path.exists());
+        assert!(md_path.exists());
+        let snapshot_one = fs::read_to_string(&yaml_path).unwrap();
+
+        // Second export produces byte-for-byte identical YAML.
+        export_dir(
+            &src_service,
+            &registry,
+            &tmp,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let snapshot_two = fs::read_to_string(&yaml_path).unwrap();
+        assert_eq!(snapshot_one, snapshot_two);
+
+        // Boot a brand-new ephemeral :memory: SQLite database from the exported directory!
+        let dst_repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let dst_service = ContentService::new(registry.clone(), dst_repo);
+
+        let dry = import_dir(&dst_service, &registry, &tmp, true)
+            .await
+            .unwrap();
+        assert_eq!(dry.records_imported, 1);
+        assert_eq!(dry.records_published, 1);
+        assert_eq!(dry.translations_imported, 1);
+        assert!(dst_service
+            .public_record_by_slug("articles", "frugal-cloud-guide", None)
+            .await
+            .unwrap()
+            .is_none());
+
+        let applied = import_dir(&dst_service, &registry, &tmp, false)
+            .await
+            .unwrap();
+        assert_eq!(applied.records_imported, 1);
+        assert_eq!(applied.records_published, 1);
+        assert_eq!(applied.translations_imported, 1);
+
+        let en = dst_service
+            .public_record_by_slug("articles", "frugal-cloud-guide", None)
+            .await
+            .unwrap()
+            .expect("English record imported and published");
+        assert_eq!(en.record.data["title"], "Frugal Cloud Guide");
+
+        let pl = dst_service
+            .public_record_by_slug("articles", "oszczedna-chmura", Some("pl"))
+            .await
+            .unwrap()
+            .expect("Polish translation imported and published");
+        assert_eq!(pl.record.data["title"], "Oszczędna chmura");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

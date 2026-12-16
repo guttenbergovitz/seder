@@ -83,14 +83,16 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   `Accept: text/markdown` or `?format=markdown` with `X-Seder-Revision` and
   `X-Seder-Content-Hash` headers, and MCP Resources (`seder://llms.txt` and
   `seder://content/{type}/{slug_or_id}`).
+- **Canonical Git Export/Import & Frugal Flat-File Boot (`seder-aze.63`, [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)):**
+  deterministic `seder content export` / `import` (key-sorted YAML/JSON +
+  optional `.md` views), frugal Git-only boot (`DATABASE_URL=:memory:` +
+  `CONTENT_DIR`), and optional one-way post-publish Git mirror (`GIT_MIRROR_DIR`,
+  `GIT_AUTO_COMMIT`, `GIT_AUTO_PUSH`).
 
 ## Next horizons (proposed — [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md))
 
 Tracked in Beads under `seder-aze`:
 
-- **Canonical Git export/import & frugal Git-only mode (`seder-aze.63`):**
-  deterministic `seder content export` / `import`, ephemeral SQLite `:memory:`
-  boot from `CONTENT_DIR`, and optional one-way post-publish Git mirror.
 - **S3-compatible media storage & Litestream guide (`seder-aze.64`):** optional
   S3 backend (`MEDIA_S3_*` for R2/Hetzner/B2/S3) for stateless cloud containers
   plus a Litestream SQLite-to-R2 frugal-cloud deployment guide.

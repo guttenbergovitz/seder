@@ -7,6 +7,7 @@ use storage::Repository;
 
 mod admin;
 mod auth;
+mod content_sync;
 mod graphql;
 mod init;
 mod llms;
@@ -33,7 +34,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -209,6 +210,25 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let service = Arc::new(
         ContentService::new(registry.clone(), repository.clone()).with_media_store(media_store),
     );
+    if args.get(1).map(String::as_str) == Some("content") {
+        content_sync::run_cli(&service, &registry, &args).await?;
+        return Ok(());
+    }
+    if let Ok(content_dir) = env::var("CONTENT_DIR") {
+        let trimmed = content_dir.trim();
+        if !trimmed.is_empty() {
+            let summary =
+                content_sync::import_dir(&service, &registry, std::path::Path::new(trimmed), false)
+                    .await?;
+            println!(
+                "Loaded {} record(s) ({} published, {} translation(s)) from CONTENT_DIR '{}'.",
+                summary.records_imported,
+                summary.records_published,
+                summary.translations_imported,
+                trimmed
+            );
+        }
+    }
     if let Err(error) = service.reindex_search().await {
         eprintln!("Warning: search reindex at startup failed: {error}");
     }
@@ -233,8 +253,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         }
     };
 
+    let git_mirror = content_sync::GitMirrorConfig::from_env()
+        .map(|cfg| content_sync::GitMirror::spawn(cfg, service.clone(), registry.clone()));
     service.apply_due_schedules(publication_clock()?).await?;
-    let app_state = AppState::new(
+    let mut app_state = AppState::new(
         service,
         registry,
         graphql_schema,
@@ -255,6 +277,9 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             .map(|value| !matches!(value.as_str(), "0" | "false" | "no"))
             .unwrap_or(true),
     );
+    if let Some(mirror) = git_mirror {
+        app_state = app_state.with_git_mirror(mirror);
+    }
 
     let editor = if env::var("ENABLE_SCHEMA_EDITOR").as_deref() == Ok("1") {
         Some(admin::settings::Editor::new(

@@ -125,6 +125,5 @@ Durable tasks and priorities live in Beads (`bd ready`). Current open horizons
 
 | Area | Beads | Scope |
 | --- | --- | --- |
-| Canonical Git export & frugal mode | `seder-aze.63` | Deterministic `seder content export` / `import` (YAML/JSON + Markdown), ephemeral SQLite `:memory:` boot from `CONTENT_DIR`, and optional one-way post-publish Git mirror. |
 | S3-compatible media & Litestream | `seder-aze.64` | Optional S3 backend (`MEDIA_S3_*` for R2/Hetzner/B2/S3) in `MediaStore` / Murklet and Litestream SQLite-to-R2 deployment guide. |
 | Optional BYOK AI editorial assistant | `seder-aze.65` | Opt-in **Settings → AI assistant** (provider/model/API key) and schema-validated **Draft with AI** prompt generation in the Admin editor (always human-in-the-loop). |

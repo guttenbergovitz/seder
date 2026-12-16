@@ -1222,6 +1222,9 @@ async fn publish_content(
                     json!({}),
                 )
                 .await;
+            if let Some(mirror) = &state.git_mirror {
+                mirror.notify(format!("content({record_type}): publish {id}"));
+            }
             (StatusCode::OK, Json(json!({ "id": id, "published": true }))).into_response()
         }
         Ok(false) => problem(

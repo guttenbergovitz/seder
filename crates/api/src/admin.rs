@@ -64,6 +64,7 @@ pub struct AppState {
     pub secure_cookie: bool,
     pub public_html_enabled: bool,
     pub preview: crate::preview_token::PreviewConfig,
+    pub git_mirror: Option<crate::content_sync::GitMirror>,
 }
 
 impl AppState {
@@ -87,11 +88,17 @@ impl AppState {
             secure_cookie,
             public_html_enabled: true,
             preview: crate::preview_token::PreviewConfig::from_env(),
+            git_mirror: None,
         }
     }
 
     pub fn with_public_html(mut self, enabled: bool) -> Self {
         self.public_html_enabled = enabled;
+        self
+    }
+
+    pub fn with_git_mirror(mut self, mirror: crate::content_sync::GitMirror) -> Self {
+        self.git_mirror = Some(mirror);
         self
     }
 
@@ -2452,6 +2459,9 @@ async fn publish_record(
                     serde_json::json!({}),
                 )
                 .await;
+            if let Some(mirror) = &state.git_mirror {
+                mirror.notify(format!("content({record_type}): publish {id}"));
+            }
             Redirect::to(&format!("/admin/records/{id}/edit")).into_response()
         }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
