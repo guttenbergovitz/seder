@@ -112,7 +112,11 @@ pub(super) async fn page() -> Html<String> {
     let mut navigation = String::new();
     let mut pages = String::new();
     for (group, entries) in groups {
-        let open = if group == "Atoms" { " open" } else { "" };
+        let open = if matches!(group, "Foundations" | "Atoms") {
+            " open"
+        } else {
+            ""
+        };
         let count = entries.len();
         let _ = write!(
             navigation,
@@ -155,7 +159,7 @@ pub(super) async fn page() -> Html<String> {
     Html(styled_document(
         "Component catalogue",
         &body,
-        &format!("<link rel='stylesheet' href='/admin/assets/catalogue.css'><script src='/admin/assets/catalogue.js?v=2' defer></script>{}", super::RICH_TEXT_ASSET),
+        &format!("<link rel='stylesheet' href='/admin/assets/catalogue.css?v=2'><script src='/admin/assets/catalogue.js?v=2' defer></script>{}", super::RICH_TEXT_ASSET),
         "seder-catalogue-theme",
     ))
 }

@@ -6,6 +6,31 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-16
+
+### Added
+
+- Expanded `/design-system` Foundations with live specimens for all 17 semantic
+  colour tokens (light and dark), the full 10-step Major Third (`1.25`)
+  typography scale, font family roles (`DM Serif Text`, `DM Sans`, `DM Mono`),
+  and the spacing/rhythm ruler (`--space-1` through `--space-8`).
+- Expanded `/design-system` with the complete 26-icon gallery plus stories for
+  Keyboard shortcut (`.ui-kbd`), Read-only field (`.field-readonly`), Floating
+  tooltip (`.ui-tooltip`), Editor section (`.editor-section`), Command palette
+  dialog preview, Permission matrix (`.role-actions-grid`), and Directory &
+  inbox layout.
+
+### Changed
+
+- Moved `.ui-tooltip` and `.role-actions-grid` / `.role-matrix-form` primitives
+  from `admin.css` into the shared `components.css` library and opened
+  Foundations by default in the catalogue sidebar.
+
+### Fixed
+
+- Resolved duplicate `#table` story ID in `/design-system` by renaming the
+  table field atom story to `#table-field`.
+
 ## [0.34.0] - 2026-12-15
 
 ### Added

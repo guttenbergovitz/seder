@@ -803,3 +803,39 @@
   color: var(--muted);
   font-size: 12px;
 }
+
+/* Floating tooltip (used by collapsed sidebar rail and icon controls). */
+.ui-tooltip {
+  position: fixed;
+  z-index: 80;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--text-strong);
+  font-size: var(--type-xs);
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateX(-4px);
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+
+.ui-tooltip.is-visible {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+/* Role permission matrix form & responsive action scope grid. */
+.role-matrix-form {
+  padding-top: var(--space-4);
+}
+
+.role-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--space-3);
+}

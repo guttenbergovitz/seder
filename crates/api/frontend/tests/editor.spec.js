@@ -910,6 +910,19 @@ test('shows shared field feedback in the standalone catalogue', async ({ browser
   const list = page.locator('#collection-editor');
   await list.getByRole('button', { name: 'Move item up' }).last().press('Enter');
   await expect(list.getByRole('textbox', { name: 'Heading' }).first()).toHaveValue('Reading notes');
+
+  // Verify every story ID is unique and the Foundations / Atoms / Organisms additions render cleanly.
+  const duplicateIds = await page.evaluate(() => {
+    const ids = [...document.querySelectorAll('[data-story]')].map(el => el.id);
+    return ids.filter((id, idx) => ids.indexOf(id) !== idx);
+  });
+  expect(duplicateIds).toEqual([]);
+  await expect(page.locator('#color .swatch')).toHaveCount(17);
+  await expect(page.locator('#typography .type-scale__row')).toHaveCount(10);
+  await expect(page.locator('#icon .icon-tile')).toHaveCount(26);
+  await expect(page.locator('#role-matrix .role-actions-grid')).toBeAttached();
+  await expect(page.locator('#directory-layout .ui-stat-grid')).toBeAttached();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(writes).toEqual([]);
   await page.close();
 });

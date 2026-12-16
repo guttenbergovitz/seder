@@ -3,9 +3,9 @@ use crate::admin::{
     relation_datalist_id, render_block_editor, render_collection_editor, render_editor_field,
     render_publish_panel,
     ui::{
-        badge, button, icon, icon_action, identity, json_tree, media_card, notice, panel_start,
-        secret_banner, setting_section, stat_grid, validation_alert, BadgeTone, ButtonVariant,
-        Icon,
+        badge, button, data_table, icon, icon_action, identity, json_tree, media_card, notice,
+        panel_start, secret_banner, setting_section, stat_grid, validation_alert, BadgeTone,
+        ButtonVariant, Icon,
     },
     EditorField,
 };
@@ -63,18 +63,15 @@ pub(super) fn groups() -> [(&'static str, Vec<Story>); 7] {
 
 fn foundations() -> Vec<Story> {
     vec![
-        story!("color", "Colour tokens", "Semantic colours for backgrounds, text, borders, actions and feedback.", "CSS tokens",
-            "<div class='palette'>
-                <div class='palette__surface'><code>--surface</code></div>
-                <div class='palette__accent'><code>--accent-action</code></div>
-                <div class='palette__success'><code>--success-soft</code></div>
-                <div class='palette__danger'><code>--danger-soft</code></div>
-            </div>"),
-        story!("spacing", "Spacing & shape", "Space, corners and surfaces are composed from shared CSS custom properties.", "CSS tokens",
-            "<div class='ui-cluster'><div class='ui-box'><code>--radius-panel</code></div><div class='ui-box ui-box--raised'><code>--gap-list</code></div></div>", GAP),
-        story!("typography", "Typography", "Display for headings, interface text for prose and mono for metadata.", "Shared CSS",
-            "<p class='type-sample'>A place for thoughtful content.</p>",
-            Control::new("Role", "class", &[("", "Body"), ("type-sample--display", "Display"), ("type-sample--mono", "Mono")])),
+        story!("color", "Colour tokens", "Complete semantic palette for surfaces, text, borders, accents and status feedback across light and dark themes.", "CSS tokens",
+            color_tokens_markup()),
+        story!("typography", "Typography scale", "Major Third (1.25) modular typographic scale pairing DM Serif Text (Display), DM Sans (UI) and DM Mono (metadata).", "Shared CSS",
+            typography_scale_markup()),
+        story!("type-roles", "Font families", "Switch between UI prose, Display serif and Monospace metadata roles.", "Shared CSS",
+            "<p class='type-sample'>A quiet place for thoughtful content.</p>",
+            Control::new("Role", "class", &[("", "UI (DM Sans)"), ("type-sample--display", "Display (DM Serif Text)"), ("type-sample--mono", "Mono (DM Mono)")])),
+        story!("spacing", "Spacing & shape", "Typographic vertical rhythm (24px baseline / --rhythm), spacing scale (--space-1 to --space-8), and surface radii.", "CSS tokens",
+            spacing_scale_markup()),
     ]
 }
 
@@ -89,8 +86,12 @@ fn atoms() -> Vec<Story> {
             icon_action(Icon::Eye, "Preview", "", ""), DISABLED),
         story!("link", "Link", "Navigate to another section or resource.", "Shared CSS",
             "<a class='ui-link' href='#button'>Read about buttons</a>"),
-        story!("icon", "Icon", "The shared vector symbols used in labels and controls.", "Shared renderer",
-            format!("<div class='ui-cluster'>{}{}{}{}{}</div>", icon(Icon::File), icon(Icon::Folder), icon(Icon::Edit), icon(Icon::Check), icon(Icon::Trash)), GAP),
+        story!("icon", "Icon", "All 26 shared vector symbols used across navigation, controls and status cues.", "Shared renderer",
+            all_icons_markup()),
+        story!("kbd", "Keyboard shortcut", "Monospace keycap hint for command palette and keyboard actions.", "CSS primitive",
+            "<div class='ui-cluster'><kbd class='ui-kbd'>⌘K</kbd><kbd class='ui-kbd'>↑</kbd><kbd class='ui-kbd'>↓</kbd><kbd class='ui-kbd'>Enter</kbd><kbd class='ui-kbd'>Esc</kbd></div>", GAP),
+        story!("readonly-field", "Read-only field", "Displays locked or role-restricted field values without an editable input (ADRs 0054 and 0078).", "Shared CSS",
+            "<div class='field field-readonly'><span class='field-label'>Slug</span><p class='readonly-value'>harbour-notes-2026</p><p class='field-note'>Read-only for this role; preserved on save.</p></div>"),
         story!("badge", "Badge & tag", "Short text that identifies a state or category.", "CSS primitive",
             "<span class='badge'>Draft</span>", TONE),
         story!("avatar", "Avatar", "A compact identity marker with an initials fallback.", "CSS primitive",
@@ -109,7 +110,7 @@ fn atoms() -> Vec<Story> {
         story!("rich-text", "Rich text", "Edit structured text with a limited set of formatting.", "Shared renderer",
             field_markup("body", &Field::Richtext { required: false, localized: false, searchable: false, admin: None }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
             DISABLED, REQUIRED),
-        story!("table", "Table", "Edit one table with the header, size and cell kinds the field allows.", "Shared renderer",
+        story!("table-field", "Table field", "Edit one table with the header, size and cell kinds the field allows.", "Shared renderer",
             field_markup("prices", &Field::Table(schema::TableField {
                 required: false, localized: false, admin: None,
                 cells: vec![schema::TableCellKind::Text, schema::TableCellKind::Link],
@@ -189,6 +190,10 @@ fn molecules() -> Vec<Story> {
             "<div data-tabs><div role='tablist' aria-label='Article details' class='ui-tabs'><button id='story-tab-content' type='button' role='tab' aria-selected='true' aria-controls='story-content'>Content</button><button id='story-tab-meta' type='button' role='tab' aria-selected='false' aria-controls='story-meta' tabindex='-1'>Metadata</button></div><div class='ui-panel-body' id='story-content' role='tabpanel' aria-labelledby='story-tab-content' tabindex='0'>Article body</div><div class='ui-panel-body' id='story-meta' role='tabpanel' aria-labelledby='story-tab-meta' tabindex='0' hidden>Publication date</div></div>"),
         story!("tooltip", "Tooltip", "Supply a short clarification on hover or keyboard focus.", "CSS primitive",
             "<span class='ui-tip'><button class='button button-secondary' type='button' aria-describedby='story-tip'>Slug</button><span id='story-tip' role='tooltip'>A short identifier for the article.</span></span>"),
+        story!("floating-tooltip", "Floating tooltip", "Fixed-layer hover/focus tooltip used by the collapsed sidebar icon rail so scroll containers never clip labels.", "Shared CSS",
+            "<div class='ui-cluster ui-cluster--center'><span class='nav-pane__icon-btn' aria-hidden='true'>{}</span><span class='ui-tooltip ui-tooltip--demo' role='tooltip'>Roles &amp; permissions</span></div>".replace("{}", &icon(Icon::Key))),
+        story!("editor-section", "Editor section", "Group related editor fields into collapsible or static titled sections via `admin.section`.", "Shared CSS",
+            "<div class='ui-stack'><details class='ui-details editor-section' open><summary>Publication metadata</summary><div class='ui-stack editor-section__body'><label class='field'><span class='field-label'>Author note</span><input class='ui-input' type='text' value='Reviewed by editorial desk'></label></div></details><fieldset class='editor-section-group'><legend class='editor-section-group__title'>Static section</legend><div class='ui-stack'><label class='field'><span class='field-label'>Summary</span><input class='ui-input' type='text' value='Concise lead paragraph'></label></div></fieldset></div>", GAP),
         story!("menu", "Disclosure menu", "Reveal a short list of destinations.", "Native details",
             "<details class='ui-menu'><summary class='button button-secondary'>Browse content</summary><div class='ui-menu__items'><a class='ui-link' href='#record-editor'>Articles</a><a class='ui-link' href='#collection-editor'>Sections</a></div></details>"),
     ]
@@ -241,7 +246,9 @@ fn organisms() -> Vec<Story> {
         story!("filter-bar", "Filter bar", "Combine search and select filters cleanly at the top of a panel.", "Shared CSS",
             "<div class='ui-box ui-box--flush'><div class='ui-filter-bar'><input class='ui-input ui-filter-bar__search' type='search' placeholder='Search entries…'><select class='ui-select ui-filter-bar__select'><option>All statuses</option><option>Published</option><option>Draft</option></select><button type='button' class='button button-secondary'>Filter</button></div></div>"),
         story!("command-palette", "Command palette", "Jump to any workspace page or record with Command+K.", "Shared renderer",
-            "<button type='button' class='button button-secondary ui-command-trigger'><span>Search…</span><kbd class='ui-kbd'>⌘K</kbd></button>"),
+            command_palette_markup()),
+        story!("role-matrix", "Permission matrix", "Configure per-content-type record ownership scopes (All / Own / None) and per-field access (Editable / Read-only / Hidden) (ADR 0078).", "Shared CSS",
+            role_matrix_markup()),
     ]
 }
 
@@ -270,8 +277,12 @@ fn layouts() -> Vec<Story> {
 
 fn templates() -> Vec<Story> {
     let panel = panel_start("sample-template-title", "Content", None);
-    vec![story!("editor-layout", "Editor layout", "Compose an editor from a content panel and a separate publishing region.", "Layout composition",
-        format!("<div class='ui-sidebar ui-sidebar--end'><aside class='ui-box ui-box--raised'><h3>Publishing</h3></aside>{panel}<div class='ui-panel-body'>Main form region</div></section></div>"), GAP)]
+    vec![
+        story!("editor-layout", "Editor layout", "Compose an editor from a content panel and a separate publishing region.", "Layout composition",
+            format!("<div class='ui-sidebar ui-sidebar--end'><aside class='ui-box ui-box--raised'><h3>Publishing</h3></aside>{panel}<div class='ui-panel-body'>Main form region</div></section></div>"), GAP),
+        story!("directory-layout", "Directory & inbox layout", "Shared page blueprint used by Users, Roles, Forms Inbox, and Audit log: KPI stat strip, filter bar, and flush data table.", "Layout composition",
+            directory_template_markup()),
+    ]
 }
 
 fn pages() -> Vec<Story> {
@@ -534,4 +545,198 @@ fn publish_panel_markup() -> String {
         )
     })
     .collect()
+}
+
+fn color_tokens_markup() -> String {
+    let swatches = [
+        ("swatch--bg", "Canvas", "--bg"),
+        ("swatch--surface", "Surface", "--surface"),
+        (
+            "swatch--surface-raised",
+            "Raised surface",
+            "--surface-raised",
+        ),
+        ("swatch--surface-muted", "Muted surface", "--surface-muted"),
+        ("swatch--text-strong", "Strong text", "--text-strong"),
+        ("swatch--text", "Body text", "--text"),
+        ("swatch--muted", "Muted text", "--muted"),
+        ("swatch--border", "Border", "--border"),
+        ("swatch--border-strong", "Strong border", "--border-strong"),
+        ("swatch--accent", "Accent", "--accent"),
+        ("swatch--accent-action", "Action accent", "--accent-action"),
+        ("swatch--accent-soft", "Soft accent", "--accent-soft"),
+        ("swatch--success", "Success", "--success"),
+        ("swatch--success-soft", "Soft success", "--success-soft"),
+        ("swatch--danger", "Danger", "--danger"),
+        ("swatch--danger-soft", "Soft danger", "--danger-soft"),
+        ("swatch--info", "Focus / info", "--info"),
+    ];
+    let mut html = String::from("<div class='palette'>");
+    for (class, label, token) in swatches {
+        html.push_str(&format!(
+            "<div class='swatch'><div class='swatch__chip {class}'></div><div class='swatch__meta'><strong>{label}</strong><code>{token}</code></div></div>"
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn typography_scale_markup() -> String {
+    let steps = [
+        ("--type-h1", "36px · DM Serif Text", "type-scale__h1", "Editorial workspace"),
+        ("--type-h2", "24px · DM Sans", "type-scale__h2", "Content collections & schemas"),
+        ("--type-section-title", "20px · DM Sans", "type-scale__section", "Publishing schedule"),
+        ("--type-card-title", "18px · DM Sans", "type-scale__card", "Recent editorial activity"),
+        ("--type-h3", "17px · DM Sans", "type-scale__h3", "Field-level access rules"),
+        ("--type-lead", "16px · DM Sans", "type-scale__lead", "A calm, humanist interface for thoughtful content."),
+        ("--type-body", "15px / 1.6 · DM Sans", "type-scale__body", "Body copy follows a 24px vertical rhythm (--rhythm: 1.5rem) for comfortable long-form reading."),
+        ("--type-ui", "14px · DM Sans", "type-scale__ui", "Navigation links, form labels, and table cells"),
+        ("--type-sm", "13px · DM Sans", "type-scale__sm", "Helper text, subtle timestamps, and secondary metadata"),
+        ("--type-xs", "12px · DM Mono", "type-scale__xs", "SLUG · REVISION #4 · 16 DEC 2026 · 08:30 UTC"),
+    ];
+    let mut html = String::from("<div class='type-scale'>");
+    for (token, meta, class, sample) in steps {
+        html.push_str(&format!(
+            "<div class='type-scale__row'><div class='type-scale__meta'><code>{token}</code><span>{meta}</span></div><p class='type-scale__sample {class}'>{sample}</p></div>"
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn spacing_scale_markup() -> String {
+    let steps = [
+        ("--space-1", "4px", "space-bar--1"),
+        ("--space-2", "8px", "space-bar--2"),
+        ("--space-3", "12px", "space-bar--3"),
+        ("--space-4", "16px", "space-bar--4"),
+        ("--space-5", "24px (1× rhythm)", "space-bar--5"),
+        ("--space-6", "32px", "space-bar--6"),
+        ("--space-7", "48px (2× rhythm)", "space-bar--7"),
+        ("--space-8", "72px (3× rhythm)", "space-bar--8"),
+    ];
+    let mut html =
+        String::from("<div class='ui-stack'><div class='ui-box'><div class='space-scale'>");
+    for (token, size, bar) in steps {
+        html.push_str(&format!(
+            "<div class='space-scale__row'><code>{token}</code><span>{size}</span><div class='space-scale__bar {bar}'></div></div>"
+        ));
+    }
+    html.push_str("</div></div><div class='ui-cluster'><div class='ui-box'><code>--radius-control</code> (9px)</div><div class='ui-box ui-box--raised'><code>--radius-panel</code> (14px)</div></div></div>");
+    html
+}
+
+fn all_icons_markup() -> String {
+    let all = [
+        ("Alert", Icon::Alert),
+        ("ArrowLeft", Icon::ArrowLeft),
+        ("ArrowUp", Icon::ArrowUp),
+        ("ArrowDown", Icon::ArrowDown),
+        ("Check", Icon::Check),
+        ("ChevronRight", Icon::ChevronRight),
+        ("Close", Icon::Close),
+        ("Code", Icon::Code),
+        ("Edit", Icon::Edit),
+        ("Eye", Icon::Eye),
+        ("File", Icon::File),
+        ("Folder", Icon::Folder),
+        ("Image", Icon::Image),
+        ("Inbox", Icon::Inbox),
+        ("Key", Icon::Key),
+        ("Layers", Icon::Layers),
+        ("Layout", Icon::Layout),
+        ("LogOut", Icon::LogOut),
+        ("Moon", Icon::Moon),
+        ("Plus", Icon::Plus),
+        ("Save", Icon::Save),
+        ("Sliders", Icon::Sliders),
+        ("Sun", Icon::Sun),
+        ("Tag", Icon::Tag),
+        ("Trash", Icon::Trash),
+        ("User", Icon::User),
+    ];
+    let mut html = String::from("<div class='icon-gallery'>");
+    for (name, symbol) in all {
+        html.push_str(&format!(
+            "<div class='icon-tile'>{}<code>{name}</code></div>",
+            icon(symbol),
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn command_palette_markup() -> String {
+    "<div class='ui-stack'>\
+      <div class='ui-cluster'>\
+        <button type='button' class='button button-secondary ui-command-trigger'><span>Search…</span><kbd class='ui-kbd'>⌘K</kbd></button>\
+      </div>\
+      <div class='ui-command-dialog ui-command-dialog--demo' role='region' aria-label='Command palette preview'>\
+        <div class='ui-command-dialog__header'>\
+          <input class='ui-command-dialog__input' type='search' value='articles' aria-label='Quick search preview' readonly>\
+          <kbd class='ui-kbd'>Esc</kbd>\
+        </div>\
+        <div class='ui-command-dialog__results'>\
+          <div class='ui-command-dialog__group'>Content &amp; actions</div>\
+          <a class='ui-command-item' href='#command-palette' aria-selected='true'><span class='ui-command-item__title'>Articles</span><span class='ui-command-item__meta'>Collection</span></a>\
+          <a class='ui-command-item' href='#command-palette'><span class='ui-command-item__title'>New Article</span><span class='ui-command-item__meta'>Create</span></a>\
+          <div class='ui-command-dialog__group'>Matching records</div>\
+          <a class='ui-command-item' href='#command-palette'><span class='ui-command-item__title'>Harbour notes 2026</span><span class='ui-command-item__meta'>Articles</span></a>\
+        </div>\
+        <div class='ui-command-dialog__footer'><span><kbd class='ui-kbd'>↑</kbd><kbd class='ui-kbd'>↓</kbd> Navigate</span><span><kbd class='ui-kbd'>Enter</kbd> Open</span><span><kbd class='ui-kbd'>Esc</kbd> Close</span></div>\
+      </div>\
+    </div>"
+        .to_string()
+}
+
+fn role_matrix_markup() -> String {
+    let rows = "<tr><td><strong>title</strong></td><td><code>text</code></td><td><select class='ui-input' aria-label='Access for title'><option selected>Editable</option><option>Read-only</option><option>Hidden</option></select></td></tr>\
+        <tr><td><strong>slug</strong></td><td><code>slug</code></td><td><select class='ui-input' aria-label='Access for slug'><option>Editable</option><option selected>Read-only</option><option>Hidden</option></select></td></tr>\
+        <tr><td><strong>internal_notes</strong></td><td><code>textarea</code></td><td><select class='ui-input' aria-label='Access for internal_notes'><option>Editable</option><option>Read-only</option><option selected>Hidden</option></select></td></tr>";
+    format!(
+        "<details class='ui-details' open>\
+          <summary><span class='ui-cluster u-gap-small'><strong>Articles</strong><code>articles</code>{}</span></summary>\
+          <div class='ui-stack role-matrix-form'>\
+            <div class='role-actions-grid'>\
+              <label class='field'><span class='field-label'>Create</span><select class='ui-input'><option>All records</option><option selected>Own records</option><option>No access</option></select></label>\
+              <label class='field'><span class='field-label'>Read</span><select class='ui-input'><option>All records</option><option selected>Own records</option><option>No access</option></select></label>\
+              <label class='field'><span class='field-label'>Update</span><select class='ui-input'><option>All records</option><option selected>Own records</option><option>No access</option></select></label>\
+              <label class='field'><span class='field-label'>Delete</span><select class='ui-input'><option>All records</option><option>Own records</option><option selected>No access</option></select></label>\
+              <label class='field'><span class='field-label'>Publish</span><select class='ui-input'><option>All records</option><option>Own records</option><option selected>No access</option></select></label>\
+            </div>\
+            {}\
+          </div>\
+        </details>",
+        badge("Customised", BadgeTone::Accent),
+        data_table("ui-table", &["Field", "Type", "Access"], rows),
+    )
+}
+
+fn directory_template_markup() -> String {
+    let rows = format!(
+        "<tr><td>{}</td><td>{}</td><td class='ui-table__cell--mono'>16 Dec 2026 · 08:30 UTC</td><td class='ui-table__cell--actions'><button class='button button-secondary button-small' type='button'>View</button></td></tr>",
+        identity("Ada Lovelace", "ada@example.com", "", true),
+        badge("Unread", BadgeTone::Accent),
+    );
+    format!(
+        "<div class='ui-stack'>\
+          {}\
+          <section class='ui-box ui-box--flush'>\
+            <div class='ui-filter-bar'>\
+              <input class='ui-input ui-filter-bar__search' type='search' placeholder='Filter entries…'>\
+              <select class='ui-select ui-filter-bar__select'><option>All</option><option>Unread</option><option>Read</option></select>\
+            </div>\
+            {}\
+          </section>\
+        </div>",
+        stat_grid(
+            "Directory summary",
+            &[
+                ("Total", "24".into(), None),
+                ("Unread", "3".into(), None),
+                ("Read", "21".into(), None),
+            ],
+        ),
+        data_table("ui-table", &["Sender", "Status", "Submitted", "Action"], &rows),
+    )
 }
