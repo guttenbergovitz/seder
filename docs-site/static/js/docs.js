@@ -2,11 +2,20 @@
   const root = document.documentElement;
   const THEME_KEY = 'seder-docs-theme';
 
-  const themeBtn = document.querySelector('[data-theme-toggle]');
-  themeBtn?.addEventListener('click', () => {
-    const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
-    root.dataset.theme = next;
-    try { localStorage.setItem(THEME_KEY, next); } catch {}
+  const syncThemeButtons = () => {
+    const current = root.dataset.theme || 'royal';
+    document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.themeChoice === current));
+    });
+  };
+  syncThemeButtons();
+  document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.themeChoice;
+      root.dataset.theme = next;
+      try { localStorage.setItem(THEME_KEY, next); } catch {}
+      syncThemeButtons();
+    });
   });
 
   const menuBtn = document.querySelector('[data-docs-menu]');

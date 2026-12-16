@@ -131,7 +131,7 @@ test('saves fields from tabs and the publishing sidebar together', async ({ page
   await expect(review).toBeFocused();
   await page.getByRole('tabpanel', { name: 'Review' }).getByLabel("Editor's note").fill('Reviewed');
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.getByRole('button', { name: 'Dark theme' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await save.click();
@@ -250,7 +250,7 @@ test('previews unsaved SEO, opens the invalid section and clears overrides', asy
   await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.getByRole('button', { name: 'Dark theme' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await seo.click();
   await expect(result.getByText(/\/articles\/[0-9a-f]+/)).toBeVisible();
@@ -688,6 +688,7 @@ test('embeds a map in rich text that loads on click', async ({ page }) => {
 for (const [colorScheme, width] of [['light', 1440], ['dark', 390]]) {
   test(`edits and publishes a vocabulary term in the ${colorScheme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme });
+    await page.evaluate(t => localStorage.setItem('seder-theme', t), colorScheme);
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/admin/dashboard');
     await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
@@ -790,6 +791,7 @@ for (const [colorScheme, width] of [['light', 1440], ['dark', 390]]) {
 for (const [theme, width] of [['light', 1440], ['dark', 390]]) {
   test(`filters record-backed editor options in the ${theme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: theme });
+    await page.evaluate(t => localStorage.setItem('seder-theme', t), theme);
     await page.setViewportSize({ width, height: 900 });
     const createReviewer = async (name, active) => {
       const response = await page.request.post('/graphql', {
@@ -832,6 +834,7 @@ for (const [theme, width] of [['light', 1440], ['dark', 390]]) {
 for (const colorScheme of ['light', 'dark']) {
   test(`recovers reordered collection fields in the ${colorScheme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme });
+    await page.evaluate(t => localStorage.setItem('seder-theme', t), colorScheme);
     await page.reload();
     await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
     await page.locator('input[name=title]').fill('Shared field feedback');
@@ -897,7 +900,7 @@ test('shows shared field feedback in the standalone catalogue', async ({ browser
   await expect(displayName).toHaveAttribute('aria-invalid', 'true');
   await expect(displayName).toHaveAccessibleDescription('Enter a display name. This name appears on published articles.');
   const theme = await page.locator('html').getAttribute('data-theme');
-  await page.getByRole('button', { name: 'Toggle colour theme' }).click();
+  await page.getByRole('button', { name: 'Light theme' }).click();
   await expect(page.locator('html')).not.toHaveAttribute('data-theme', theme);
   await expect(displayName).toBeVisible();
   await story.getByRole('button', { name: 'Compact' }).click();
@@ -930,6 +933,7 @@ test('shows shared field feedback in the standalone catalogue', async ({ browser
 for (const colorScheme of ['light', 'dark']) {
   test(`uploads media and creates a related term inline via drawers in the ${colorScheme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme });
+    await page.evaluate(t => localStorage.setItem('seder-theme', t), colorScheme);
     await page.reload();
     await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
     const unsavedTitle = `Inline drawer draft (${colorScheme})`;

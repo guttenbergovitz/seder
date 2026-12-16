@@ -1,13 +1,4 @@
 const root = document.documentElement;
-const systemTheme = matchMedia('(prefers-color-scheme: dark)');
-
-function savedTheme() {
-  try {
-    return localStorage.getItem(root.dataset.themeKey);
-  } catch {
-    return null;
-  }
-}
 
 function saveTheme(theme) {
   try {
@@ -15,16 +6,21 @@ function saveTheme(theme) {
   } catch {}
 }
 
-systemTheme.addEventListener('change', event => {
-  if (!savedTheme()) root.dataset.theme = event.matches ? 'dark' : 'light';
-});
+function syncThemeButtons() {
+  const current = root.dataset.theme || 'royal';
+  document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.themeChoice === current));
+  });
+}
+syncThemeButtons();
 
 document.addEventListener('click', event => {
-  const toggle = event.target.closest('[data-theme-toggle]');
-  if (!toggle) return;
-  const theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+  const choice = event.target.closest('[data-theme-choice]');
+  if (!choice) return;
+  const theme = choice.dataset.themeChoice;
   root.dataset.theme = theme;
   saveTheme(theme);
+  syncThemeButtons();
 });
 
 const navigation = document.querySelector('.admin-navigation');

@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test';
 for (const [theme, width] of [['light', 1440], ['dark', 390]]) {
   test(`collapses navigation layers in the ${theme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: theme });
+    await page.addInitScript(t => localStorage.setItem('seder-theme', t), theme);
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/admin/login');
     await page.getByLabel('Username').fill('editor');

@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-16
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.39.0
+**Release:** 0.39.1
 
 ## Verified implementation
 

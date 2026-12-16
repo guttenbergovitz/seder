@@ -6,6 +6,18 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.39.1] - 2026-12-16
+
+### Added
+
+- **Guttenbergovitz Royal** colour theme (`#32243f`, `#281c34`, `#e2d2bc`,
+  `#d29a72`, `#dcbe8c` from `guttenbergovitz/guttenbergovitz-theme`) as the
+  default theme across both the Admin workspace and the Zola documentation
+  handbook.
+- Three-button theme selector (**Royal** with Lucide Crown icon, **Dark** with
+  Moon icon, and **Light** with Sun icon) replacing the two-state toggle in
+  Admin UI and `docs-site/`.
+
 ## [0.39.0] - 2026-12-16
 
 ### Added

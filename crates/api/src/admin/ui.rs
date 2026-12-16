@@ -10,6 +10,7 @@ pub enum Icon {
     ChevronRight,
     Close,
     Code,
+    Crown,
     Edit,
     Eye,
     File,
@@ -40,6 +41,7 @@ pub fn icon(icon: Icon) -> String {
         Icon::ChevronRight => ("icon nav-chevron", "<path d='m9 18 6-6-6-6'/>"),
         Icon::Close => ("icon", "<path d='M18 6 6 18M6 6l12 12'/>"),
         Icon::Code => ("icon", "<path d='m16 18 6-6-6-6M8 6l-6 6 6 6'/>"),
+        Icon::Crown => ("icon icon-crown", "<path d='M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z'/><path d='M5 21h14'/>"),
         Icon::Edit => ("icon", "<path d='M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z'/>"),
         Icon::Eye => ("icon", "<path d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12'/><circle cx='12' cy='12' r='3'/>"),
         Icon::File => ("icon", "<path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><path d='M14 2v6h6M8 13h8M8 17h5'/>"),
@@ -68,7 +70,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='light dark'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=30'><link rel='stylesheet' href='/admin/assets/components.css?v=7'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}}catch{{document.documentElement.dataset.theme='light'}}</script><script src='/admin/assets/admin.js?v=23' defer></script><script src='/admin/assets/components.js?v=5' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='dark light'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=32'><link rel='stylesheet' href='/admin/assets/components.css?v=7'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||'royal'}}catch{{document.documentElement.dataset.theme='royal'}}</script><script src='/admin/assets/admin.js?v=25' defer></script><script src='/admin/assets/components.js?v=5' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }
@@ -338,9 +340,10 @@ pub fn admin_page(
 
 pub fn theme_toggle() -> String {
     format!(
-        "<button class='theme-toggle' type='button' data-theme-toggle aria-label='Toggle colour theme' title='Toggle colour theme'>{}{}</button>",
-        icon(Icon::Sun),
-        icon(Icon::Moon)
+        "<span class='theme-controls' role='group' aria-label='Colour theme'><button class='theme-toggle' type='button' data-theme-choice='royal' aria-pressed='true' aria-label='Royal theme' title='Royal theme'>{}</button><button class='theme-toggle' type='button' data-theme-choice='dark' aria-pressed='false' aria-label='Dark theme' title='Dark theme'>{}</button><button class='theme-toggle' type='button' data-theme-choice='light' aria-pressed='false' aria-label='Light theme' title='Light theme'>{}</button></span>",
+        icon(Icon::Crown),
+        icon(Icon::Moon),
+        icon(Icon::Sun)
     )
 }
 
