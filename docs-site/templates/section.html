@@ -28,7 +28,7 @@
       {% if section.description %}<p class="docs-lead">{{ section.description }}</p>{% endif %}
       {{ section.content | safe }}
 
-      <div class="ui-grid ui-grid--two">
+      <div class="docs-card-grid docs-card-grid--two">
         {% for item in section.pages %}
           <a class="docs-card" href="{{ item.permalink }}">
             <h3>{{ item.title }}</h3>
