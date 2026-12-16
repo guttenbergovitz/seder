@@ -6,6 +6,37 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-16
+
+### Added
+
+- **Content lifecycle webhooks (ADR 0018):**
+  - Top-level YAML `webhooks:` section (supported in root `contenttypes.yaml`
+    and modular `imports:`) firing asynchronous HTTP POST notifications on
+    `record.published`, `record.unpublished`, and `record.deleted` (including
+    scheduled publications and expiries).
+  - Supports content-type filters (`"*"` or explicit list), `${ENV_VAR}` secret
+    interpolation, `X-Seder-Signature` HMAC-SHA256 signing, `X-Seder-Event`,
+    10-second timeout, and 3-attempt exponential backoff (`1s`, `5s`).
+- **Opt-in CORS for headless delivery (`CORS_ALLOWED_ORIGINS`):**
+  - Allowlist or `*` wildcard CORS headers and `OPTIONS` preflight handling on
+    `/api/v1`, `/graphql`, `/llms.txt`, `/llms-full.txt`, and `/media/*` (never
+    `/admin`), preserving `Vary: Accept, Origin`.
+- **Brute-force rate limiting on `/admin/login`:**
+  - Sliding-window rate limiter per client IP and username (10 failed attempts /
+    15 minutes) returning `429 Too Many Requests` with `Retry-After` and
+    recording `login_failed` / `login_rate_limited` audit events.
+- **OpenAPI 3.1, strict TypeScript codegen, and bounded REST `?expand=` (ADR 0082):**
+  - Dynamic `GET /api/v1/openapi.json` generated from the loaded `Registry`.
+  - Database-free CLI `seder codegen ts|openapi [--out <path>] [--schema <path>]`
+    emitting strict, zero-`any` TypeScript definitions for collections,
+    singletons, taxonomies, components, blocks, and forms.
+  - Bounded `?expand=cover,author.team` (max depth `2`, cycle-protected,
+    published targets only) hydrating relations and media under `_expanded` on
+    public REST endpoints.
+- **Proposed architecture decisions:** added ADR 0083 (Soft delete / Trash) and
+  ADR 0084 (SMTP password reset, TOTP 2FA, and optional OIDC SSO).
+
 ## [0.39.3] - 2026-12-16
 
 ### Added

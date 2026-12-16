@@ -367,6 +367,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
     router
         .layer(middleware::from_fn_with_state(runtime, settings::snapshot))
         .merge(settings)
+        .layer(middleware::from_fn(crate::cors::layer))
 }
 
 async fn consumer_preview_record(
@@ -560,7 +561,127 @@ fn render_login(error: Option<&str>) -> String {
     document("Sign in", &body)
 }
 
-async fn login(Extension(state): Extension<AppState>, Form(form): Form<LoginForm>) -> Response {
+const LOGIN_RATE_LIMIT_MAX_ATTEMPTS: usize = 10;
+const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 900;
+
+struct LoginRateLimiter {
+    buckets: std::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>,
+    max_attempts: usize,
+    window: std::time::Duration,
+}
+
+impl LoginRateLimiter {
+    fn new(max_attempts: usize, window_secs: u64) -> Self {
+        Self {
+            buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
+            max_attempts,
+            window: std::time::Duration::from_secs(window_secs),
+        }
+    }
+
+    fn global() -> &'static Self {
+        static LIMITER: std::sync::OnceLock<LoginRateLimiter> = std::sync::OnceLock::new();
+        LIMITER
+            .get_or_init(|| Self::new(LOGIN_RATE_LIMIT_MAX_ATTEMPTS, LOGIN_RATE_LIMIT_WINDOW_SECS))
+    }
+
+    /// Returns `Some(retry_after_secs)` if either the client IP or username bucket is locked.
+    fn check_blocked(&self, ip_key: &str, user_key: &str) -> Option<u64> {
+        let now = std::time::Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return None;
+        };
+        let mut retry_after: Option<u64> = None;
+        for key in [ip_key, user_key] {
+            if let Some(entries) = guard.get_mut(key) {
+                entries.retain(|ts| now.duration_since(*ts) < self.window);
+                if entries.len() >= self.max_attempts {
+                    if let Some(oldest) = entries.first() {
+                        let remaining = self
+                            .window
+                            .saturating_sub(now.duration_since(*oldest))
+                            .as_secs()
+                            .max(1);
+                        retry_after = Some(retry_after.map_or(remaining, |cur| cur.max(remaining)));
+                    }
+                }
+            }
+        }
+        retry_after
+    }
+
+    fn record_failure(&self, ip_key: &str, user_key: &str) {
+        let now = std::time::Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return;
+        };
+        for key in [ip_key, user_key] {
+            let entries = guard.entry(key.to_string()).or_default();
+            entries.retain(|ts| now.duration_since(*ts) < self.window);
+            entries.push(now);
+        }
+    }
+
+    fn clear_user(&self, user_key: &str) {
+        if let Ok(mut guard) = self.buckets.lock() {
+            guard.remove(user_key);
+        }
+    }
+}
+
+fn login_client_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|ip| !ip.is_empty())
+        })
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+async fn login(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let trimmed_username = form.username.trim();
+    let ip_key = format!("ip:{}", login_client_ip(&headers));
+    let user_key = format!("user:{}", trimmed_username.to_ascii_lowercase());
+    let limiter = LoginRateLimiter::global();
+
+    if let Some(retry_after) = limiter.check_blocked(&ip_key, &user_key) {
+        state
+            .service
+            .record_audit(
+                None,
+                trimmed_username,
+                "login_rate_limited",
+                "auth",
+                trimmed_username,
+                serde_json::json!({ "retry_after_secs": retry_after }),
+            )
+            .await;
+        let mut response = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Html(render_login(Some(
+                "Too many failed sign-in attempts. Please wait a few minutes and try again.",
+            ))),
+        )
+            .into_response();
+        if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return response;
+    }
+
     let repository = state.service.repository();
     let user_count = match repository.count_users().await {
         Ok(count) => count,
@@ -587,7 +708,7 @@ async fn login(Extension(state): Extension<AppState>, Form(form): Form<LoginForm
                 .into_response();
         }
     }
-    let user = match repository.get_user_by_username(form.username.trim()).await {
+    let user = match repository.get_user_by_username(trimmed_username).await {
         Ok(user) => user,
         Err(error) => return internal_error(error),
     };
@@ -598,6 +719,18 @@ async fn login(Extension(state): Extension<AppState>, Form(form): Form<LoginForm
         None => false,
     };
     let Some(user) = user.filter(|user| user.active && password_valid) else {
+        limiter.record_failure(&ip_key, &user_key);
+        state
+            .service
+            .record_audit(
+                None,
+                trimmed_username,
+                "login_failed",
+                "auth",
+                trimmed_username,
+                serde_json::json!({ "username": trimmed_username }),
+            )
+            .await;
         return (
             StatusCode::UNAUTHORIZED,
             Html(render_login(Some(
@@ -606,6 +739,7 @@ async fn login(Extension(state): Extension<AppState>, Form(form): Form<LoginForm
         )
             .into_response();
     };
+    limiter.clear_user(&user_key);
     let (token, _) = match auth::create_browser_session(repository.as_ref(), &user.id).await {
         Ok(tokens) => tokens,
         Err(error) => return internal_error(error),
@@ -5250,5 +5384,26 @@ collections:
             .await
             .unwrap();
         assert_eq!(rest_res.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn login_rate_limiter_blocks_after_threshold_and_clears_user_on_success() {
+        let limiter = LoginRateLimiter::new(3, 600);
+        assert!(limiter.check_blocked("ip:1.2.3.4", "user:alice").is_none());
+        limiter.record_failure("ip:1.2.3.4", "user:alice");
+        limiter.record_failure("ip:1.2.3.4", "user:alice");
+        assert!(limiter.check_blocked("ip:1.2.3.4", "user:alice").is_none());
+        limiter.record_failure("ip:1.2.3.4", "user:alice");
+
+        // Both IP and username buckets are now blocked.
+        let retry_after = limiter.check_blocked("ip:1.2.3.4", "user:alice");
+        assert!(retry_after.is_some_and(|secs| (1..=600).contains(&secs)));
+        // Another IP targeting the same username is still blocked.
+        assert!(limiter.check_blocked("ip:5.6.7.8", "user:alice").is_some());
+
+        // Clearing username unblocks a fresh IP while keeping the abusive IP blocked.
+        limiter.clear_user("user:alice");
+        assert!(limiter.check_blocked("ip:5.6.7.8", "user:alice").is_none());
+        assert!(limiter.check_blocked("ip:1.2.3.4", "user:bob").is_some());
     }
 }

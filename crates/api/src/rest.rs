@@ -69,11 +69,13 @@ fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-fn public_record_response(
+async fn public_record_response(
     state: &AppState,
     headers: &HeaderMap,
     resolved: ResolvedRecord,
     format_param: Option<&str>,
+    locale: Option<&str>,
+    expand_param: Option<&str>,
 ) -> Response {
     let is_markdown = crate::llms::wants_markdown(headers, format_param);
     let etag = if is_markdown {
@@ -95,7 +97,12 @@ fn public_record_response(
     let mut response = if is_markdown {
         crate::llms::markdown_record_response(&state.content_registry, &resolved, true)
     } else {
-        (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
+        let mut rest_record = RestRecord::from(resolved);
+        let expand_specs = parse_expand_param(expand_param);
+        if !expand_specs.is_empty() {
+            expand_rest_record(state, &mut rest_record, locale, &expand_specs).await;
+        }
+        (StatusCode::OK, Json(rest_record)).into_response()
     };
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, cache_control);
@@ -104,6 +111,205 @@ fn public_record_response(
         h.insert(header::ETAG, value);
     }
     response
+}
+
+const MAX_EXPAND_SPECS: usize = 16;
+const MAX_EXPAND_ITEMS_PER_FIELD: usize = 50;
+
+#[derive(Debug, Clone)]
+struct ExpandSpec {
+    field: String,
+    nested: Option<String>,
+}
+
+fn parse_expand_param(raw: Option<&str>) -> Vec<ExpandSpec> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .take(MAX_EXPAND_SPECS)
+        .filter_map(|segment| {
+            let mut parts = segment.split('.');
+            let field = parts.next()?.trim();
+            if field.is_empty() {
+                return None;
+            }
+            let nested = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            // Enforce ADR 0082 max depth 2: reject paths with 3+ segments.
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(ExpandSpec {
+                field: field.to_string(),
+                nested,
+            })
+        })
+        .collect()
+}
+
+async fn resolve_single_expanded_target(
+    state: &AppState,
+    field_def: &schema::Field,
+    target_id: &str,
+    locale: Option<&str>,
+    visited: &std::collections::HashSet<String>,
+) -> Option<(RestRecord, bool)> {
+    if visited.contains(target_id) {
+        return None;
+    }
+    match field_def {
+        schema::Field::Relation { to, .. } => {
+            let resolved = state
+                .service
+                .public_record_view_localized(target_id, locale)
+                .await
+                .ok()??;
+            if resolved.record.record_type != *to {
+                return None;
+            }
+            Some((RestRecord::from(resolved), false))
+        }
+        schema::Field::Image(_) | schema::Field::File(_) => {
+            let resolved = state
+                .service
+                .public_record_view_localized(target_id, None)
+                .await
+                .ok()??;
+            if resolved.record.record_type != schema::MEDIA_TYPE {
+                return None;
+            }
+            Some((RestRecord::from(resolved), true))
+        }
+        _ => None,
+    }
+}
+
+fn expanded_record_to_value(record: RestRecord, is_media: bool) -> Value {
+    let mut val = serde_json::to_value(&record).unwrap_or(Value::Null);
+    if is_media {
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(filename) = record.data.get("filename").and_then(Value::as_str) {
+                obj.insert(
+                    "url".to_string(),
+                    Value::String(format!("/media/{}/{filename}", record.id)),
+                );
+            }
+        }
+    }
+    val
+}
+
+async fn expand_rest_record(
+    state: &AppState,
+    record: &mut RestRecord,
+    locale: Option<&str>,
+    specs: &[ExpandSpec],
+) {
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(record.id.clone());
+    expand_rest_record_depth(state, record, locale, specs, &visited, 0).await;
+}
+
+fn expand_rest_record_depth<'a>(
+    state: &'a AppState,
+    record: &'a mut RestRecord,
+    locale: Option<&'a str>,
+    specs: &'a [ExpandSpec],
+    visited: &'a std::collections::HashSet<String>,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        if depth >= 2 || specs.is_empty() {
+            return;
+        }
+        let Some(def) = state.content_registry.get_type(&record.record_type) else {
+            return;
+        };
+        let mut grouped: std::collections::BTreeMap<&str, Vec<ExpandSpec>> =
+            std::collections::BTreeMap::new();
+        for spec in specs {
+            let entry = grouped.entry(spec.field.as_str()).or_default();
+            if let Some(nested) = &spec.nested {
+                entry.push(ExpandSpec {
+                    field: nested.clone(),
+                    nested: None,
+                });
+            }
+        }
+        for (field_name, nested_specs) in grouped {
+            let Some(field_def) = def.fields.get(field_name) else {
+                continue;
+            };
+            let Some(raw_val) = record.data.get(field_name).cloned() else {
+                continue;
+            };
+            match raw_val {
+                Value::String(target_id) => {
+                    if let Some((mut target, is_media)) = resolve_single_expanded_target(
+                        state, field_def, &target_id, locale, visited,
+                    )
+                    .await
+                    {
+                        if !nested_specs.is_empty() && !is_media {
+                            let mut next_visited = visited.clone();
+                            next_visited.insert(target.id.clone());
+                            expand_rest_record_depth(
+                                state,
+                                &mut target,
+                                locale,
+                                &nested_specs,
+                                &next_visited,
+                                depth + 1,
+                            )
+                            .await;
+                        }
+                        record.expanded.insert(
+                            field_name.to_string(),
+                            expanded_record_to_value(target, is_media),
+                        );
+                    }
+                }
+                Value::Array(items) => {
+                    let mut resolved_items = Vec::new();
+                    for item in items.iter().take(MAX_EXPAND_ITEMS_PER_FIELD) {
+                        let Some(target_id) = item.as_str() else {
+                            continue;
+                        };
+                        if let Some((mut target, is_media)) = resolve_single_expanded_target(
+                            state, field_def, target_id, locale, visited,
+                        )
+                        .await
+                        {
+                            if !nested_specs.is_empty() && !is_media {
+                                let mut next_visited = visited.clone();
+                                next_visited.insert(target.id.clone());
+                                expand_rest_record_depth(
+                                    state,
+                                    &mut target,
+                                    locale,
+                                    &nested_specs,
+                                    &next_visited,
+                                    depth + 1,
+                                )
+                                .await;
+                            }
+                            resolved_items.push(expanded_record_to_value(target, is_media));
+                        }
+                    }
+                    record
+                        .expanded
+                        .insert(field_name.to_string(), Value::Array(resolved_items));
+                }
+                _ => {}
+            }
+        }
+    })
 }
 
 pub fn router() -> Router {
@@ -150,9 +356,19 @@ pub fn router() -> Router {
         .route("/singletons/{record_type}", get(get_singleton))
         .route("/search", get(search_published))
         .route("/search/suggest", get(suggest_published))
+        .route("/openapi.json", get(get_openapi_spec))
         .route("/forms/{form_key}", get(get_form_definition))
         .route("/forms/{form_key}/submissions", post(submit_form))
         .route("/audit", get(list_audit_events))
+}
+
+async fn get_openapi_spec(Extension(state): Extension<AppState>) -> Response {
+    let spec = crate::codegen::generate_openapi(&state.registry);
+    let mut response = Json(spec).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, public_cache_control(&state, None));
+    response
 }
 
 async fn get_form_definition(
@@ -498,6 +714,11 @@ struct RestRecord {
     alternates: Vec<RestAlternate>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     constants: std::collections::BTreeMap<String, Value>,
+    #[serde(
+        rename = "_expanded",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    expanded: std::collections::BTreeMap<String, Value>,
 }
 
 impl From<ResolvedRecord> for RestRecord {
@@ -525,6 +746,7 @@ impl From<ResolvedRecord> for RestRecord {
                 })
                 .collect(),
             constants: view.constants,
+            expanded: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -538,6 +760,7 @@ struct ListQuery {
     references_id: Option<String>,
     filter: Option<String>,
     predicates: Option<String>,
+    expand: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -553,6 +776,7 @@ struct ReadQuery {
     draft: bool,
     locale: Option<String>,
     format: Option<String>,
+    expand: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -847,7 +1071,13 @@ async fn list_content(
         .await
     {
         Ok(records) => {
-            let items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
+            let mut items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
+            let expand_specs = parse_expand_param(query.expand.as_deref());
+            if !expand_specs.is_empty() {
+                for item in &mut items {
+                    expand_rest_record(&state, item, query.locale.as_deref(), &expand_specs).await;
+                }
+            }
             let count = items.len();
             let mut response = (
                 StatusCode::OK,
@@ -871,6 +1101,7 @@ async fn list_content(
 struct SlugQuery {
     locale: Option<String>,
     format: Option<String>,
+    expand: Option<String>,
 }
 
 async fn get_content_by_slug(
@@ -893,7 +1124,15 @@ async fn get_content_by_slug(
         .await
     {
         Ok(Some(resolved)) => {
-            public_record_response(&state, &headers, resolved, query.format.as_deref())
+            public_record_response(
+                &state,
+                &headers,
+                resolved,
+                query.format.as_deref(),
+                query.locale.as_deref(),
+                query.expand.as_deref(),
+            )
+            .await
         }
         Ok(None) => problem(
             StatusCode::NOT_FOUND,
@@ -973,7 +1212,15 @@ async fn get_content(
         .await
     {
         Ok(Some(resolved)) if resolved.record.record_type == record_type => {
-            public_record_response(&state, &headers, resolved, query.format.as_deref())
+            public_record_response(
+                &state,
+                &headers,
+                resolved,
+                query.format.as_deref(),
+                query.locale.as_deref(),
+                query.expand.as_deref(),
+            )
+            .await
         }
         Ok(_) => problem(
             StatusCode::NOT_FOUND,
@@ -1059,7 +1306,15 @@ async fn get_singleton(
         .await
     {
         Ok(Some(resolved)) => {
-            public_record_response(&state, &headers, resolved, query.format.as_deref())
+            public_record_response(
+                &state,
+                &headers,
+                resolved,
+                query.format.as_deref(),
+                query.locale.as_deref(),
+                query.expand.as_deref(),
+            )
+            .await
         }
         Ok(None) => problem(
             StatusCode::NOT_FOUND,
@@ -4003,5 +4258,157 @@ collections:
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body2["data"]["title"], "Cacheable Post v2");
         assert_ne!(headers2[header::ETAG].to_str().unwrap(), etag);
+    }
+
+    #[tokio::test]
+    async fn public_rest_openapi_and_bounded_expand_contract() {
+        let yaml = r#"
+collections:
+  teams:
+    name: Teams
+    singular_name: Team
+    fields:
+      name: { type: text, required: true }
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: { type: text, required: true }
+      team: { type: relation, to: teams }
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+      author: { type: relation, to: authors }
+"#;
+        let registry: Registry = serde_yaml::from_str(yaml).unwrap();
+        let repo: Arc<dyn Repository> =
+            Arc::from(storage::create_repository(":memory:").await.unwrap());
+        let service = Arc::new(application::ContentService::new(
+            Arc::new(registry.clone()),
+            repo.clone(),
+        ));
+        let schema = async_graphql::Schema::build(
+            crate::graphql::QueryRoot,
+            crate::graphql::MutationRoot,
+            async_graphql::EmptySubscription,
+        )
+        .data(service.clone())
+        .finish();
+        let state = AppState::new(
+            service,
+            Arc::new(registry),
+            schema,
+            None,
+            None,
+            std::path::PathBuf::from("themes/default/templates/record.html"),
+            false,
+        );
+        let runtime = Arc::new(crate::admin::settings::Runtime::new(state.clone(), None));
+        let app = crate::admin::router(state, runtime, false);
+        repo.create_user(&User {
+            id: "u-editor".into(),
+            username: "editor".into(),
+            password_hash: "hash".into(),
+            role: Role::Editor,
+            active: true,
+            created_at: "0".into(),
+            updated_at: "0".into(),
+        })
+        .await
+        .unwrap();
+        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+            .await
+            .unwrap();
+
+        // 1. OpenAPI 3.1 endpoint exposes typed schemas for declared collections.
+        let (status, _, spec) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert!(spec["components"]["schemas"]["ArticlesData"].is_object());
+
+        // 2. Create & publish team -> author -> article chain.
+        let (_, _, team) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/teams")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"data":{"name":"Editorial"},"publish":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        let team_id = team["id"].as_str().unwrap();
+
+        let (_, _, author) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/authors")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"data":{{"name":"Ada","team":"{team_id}"}},"publish":true}}"#
+                )))
+                .unwrap(),
+        )
+        .await;
+        let author_id = author["id"].as_str().unwrap();
+
+        let (_, _, article) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"data":{{"title":"Deep Links","author":"{author_id}"}},"publish":true}}"#
+                )))
+                .unwrap(),
+        )
+        .await;
+        let article_id = article["id"].as_str().unwrap();
+
+        // 3. Without ?expand=, _expanded is omitted (backwards-compatible).
+        let (status, _, plain) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{article_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(plain.get("_expanded").is_none());
+
+        // 4. With ?expand=author.team, depth-2 relations hydrate cleanly.
+        let (status, _, expanded) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/content/articles/{article_id}?expand=author.team"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(expanded["_expanded"]["author"]["data"]["name"], "Ada");
+        assert_eq!(
+            expanded["_expanded"]["author"]["_expanded"]["team"]["data"]["name"],
+            "Editorial"
+        );
     }
 }

@@ -7,6 +7,7 @@ pub mod media;
 pub mod policy;
 pub mod query;
 pub mod s3;
+pub mod webhooks;
 
 pub use localisation::{LocaleAlternate, LocaleCompleteness};
 pub use policy::TypePolicy;
@@ -971,6 +972,11 @@ impl ContentService {
         {
             self.index_record(record, SearchScope::Published).await;
             self.index_record(record, SearchScope::Draft).await;
+            webhooks::dispatch_async(
+                &self.registry.webhooks,
+                schema::WebhookEvent::RecordPublished,
+                record,
+            );
             Ok(())
         } else {
             Err(ApplicationError::PublicationConflict)
@@ -1236,17 +1242,21 @@ impl ContentService {
             .await
             .map_err(ApplicationError::Storage)?;
         if unpublished {
-            let base_locale = self
-                .repository
-                .read(id)
-                .await
-                .ok()
-                .flatten()
-                .map(|rec| self.base_search_locale(&rec).to_string());
+            let record_snapshot = self.repository.read(id).await.ok().flatten();
+            let base_locale = record_snapshot
+                .as_ref()
+                .map(|rec| self.base_search_locale(rec).to_string());
             let _ = self
                 .repository
                 .delete_search_document(id, Some(SearchScope::Published), base_locale.as_deref())
                 .await;
+            if let Some(record) = record_snapshot {
+                webhooks::dispatch_async(
+                    &self.registry.webhooks,
+                    schema::WebhookEvent::RecordUnpublished,
+                    &record,
+                );
+            }
         }
         Ok(unpublished)
     }
@@ -1373,7 +1383,19 @@ impl ContentService {
                     Err(error) => Err(error),
                 };
                 let message = match result {
-                    Ok(()) => continue,
+                    Ok(()) => {
+                        if !self.registry.webhooks.is_empty() {
+                            if let Ok(Some(record)) = self.repository.read(&action.id).await {
+                                let event = if action.expires {
+                                    schema::WebhookEvent::RecordUnpublished
+                                } else {
+                                    schema::WebhookEvent::RecordPublished
+                                };
+                                webhooks::dispatch_async(&self.registry.webhooks, event, &record);
+                            }
+                        }
+                        continue;
+                    }
                     Err(ApplicationError::Validation(errors)) => errors
                         .into_iter()
                         .map(|error| format!("{}: {}", error.path, error.message))
@@ -1395,17 +1417,25 @@ impl ContentService {
     }
 
     pub async fn delete_draft(&self, id: &str) -> Result<bool, ApplicationError> {
-        let media_kind = match &self.media {
-            Some(_) => self
-                .preview(id)
-                .await?
-                .filter(|record| record.record_type == MEDIA_TYPE)
-                .and_then(|record| record.data["mime"].as_str().and_then(MediaKind::from_mime)),
-            None => None,
+        let pre_delete = if self.media.is_some() || !self.registry.webhooks.is_empty() {
+            self.preview(id).await?
+        } else {
+            None
         };
+        let media_kind = pre_delete
+            .as_ref()
+            .filter(|record| record.record_type == MEDIA_TYPE)
+            .and_then(|record| record.data["mime"].as_str().and_then(MediaKind::from_mime));
         let deleted = self.delete_record(id).await?;
         if deleted {
             let _ = self.repository.delete_search_document(id, None, None).await;
+            if let Some(record) = pre_delete {
+                webhooks::dispatch_async(
+                    &self.registry.webhooks,
+                    schema::WebhookEvent::RecordDeleted,
+                    &record,
+                );
+            }
         }
         if let (true, Some(store), Some(kind)) = (deleted, &self.media, media_kind) {
             // ponytail: a failed removal leaves an orphaned file, never a

@@ -8,7 +8,7 @@ Seder reads your entire content model from a root YAML file (`SCHEMA_PATH`, defa
 
 ## Top-level schema structure
 
-A root `contenttypes.yaml` may contain any combination of seven top-level keys. Unknown keys are rejected on startup (`deny_unknown_fields`).
+A root `contenttypes.yaml` may contain any combination of eight top-level keys. Unknown keys are rejected on startup (`deny_unknown_fields`).
 
 | Top-level key | Purpose |
 | --- | --- |
@@ -19,6 +19,7 @@ A root `contenttypes.yaml` may contain any combination of seven top-level keys. 
 | `taxonomies` | Controlled vocabularies — either flat lists (tags) or hierarchical trees (categories). |
 | `components` | Reusable structured types referenced inside `block` fields across other content types. |
 | `forms` | Public submission schemas validated on the server and triaged in the Admin Forms Inbox. See [Forms and SMTP mailer](@/developer-guide/forms-and-mailer.md). |
+| `webhooks` | Outbound HTTP POST notifications fired asynchronously on `record.published`, `record.unpublished`, and `record.deleted` with optional `X-Seder-Signature` HMAC-SHA256 signing and automatic retries. |
 
 ### Modular YAML imports
 
@@ -132,6 +133,21 @@ components:
 ### Forms
 
 A **form** under top-level `forms:` is not a published content type: it defines a public submission schema validated on `POST /api/v1/forms/{key}/submissions`, stored in `form_submissions`, triaged in **Admin → Forms**, and optionally forwarded via SMTP or webhooks. See [Forms and SMTP mailer](@/developer-guide/forms-and-mailer.md) for the complete reference.
+
+### Content webhooks
+
+Declare outbound lifecycle notifications under top-level `webhooks:` to trigger static rebuilds, ISR revalidation, or cache purges whenever content is published, unpublished, or deleted:
+
+```yaml
+webhooks:
+  - name: deploy_trigger
+    url: https://example.com/api/rebuild
+    events: [record.published, record.unpublished, record.deleted]
+    types: [articles, pages]   # or "*" for all content types
+    secret: ${WEBHOOK_DEPLOY_SECRET}
+```
+
+Deliveries run asynchronously after the database commit with a 10-second timeout, up to 3 attempts with exponential backoff (`1s`, `5s`), `X-Seder-Event`, and an HMAC-SHA256 hex digest in `X-Seder-Signature` when `secret` resolves.
 
 ## Content-type options reference
 

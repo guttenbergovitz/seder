@@ -247,6 +247,61 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
             );
         }
     }
+    let mut seen_webhooks = HashSet::new();
+    for (index, webhook) in registry.webhooks.iter().enumerate() {
+        let base = format!("webhooks[{index}]");
+        let name = webhook.name.trim();
+        if name.is_empty() {
+            errors.push(FieldError {
+                path: format!("{base}.name"),
+                message: "webhook name must not be empty".to_string(),
+            });
+        } else if !seen_webhooks.insert(name.to_string()) {
+            errors.push(FieldError {
+                path: format!("{base}.name"),
+                message: format!("duplicate webhook name '{name}'"),
+            });
+        }
+        if !is_valid_web_url(&webhook.url) {
+            errors.push(FieldError {
+                path: format!("{base}.url"),
+                message: "webhook url must be a valid http or https URL".to_string(),
+            });
+        }
+        if webhook.events.is_empty() {
+            errors.push(FieldError {
+                path: format!("{base}.events"),
+                message: "webhook must subscribe to at least one event".to_string(),
+            });
+        }
+        match &webhook.types {
+            crate::WebhookTypes::All(pattern) if pattern != "*" => {
+                errors.push(FieldError {
+                    path: format!("{base}.types"),
+                    message: format!(
+                        "webhook types must be \"*\" or a list of content type keys, got '{pattern}'"
+                    ),
+                });
+            }
+            crate::WebhookTypes::All(_) => {}
+            crate::WebhookTypes::List(types) => {
+                if types.is_empty() {
+                    errors.push(FieldError {
+                        path: format!("{base}.types"),
+                        message: "webhook types list must not be empty".to_string(),
+                    });
+                }
+                for type_key in types {
+                    if type_key != "*" && registry.get_type(type_key).is_none() {
+                        errors.push(FieldError {
+                            path: format!("{base}.types"),
+                            message: format!("unknown content type '{type_key}'"),
+                        });
+                    }
+                }
+            }
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {

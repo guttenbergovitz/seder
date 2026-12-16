@@ -97,6 +97,12 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   supporting OpenAI-compatible/Ollama, Anthropic, and Google Gemini, plus a
   schema-aware **Draft with AI** modal in the record editor that populates
   unsaved fields under full human review and `TypePolicy` field enforcement.
+- **Production Readiness & Headless DX (`v0.40.0`, [ADR 0018](adr/0018-webhooks.md), [ADR 0082](adr/0082-openapi-typescript-codegen-and-rest-expand.md)):**
+  YAML content lifecycle `webhooks:` with HMAC-SHA256 signing and retries,
+  opt-in `CORS_ALLOWED_ORIGINS` for headless surfaces, `/admin/login`
+  brute-force rate limiting, live `GET /api/v1/openapi.json`, database-free
+  `seder codegen ts|openapi`, and bounded `?expand=` relation/media hydration
+  in REST.
 
 ## Next horizons
 

@@ -32,6 +32,12 @@ Passing `Accept: text/markdown` or `?format=markdown` on any single-record REST 
 
 All public single-record endpoints emit strong `ETag` headers, `Cache-Control: public, max-age=60, stale-while-revalidate=300` (configurable globally via `PUBLIC_CACHE_MAX_AGE` or per content type via `constants.cache_seconds`), and return `304 Not Modified` on matching `If-None-Match` requests (RFC 9110). Draft and signed-preview responses always emit `Cache-Control: private, no-store`.
 
+### OpenAPI 3.1, TypeScript codegen, and `?expand=`
+
+- **OpenAPI 3.1:** fetch `GET /api/v1/openapi.json` for a live OpenAPI 3.1.0 specification generated from your loaded YAML schema.
+- **TypeScript codegen:** run `seder codegen ts --out ./src/seder-types.d.ts` (or `seder codegen openapi --out ./openapi.json`) without requiring a running database.
+- **Bounded relation expansion:** pass `?expand=cover,author.team` (maximum depth `2`, cycle-protected, published targets only) on public REST list, single-record, slug, or singleton endpoints to hydrate related records and media under `_expanded`.
+
 ## Authenticated writes and concurrency
 
 Mint a personal API bearer token under **My account** (`/admin/account`) and send `Authorization: Bearer <token>`:

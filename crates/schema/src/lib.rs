@@ -30,6 +30,65 @@ pub struct Registry {
     pub components: IndexMap<String, RecordType>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub forms: IndexMap<String, FormDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<WebhookDefinition>,
+}
+
+/// Content lifecycle events that can trigger outbound webhooks (ADR 0018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum WebhookEvent {
+    #[serde(rename = "record.published")]
+    RecordPublished,
+    #[serde(rename = "record.unpublished")]
+    RecordUnpublished,
+    #[serde(rename = "record.deleted")]
+    RecordDeleted,
+}
+
+impl WebhookEvent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecordPublished => "record.published",
+            Self::RecordUnpublished => "record.unpublished",
+            Self::RecordDeleted => "record.deleted",
+        }
+    }
+}
+
+/// Content-type filter for a webhook (`"*"` for all types, or a list of type keys).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum WebhookTypes {
+    All(String),
+    List(Vec<String>),
+}
+
+impl Default for WebhookTypes {
+    fn default() -> Self {
+        Self::All("*".to_string())
+    }
+}
+
+impl WebhookTypes {
+    pub fn matches(&self, record_type: &str) -> bool {
+        match self {
+            Self::All(pattern) => pattern == "*",
+            Self::List(types) => types.iter().any(|t| t == "*" || t == record_type),
+        }
+    }
+}
+
+/// A YAML-configured outbound content lifecycle webhook (ADR 0018).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookDefinition {
+    pub name: String,
+    pub url: String,
+    pub events: Vec<WebhookEvent>,
+    #[serde(default)]
+    pub types: WebhookTypes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
 
 /// Email notification settings for a YAML-defined form (ADR 0010).

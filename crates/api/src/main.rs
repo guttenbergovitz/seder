@@ -7,7 +7,9 @@ use storage::Repository;
 
 mod admin;
 mod auth;
+mod codegen;
 mod content_sync;
+mod cors;
 mod graphql;
 mod init;
 mod llms;
@@ -34,7 +36,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -54,6 +56,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
                 "Initialised Seder starter project in '{}'.\nNext steps:\n  1. Copy .env.example to .env and set ADMIN_PASSWORD\n  2. Run `seder` and open http://127.0.0.1:3000/admin",
                 dir.display()
             );
+            return Ok(());
+        }
+        Some("codegen") => {
+            codegen::run_cli(&args)?;
             return Ok(());
         }
         _ => {}

@@ -92,6 +92,21 @@ fn visit(
         let section_name = section
             .as_str()
             .ok_or_else(|| format!("{}: section must be a string", path.display()))?;
+        if section_name == "webhooks" {
+            let Value::Sequence(items) = values else {
+                return Err(
+                    format!("{}: section 'webhooks' must be a list", path.display()).into(),
+                );
+            };
+            let target = merged
+                .entry(section.clone())
+                .or_insert_with(|| Value::Sequence(Vec::new()));
+            let Value::Sequence(target) = target else {
+                return Err("Invalid combined schema".into());
+            };
+            target.extend(items);
+            continue;
+        }
         if !matches!(
             section_name,
             "collections" | "singletons" | "taxonomies" | "components" | "forms"

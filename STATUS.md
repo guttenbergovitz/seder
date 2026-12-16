@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-16
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.39.3
+**Release:** 0.40.0
 
 ## Verified implementation
 
@@ -54,7 +54,7 @@ component catalogue (`/design-system`).
 
 ### APIs, forms, and access control
 
-- **Headless APIs:** REST `/api/v1` (ADR 0069, with RFC 9110 `ETag` / `304 Not Modified` and `Cache-Control` on public endpoints), GraphQL `/graphql` (ADR 0058),
+- **Headless APIs:** REST `/api/v1` (ADR 0069, with RFC 9110 `ETag` / `304 Not Modified` and `Cache-Control`, `/api/v1/openapi.json`, `seder codegen ts`, bounded `?expand=` under ADR 0082, opt-in `CORS_ALLOWED_ORIGINS`, and YAML content lifecycle `webhooks:` under ADR 0018), GraphQL `/graphql` (ADR 0058),
   native Streamable HTTP MCP `/mcp` (ADR 0077), LLM-friendly delivery
   (`/llms.txt`, `/llms-full.txt`, `Accept: text/markdown` / `?format=markdown`,
   and MCP Resources `seder://llms.txt` & `seder://content/{type}/{slug_or_id}`
