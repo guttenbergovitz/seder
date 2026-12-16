@@ -353,12 +353,20 @@ async fn handle_mcp(
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "ping" => rpc_ok(request.id, json!({})),
         "resources/list" => {
-            let mut resources = vec![json!({
-                "uri": "seder://schema",
-                "name": "Seder content schema",
-                "description": "Complete content type registry including collections, components, vocabularies, singletons, and locales.",
-                "mimeType": "application/json"
-            })];
+            let mut resources = vec![
+                json!({
+                    "uri": "seder://schema",
+                    "name": "Seder content schema",
+                    "description": "Complete content type registry including collections, components, vocabularies, singletons, and locales.",
+                    "mimeType": "application/json"
+                }),
+                json!({
+                    "uri": "seder://llms.txt",
+                    "name": "Published content index (llms.txt)",
+                    "description": "Token-efficient Markdown index of all published records across collections, taxonomies, and singletons.",
+                    "mimeType": "text/markdown"
+                }),
+            ];
             for (key, def) in state.registry.all_types() {
                 resources.push(json!({
                     "uri": format!("seder://schema/{key}"),
@@ -369,10 +377,116 @@ async fn handle_mcp(
             }
             rpc_ok(request.id, json!({ "resources": resources }))
         }
+        "resources/templates/list" => rpc_ok(
+            request.id,
+            json!({
+                "resourceTemplates": [{
+                    "uriTemplate": "seder://content/{type}/{slug_or_id}",
+                    "name": "Canonical Markdown record",
+                    "description": "Deterministic Markdown + YAML frontmatter with revision, updated_at, locale, and SHA-256 content_hash provenance. Append ?locale=<code> for a specific locale.",
+                    "mimeType": "text/markdown"
+                }]
+            }),
+        ),
         "resources/read" => {
             let Some(uri) = request.params.get("uri").and_then(Value::as_str) else {
                 return rpc_error(request.id, -32602, "Missing required 'uri' parameter.");
             };
+            if uri == "seder://llms.txt" {
+                return match crate::llms::build_llms_index(&state).await {
+                    Ok(text) => rpc_ok(
+                        request.id,
+                        json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "text/markdown",
+                                "text": text
+                            }]
+                        }),
+                    ),
+                    Err(error) => rpc_error(request.id, -32603, &error),
+                };
+            }
+            if let Some(rest) = uri.strip_prefix("seder://content/") {
+                let (path_part, query_part) = match rest.split_once('?') {
+                    Some((p, q)) => (p, Some(q)),
+                    None => (rest, None),
+                };
+                let Some((record_type, slug_or_id)) = path_part.split_once('/') else {
+                    return rpc_error(
+                        request.id,
+                        -32602,
+                        "Expected URI format: seder://content/{type}/{slug_or_id}",
+                    );
+                };
+                if state.registry.get_type(record_type).is_none() {
+                    return rpc_error(
+                        request.id,
+                        -32002,
+                        &format!("Unknown content type '{record_type}'."),
+                    );
+                }
+                let policy = state.service.resolve_policy(record_type, &user.role).await;
+                let locale = query_part.and_then(|qs| {
+                    qs.split('&')
+                        .find_map(|pair| pair.strip_prefix("locale="))
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                });
+                let found = match state
+                    .service
+                    .public_record_by_slug(record_type, slug_or_id, locale)
+                    .await
+                {
+                    Ok(Some(resolved)) => Ok(Some(resolved)),
+                    Ok(None) => state
+                        .service
+                        .public_record_view_localized(slug_or_id, locale)
+                        .await
+                        .map(|opt| opt.filter(|r| r.record.record_type == record_type)),
+                    Err(error) => Err(error),
+                };
+                return match found {
+                    Ok(Some(mut resolved)) => {
+                        if !policy.allows_record(
+                            Action::Read,
+                            Some(&user.id),
+                            resolved.record.created_by.as_deref(),
+                        ) {
+                            return rpc_error(
+                                request.id,
+                                -32003,
+                                "Insufficient permissions to read this record.",
+                            );
+                        }
+                        resolved.record = policy.filter_read_record(resolved.record);
+                        let (text, content_hash) =
+                            crate::llms::render_record_markdown(&state.content_registry, &resolved);
+                        rpc_ok(
+                            request.id,
+                            json!({
+                                "contents": [{
+                                    "uri": uri,
+                                    "mimeType": "text/markdown",
+                                    "text": text,
+                                    "_meta": {
+                                        "revision": resolved.record.revision,
+                                        "updated_at": resolved.record.updated_at,
+                                        "locale": resolved.resolved_locale,
+                                        "content_hash": content_hash
+                                    }
+                                }]
+                            }),
+                        )
+                    }
+                    Ok(None) => rpc_error(
+                        request.id,
+                        -32002,
+                        &format!("Published record '{slug_or_id}' not found in '{record_type}'."),
+                    ),
+                    Err(error) => rpc_error(request.id, -32603, &error.to_string()),
+                };
+            }
             let payload = if uri == "seder://schema" {
                 serde_json::to_value(state.registry.as_ref()).unwrap_or(Value::Null)
             } else if let Some(type_key) = uri.strip_prefix("seder://schema/") {

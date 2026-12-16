@@ -9,6 +9,7 @@ mod admin;
 mod auth;
 mod graphql;
 mod init;
+mod llms;
 mod mcp;
 mod migrate;
 mod preview_token;

@@ -451,6 +451,7 @@ struct ReadQuery {
     #[serde(default)]
     draft: bool,
     locale: Option<String>,
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -763,10 +764,12 @@ async fn list_content(
 #[derive(Default, Deserialize)]
 struct SlugQuery {
     locale: Option<String>,
+    format: Option<String>,
 }
 
 async fn get_content_by_slug(
     Extension(state): Extension<AppState>,
+    headers: HeaderMap,
     Path((record_type, slug)): Path<(String, String)>,
     Query(query): Query<SlugQuery>,
 ) -> Response {
@@ -783,7 +786,20 @@ async fn get_content_by_slug(
         .public_record_by_slug(&record_type, &slug, query.locale.as_deref())
         .await
     {
-        Ok(Some(resolved)) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Ok(Some(resolved)) => {
+            if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
+                return crate::llms::markdown_record_response(
+                    &state.content_registry,
+                    &resolved,
+                    true,
+                );
+            }
+            let mut response = (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+            response
+                .headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept"));
+            response
+        }
         Ok(None) => problem(
             StatusCode::NOT_FOUND,
             "Not found",
@@ -828,6 +844,13 @@ async fn get_content(
                     return forbidden_ownership_response(&user.role, &record_type);
                 }
                 resolved.record = policy.filter_read_record(resolved.record);
+                if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
+                    return crate::llms::markdown_record_response(
+                        &state.content_registry,
+                        &resolved,
+                        false,
+                    );
+                }
                 let etag = format!("\"{}\"", resolved.record.revision);
                 let mut response =
                     (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
@@ -855,8 +878,18 @@ async fn get_content(
         .await
     {
         Ok(Some(resolved)) if resolved.record.record_type == record_type => {
+            if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
+                return crate::llms::markdown_record_response(
+                    &state.content_registry,
+                    &resolved,
+                    true,
+                );
+            }
             let etag = format!("\"{}\"", resolved.record.revision);
             let mut response = (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+            response
+                .headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept"));
             if let Ok(value) = HeaderValue::from_str(&etag) {
                 response.headers_mut().insert(header::ETAG, value);
             }
@@ -916,6 +949,13 @@ async fn get_singleton(
         {
             Ok(Some(mut resolved)) => {
                 resolved.record = policy.filter_read_record(resolved.record);
+                if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
+                    return crate::llms::markdown_record_response(
+                        &state.content_registry,
+                        &resolved,
+                        false,
+                    );
+                }
                 let mut response =
                     (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
                 response.headers_mut().insert(
@@ -938,7 +978,20 @@ async fn get_singleton(
         .public_singleton_view_localized(&record_type, query.locale.as_deref())
         .await
     {
-        Ok(Some(resolved)) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Ok(Some(resolved)) => {
+            if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
+                return crate::llms::markdown_record_response(
+                    &state.content_registry,
+                    &resolved,
+                    true,
+                );
+            }
+            let mut response = (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+            response
+                .headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept"));
+            response
+        }
         Ok(None) => problem(
             StatusCode::NOT_FOUND,
             "Not found",

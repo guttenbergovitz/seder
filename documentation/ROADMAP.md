@@ -77,14 +77,17 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   running all 13 `storage` integration tests, plus `seder roles export` and
   `seder roles import` (YAML/JSON, `--dry-run`) for promoting custom role
   matrices between environments.
+- **LLM-Friendly Canonical Delivery (`seder-aze.62`, [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)):**
+  `/llms.txt` and `/llms-full.txt` published indexes, deterministic
+  ProseMirror-to-Markdown + YAML frontmatter projection via
+  `Accept: text/markdown` or `?format=markdown` with `X-Seder-Revision` and
+  `X-Seder-Content-Hash` headers, and MCP Resources (`seder://llms.txt` and
+  `seder://content/{type}/{slug_or_id}`).
 
 ## Next horizons (proposed — [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md))
 
 Tracked in Beads under `seder-aze`:
 
-- **LLM-friendly delivery (`seder-aze.62`):** optional `/llms.txt`,
-  deterministic Markdown + YAML frontmatter projection (`Accept: text/markdown`),
-  and MCP Resources (`seder://...`) with revision provenance.
 - **Canonical Git export/import & frugal Git-only mode (`seder-aze.63`):**
   deterministic `seder content export` / `import`, ephemeral SQLite `:memory:`
   boot from `CONTENT_DIR`, and optional one-way post-publish Git mirror.

@@ -18,7 +18,17 @@ curl "http://127.0.0.1:3000/api/v1/content/articles/by-slug/harbour-notes?locale
 # Full-text search and prefix autocomplete (diacritic-insensitive)
 curl "http://127.0.0.1:3000/api/v1/search?q=latarnia&locale=pl"
 curl "http://127.0.0.1:3000/api/v1/search/suggest?q=gdans&locale=pl&limit=8"
+
+# Token-efficient Markdown + YAML frontmatter (with SHA-256 content hash)
+curl -H "Accept: text/markdown" \
+  "http://127.0.0.1:3000/api/v1/content/articles/by-slug/harbour-notes"
+
+# LLM discovery indexes
+curl "http://127.0.0.1:3000/llms.txt"
+curl "http://127.0.0.1:3000/llms-full.txt"
 ```
+
+Passing `Accept: text/markdown` or `?format=markdown` on any single-record REST endpoint (`/content/{type}/{id}`, `/content/{type}/by-slug/{slug}`, or `/singletons/{type}`) returns deterministic Markdown with YAML frontmatter plus `X-Seder-Revision`, `X-Seder-Content-Hash`, and `Vary: Accept` headers.
 
 ## Authenticated writes and concurrency
 

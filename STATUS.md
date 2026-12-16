@@ -55,7 +55,10 @@ component catalogue (`/design-system`).
 ### APIs, forms, and access control
 
 - **Headless APIs:** REST `/api/v1` (ADR 0069), GraphQL `/graphql` (ADR 0058),
-  native Streamable HTTP MCP `/mcp` (ADR 0077), and signed consumer draft
+  native Streamable HTTP MCP `/mcp` (ADR 0077), LLM-friendly delivery
+  (`/llms.txt`, `/llms-full.txt`, `Accept: text/markdown` / `?format=markdown`,
+  and MCP Resources `seder://llms.txt` & `seder://content/{type}/{slug_or_id}`
+  with SHA-256 `content_hash` provenance), and signed consumer draft
   previews (ADR 0079: short-lived HMAC-SHA256 tokens via
   `POST /api/v1/content/{type}/{id}/preview-token`, `GET /api/v1/preview/{token}`,
   and Admin **Live preview ↗** redirects). MCP supports schema introspection,
@@ -122,7 +125,6 @@ Durable tasks and priorities live in Beads (`bd ready`). Current open horizons
 
 | Area | Beads | Scope |
 | --- | --- | --- |
-| LLM-friendly delivery | `seder-aze.62` | Optional `/llms.txt`, deterministic Markdown projection (`Accept: text/markdown`), and MCP Resources with revision provenance. |
 | Canonical Git export & frugal mode | `seder-aze.63` | Deterministic `seder content export` / `import` (YAML/JSON + Markdown), ephemeral SQLite `:memory:` boot from `CONTENT_DIR`, and optional one-way post-publish Git mirror. |
 | S3-compatible media & Litestream | `seder-aze.64` | Optional S3 backend (`MEDIA_S3_*` for R2/Hetzner/B2/S3) in `MediaStore` / Murklet and Litestream SQLite-to-R2 deployment guide. |
 | Optional BYOK AI editorial assistant | `seder-aze.65` | Opt-in **Settings → AI assistant** (provider/model/API key) and schema-validated **Draft with AI** prompt generation in the Admin editor (always human-in-the-loop). |

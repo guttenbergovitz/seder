@@ -872,6 +872,269 @@ fn error(path: &str, message: impl Into<String>) -> FieldError {
     }
 }
 
+/// Deterministically renders a validated ProseMirror JSON document (or
+/// standalone `table` node) as clean, token-efficient Markdown for LLM
+/// delivery (`/llms.txt`, `Accept: text/markdown`, and MCP Resources; ADR 0081).
+pub fn render_markdown(node: &Value) -> String {
+    let mut out = String::new();
+    render_md_block(node, &mut out, 0);
+    out.trim().to_string()
+}
+
+fn render_md_block(node: &Value, out: &mut String, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let kind = node.get("type").and_then(Value::as_str).unwrap_or_default();
+    let children = node
+        .get("content")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    match kind {
+        "doc" => {
+            for (idx, child) in children.iter().enumerate() {
+                if idx > 0 && !out.ends_with("\n\n") {
+                    if out.ends_with('\n') {
+                        out.push('\n');
+                    } else {
+                        out.push_str("\n\n");
+                    }
+                }
+                render_md_block(child, out, depth + 1);
+            }
+        }
+        "paragraph" => {
+            render_md_inlines(children, out);
+        }
+        "heading" => {
+            let level = node
+                .get("attrs")
+                .and_then(|a| a.get("level"))
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .clamp(1, 6) as usize;
+            for _ in 0..level {
+                out.push('#');
+            }
+            out.push(' ');
+            render_md_inlines(children, out);
+        }
+        "blockquote" => {
+            let mut inner = String::new();
+            for (idx, child) in children.iter().enumerate() {
+                if idx > 0 {
+                    inner.push_str("\n\n");
+                }
+                render_md_block(child, &mut inner, depth + 1);
+            }
+            for (idx, line) in inner.trim().lines().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                if line.is_empty() {
+                    out.push('>');
+                } else {
+                    out.push_str("> ");
+                    out.push_str(line);
+                }
+            }
+        }
+        "bulletList" | "orderedList" => {
+            let ordered = kind == "orderedList";
+            for (idx, item) in children.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                let prefix = if ordered {
+                    format!("{}. ", idx + 1)
+                } else {
+                    "- ".to_string()
+                };
+                let mut item_text = String::new();
+                let item_children = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                for (c_idx, child) in item_children.iter().enumerate() {
+                    if c_idx > 0 {
+                        item_text.push('\n');
+                    }
+                    render_md_block(child, &mut item_text, depth + 1);
+                }
+                for (l_idx, line) in item_text.trim().lines().enumerate() {
+                    if l_idx == 0 {
+                        out.push_str(&prefix);
+                        out.push_str(line);
+                    } else {
+                        out.push('\n');
+                        out.push_str("  ");
+                        out.push_str(line);
+                    }
+                }
+            }
+        }
+        "horizontalRule" => out.push_str("---"),
+        "image" => {
+            let attrs = node.get("attrs");
+            let alt = attrs
+                .and_then(|a| a.get("alt"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let src = attrs
+                .and_then(|a| a.get("media_id").or_else(|| a.get("id")))
+                .and_then(Value::as_str)
+                .map(|id| format!("/media/{id}/large.webp"))
+                .or_else(|| {
+                    attrs
+                        .and_then(|a| a.get("src"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            if !src.is_empty() {
+                out.push_str(&format!("![{alt}]({src})"));
+                if let Some(caption) = attrs
+                    .and_then(|a| a.get("caption"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                {
+                    out.push_str(&format!("\n*{caption}*"));
+                }
+            }
+        }
+        "table" => {
+            render_md_table(children, out);
+        }
+        "video" | "embed" | "map" => {
+            let attrs = node.get("attrs");
+            let url = attrs
+                .and_then(|a| a.get("url").or_else(|| a.get("href")))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let title = attrs
+                .and_then(|a| a.get("title").or_else(|| a.get("label")))
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(url);
+            if !url.is_empty() {
+                out.push_str(&format!("[{title}]({url})"));
+            }
+        }
+        _ => {
+            for (idx, child) in children.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str("\n\n");
+                }
+                render_md_block(child, out, depth + 1);
+            }
+        }
+    }
+}
+
+fn render_md_table(rows: &[Value], out: &mut String) {
+    let mut rendered_rows: Vec<Vec<String>> = Vec::new();
+    for row in rows {
+        if row.get("type").and_then(Value::as_str) != Some("tableRow") {
+            continue;
+        }
+        let cells = row
+            .get("content")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let mut line = Vec::new();
+        for cell in cells {
+            let mut text = String::new();
+            let cell_children = cell
+                .get("content")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            for (idx, child) in cell_children.iter().enumerate() {
+                if idx > 0 {
+                    text.push(' ');
+                }
+                render_md_block(child, &mut text, 1);
+            }
+            line.push(text.trim().replace('\n', " ").replace('|', "\\|"));
+        }
+        if !line.is_empty() {
+            rendered_rows.push(line);
+        }
+    }
+    let Some(cols) = rendered_rows.iter().map(Vec::len).max().filter(|&n| n > 0) else {
+        return;
+    };
+    for (idx, row) in rendered_rows.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push('|');
+        for col in 0..cols {
+            let cell = row.get(col).map_or("", String::as_str);
+            out.push(' ');
+            out.push_str(cell);
+            out.push_str(" |");
+        }
+        if idx == 0 {
+            out.push('\n');
+            out.push('|');
+            for _ in 0..cols {
+                out.push_str(" --- |");
+            }
+        }
+    }
+}
+
+fn render_md_inlines(nodes: &[Value], out: &mut String) {
+    for node in nodes {
+        match node.get("type").and_then(Value::as_str) {
+            Some("hardBreak") => out.push('\n'),
+            Some("text") => {
+                let Some(text) = node.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut rendered = text.to_string();
+                let marks = node
+                    .get("marks")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                let mut href: Option<&str> = None;
+                let mut is_code = false;
+                let mut is_bold = false;
+                let mut is_italic = false;
+                for mark in marks {
+                    match mark.get("type").and_then(Value::as_str) {
+                        Some("code") => is_code = true,
+                        Some("bold" | "strong") => is_bold = true,
+                        Some("italic" | "em") => is_italic = true,
+                        Some("link") => {
+                            href = mark
+                                .get("attrs")
+                                .and_then(|a| a.get("href"))
+                                .and_then(Value::as_str);
+                        }
+                        _ => {}
+                    }
+                }
+                if is_code {
+                    rendered = format!("`{rendered}`");
+                }
+                if is_italic {
+                    rendered = format!("*{rendered}*");
+                }
+                if is_bold {
+                    rendered = format!("**{rendered}**");
+                }
+                if let Some(url) = href {
+                    rendered = format!("[{rendered}]({url})");
+                }
+                out.push_str(&rendered);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

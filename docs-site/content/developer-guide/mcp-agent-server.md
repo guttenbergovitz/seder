@@ -6,6 +6,17 @@ weight = 5
 
 Seder includes a native **Model Context Protocol (MCP)** server at `POST /mcp` (Streamable HTTP, JSON-RPC 2.0, zero external SDK dependencies). It lets AI agents inspect your live content schema, validate generated JSON documents against real database constraints, search drafts, and optionally author drafts.
 
+## MCP Resources
+
+In addition to tools, `/mcp` exposes read-only resources via `resources/list`, `resources/templates/list`, and `resources/read`:
+
+| URI / Template | MIME type | Description |
+| --- | --- | --- |
+| `seder://schema` | `application/json` | Complete YAML-derived content registry. |
+| `seder://schema/{type}` | `application/json` | Field schema and block variants for one content type. |
+| `seder://llms.txt` | `text/markdown` | Canonical published content index for LLM discovery. |
+| `seder://content/{type}/{slug_or_id}` | `text/markdown` | Deterministic Markdown + YAML frontmatter with `_meta` provenance (`revision`, `updated_at`, `published_at`, `locale`, `content_hash`). Append `?locale=<code>` for a specific locale. |
+
 ## Authentication and policy
 
 Every request to `POST /mcp` requires a personal API bearer token (`Authorization: Bearer <token>`). Access is governed by both the user's role/field permissions and the global workspace policy under **Settings → Agent access (MCP)** (`/admin/settings/mcp`):

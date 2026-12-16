@@ -331,6 +331,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         )
         .nest("/api/v1", crate::rest::router())
         .merge(crate::mcp::router())
+        .merge(crate::llms::router())
         .nest("/admin", login.merge(protected));
     let router = if catalogue_enabled {
         router.route("/design-system", get(catalogue::page))
