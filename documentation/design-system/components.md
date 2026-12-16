@@ -124,6 +124,10 @@ Identifiers and dates are secondary mono metadata.
 - Use a labelled icon button to edit a record. Preview is available from the editor.
 - Hide optional columns only at the mobile breakpoint; preserve the record
   title and available actions.
+- Shared `.ui-table` data tables (users, roles, revisions, Forms Inbox, audit
+  log, and documentation reference tables) hydrate `data-label` from `thead th`
+  and stack into labelled cards below `720px` via `.ui-table--stacked`, falling
+  back to `.ui-table-scroll` horizontal scroll when JavaScript is disabled.
 
 Dates should remain understandable and include the UTC marker where rendered.
 Do not use colour to substitute for a publication status label.

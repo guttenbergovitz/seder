@@ -6,6 +6,20 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.39.3] - 2026-12-16
+
+### Added
+
+- **Responsive stacked mobile tables (`.ui-table--stacked`) in the Seder design
+  system:**
+  - Data tables across the Admin UI (Users, Roles, Role fields, API tokens, MCP
+    tools, Revisions, Forms Inbox, Audit log) and the Zola documentation site
+    automatically hydrate `data-label` from `thead th` and stack into labelled
+    mobile cards below `720px`, with `.ui-table-scroll` fallback when JavaScript
+    is disabled.
+  - Added a **Mobile cards** preview option to the **Data table** specimen in
+    `/design-system`.
+
 ## [0.39.2] - 2026-12-16
 
 ### Added

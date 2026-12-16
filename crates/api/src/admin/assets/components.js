@@ -240,3 +240,17 @@ document.querySelectorAll('[data-dropzone]').forEach(zone => {
     });
   }
 }
+
+// Hydrate `.ui-table` cells with `data-label` from `thead th` for responsive mobile cards.
+document.querySelectorAll('table.ui-table').forEach(table => {
+  const headers = [...table.querySelectorAll('thead th')].map(th => th.textContent.trim());
+  if (headers.length === 0) return;
+  table.querySelectorAll('tbody tr').forEach(row => {
+    [...row.children].forEach((cell, idx) => {
+      if (!cell.hasAttribute('data-label') && headers[idx] !== undefined) {
+        cell.setAttribute('data-label', headers[idx]);
+      }
+    });
+  });
+  table.classList.add('ui-table--stacked');
+});

@@ -70,7 +70,7 @@ pub fn document(title: &str, body: &str) -> String {
 
 pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: &str) -> String {
     format!(
-        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='dark light'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=32'><link rel='stylesheet' href='/admin/assets/components.css?v=7'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||'royal'}}catch{{document.documentElement.dataset.theme='royal'}}</script><script src='/admin/assets/admin.js?v=25' defer></script><script src='/admin/assets/components.js?v=5' defer></script></head><body>{body}</body></html>",
+        "<!doctype html><html lang='en' data-theme-key='{theme_key}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='color-scheme' content='dark light'><title>{} · Seder</title><link rel='icon' href='/admin/assets/favicon.svg' type='image/svg+xml'><link rel='stylesheet' href='/admin/assets/admin.css?v=32'><link rel='stylesheet' href='/admin/assets/components.css?v=8'>{assets}<script>try{{document.documentElement.dataset.theme=localStorage.getItem(document.documentElement.dataset.themeKey)||'royal'}}catch{{document.documentElement.dataset.theme='royal'}}</script><script src='/admin/assets/admin.js?v=25' defer></script><script src='/admin/assets/components.js?v=6' defer></script></head><body>{body}</body></html>",
         escape_html(title)
     )
 }

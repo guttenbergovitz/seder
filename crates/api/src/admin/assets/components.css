@@ -310,6 +310,137 @@
   white-space: nowrap;
 }
 .ui-table-scroll--compact :is(th, td) { padding: 8px 12px; }
+
+/* Responsive stacked mobile cards for `.ui-table--stacked` (automatic <= 720px,
+   or forced via `.ui-table-scroll--stacked` in the `/design-system` catalogue). */
+.ui-table-scroll--stacked .ui-table--stacked thead {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.ui-table-scroll--stacked .ui-table--stacked,
+.ui-table-scroll--stacked .ui-table--stacked tbody {
+  display: block;
+  width: 100%;
+}
+.ui-table-scroll--stacked .ui-table--stacked tbody tr {
+  display: grid;
+  gap: var(--space-3, 0.75rem);
+  padding: var(--space-4, 1rem);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.ui-table-scroll--stacked .ui-table--stacked tbody tr:last-child {
+  border-bottom: 0;
+}
+.ui-table-scroll--stacked .ui-table--stacked tbody th,
+.ui-table-scroll--stacked .ui-table--stacked tbody td {
+  display: block;
+  padding: 0;
+  border-bottom: 0;
+  text-align: left;
+  vertical-align: top;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+.ui-table-scroll--stacked .ui-table--stacked tbody :is(th, td)[data-label]::before {
+  content: attr(data-label);
+  display: block;
+  margin-bottom: 3px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  line-height: 1.3;
+}
+.ui-table-scroll--stacked .ui-table--stacked tbody :is(th, td)[data-label='']::before {
+  display: none;
+}
+.ui-table-scroll--stacked .ui-table--stacked .ui-table__cell--mono {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ui-table-scroll--stacked .ui-table--stacked .ui-table__cell--actions {
+  width: auto;
+  text-align: left;
+  white-space: normal;
+  padding-top: var(--space-1, 0.25rem);
+}
+
+@media (max-width: 720px) {
+  .ui-table-scroll:has(.ui-table--stacked) {
+    overflow-x: clip;
+  }
+  .ui-table--stacked thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .ui-table--stacked,
+  .ui-table--stacked tbody {
+    display: block;
+    width: 100%;
+  }
+  .ui-table--stacked tbody tr {
+    display: grid;
+    gap: var(--space-3, 0.75rem);
+    padding: var(--space-4, 1rem);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .ui-table--stacked tbody tr:last-child {
+    border-bottom: 0;
+  }
+  .ui-table--stacked tbody th,
+  .ui-table--stacked tbody td {
+    display: block;
+    padding: 0;
+    border-bottom: 0;
+    text-align: left;
+    vertical-align: top;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+  .ui-table--stacked tbody :is(th, td)[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 3px;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    line-height: 1.3;
+  }
+  .ui-table--stacked tbody :is(th, td)[data-label='']::before {
+    display: none;
+  }
+  .ui-table--stacked .ui-table__cell--mono {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .ui-table--stacked .ui-table__cell--actions {
+    width: auto;
+    text-align: left;
+    white-space: normal;
+    padding-top: var(--space-1, 0.25rem);
+  }
+}
 .ui-dialog {
   width: min(440px, calc(100% - 32px));
   max-width: none;

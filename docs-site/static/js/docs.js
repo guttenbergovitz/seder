@@ -25,6 +25,26 @@
     menuBtn.setAttribute('aria-expanded', String(Boolean(open)));
   });
 
+  // Upgrade prose tables to Seder's shared responsive mobile card table primitive.
+  document.querySelectorAll('.docs-prose table').forEach(table => {
+    const headers = [...table.querySelectorAll('thead th')].map(th => th.textContent.trim());
+    if (headers.length === 0) return;
+    table.classList.add('ui-table', 'ui-table--stacked');
+    if (!table.parentElement?.classList.contains('ui-table-scroll')) {
+      const wrap = document.createElement('div');
+      wrap.className = 'ui-table-scroll docs-table-wrap';
+      table.parentNode.insertBefore(wrap, table);
+      wrap.appendChild(table);
+    }
+    table.querySelectorAll('tbody tr').forEach(row => {
+      [...row.children].forEach((cell, idx) => {
+        if (!cell.hasAttribute('data-label') && headers[idx] !== undefined) {
+          cell.setAttribute('data-label', headers[idx]);
+        }
+      });
+    });
+  });
+
   // Search modal (⌘K / Ctrl+K) powered by Zola's search_index.en.js + elasticlunr.
   const dialog = document.querySelector('[data-search-dialog]');
   const openBtn = document.querySelector('[data-search-open]');
