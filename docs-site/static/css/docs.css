@@ -290,8 +290,7 @@ button { cursor: pointer; font: inherit; color: inherit; }
   min-height: calc(100dvh - 68px);
 }
 .docs-shell--home {
-  display: block;
-  max-width: 1080px;
+  grid-template-columns: 272px minmax(0, 1fr);
 }
 
 .docs-sidebar {

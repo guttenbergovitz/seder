@@ -15,7 +15,7 @@ Drag and drop files directly onto the dropzone at the top of the Media library, 
 Open any image record to set:
 
 - **Alternative text (`alt`):** default description used by consuming applications. Rich-text image inserts can also set per-use alt text and captions.
-- **Focal point:** click on the image preview to mark the subject. Seder's embedded Murklet engine automatically crops derivative presets (`/media/{id}/{preset}.{ext}`) around that focal point so portraits and key details are never cut off.
+- **Focal point:** click on the image preview to mark the subject. Seder's embedded Murklet engine automatically crops derivative presets (`/media/{id}/{preset}.webp`) around that focal point so portraits and key details are never cut off. For custom preset configuration and API response shapes, see [Media and Murklet image processing](@/developer-guide/media-and-murklet.md).
 
 ## Safe deletion
 

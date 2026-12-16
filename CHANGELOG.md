@@ -6,6 +6,32 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.36.1] - 2026-12-16
+
+### Added
+
+- Exhaustive **Field types reference** (`docs-site/content/developer-guide/field-types.md`)
+  documenting all 22 YAML field types, options, defaults, validation rules, and
+  stored JSON shapes.
+- **Architecture and stack** guide (`docs-site/content/getting-started/architecture.md`)
+  explaining Seder's core architectural principles, four-crate workspace layout,
+  and technology stack rationale.
+- **Media and Murklet image processing** reference
+  (`docs-site/content/developer-guide/media-and-murklet.md`) covering upload
+  content sniffing, draft/published URLs, focal-point cropping, built-in presets
+  (`thumb`, `card`, `large`), custom `MEDIA_PRESETS` TOML, and API `variants`.
+- Prominent link to the live Zola documentation (`https://guttenbergovitz.github.io/seder/`)
+  at the top of `README.md`.
+
+### Changed
+
+- Redesigned the documentation landing page (`docs-site/templates/index.html`)
+  with the full navigation sidebar, a calmer informative introduction, and a
+  structured "How Seder is organised" overview table.
+- Expanded **Content modelling**, **Forms and SMTP mailer**, **Configuration**,
+  **Localisation architecture**, and **Accounts, roles, and permissions** with
+  complete option tables, YAML/REST examples, and practical custom-role recipes.
+
 ## [0.36.0] - 2026-12-16
 
 ### Added

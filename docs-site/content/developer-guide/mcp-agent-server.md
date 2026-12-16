@@ -1,7 +1,7 @@
 +++
 title = "MCP agent server"
 description = "Connect AI agents and layout builders to Seder's native Streamable HTTP MCP endpoint."
-weight = 4
+weight = 5
 +++
 
 Seder includes a native **Model Context Protocol (MCP)** server at `POST /mcp` (Streamable HTTP, JSON-RPC 2.0, zero external SDK dependencies). It lets AI agents inspect your live content schema, validate generated JSON documents against real database constraints, search drafts, and optionally author drafts.

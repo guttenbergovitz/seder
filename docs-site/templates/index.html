@@ -2,15 +2,32 @@
 
 {% block layout %}
 <div class="docs-shell docs-shell--home">
+  <aside class="docs-sidebar" data-docs-sidebar aria-label="Documentation navigation">
+    {% set groups = ["getting-started", "user-guide", "developer-guide"] %}
+    {% for slug in groups %}
+      {% set sec = get_section(path=slug ~ "/_index.md") %}
+      <div class="docs-nav__group">
+        <a class="docs-nav__heading" href="{{ sec.permalink }}">{{ sec.title }}</a>
+        <ul class="docs-nav__list">
+          {% for item in sec.pages %}
+            <li>
+              <a class="docs-nav__link" href="{{ item.permalink }}">{{ item.title }}</a>
+            </li>
+          {% endfor %}
+        </ul>
+      </div>
+    {% endfor %}
+  </aside>
+
   <main class="docs-main ui-stack u-gap-large">
     <section class="docs-hero ui-stack">
       <p class="eyebrow">Seder CMS Handbook · v{{ config.extra.version }}</p>
-      <h1>A little order in a world of content.</h1>
-      <p class="docs-lead">Seder is a self-hosted, headless-first CMS compiled to a single Rust binary. Define your content model in YAML, run on SQLite or PostgreSQL, and serve consuming applications via REST, GraphQL, and native MCP.</p>
+      <h1>Documentation</h1>
+      <p class="docs-lead">Seder is a self-hosted, headless content management system compiled to a single Rust binary. Content structures are declared in YAML, editorial records live in SQLite or PostgreSQL, and consuming applications read content through REST, GraphQL, or MCP.</p>
       <div class="ui-cluster u-gap-small">
         <a class="button button-primary" href="{{ get_url(path='@/getting-started/quick-start.md') }}">Quick start</a>
-        <a class="button button-secondary" href="{{ get_url(path='@/user-guide/_index.md') }}">User guide</a>
-        <a class="button button-secondary" href="{{ get_url(path='@/developer-guide/_index.md') }}">Developer guide</a>
+        <a class="button button-secondary" href="{{ get_url(path='@/developer-guide/content-modelling.md') }}">Content modelling</a>
+        <a class="button button-secondary" href="{{ get_url(path='@/developer-guide/field-types.md') }}">Field types reference</a>
       </div>
     </section>
 
@@ -21,35 +38,45 @@
         <a class="docs-card" href="{{ sec.permalink }}">
           <h2>{{ sec.title }}</h2>
           <p>{{ sec.description }}</p>
-          <span class="docs-card__cta">Read {{ sec.title | lower }} →</span>
+          <span class="docs-card__cta">Browse {{ sec.title | lower }} →</span>
         </a>
       {% endfor %}
     </section>
 
-    <section class="ui-box ui-stack u-gap-small">
-      <p class="eyebrow">At a glance</p>
-      <div class="ui-stat-grid">
-        <div class="ui-stat">
-          <span class="ui-stat__label">Deployment</span>
-          <strong class="ui-stat__value">1 binary</strong>
-          <span class="ui-stat__note">SQLite default · PostgreSQL parity</span>
-        </div>
-        <div class="ui-stat">
-          <span class="ui-stat__label">Delivery APIs</span>
-          <strong class="ui-stat__value">REST · GQL · MCP</strong>
-          <span class="ui-stat__note">Headless-first, shared domain rules</span>
-        </div>
-        <div class="ui-stat">
-          <span class="ui-stat__label">Access control</span>
-          <strong class="ui-stat__value">Field-level</strong>
-          <span class="ui-stat__note">Custom roles &amp; own-record scopes</span>
-        </div>
-        <div class="ui-stat">
-          <span class="ui-stat__label">Localisation</span>
-          <strong class="ui-stat__value">3 modes</strong>
-          <span class="ui-stat__note">Shared, field overlays, document editions</span>
-        </div>
-      </div>
+    <section class="docs-prose">
+      <h2>How Seder is organised</h2>
+      <p>Seder separates code-owned structure from database-owned editorial state so schema changes stay reviewable in Git whilst editors work independently in the Admin workspace. Read <a href="{{ get_url(path='@/getting-started/architecture.md') }}">Architecture and stack</a> for the design rationale behind each layer.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Area</th>
+            <th>Where it lives</th>
+            <th>Reference</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Content model</strong></td>
+            <td>Collections, singletons, taxonomies, components, and forms declared in <code>contenttypes.yaml</code> (or imported files).</td>
+            <td><a href="{{ get_url(path='@/developer-guide/content-modelling.md') }}">Content modelling</a></td>
+          </tr>
+          <tr>
+            <td><strong>Field types</strong></td>
+            <td>22 validated field types covering scalars, rich text, tables, relations, repeatable collections, polymorphic blocks, media, location, and bounded JSON.</td>
+            <td><a href="{{ get_url(path='@/developer-guide/field-types.md') }}">Field types reference</a></td>
+          </tr>
+          <tr>
+            <td><strong>Editorial workspace</strong></td>
+            <td>Draft and published snapshots, revisions, scheduled release, localisation, media library, Forms Inbox, and custom roles stored in SQLite or PostgreSQL.</td>
+            <td><a href="{{ get_url(path='@/user-guide/workspace.md') }}">User guide</a></td>
+          </tr>
+          <tr>
+            <td><strong>Delivery &amp; configuration</strong></td>
+            <td>REST (<code>/api/v1</code>), GraphQL (<code>/graphql</code>), MCP (<code>/mcp</code>), signed draft previews, SMTP notifications, and runtime environment variables.</td>
+            <td><a href="{{ get_url(path='@/getting-started/configuration.md') }}">Configuration</a> · <a href="{{ get_url(path='@/developer-guide/rest-and-graphql.md') }}">REST &amp; GraphQL</a></td>
+          </tr>
+        </tbody>
+      </table>
     </section>
   </main>
 </div>

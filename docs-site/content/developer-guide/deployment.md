@@ -1,7 +1,7 @@
 +++
 title = "Deployment"
 description = "Build and run Seder in production as a single binary or container with SQLite or PostgreSQL."
-weight = 6
+weight = 8
 +++
 
 Seder compiles to one self-contained `seder` binary with all admin assets, fonts, icons, and Murklet image processing embedded.

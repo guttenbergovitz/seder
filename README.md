@@ -2,6 +2,8 @@
 
 **A little order in a world of content.**
 
+**Documentation:** [guttenbergovitz.github.io/seder](https://guttenbergovitz.github.io/seder/) — Quick start, User guide, Content modelling, Field types reference, and API guides.
+
 Seder is a self-hosted, headless-first CMS written in Rust. It compiles to a
 single `seder` binary, runs on SQLite out of the box (with full PostgreSQL
 parity), and pairs a declarative YAML content model with a calm, humanist
