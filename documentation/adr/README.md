@@ -107,4 +107,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0081 | [Frugal cloud architecture, optional Git/S3 layers, and LLM-native editorial workflows](0081-frugal-cloud-git-s3-and-llm-native-cms.md) | Accepted |
 | 0082 | [OpenAPI 3.1 specification, TypeScript codegen, and REST relation expansion](0082-openapi-typescript-codegen-and-rest-expand.md) | Accepted |
 | 0083 | [Soft delete (Trash) and retention lifecycle](0083-soft-delete-trash-and-retention.md) | Accepted |
-| 0084 | [Self-service password reset, TOTP 2FA, and optional OIDC SSO](0084-password-reset-totp-and-oidc-sso.md) | Proposed |
+| 0084 | [Optional OpenID Connect single sign-on](0084-oidc-single-sign-on.md) | Accepted |
