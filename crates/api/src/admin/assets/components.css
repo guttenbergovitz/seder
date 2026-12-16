@@ -304,6 +304,16 @@
   font-size: 12px;
   white-space: nowrap;
 }
+.ui-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-small);
+  margin: 0 0 var(--space-small);
+}
+.ui-inline-form:last-child {
+  margin-bottom: 0;
+}
 .ui-table__cell--actions {
   width: 1%;
   text-align: right;

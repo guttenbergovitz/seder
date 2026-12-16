@@ -188,6 +188,7 @@ pub fn admin_page(
         || active == Some("/settings/users")
         || active == Some("/settings/roles")
         || active == Some("/settings/audit")
+        || active == Some("/settings/trash")
         || active == Some("/settings/mcp")
         || active == Some("/settings/ai")
         || active.is_some_and(|key| registry.singletons.contains_key(key));
@@ -240,6 +241,21 @@ pub fn admin_page(
             ""
         },
         icon(Icon::Eye),
+        icon(Icon::ChevronRight),
+    ));
+    body.push_str(&format!(
+        "<a class='nav-link{}' href='/admin/settings/trash' data-tooltip='Trash'{}>{}<span>Trash</span>{}</a>",
+        if active == Some("/settings/trash") {
+            " active"
+        } else {
+            ""
+        },
+        if active == Some("/settings/trash") {
+            " aria-current='page'"
+        } else {
+            ""
+        },
+        icon(Icon::Trash),
         icon(Icon::ChevronRight),
     ));
     body.push_str(&format!(

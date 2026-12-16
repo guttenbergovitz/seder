@@ -11,6 +11,7 @@ mod roles;
 mod schedule;
 mod seo;
 pub(crate) mod settings;
+mod trash;
 mod ui;
 mod users;
 
@@ -320,6 +321,9 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             post(restore_record_revision),
         )
         .route("/settings/audit", get(audit_log_page))
+        .route("/settings/trash", get(trash::page))
+        .route("/settings/trash/{id}/restore", post(trash::restore))
+        .route("/settings/trash/{id}/purge", post(trash::purge))
         .route(
             "/settings/mcp",
             get(mcp_settings::page).post(mcp_settings::update),
@@ -2766,7 +2770,11 @@ async fn bulk_records(
         let ok = match bulk_action.as_str() {
             "publish" => state.service.publish(&id).await.unwrap_or(false),
             "unpublish" => state.service.unpublish(&id).await.unwrap_or(false),
-            "delete" => state.service.delete_draft(&id).await.unwrap_or(false),
+            "delete" => state
+                .service
+                .delete_draft_by(&id, Some(&session.user_id))
+                .await
+                .unwrap_or(false),
             _ => false,
         };
         if ok {
@@ -2789,7 +2797,7 @@ async fn bulk_records(
     let verb = match bulk_action.as_str() {
         "publish" => "Published",
         "unpublish" => "Unpublished",
-        _ => "Deleted",
+        _ => "Moved to Trash:",
     };
     let summary = if skipped > 0 {
         format!("{verb} {succeeded} record(s); skipped {skipped}.")
@@ -2936,6 +2944,7 @@ async fn command_search(
     if session.role.can_manage_users() {
         push_workspace("Users & access", "/admin/settings/users", "Settings");
         push_workspace("Audit log", "/admin/settings/audit", "Settings");
+        push_workspace("Trash", "/admin/settings/trash", "Settings");
         push_workspace("Agent access (MCP)", "/admin/settings/mcp", "Settings");
         push_workspace("AI assistant", "/admin/settings/ai", "Settings");
     }
