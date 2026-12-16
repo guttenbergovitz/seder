@@ -6,6 +6,15 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.42.1] - 2026-12-16
+
+### Changed
+
+- Internal module layout only, with no change to routes, responses or behaviour:
+  `ContentService` is split into concern modules under `crates/application/src/service/`,
+  the admin and REST handlers are split out of `admin.rs` and `rest.rs` into
+  per-concern modules, and unit tests move to `tests.rs` files next to their modules.
+
 ## [0.42.0] - 2026-12-16
 
 ### Added
