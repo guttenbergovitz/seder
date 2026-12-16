@@ -5,7 +5,7 @@ dependencies, and priorities live in [Beads](guides/beads.md) (`bd ready`).
 The current verified state is in [STATUS.md](../STATUS.md); the historical
 Slice 0 baseline is preserved in the [capability assessment](product/assessment.md).
 
-## Completed slices (`v0.1.0` – `v0.38.0`)
+## Completed slices (`v0.1.0` – `v0.39.0`)
 
 - **Slice 0 — Repository assessment:** baseline audit, Bolt 5.2 research,
   [product charter](product/charter.md), and initial architecture ADRs.
@@ -92,15 +92,17 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   optional pure-Rust AWS SigV4 S3 backend (`MEDIA_S3_*` for R2/Hetzner/B2/MinIO/S3)
   in `MediaStore` with transparent local hydration for Murklet, plus Litestream
   SQLite-to-R2 and flat-file cloud deployment patterns in the handbook.
+- **Optional BYOK AI Editorial Assistant (`seder-aze.65`, [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)):**
+  opt-in **Settings → AI assistant** (`/admin/settings/ai` or `AI_*` env vars)
+  supporting OpenAI-compatible/Ollama, Anthropic, and Google Gemini, plus a
+  schema-aware **Draft with AI** modal in the record editor that populates
+  unsaved fields under full human review and `TypePolicy` field enforcement.
 
-## Next horizons (proposed — [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md))
+## Next horizons
 
-Tracked in Beads under `seder-aze`:
-
-- **Optional BYOK AI editorial assistant (`seder-aze.65`):** opt-in
-  **Settings → AI assistant** (configure provider, model, and API key) and a
-  schema-validated **Draft with AI** prompt helper in the Admin editor (always
-  saving as a draft for human review).
+All four pillars of [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)
+are implemented. Future tasks and priorities are tracked in [Beads](guides/beads.md)
+(`bd ready`).
 
 ## Governance
 

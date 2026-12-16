@@ -78,6 +78,17 @@ Configure these variables to enable **Live preview ↗** links from the Admin ed
 | `GIT_AUTO_PUSH` | `0` | Set to `1` to push mirror commits to `origin` (`GIT_BRANCH` when set). |
 | `GIT_BRANCH` | current branch | Target branch name for `GIT_AUTO_PUSH=1`. |
 
+## Optional BYOK AI editorial assistant
+
+Leave these unset (and **Settings → AI assistant** set to `Disabled`) for zero outbound AI requests. Setting `AI_PROVIDER` locks the settings panel to environment configuration:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AI_PROVIDER` | DB setting (`disabled`) | Provider: `disabled`, `openai_compatible` (OpenAI, OpenRouter, Ollama, Groq), `anthropic`, or `gemini`. |
+| `AI_ENDPOINT` | provider default | Optional base URL override (for example `http://127.0.0.1:11434/v1` for local Ollama). |
+| `AI_MODEL` | provider default | Model identifier (for example `gpt-4o-mini`, `claude-3-5-sonnet-latest`, `gemini-2.5-flash`, `llama3.2`). |
+| `AI_API_KEY` | unset | Provider API key (optional for local Ollama). Never exposed back to the browser. |
+
 ## CLI subcommands
 
 The single `seder` binary includes operational subcommands alongside the HTTP server:

@@ -1,3 +1,4 @@
+mod ai_settings;
 mod assets;
 mod catalogue;
 mod editor;
@@ -299,6 +300,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route("/records/{id}/edit", get(edit_record).post(update_record))
         .route("/records/{id}/drawer/edit", get(drawer_edit_record))
         .route("/records/{id}/drawer", post(drawer_update_record))
+        .route(
+            "/records/{record_type}/ai-draft",
+            post(ai_settings::generate_draft),
+        )
         .route("/records/{id}/preview", get(preview_record))
         .route(
             "/records/{id}/consumer-preview",
@@ -316,6 +321,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route(
             "/settings/mcp",
             get(mcp_settings::page).post(mcp_settings::update),
+        )
+        .route(
+            "/settings/ai",
+            get(ai_settings::page).post(ai_settings::update),
         )
         .route_layer(middleware::from_fn_with_state(
             state.service.repository().clone(),
@@ -2555,6 +2564,7 @@ async fn command_search(
         push_workspace("Users & access", "/admin/settings/users", "Settings");
         push_workspace("Audit log", "/admin/settings/audit", "Settings");
         push_workspace("Agent access (MCP)", "/admin/settings/mcp", "Settings");
+        push_workspace("AI assistant", "/admin/settings/ai", "Settings");
     }
     push_workspace("Content schema", "/admin/settings/schema", "Settings");
 

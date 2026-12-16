@@ -187,6 +187,7 @@ pub fn admin_page(
         || active == Some("/settings/roles")
         || active == Some("/settings/audit")
         || active == Some("/settings/mcp")
+        || active == Some("/settings/ai")
         || active.is_some_and(|key| registry.singletons.contains_key(key));
     body.push_str(&format!(
         "<details class='nav-group' data-nav-group='settings'{} open><summary>{}<span>Settings</span>{}</summary><div class='nav-group-items'>",
@@ -252,6 +253,21 @@ pub fn admin_page(
             ""
         },
         icon(Icon::Code),
+        icon(Icon::ChevronRight),
+    ));
+    body.push_str(&format!(
+        "<a class='nav-link{}' href='/admin/settings/ai' data-tooltip='AI assistant'{}>{}<span>AI assistant</span>{}</a>",
+        if active == Some("/settings/ai") {
+            " active"
+        } else {
+            ""
+        },
+        if active == Some("/settings/ai") {
+            " aria-current='page'"
+        } else {
+            ""
+        },
+        icon(Icon::Edit),
         icon(Icon::ChevronRight),
     ));
     body.push_str(&format!(

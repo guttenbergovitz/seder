@@ -1531,3 +1531,62 @@ for (const form of document.querySelectorAll('form[data-confirm]')) {
     }
   });
 }
+
+// BYOK AI editorial assistant: populate unsaved editor fields from a prompt (ADR 0081).
+for (const aiForm of document.querySelectorAll('[data-ai-draft-form]')) {
+  const endpoint = aiForm.getAttribute('data-ai-endpoint');
+  const statusEl = aiForm.querySelector('[data-ai-draft-status]');
+  const submitBtn = aiForm.querySelector('[data-ai-draft-submit]');
+  const dialog = aiForm.closest('dialog');
+  const editorForm = document.querySelector('[data-editor-form]');
+  const editorNotice = document.querySelector('[data-editor-notice]');
+
+  aiForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!endpoint || !editorForm) return;
+    const prompt = aiForm.querySelector('[name="prompt"]')?.value?.trim() || '';
+    const csrf_token = aiForm.querySelector('[name="csrf_token"]')?.value || '';
+    if (!prompt) return;
+
+    if (submitBtn) submitBtn.disabled = true;
+    if (statusEl) statusEl.innerHTML = '<p class="field-note">Generating draft…</p>';
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ csrf_token, prompt }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const msg = payload.error || 'Could not generate AI draft.';
+        if (statusEl) statusEl.innerHTML = `<div class="alert" role="alert"><p>${msg}</p></div>`;
+        return;
+      }
+      const fields = payload.fields || {};
+      let populated = 0;
+      for (const [key, value] of Object.entries(fields)) {
+        const control = editorForm.querySelector(`[name="${CSS.escape(key)}"]`);
+        if (!control) continue;
+        if (control.type === 'checkbox') {
+          control.checked = Boolean(value);
+        } else if (typeof value === 'object' && value !== null) {
+          control.value = JSON.stringify(value);
+        } else {
+          control.value = String(value);
+        }
+        control.dispatchEvent(new Event('input', { bubbles: true }));
+        control.dispatchEvent(new Event('change', { bubbles: true }));
+        populated += 1;
+      }
+      if (editorNotice) {
+        editorNotice.innerHTML = `<div class="notice" role="status"><p>AI draft populated ${populated} field(s) — review and save when ready.</p></div>`;
+      }
+      if (statusEl) statusEl.innerHTML = '';
+      dialog?.close();
+    } catch {
+      if (statusEl) statusEl.innerHTML = '<div class="alert" role="alert"><p>Network error contacting AI assistant.</p></div>';
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}

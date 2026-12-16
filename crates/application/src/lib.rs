@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod embed;
 pub mod geocode;
 pub mod localisation;

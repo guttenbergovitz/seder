@@ -1,6 +1,6 @@
 # 81. Frugal cloud architecture, optional Git/S3 layers, and LLM-native editorial workflows
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-16
 - **Relates to:** [ADR 0048](0048-image-delivery-through-embedded-murklet.md), [ADR 0052](0052-media-derivative-urls-and-presets.md), [ADR 0077](0077-mcp-agent-server.md), [ADR 0080](0080-media-crop-box-and-lqip-presets.md)
 

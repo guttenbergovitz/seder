@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-16
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.38.0
+**Release:** 0.39.0
 
 ## Verified implementation
 
@@ -101,12 +101,12 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.38.0`)
+## Verification baseline (`v0.39.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (41 `api` unit/integration tests, 39
-  GraphQL tests, 24 `application` tests, 61 `schema` unit/validation tests, 14
+  `cargo test --workspace --locked` (45 `api` unit/integration tests, 39
+  GraphQL tests, 26 `application` tests, 61 `schema` unit/validation tests, 14
   SQLite `storage` tests), `cargo check --workspace --all-targets --locked`,
   `cargo doc`, and `task docs:build` (Zola handbook).
 - **Browser regression suite (`npm --prefix crates/api/frontend run test:browser`):**
@@ -120,11 +120,7 @@ component catalogue (`/design-system`).
   Actions (`.github/workflows/ci.yml`), while remaining `#[ignore]` for offline
   local runs alongside 1 live oEmbed provider test in `crates/application`.
 
-## Remaining work (planned / proposed)
+## Remaining work
 
-Durable tasks and priorities live in Beads (`bd ready`). Current open horizons
-(proposed in [ADR 0081](documentation/adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)):
-
-| Area | Beads | Scope |
-| --- | --- | --- |
-| Optional BYOK AI editorial assistant | `seder-aze.65` | Opt-in **Settings → AI assistant** (provider/model/API key) and schema-validated **Draft with AI** prompt generation in the Admin editor (always human-in-the-loop). |
+All planned slices under **ADR 0081** (`seder-aze.62`–`seder-aze.65`) are now
+implemented. Check `bd ready` for any newly filed tasks or follow-up items.

@@ -6,6 +6,34 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-16
+
+### Added
+
+- **ADR 0081 (Accepted) — Frugal Cloud, Git/S3 Layers, and LLM-Native Workflows:**
+  - **LLM-friendly canonical delivery (`seder-aze.62`):** `GET /llms.txt` and
+    `GET /llms-full.txt` published indexes, deterministic ProseMirror-to-Markdown
+    + YAML frontmatter projection via `Accept: text/markdown` or `?format=markdown`
+    with `X-Seder-Revision` / `X-Seder-Content-Hash` headers, and MCP Resources
+    (`seder://llms.txt`, `seder://content/{type}/{slug_or_id}` with `_meta`
+    provenance).
+  - **Canonical Git export/import & frugal flat-file boot (`seder-aze.63`):**
+    `seder content export` / `import` (key-sorted YAML/JSON + optional `.md`
+    views), frugal Git-only startup (`DATABASE_URL=:memory:` + `CONTENT_DIR`),
+    and optional serialised one-way post-publish Git mirror (`GIT_MIRROR_DIR`,
+    `GIT_MIRROR_MARKDOWN`, `GIT_AUTO_COMMIT`, `GIT_AUTO_PUSH`, `GIT_BRANCH`).
+  - **S3-compatible durable media storage & Frugal Cloud guide (`seder-aze.64`):**
+    pure-Rust AWS SigV4 client (`MEDIA_S3_*` for Cloudflare R2, Hetzner Object
+    Storage, Backblaze B2, Tigris, MinIO, AWS S3) integrated into `MediaStore`
+    with transparent local hydration for embedded Murklet, plus Litestream
+    SQLite-to-R2 and flat-file deployment patterns in the Zola handbook.
+  - **Optional BYOK AI editorial assistant (`seder-aze.65`):** opt-in
+    **Settings → AI assistant** (`/admin/settings/ai` or `AI_*` env vars)
+    supporting OpenAI-compatible/Ollama, Anthropic, and Google Gemini, plus a
+    schema-aware **Draft with AI** modal in the record editor (`POST /admin/records/{type}/ai-draft`)
+    that populates unsaved fields under full human review and `TypePolicy`
+    enforcement.
+
 ## [0.38.0] - 2026-12-16
 
 ### Added

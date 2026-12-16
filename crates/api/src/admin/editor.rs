@@ -164,6 +164,9 @@ async fn editor_response_inner(
         .registry
         .get_type(record_type)
         .is_some_and(|def| state.preview.has_consumer_url(def.preview_url.as_deref()));
+    let (ai_settings, _) =
+        application::ai::current_settings(state.service.repository().as_ref()).await;
+    let ai_enabled = ai_settings.is_enabled();
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -184,6 +187,7 @@ async fn editor_response_inner(
             errors,
             &datalists,
             policy,
+            ai_enabled,
         )),
     )
         .into_response()
@@ -365,6 +369,7 @@ pub(super) fn render_editor(
         errors,
         relation_datalists,
         None,
+        false,
     )
 }
 
@@ -378,6 +383,7 @@ pub(super) fn render_editor_with_policy(
     errors: &[String],
     relation_datalists: &str,
     policy: Option<&TypePolicy>,
+    ai_enabled: bool,
 ) -> String {
     let record_id = record.as_ref().map(|record| record.id);
     let current_revision = record.as_ref().and_then(|record| record.current_revision);
@@ -437,7 +443,41 @@ pub(super) fn render_editor_with_policy(
             ));
         }
     }
+    if ai_enabled {
+        content.push_str(&action(
+            ButtonVariant::Secondary,
+            "Draft with AI",
+            Some(Icon::Edit),
+            false,
+            "",
+            " data-open-dialog='ai-draft' aria-haspopup='dialog'",
+        ));
+    }
     content.push_str("<button type='button' class='button button-secondary editor-rail-toggle' data-rail-toggle aria-expanded='true' aria-controls='editor-rail'><span data-rail-toggle-label>Hide publishing</span></button><a class='button button-secondary publish-jump' href='#publishing'>Publishing</a></div></div><div data-editor-notice role='status'></div>");
+    if ai_enabled {
+        content.push_str(&format!(
+            "<dialog class='ui-dialog' data-dialog='ai-draft' aria-labelledby='ai-draft-title'>\
+              <div class='ui-dialog__header'>\
+                <h2 id='ai-draft-title'>Draft with AI</h2>\
+                <button type='button' class='button button-secondary' data-close-dialog aria-label='Close'>Close</button>\
+              </div>\
+              <form class='ui-stack' data-ai-draft-form data-ai-endpoint='/admin/records/{}/ai-draft'>\
+                <input type='hidden' name='csrf_token' value='{}'>\
+                <div class='field'>\
+                  <label class='field-label' for='ai-draft-prompt'>What should this draft cover?</label>\
+                  <textarea id='ai-draft-prompt' name='prompt' rows='4' required placeholder='Describe the topic, audience, key points, and tone…'></textarea>\
+                  <p class='field-note'>Generated fields populate the editor as an unsaved draft. Nothing is saved or published until you review and confirm.</p>\
+                </div>\
+                <div data-ai-draft-status role='status'></div>\
+                <div class='ui-cluster'>\
+                  <button type='submit' class='button button-primary' data-ai-draft-submit>Generate draft</button>\
+                </div>\
+              </form>\
+            </dialog>",
+            escape_html(record_type),
+            escape_html(csrf_token),
+        ));
+    }
     if let (Some(id), Some(ctx)) = (record_id, locale_ctx) {
         if !ctx.completeness.is_empty() {
             content.push_str("<nav class='locale-switcher' aria-label='Locales'>");
