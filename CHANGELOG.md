@@ -8,6 +8,10 @@ to the product contract.
 
 ### Security
 
+- **Password reset by e-mail.** Sign-in offers **Forgot your password?** when SMTP and
+  `PUBLIC_BASE_URL` are set. Links are single-use, expire after 30 minutes, are stored as
+  digests, and sign out the account's sessions when used. Requests are rate limited. See
+  ADR 0087.
 - **Client address for rate limits.** `X-Forwarded-For` and `X-Real-IP` are honoured only
   from peers listed in `TRUSTED_PROXIES`. Sign-in and form limits can no longer be bypassed
   by a forged header, and clients without a proxy no longer share one bucket.

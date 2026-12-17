@@ -42,6 +42,7 @@ switched on. Everything else has a sensible default.
 | --- | --- | --- |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD` | unset | Create the first administrator when the user table is empty. Set both. There is no default account. |
 | `RECOVERY_PASSWORD` | unset | Used by `seder reset-admin` to set a new administrator password from the command line. |
+| `PUBLIC_BASE_URL` | unset | Origin of this admin, such as `https://cms.example.org`, used in password reset links. Set it with SMTP to offer **Forgot your password?** on the sign-in page. Origin only: no path. |
 | `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL` | unset | Optional single sign-on through an OpenID Connect provider. Set all four or none. Local passwords keep working. |
 | `OIDC_AUTO_PROVISION` | `false` | Create an account for a verified e-mail that has none yet. Off by default. |
 | `TRUSTED_PROXIES` | unset | Comma-separated IP addresses of reverse proxies. Only these peers may supply the client address through `X-Forwarded-For` or `X-Real-IP`, used for sign-in and form rate limits. Other peers are always identified by their socket address. |

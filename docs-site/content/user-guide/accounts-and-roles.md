@@ -23,6 +23,20 @@ Available to administrators:
 - Seder prevents disabling or demoting the last active administrator.
 - If an operator loses administrator access, reset the password from the CLI with `RECOVERY_PASSWORD=... seder reset-admin <username>`.
 
+## Forgot your password
+
+When the server has e-mail and `PUBLIC_BASE_URL` set, the sign-in page shows
+**Forgot your password?**. Enter your username or e-mail address. If an active account
+matches and has an address on file, Seder sends a link:
+
+- The link opens a page where you choose a new password. It works once and expires after
+  30 minutes. A newer request makes earlier links unusable.
+- Changing the password signs out every session for that account.
+- The page gives the same answer whether or not the account exists.
+
+The link is only as safe as the mailbox it is sent to. Accounts without an e-mail address
+cannot use this, so an administrator resets them as above.
+
 ## Sign-in with SSO
 
 If your instance uses single sign-on, the login page shows **Sign in with SSO**
