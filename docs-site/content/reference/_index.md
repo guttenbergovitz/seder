@@ -1,9 +1,8 @@
 +++
 title = "Reference"
-description = "Lookup material: the command line, and the error format and status codes."
+description = "Lookup material: the command line, the GraphQL schema, the error format and status codes, and the glossary."
 sort_by = "weight"
 weight = 5
 +++
 
-Look-up pages for when you know what you need and want the exact answer. For guides
-and explanations, see the developer guide and the user guide.
+Look-up pages for when you know what you need: the command line, the GraphQL schema, the error format and status codes, and the glossary of Seder's terms. For guides and explanations, see the developer guide and the user guide.

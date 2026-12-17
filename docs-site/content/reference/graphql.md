@@ -1,0 +1,180 @@
++++
+title = "GraphQL"
+description = "Reference for the /graphql endpoint: queries, mutations, input and output types, authorisation rules and error behaviour."
+weight = 3
++++
+
+Seder serves GraphQL at `/graphql`. It exposes the same content as the REST API, with
+the same validation and the same permissions. Use it when a client prefers to ask for
+exactly the fields it needs.
+
+Examples use `http://127.0.0.1:3000`. Replace it with your own origin.
+
+## Authorisation
+
+| Operation | Credential | What it sees |
+| --- | --- | --- |
+| Queries | None | Published records only. |
+| Mutations | `Authorization: Bearer <token>` | Requires a personal API token whose role allows the write. |
+
+A mutation without a valid token returns the error `Bearer token with content write
+access required`. A token whose role denies the action returns the same kind of error
+for that action.
+
+A legacy `GRAPHQL_ADMIN_TOKEN`, if set, is still accepted for writes. New integrations
+should use personal tokens, which carry an owner and a role. See
+[Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
+
+{% notice() %}
+Queries never return drafts, even with a token. For draft content, use the REST API with
+`draft=true`, or the MCP `get_record` tool. See [REST API: reading one record](@/developer-guide/rest-api.md#reading-one-record).
+{% end %}
+
+## Queries
+
+| Field | Arguments | Returns |
+| --- | --- | --- |
+| `listDocuments` | `type: String!`, `options: ListDocumentsOptions` | `[Document!]!` |
+| `getDocument` | `id: String!`, `locale: String` | `Document` |
+| `getDocumentBySlug` | `type: String!`, `slug: String!`, `locale: String` | `Document` |
+| `getLocalizedDocument` | `baseId: String!`, `locale: String!` | `Document` |
+| `getSingleton` | `type: String!`, `locale: String` | `Document` |
+| `searchDocuments` | `query: String!`, `type: String`, `locale: String`, `limit: Int`, `autocomplete: Boolean` | `[SearchDocumentHit!]!` |
+| `validateDocument` | `type: String!`, `data: JSON!` | `ValidationResult!` |
+| `tableGrid` | `table: JSON!` | `[TableSlot!]!` |
+| `publicationSchedule` | `id: String!` | `PublicationSchedule` |
+
+`publicationSchedule` returns the scheduled publish and unpublish times of a record, and
+the last scheduling error, if any. It is read-only: there is no GraphQL mutation to set
+or clear a schedule. See [ADR 0085](https://github.com/guttenbergovitz/seder/blob/main/documentation/adr/0085-editorial-approval-and-scheduled-revisions.md).
+
+### `listDocuments` options
+
+`ListDocumentsOptions` is an input object. Every member is optional.
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `filter` | `String` | A JSON object. Each key is a field, and each value is matched exactly. |
+| `locale` | `String` | Locale to read. |
+| `sortBy` | `String` | Field to sort by. Used with `sortOrder`. |
+| `sortOrder` | `String` | `asc` (default) or `desc`. Used with `sortBy`. |
+| `order` | `ContentOrder` | Field and direction in one value. Cannot be combined with `sortBy` or `sortOrder`. |
+| `limit` | `Int` | Records to return. |
+| `offset` | `Int` | Records to skip. |
+| `predicates` | `[ContentPredicate!]` | Conditions, combined with AND. |
+| `referencesId` | `String` | Only records that reference this ID. |
+
+`ContentOrder` has `field: String!` and `direction: SortDirection!`, where
+`SortDirection` is `ASC` or `DESC`.
+
+`ContentPredicate` has `field: String!`, `operator: PredicateOperator!` and
+`value: JSON!`. `PredicateOperator` is `EQUAL` or `CONTAINS`. The operators match the
+REST predicates described in [REST API: predicates](@/developer-guide/rest-api.md#predicates).
+
+```graphql
+{
+  listDocuments(
+    type: "articles"
+    options: { order: { field: "rank", direction: DESC }, limit: 5 }
+  ) {
+    id
+    data
+  }
+}
+```
+
+Filtering and sorting run in memory over the published records of the type, and the
+offset and limit apply afterwards. See [REST API: sorting and filtering](@/developer-guide/rest-api.md#sorting-and-filtering).
+
+## Mutations
+
+| Field | Arguments | Returns | Effect |
+| --- | --- | --- | --- |
+| `createDocument` | `type: String!`, `data: JSON!`, `locale: String`, `baseId: String`, `publish: Boolean` | `Document!` | Creates a record. |
+| `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean` | `Document!` | Saves a new draft revision. |
+| `deleteDocument` | `id: String!` | `Boolean!` | Moves the record to the Trash. |
+| `publishDocument` | `id: String!` | `Boolean!` | Publishes the current draft. |
+| `saveTranslation` | `id: String!`, `locale: String!`, `data: JSON!`, `publish: Boolean` | `Document!` | Saves a translation. |
+| `publishTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Publishes one locale. |
+| `unpublishTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Unpublishes one locale. |
+| `deleteTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Removes one translation. |
+
+{% notice() %}
+**Gap.** GraphQL has no mutation that unpublishes a whole record. The REST API does
+(`POST /api/v1/content/{type}/{id}/unpublish`). Use REST for that operation until the
+GraphQL mutation is added.
+{% end %}
+
+`publish: true` on `createDocument`, `updateDocument` or `saveTranslation` publishes in
+the same call. Publishing checks the same rules as the REST API, including required
+fields.
+
+## Types
+
+### `Document`
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `String!` | Record ID. |
+| `type` | `String!` | Type key. |
+| `data` | `JSON!` | Field values. See [Field types](@/developer-guide/field-types.md). |
+| `derivedFields` | `[String!]!` | Values filled from a fallback rather than stored. |
+| `seoOverriddenFields` | `[String!]!` | SEO values set by an editor. |
+| `createdAt`, `updatedAt` | `String!` | Unix time in seconds, as a string. |
+| `locale` | `String` | Locale of this record. |
+| `baseId` | `String` | Base record of a translation. |
+| `requestedLocale` | `String` | Locale asked for. |
+| `resolvedLocale` | `String` | Locale actually returned, after fallback. |
+| `fieldLocales` | `JSON!` | Locale of each field value. |
+| `alternates` | `[DocumentAlternate!]!` | Other locales, with `locale`, `slug` and `isDefault`. |
+| `constants` | `JSON!` | Values from `constants:` in the schema. |
+| `assets` | `[JSON!]!` | Resolved media references. |
+| `mediaUrl` | `String` | URL of the media item, where the record is one. |
+| `firstPublishedAt`, `lastPublishedAt` | `String` | Publication times. |
+
+### `ValidationResult`
+
+`valid: Boolean!` and `errors: [FieldError!]!`. A `FieldError` has `path: String!` and
+`message: String!`. `validateDocument` runs the same validation as a save, and writes
+nothing.
+
+### `SearchDocumentHit`
+
+`id`, `type`, `locale`, `title`, `slug`, `snippet`, and `rank: Float!`. Only
+published records are indexed.
+
+### `PublicationSchedule`
+
+`publishAt`, `unpublishAt`, `revision` and `error`, all optional strings. `error` holds
+the reason a scheduled action could not run, for example a rule the content no longer
+meets.
+
+### `TableSlot`
+
+`row`, `cell`, `origin` and `header`. `tableGrid` returns one slot per position of a
+table with merged cells, so that a client can draw a rectangular grid. `origin` is true
+for the cell that holds the content.
+
+## Errors
+
+GraphQL returns errors in the standard `errors` array, with `message`, `locations` and
+`path`. Validation failures on mutations are reported as errors with the reason in
+`message`. A query for a record that does not exist returns `null` for that field, not
+an error.
+
+```json
+{
+  "data": null,
+  "errors": [
+    { "message": "Bearer token with content write access required", "path": ["publishDocument"] }
+  ]
+}
+```
+
+A request for an unknown field fails validation before any resolver runs.
+
+## Introspection
+
+GraphQL introspection is available. Use it to generate typed clients, or run
+`seder codegen ts` for TypeScript types generated from your schema. See the
+[CLI reference](@/reference/cli.md#seder-codegen).
