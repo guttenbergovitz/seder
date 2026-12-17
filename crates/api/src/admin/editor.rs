@@ -207,6 +207,10 @@ async fn editor_response_inner(
             &datalists,
             policy,
             ai_enabled,
+            state
+                .service
+                .media_store()
+                .and_then(|store| store.public_base()),
         )),
     )
         .into_response()
@@ -388,6 +392,7 @@ pub(super) fn render_editor(
         relation_datalists,
         None,
         false,
+        None,
     )
 }
 
@@ -402,6 +407,7 @@ pub(super) fn render_editor_with_policy(
     relation_datalists: &str,
     policy: Option<&TypePolicy>,
     ai_enabled: bool,
+    public_base: Option<&str>,
 ) -> String {
     let record_id = record.as_ref().map(|record| record.id);
     let current_revision = record.as_ref().and_then(|record| record.current_revision);
@@ -567,7 +573,7 @@ pub(super) fn render_editor_with_policy(
         }
     }
     if let (MEDIA_TYPE, Some(id), Some(data)) = (record_type, record_id, data) {
-        content.push_str(&media::preview(id, data));
+        content.push_str(&media::preview(id, data, public_base));
     }
     if !errors.is_empty() {
         let messages: Vec<_> = errors.iter().map(String::as_str).collect();

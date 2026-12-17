@@ -336,11 +336,15 @@ fn deliver(original: MediaOriginal, public: bool) -> Response {
 }
 
 /// Path to a published original, as API clients and themes link to it.
-pub(super) fn public_path(id: &str, data: &Value) -> Option<String> {
+pub(super) fn public_path(id: &str, data: &Value, public_base: Option<&str>) -> Option<String> {
     let kind = data["mime"]
         .as_str()
         .and_then(application::media::MediaKind::from_mime)?;
-    Some(format!("/media/{id}/original.{}", kind.extension))
+    // Documents use the public origin when one is configured (ADR 0086).
+    let origin = public_base
+        .filter(|_| !kind.mime.starts_with("image/"))
+        .unwrap_or("");
+    Some(format!("{origin}/media/{id}/original.{}", kind.extension))
 }
 
 /// List thumbnail; uses the `thumb` preset when it exists.
@@ -363,7 +367,7 @@ pub(super) fn thumbnail(record: &Record, has_thumb_preset: bool) -> String {
     }
 }
 
-pub(super) fn preview(id: &str, data: &Value) -> String {
+pub(super) fn preview(id: &str, data: &Value, public_base: Option<&str>) -> String {
     let id_html = escape_html(id);
     let text = |key: &str| data[key].as_str().map(escape_html).unwrap_or_default();
     let is_image = data["mime"]
@@ -400,7 +404,7 @@ pub(super) fn preview(id: &str, data: &Value) -> String {
         (Some(width), Some(height)) => format!("<dt>Dimensions</dt><dd>{width} × {height} px</dd>"),
         _ => String::new(),
     };
-    let link = public_path(id, data)
+    let link = public_path(id, data, public_base)
         .map(|path| format!("<dt>Public URL</dt><dd><a href='{0}' target='_blank' rel='noopener'><code>{0}</code></a></dd>", escape_html(&path)))
         .unwrap_or_default();
     html.push_str(&format!(
@@ -435,4 +439,30 @@ pub(super) fn percent_encode(value: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod public_path_tests {
+    use serde_json::json;
+
+    use super::public_path;
+
+    #[test]
+    fn documents_link_to_the_public_origin_and_images_stay_local() {
+        let pdf = json!({"mime": "application/pdf"});
+        let png = json!({"mime": "image/png"});
+        let origin = Some("https://files.example.org");
+        assert_eq!(
+            public_path("abc", &pdf, origin).unwrap(),
+            "https://files.example.org/media/abc/original.pdf"
+        );
+        assert_eq!(
+            public_path("abc", &png, origin).unwrap(),
+            "/media/abc/original.png"
+        );
+        assert_eq!(
+            public_path("abc", &pdf, None).unwrap(),
+            "/media/abc/original.pdf"
+        );
+    }
 }
