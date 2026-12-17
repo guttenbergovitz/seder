@@ -160,7 +160,7 @@ async fn media_uploads_protect_file_facts_and_follow_reference_rules() {
     for (name, bytes, message) in [
         ("empty.png", &b""[..], "Choose a file"),
         ("big.png", &[0_u8; 65][..], "larger than"),
-        ("page.html", b"<html>", "Upload a JPEG"),
+        ("page.html", b"<html>", "not accepted"),
     ] {
         let Err(ApplicationError::Validation(errors)) = service.upload_media(name, bytes).await
         else {
@@ -1286,4 +1286,34 @@ async fn uploads_file_into_logical_folders_and_pickers_filter_by_them() {
         .unwrap();
     let ids: Vec<_> = options.iter().map(|option| option.id.as_str()).collect();
     assert_eq!(ids, [cover.id.as_str()]);
+}
+
+#[tokio::test]
+async fn unreachable_scanner_refuses_the_upload_and_stores_nothing() {
+    let registry = Arc::new(
+        Registry::from_yaml("collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n")
+            .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let root = std::env::temp_dir().join(format!("seder-scan-{}", std::process::id()));
+    let store = MediaStore::new(&root, 4096)
+        .with_scanner(media::Scanner::parse(&format!("clamd://127.0.0.1:{port}")).unwrap());
+    let service = ContentService::new(registry, repository).with_media_store(store);
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let Err(ApplicationError::Validation(errors)) = service.upload_media("a.png", png).await else {
+        panic!("upload accepted without a scanner");
+    };
+    assert!(errors[0].message.contains("unavailable"));
+    assert!(service
+        .filtered_record_options("media", "", 10, &serde_json::Map::new())
+        .await
+        .unwrap()
+        .is_empty());
 }

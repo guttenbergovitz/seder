@@ -6,6 +6,9 @@ use std::{
 };
 
 mod office;
+mod scan;
+
+pub use scan::{ScanError, Scanner};
 
 /// A file type the media library accepts, recognised from its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,11 +192,16 @@ pub fn asset_json(
     data: &serde_json::Value,
     published: bool,
     presets: &[String],
+    public_base: Option<&str>,
 ) -> Option<serde_json::Value> {
     let kind = MediaKind::from_mime(data["mime"].as_str()?)?;
     let base = if published { "/media" } else { "/admin/media" };
     let url = if published {
-        format!("{base}/{id}/original.{}", kind.extension)
+        // Documents may come from a separate origin; images stay on this one.
+        let origin = public_base
+            .filter(|_| !kind.mime.starts_with("image/"))
+            .unwrap_or("");
+        format!("{origin}/media/{id}/original.{}", kind.extension)
     } else {
         format!("{base}/{id}/original")
     };
@@ -352,6 +360,8 @@ pub struct MediaStore {
     max_bytes: usize,
     derivatives: Option<Derivatives>,
     s3: Option<crate::s3::S3Config>,
+    scanner: Option<Scanner>,
+    public_base: Option<String>,
 }
 
 #[derive(Clone)]
@@ -396,7 +406,42 @@ impl MediaStore {
             max_bytes,
             derivatives: None,
             s3: None,
+            scanner: None,
+            public_base: None,
         }
+    }
+
+    /// Scans every upload with a `clamd` daemon before it is stored (ADR 0086).
+    pub fn with_scanner(mut self, scanner: Scanner) -> Self {
+        self.scanner = Some(scanner);
+        self
+    }
+
+    /// Serves published documents from another origin, such as
+    /// `https://files.example.org`. Images stay on the site's own origin.
+    pub fn with_public_base(mut self, base: &str) -> Result<Self, String> {
+        let base = base.trim();
+        let valid = (base.starts_with("https://") || base.starts_with("http://"))
+            && !base.ends_with('/')
+            && base.len() > "https://".len()
+            && !base.contains(|c: char| c.is_whitespace() || c == '?' || c == '#');
+        let host_and_path = base.split_once("://").map_or("", |(_, rest)| rest);
+        if !valid || host_and_path.contains('/') {
+            return Err(
+                "MEDIA_PUBLIC_URL must be an origin such as https://files.example.org, without a path"
+                    .to_string(),
+            );
+        }
+        self.public_base = Some(base.to_string());
+        Ok(self)
+    }
+
+    pub fn public_base(&self) -> Option<&str> {
+        self.public_base.as_deref()
+    }
+
+    pub(crate) fn scanner(&self) -> Option<&Scanner> {
+        self.scanner.as_ref()
     }
 
     /// Attaches an optional S3-compatible object store (Cloudflare R2, Hetzner,
@@ -683,6 +728,59 @@ fn invalid_id() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documents_take_the_public_origin_and_images_stay_local() {
+        let data = |mime: &str| serde_json::json!({"mime": mime});
+        let pdf = asset_json(
+            "abc",
+            &data("application/pdf"),
+            true,
+            &[],
+            Some("https://files.example.org"),
+        )
+        .unwrap();
+        assert_eq!(
+            pdf["url"],
+            "https://files.example.org/media/abc/original.pdf"
+        );
+        let png = asset_json(
+            "abc",
+            &data("image/png"),
+            true,
+            &[],
+            Some("https://files.example.org"),
+        )
+        .unwrap();
+        assert_eq!(png["url"], "/media/abc/original.png");
+        let draft = asset_json(
+            "abc",
+            &data("application/pdf"),
+            false,
+            &[],
+            Some("https://files.example.org"),
+        )
+        .unwrap();
+        assert_eq!(draft["url"], "/admin/media/abc/original");
+    }
+
+    #[test]
+    fn public_origin_must_be_a_bare_origin() {
+        let store = || MediaStore::new("/tmp/unused", 1024);
+        for good in ["https://files.example.org", "http://localhost:8080"] {
+            assert!(store().with_public_base(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "files.example.org",
+            "https://files.example.org/",
+            "https://files.example.org/docs",
+            "https://files.example.org?x=1",
+            "https://",
+            "ftp://files.example.org",
+        ] {
+            assert!(store().with_public_base(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn recognises_plain_text_and_csv_by_content() {

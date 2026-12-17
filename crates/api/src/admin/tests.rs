@@ -132,11 +132,11 @@ async fn media_uploads_are_checked_and_originals_follow_publication() {
     assert!(headers[header::LOCATION]
         .to_str()
         .unwrap()
-        .starts_with("/admin/media?upload_error=Upload%20a%20JPEG"));
+        .starts_with("/admin/media?upload_error=This%20file%20type%20is%20not%20accepted"));
     let (_, _, page) = send(&router, get(headers[header::LOCATION].to_str().unwrap())).await;
     assert!(String::from_utf8(page)
         .unwrap()
-        .contains("Upload a JPEG, PNG"));
+        .contains("This file type is not accepted"));
     let (_, headers, _) = send(&router, upload(&csrf, "big.png", &[0x89; 2048])).await;
     assert!(headers[header::LOCATION]
         .to_str()

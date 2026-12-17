@@ -249,6 +249,14 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     if let Some(s3) = application::s3::S3Config::from_env()? {
         media_store = media_store.with_s3(s3);
     }
+    // MEDIA_SCAN=clamd://host:port scans every upload first (ADR 0086).
+    if let Ok(value) = env::var("MEDIA_SCAN") {
+        media_store = media_store.with_scanner(application::media::Scanner::parse(&value)?);
+    }
+    // MEDIA_PUBLIC_URL serves published documents from another origin (ADR 0086).
+    if let Ok(value) = env::var("MEDIA_PUBLIC_URL") {
+        media_store = media_store.with_public_base(&value)?;
+    }
     let _media_sweep = media_store.spawn_eviction_sweep();
     let service = Arc::new(
         ContentService::new(registry.clone(), repository.clone()).with_media_store(media_store),

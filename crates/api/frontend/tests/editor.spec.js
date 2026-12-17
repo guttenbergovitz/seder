@@ -313,7 +313,7 @@ test('uploads media, sets its focal point and picks it as an article cover', asy
   );
   await page.goto('/admin/media');
   await page.locator('[data-media-file]').setInputFiles({ name: 'page.html', mimeType: 'image/png', buffer: Buffer.from('<html>') });
-  await expect(page.getByRole('alert')).toContainText('Upload a JPEG, PNG');
+  await expect(page.getByRole('alert')).toContainText('This file type is not accepted');
 
   await page.locator('[data-media-file]').setInputFiles({ name: 'Harbour.png', mimeType: 'image/png', buffer: png });
   await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);

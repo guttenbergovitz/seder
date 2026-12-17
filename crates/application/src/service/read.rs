@@ -435,7 +435,8 @@ impl ContentService {
                         .media
                         .as_ref()
                         .map_or(&[][..], MediaStore::preset_names);
-                    media::asset_json(&record.id, &record.data, published, presets)
+                    let public_base = self.media.as_ref().and_then(MediaStore::public_base);
+                    media::asset_json(&record.id, &record.data, published, presets, public_base)
                 })
             {
                 assets.insert(reference.target_id, asset);

@@ -38,8 +38,21 @@ impl ContentService {
             )));
         }
         let kind = MediaKind::sniff(bytes).ok_or_else(|| {
-            upload_error("Upload a JPEG, PNG, GIF, WebP, AVIF, SVG or PDF file.".to_string())
+            upload_error("This file type is not accepted. Upload an image, PDF, Word, Excel, PowerPoint, CSV or plain text file.".to_string())
         })?;
+        // Scan before anything is stored: an unreachable scanner refuses the upload.
+        if let Some(scanner) = store.scanner() {
+            scanner.scan(bytes).await.map_err(|error| {
+                upload_error(match error {
+                    crate::media::ScanError::Infected => {
+                        "The file was refused by the malware scanner.".to_string()
+                    }
+                    crate::media::ScanError::Unavailable => {
+                        "Malware scanning is unavailable. Try again later.".to_string()
+                    }
+                })
+            })?;
+        }
         let filename = media::clean_filename(filename);
         let title = filename
             .rsplit_once('.')
