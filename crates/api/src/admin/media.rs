@@ -281,8 +281,9 @@ fn deliver(original: MediaOriginal, public: bool) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    // SVG can carry script; sandboxing it keeps it from running in Seder's origin.
-    if kind.mime == "image/svg+xml" {
+    // SVG can carry script, and documents can carry active content; sandboxing
+    // keeps either from running in Seder's origin (ADR 0086).
+    if kind.mime == "image/svg+xml" || !kind.mime.starts_with("image/") {
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("sandbox; default-src 'none'; style-src 'unsafe-inline'"),
@@ -309,8 +310,15 @@ fn deliver(original: MediaOriginal, public: bool) -> Response {
             }
         })
         .collect();
+    // Images show in place; documents download, so a PDF or an Office file
+    // never renders inside Seder's origin (ADR 0086).
+    let disposition = if kind.mime.starts_with("image/") {
+        "inline"
+    } else {
+        "attachment"
+    };
     if let Ok(value) = HeaderValue::from_str(&format!(
-        "inline; filename=\"{ascii}\"; filename*=UTF-8''{}",
+        "{disposition}; filename=\"{ascii}\"; filename*=UTF-8''{}",
         percent_encode(&filename)
     )) {
         headers.insert(header::CONTENT_DISPOSITION, value);

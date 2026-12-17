@@ -200,6 +200,38 @@ async fn media_uploads_are_checked_and_originals_follow_publication() {
         .unwrap()
         .starts_with("sandbox"));
 
+    // Documents download and never render in Seder's origin (ADR 0086).
+    let (_, headers, _) = send(&router, upload(&csrf, "table.csv", b"a,b\n1,2\n")).await;
+    let csv_id = headers[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .split('/')
+        .nth(3)
+        .unwrap()
+        .to_string();
+    let (status, headers, body) =
+        send(&router, public(format!("/media/{csv_id}/original.csv"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"a,b\n1,2\n");
+    assert_eq!(headers[header::CONTENT_TYPE], "text/csv");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert!(headers[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .starts_with("attachment; filename=\"table.csv\""));
+    assert!(headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .starts_with("sandbox"));
+
+    // Markup is refused as an upload, whatever the extension says.
+    let (status, headers, _) = send(&router, upload(&csrf, "page.txt", b"<p>hi</p>")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(headers[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .starts_with("/admin/media?upload_error="));
+
     // Derivatives (ADR 0052): format from the extension, validators pass through.
     let (status, headers, body) = send(&router, public(format!("/media/{id}/card.webp"))).await;
     assert_eq!(status, StatusCode::OK);
