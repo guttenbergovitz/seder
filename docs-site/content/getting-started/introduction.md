@@ -26,8 +26,8 @@ impose a small amount of order on that: content defined once, in a file you can 
 review, with a predictable path from draft to publication.
 
 Bolt CMS is the primary product reference. Its declarative content model, its editorial
-workflow and its dislike of bloat shaped Seder's direction. The charter is dedicated to Bob den Otter, Bolt's
-creator, and Seder is an independent implementation written in Rust.
+workflow and its dislike of bloat shaped Seder's direction. Seder is an independent
+implementation written in Rust.[^bolt]
 
 ## Why another CMS
 
@@ -64,11 +64,12 @@ an audit trail, scheduled publishing, webhooks, an API, and a way to delete thin
 safely. Each project reimplements these, often badly, and most of the code is the same
 from one site to the next.
 
-Bolt CMS was built on the same allergy to bloat, and Seder takes it on as a principle. Its approach is no-nonsense: provide that standard library once, without ceremony, and
-ship only what is needed. Each feature is a building block, you turn on the ones you need, and the rest does not
-burden the system. There are no plugins to install and no extension points to learn. The
-trade-off is deliberate: Seder covers the common case well and does not try to cover
-every case. Anything it does not do, your application does, and the content API is the
+Bolt CMS was built on the same allergy to bloat, and Seder takes it on as a principle. Its
+approach is no-nonsense: provide that standard library once, without ceremony, and ship only
+what is needed. Each feature is a building block, you turn on the ones you need, and the
+rest does not burden the system. There are no plugins to install and no extension points to
+learn. The trade-off is deliberate: Seder covers the common case well and does not try to
+cover every case. Anything it does not do, your application does, and the content API is the
 line between the two.
 
 ## Headless first
@@ -108,10 +109,11 @@ The rule behind all three is the same. A person decides what goes live.
 ## Ambition
 
 Seder aims to stay small enough that a small team can understand all of it, and dependable
-enough that a larger team can rely on it for years. The long-term goal is a content platform with the
-simplicity of a text file, the safety of a database with migrations, and the openness of
-a standard API. It is not trying to be an enterprise experience platform, a visual page
-builder, or a multi-tenant SaaS. Those are real needs, and other tools meet them well.
+enough that a larger team can rely on it for years. The long-term goal is a content platform
+with the simplicity of a text file, the safety of a database with migrations, and the
+openness of a standard API. It is not trying to be an enterprise experience platform, a
+visual page builder, or a multi-tenant SaaS. Those are real needs, and other tools meet them
+well.
 
 The current release provides content modelling, draft and publication workflow, three APIs,
 forms, media, search, audit, Trash, single sign-on and a command-line tool. The
@@ -125,3 +127,5 @@ records what comes next.
 - To describe your content, read [Content modelling](@/developer-guide/content-modelling.md).
 - To integrate with it, read [REST API](@/developer-guide/rest-api.md).
 - To run it in production, read [Deployment](@/developer-guide/deployment.md).
+
+[^bolt]: The product charter is dedicated to Bob den Otter, the creator of Bolt CMS.
