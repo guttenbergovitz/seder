@@ -23,6 +23,20 @@ Available to administrators:
 - Seder prevents disabling or demoting the last active administrator.
 - If an operator loses administrator access, reset the password from the CLI with `RECOVERY_PASSWORD=... seder reset-admin <username>`.
 
+## Two-factor sign-in
+
+Any account can add an authenticator app (TOTP) under **My account → Password & security**.
+Scan or enter the secret, then type a code from the app to confirm. Seder then shows ten
+recovery codes once. Store them somewhere safe.
+
+- Sign-in with a password then asks for a six-digit code, or one recovery code.
+- Each recovery code works once. Each app code works once for its 30-second step.
+- Turning it off needs your current password and a code.
+- Two-factor applies to password sign-in. Single sign-on relies on your identity provider.
+- Personal API tokens are not affected.
+- If you lose the app and the recovery codes, an operator runs
+  `seder reset-totp <username>` on the server.
+
 ## Forgot your password
 
 When the server has e-mail and `PUBLIC_BASE_URL` set, the sign-in page shows

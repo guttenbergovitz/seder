@@ -110,4 +110,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0084 | [Optional OpenID Connect single sign-on](0084-oidc-single-sign-on.md) | Accepted |
 | 0085 | [Editorial approval and scheduled revisions](0085-editorial-approval-and-scheduled-revisions.md) | Accepted |
 | 0086 | [Downloadable documents](0086-downloadable-documents.md) | Proposed |
-| 0087 | [Password reset by e-mail, and TOTP sign-in](0087-password-reset-and-totp.md) | Accepted (reset); TOTP to follow |
+| 0087 | [Password reset by e-mail, and TOTP sign-in](0087-password-reset-and-totp.md) | Accepted |

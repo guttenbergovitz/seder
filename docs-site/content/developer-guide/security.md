@@ -151,6 +151,7 @@ service unit file. Set it only for the command, and remove it afterwards. See th
 | `PREVIEW_SECRET` | Set it explicitly, to a long random value. |
 | `GRAPHQL_ADMIN_TOKEN` | Do not set it. Use personal tokens. |
 | Network access to `/admin` | Restrict it to editors' networks where you can. |
+| Two-factor sign-in | Set `TOTP_ENCRYPTION_KEY` to a random 32-byte value, stored apart from the database and its backups. Encourage editors to keep their recovery codes offline. |
 | Password reset | Set `PUBLIC_BASE_URL` to the admin's `https` origin, and use an SMTP server you trust. Anyone who reads a user's mailbox can reset that account. |
 | Backups | Encrypt them. They contain the password hashes and token digests. |
 | Webhook secrets | Set `secret` on every content webhook, and read it from the environment. |

@@ -1,6 +1,6 @@
 # ADR 0087: Password reset by e-mail, and TOTP sign-in
 
-- **Status:** Accepted for password reset. TOTP is decided here and built after it.
+- **Status:** Accepted. Password reset and TOTP are both built.
 - **Date:** 2026-12-17
 
 ## Context
@@ -29,7 +29,7 @@ provider.
 - The feature is off unless both SMTP and `PUBLIC_BASE_URL` are set. Without them the
   forgot-password link is hidden and the operator recovery path stays the only one.
 
-### TOTP (next slice)
+### TOTP
 
 - Enrolment from the account page: a secret is generated, shown as a QR code and text,
   and confirmed with one code before it takes effect.
@@ -37,7 +37,12 @@ provider.
   shown once and stored as digests.
 - Sign-in asks for a code after the password. Failed codes count against the same
   limiter as failed passwords.
-- Administrators can clear a user's TOTP, as with passwords.
+- An operator clears a user's TOTP with `seder reset-totp <username>`, on the server, like
+  `reset-admin`. A UI control was left out: clearing it from the admin would let one
+  compromised administrator bypass another's second factor silently.
+- Secrets are sealed with AES-256-GCM under `TOTP_ENCRYPTION_KEY`, 32 bytes as 64 hex
+  characters. Without the key, enrolment is refused and existing confirmed accounts cannot
+  pass the authenticator step (recovery codes still work).
 
 ## Consequences
 
@@ -56,4 +61,4 @@ provider.
 ## Implementation slices
 
 1. Password reset: storage, mailer message, forgot and reset pages, rate limits, tests, docs.
-2. TOTP enrolment and sign-in, recovery codes, admin clear, tests, docs.
+2. TOTP enrolment and sign-in, recovery codes, operator clear, tests, docs.

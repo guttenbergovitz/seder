@@ -8,6 +8,10 @@ to the product contract.
 
 ### Security
 
+- **Two-factor sign-in (TOTP).** Accounts can add an authenticator app under My account.
+  Sign-in then asks for a six-digit code or a single-use recovery code. Secrets are encrypted
+  with `TOTP_ENCRYPTION_KEY`. Codes are single-use per 30-second step. Operators can run
+  `seder reset-totp <username>`. See ADR 0087.
 - **Password reset by e-mail.** Sign-in offers **Forgot your password?** when SMTP and
   `PUBLIC_BASE_URL` are set. Links are single-use, expire after 30 minutes, are stored as
   digests, and sign out the account's sessions when used. Requests are rate limited. See

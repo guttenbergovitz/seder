@@ -45,6 +45,7 @@ switched on. Everything else has a sensible default.
 | `PUBLIC_BASE_URL` | unset | Origin of this admin, such as `https://cms.example.org`, used in password reset links. Set it with SMTP to offer **Forgot your password?** on the sign-in page. Origin only: no path. |
 | `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL` | unset | Optional single sign-on through an OpenID Connect provider. Set all four or none. Local passwords keep working. |
 | `OIDC_AUTO_PROVISION` | `false` | Create an account for a verified e-mail that has none yet. Off by default. |
+| `TOTP_ENCRYPTION_KEY` | unset | 64 hex characters (32 bytes) that encrypt authenticator secrets. Without it, two-factor sign-in cannot be set up. Keep it apart from database backups: a lost key turns the authenticator off, and recovery codes still work. |
 | `TRUSTED_PROXIES` | unset | Comma-separated IP addresses of reverse proxies. Only these peers may supply the client address through `X-Forwarded-For` or `X-Real-IP`, used for sign-in and form rate limits. Other peers are always identified by their socket address. |
 | `OIDC_DEFAULT_ROLE` | unset | **Required** when `OIDC_AUTO_PROVISION` is on. The role given to new accounts. It cannot be `admin`. |
 | `GRAPHQL_ADMIN_TOKEN` | unset | Legacy static token for GraphQL writes. Prefer personal API tokens from **My account**. |
@@ -136,4 +137,5 @@ them read the same environment.
 | `seder codegen ts --out <file>` or `seder codegen openapi --out <file>` | Generate TypeScript types or an OpenAPI 3.1 document. No database needed. |
 | `seder backup <out.db> [--force]` | Take a consistent online copy of a SQLite database. |
 | `RECOVERY_PASSWORD=… seder reset-admin <username>` | Set an administrator's password and sign out their sessions. |
+| `seder reset-totp <username>` | Turn off two-factor sign-in for an account and delete its recovery codes. |
 | `seder --version` | Print the version. |
