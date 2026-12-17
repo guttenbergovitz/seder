@@ -214,14 +214,20 @@ pub(super) async fn record_options(
 ) -> Response {
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
     let search: String = query.q.chars().take(MAX_OPTION_QUERY_CHARS).collect();
-    // `media:image` is the editor's target for image fields (ADR 0050).
-    let (target, images_only) = match record_type.strip_suffix(":image") {
-        Some(target) => (target, true),
-        None => (record_type.as_str(), false),
-    };
-    // ponytail: filtering after the limit can return fewer images than asked;
+    // `media:image` is the editor's target for image fields (ADR 0050);
+    // `media:accept:<extensions>` limits a file or image field to a format list.
+    let accept = record_type
+        .split_once(":accept:")
+        .map(|(_, list)| list.split(',').map(str::to_string).collect::<Vec<_>>());
+    let target = super::picker_record_type(&record_type);
+    let images_only = record_type
+        .split_once(":accept:")
+        .map_or(record_type.as_str(), |(base, _)| base)
+        .ends_with(":image");
+    // ponytail: filtering after the limit can return fewer matches than asked;
     // a kind filter in the service query is the upgrade.
-    let scan = if images_only { 50 } else { limit };
+    let filtered = images_only || accept.is_some();
+    let scan = if filtered { 50 } else { limit };
     let filter = match query
         .filter
         .as_deref()
@@ -240,11 +246,13 @@ pub(super) async fn record_options(
             let options: Vec<Value> = options
                 .into_iter()
                 .filter(|option| {
-                    !images_only
-                        || option
-                            .mime
-                            .as_deref()
-                            .is_some_and(|mime| mime.starts_with("image/"))
+                    let mime = option.mime.as_deref().unwrap_or_default();
+                    (!images_only || mime.starts_with("image/"))
+                        && accept.as_ref().is_none_or(|accept| {
+                            application::media::MediaKind::from_mime(mime).is_some_and(|kind| {
+                                accept.iter().any(|name| name == kind.extension)
+                            })
+                        })
                 })
                 .take(limit)
                 .map(|option| {

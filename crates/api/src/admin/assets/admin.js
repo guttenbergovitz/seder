@@ -1361,9 +1361,12 @@ if (mediaDrawer) {
   document.addEventListener('seder:open-media-drawer', event => {
     currentType = event.detail?.type || 'media';
     onSelect = event.detail?.onSelect || null;
-    fileInput.accept = currentType === 'media:image'
-      ? 'image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml'
-      : 'image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml,application/pdf';
+    const accepted = /^media:accept:(.+)$/.exec(currentType || '');
+    fileInput.accept = accepted
+      ? accepted[1].split(',').map(extension => `.${extension}`).join(',')
+      : currentType === 'media:image'
+        ? 'image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml'
+        : 'image/jpeg,image/png,image/gif,image/webp,image/avif,image/svg+xml,application/pdf';
     searchInput.value = '';
     setError('');
     statusNote.textContent = '';

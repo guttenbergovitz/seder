@@ -337,10 +337,7 @@ pub(super) async fn relation_datalists(
     }
     let mut html = String::new();
     for (id, source) in targets {
-        let target = source
-            .target
-            .strip_suffix(":image")
-            .unwrap_or(source.target);
+        let target = super::picker_record_type(source.target);
         html.push_str(&format!("<datalist id='{id}'>"));
         let empty = Map::new();
         for option in state

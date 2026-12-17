@@ -11,7 +11,7 @@ async fn media_uploads_are_checked_and_originals_follow_publication() {
     let root = std::env::temp_dir().join(format!("seder-admin-media-{}", std::process::id()));
     let registry = Arc::new(
             Registry::from_yaml(
-                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      image: {type: relation, to: media}\n      cover: {type: image}\n",
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      image: {type: relation, to: media}\n      cover: {type: image}\n      handout: {type: file, accept: [pdf]}\n",
             )
             .unwrap(),
         );
@@ -282,6 +282,11 @@ async fn media_uploads_are_checked_and_originals_follow_publication() {
     assert!(images.iter().all(|option| option["id"] != pdf_id.as_str()));
     assert!(images.iter().any(|option| option["id"] == id.as_str()
         && option["thumbnail"] == format!("/admin/media/{id}/original").as_str()));
+    let pdfs = options("media:accept:pdf").await;
+    assert!(pdfs.iter().any(|option| option["id"] == pdf_id.as_str()));
+    assert!(pdfs.iter().all(|option| option["id"] != id.as_str()));
+    let none = options("media:accept:docx").await;
+    assert!(none.iter().all(|option| option["id"] != pdf_id.as_str()));
     let files = options("media").await;
     assert!(files
         .iter()
@@ -290,6 +295,7 @@ async fn media_uploads_are_checked_and_originals_follow_publication() {
     let new_page = String::from_utf8(new_page).unwrap();
     assert!(new_page.contains("data-reference-type='media:image'"));
     assert!(new_page.contains("data-reference-type='media'"));
+    assert!(new_page.contains("data-reference-type='media:accept:pdf'"));
 
     service.unpublish(&id).await.unwrap();
     assert_eq!(

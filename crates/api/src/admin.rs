@@ -147,6 +147,24 @@ impl AppState {
 }
 
 /// The registry as the editor renders it: `file` and `image` fields become
+/// references to media, with `media:image` marking image-only pickers and
+/// `media:accept:<extensions>` marking pickers limited by an `accept` list.
+fn media_target(field: &Field, asset: &schema::AssetField) -> String {
+    match &asset.accept {
+        Some(accept) => format!("{MEDIA_TYPE}:accept:{}", accept.join(",")),
+        None if matches!(field, Field::Image(_)) => format!("{MEDIA_TYPE}:image"),
+        None => MEDIA_TYPE.to_string(),
+    }
+}
+
+/// The record type behind a picker target: strips `:image` and `:accept:…`.
+fn picker_record_type(target: &str) -> &str {
+    let base = target
+        .split_once(":accept:")
+        .map_or(target, |(base, _)| base);
+    base.strip_suffix(":image").unwrap_or(base)
+}
+
 /// references to media, with `media:image` marking image-only pickers.
 fn editor_registry(registry: &Registry) -> Registry {
     fn convert(fields: &FieldMap) -> FieldMap {
@@ -161,11 +179,7 @@ fn editor_registry(registry: &Registry) -> Registry {
                 required: asset.required,
                 localized: asset.localized,
                 admin: asset.admin.clone(),
-                to: if matches!(field, Field::Image(_)) {
-                    format!("{MEDIA_TYPE}:image")
-                } else {
-                    MEDIA_TYPE.to_string()
-                },
+                to: media_target(field, asset),
                 multiple: asset.multiple,
                 filter: Map::new(),
             },
