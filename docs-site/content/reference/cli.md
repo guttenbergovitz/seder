@@ -149,7 +149,7 @@ read a password from the command line, so it does not appear in shell history. S
 
 ## `seder --version`
 
-Prints `seder` followed by the version, for example `seder 0.43.1`.
+Prints `seder` followed by the version, for example `seder 0.44.0`.
 
 ## Exit status
 

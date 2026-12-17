@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-17
+
 ### Security
 
 - **Two-factor sign-in (TOTP).** Accounts can add an authenticator app under My account.
