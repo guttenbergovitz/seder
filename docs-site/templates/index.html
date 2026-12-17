@@ -21,14 +21,44 @@
 
   <main class="docs-main ui-stack u-gap-large">
     <section class="docs-hero ui-stack">
-      <p class="eyebrow">Seder CMS Handbook · v{{ config.extra.version }}</p>
-      <h1>Documentation</h1>
-      <p class="docs-lead">Seder is a self-hosted, headless content management system compiled to a single Rust binary. Content structures are declared in YAML, editorial records live in SQLite or PostgreSQL, and consuming applications read content through REST, GraphQL, or MCP.</p>
+      <p class="eyebrow">Seder handbook · v{{ config.extra.version }}</p>
+      <h1>Seder</h1>
+      <p class="docs-lead">A self-hosted content management system in one Rust binary. You describe content in a YAML file, editors work in the browser, and your applications read it over REST, GraphQL or MCP.</p>
       <div class="ui-cluster u-gap-small">
         <a class="button button-primary" href="{{ get_url(path='@/getting-started/quick-start.md') }}">Quick start</a>
         <a class="button button-secondary" href="{{ get_url(path='@/developer-guide/content-modelling.md') }}">Content modelling</a>
         <a class="button button-secondary" href="{{ get_url(path='@/developer-guide/field-types.md') }}">Field types reference</a>
       </div>
+    </section>
+
+    <section class="docs-prose">
+      <h2>Describe it once</h2>
+      <p>Content types live in a YAML file that sits next to your code and goes through the same review. A type declares its fields, and Seder checks every record against it.</p>
+      <pre><code class="language-yaml">collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    workflow: approval
+    fields:
+      title: {type: text}
+      cover: {type: image}</code></pre>
+      <p>That file becomes a REST endpoint, a GraphQL schema, an MCP toolset an OpenAPI 3.1 document and typed TypeScript output. There is no second copy of the model to keep in sync.</p>
+
+      <h2>Edit it in the browser</h2>
+      <p>Editors get a server-rendered workspace with drafts, revisions and scheduled publication. A type can require an approval before anything goes live, so authors write and a named reviewer publishes. Deleted records go to the Trash first. Every change is in the audit log, with who made it.</p>
+      <p>Two-factor sign-in is available for every account, and a forgotten password can be reset by e-mail when the mailer is configured.</p>
+
+      <h2>Serve it anywhere</h2>
+      <p>Your front end, mobile app or search index reads the content it needs and renders it however it likes. Seder does not render pages, and it does not ship a theme to fight with. Each record is also available as plain Markdown, and <code>/llms.txt</code> indexes the site for language models.</p>
+
+      <h2>Built for agents, with people in charge</h2>
+      <p>Seder exposes its content over MCP, so an AI assistant can read the schema, check a draft against it and write drafts. An agent acts with a personal token and the role that token belongs to. It can create drafts and cannot publish. Publishing stays a human decision, and the audit log shows who made it.</p>
+
+      <h2>Run it without a platform team</h2>
+      <p>The whole system is one binary and one database file, SQLite by default, with PostgreSQL when you need it. Backups are a single command. There are no licence or usage fees, and the code is MIT or Apache 2.0 licensed. Every start checks the schema against stored data and refuses changes that would lose content.</p>
+
+      <h2>What it leaves out</h2>
+      <p>Seder does not try to be a page builder, a plugin marketplace or a hosted service. Those are real needs, and other tools meet them well. It covers the common parts of a web application, and your application covers the rest. <a href="{{ get_url(path='@/getting-started/introduction.md') }}">Read the full introduction</a> for the reasoning.</p>
     </section>
 
     <section class="docs-card-grid docs-card-grid--three" aria-label="Handbook sections">
