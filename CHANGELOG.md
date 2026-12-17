@@ -24,6 +24,11 @@ to the product contract.
     CMS, the problems addressed for each role, and the role of AI.
 - **Accepted ADR 0085** for opt-in editorial approval, approval bound to a revision,
   and scheduling through GraphQL and REST. No behaviour change yet.
+- **Documentation gaps closed.** Added the GraphQL reference, a glossary and a security
+  page. Rewrote the MCP agent server page and the forms inbox page to match the code. Removed
+  the combined REST and GraphQL page, which the REST and GraphQL references replace.
+- **Known issues recorded.** Forms CSV export does not neutralise spreadsheet formulas (P1).
+  GraphQL has no mutation to unpublish a whole record; REST does.
 
 ## [0.43.0] - 2026-12-16
 
