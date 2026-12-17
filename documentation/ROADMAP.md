@@ -112,7 +112,7 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   deletes move records to a restorable Trash that hides them from every
   public and admin read path, with Admin restore as draft, permanent purge
   guarded by a confirmation, and optional `TRASH_RETENTION_DAYS` purging.
-- **OpenID Connect single sign-on (`v0.43.0`, `seder-aze.75`, ADR 0084):** opt-in OIDC
+- **OpenID Connect single sign-on (`v0.43.1`, `seder-aze.75`, ADR 0084):** opt-in OIDC
   login with verified-email account matching. Password reset by SMTP and TOTP 2FA
   follow under their own ADR.
 

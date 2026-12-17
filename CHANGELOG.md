@@ -6,7 +6,12 @@ to the product contract.
 
 ## [Unreleased]
 
-## [0.43.0] - 2026-12-17
+## [0.43.1] - 2026-12-17
+
+### Fixed
+
+- Release workflow builds Intel macOS on `macos-15-intel`; `macos-13` is retired.
+- CI and Pages workflows use action majors that run on Node 24.
 
 ### Added
 
