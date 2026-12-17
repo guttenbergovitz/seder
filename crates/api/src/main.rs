@@ -7,6 +7,7 @@ use storage::Repository;
 
 mod admin;
 mod auth;
+mod client_ip;
 mod codegen;
 mod content_sync;
 mod cors;
@@ -384,9 +385,14 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
     println!("Seder listening on http://{host}:{port}");
     let catalogue_enabled = env::var("ENABLE_COMPONENT_CATALOGUE").as_deref() == Ok("1");
+    // Forwarded client headers are trusted only from these peers (seder-dcf).
+    if let Ok(value) = env::var("TRUSTED_PROXIES") {
+        client_ip::set_trusted(client_ip::parse_trusted(&value)?);
+    }
     axum::serve(
         listener,
-        admin::router(app_state, runtime, catalogue_enabled),
+        admin::router(app_state, runtime, catalogue_enabled)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await?;
     Ok(())

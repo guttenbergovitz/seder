@@ -55,6 +55,7 @@ pub(super) fn check_form_rate_limit(bucket_key: &str) -> bool {
 pub(super) async fn submit_form(
     Extension(state): Extension<AppState>,
     Path(form_key): Path<String>,
+    peer: crate::client_ip::Peer,
     headers: HeaderMap,
     Json(payload): Json<FormSubmitRequest>,
 ) -> Response {
@@ -66,14 +67,8 @@ pub(super) async fn submit_form(
             None,
         );
     };
-    let client_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local");
-    let ip_hash = auth::hash_token(client_ip);
+    let client_ip = crate::client_ip::client_ip(&headers, peer.0);
+    let ip_hash = auth::hash_token(&client_ip);
     let bucket_key = format!("{form_key}:{ip_hash}");
     if !check_form_rate_limit(&bucket_key) {
         return problem(

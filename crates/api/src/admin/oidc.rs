@@ -1,6 +1,6 @@
 //! OpenID Connect sign-in routes (ADR 0084).
 
-use super::session::{login_client_ip, LoginRateLimiter};
+use super::session::LoginRateLimiter;
 use super::*;
 use crate::oidc::{OidcConfig, OidcError, VerifiedIdentity};
 use std::error::Error;
@@ -42,16 +42,18 @@ pub(super) async fn start(Extension(state): Extension<AppState>) -> Response {
 
 pub(super) async fn callback(
     Extension(state): Extension<AppState>,
+    peer: crate::client_ip::Peer,
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
     let Some(oidc) = state.oidc.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let ip_key = format!("ip:{}", login_client_ip(&headers));
+    let client = crate::client_ip::client_ip(&headers, peer.0);
+    let ip_key = format!("ip:{client}");
     // Until the identity is known, the per-user bucket is keyed by client IP so
     // one SSO user cannot lock out everyone else.
-    let ip_user_key = format!("user:sso-ip:{}", login_client_ip(&headers));
+    let ip_user_key = format!("user:sso-ip:{client}");
     let limiter = LoginRateLimiter::global();
     if limiter.check_blocked(&ip_key, &ip_user_key).is_some() {
         return (

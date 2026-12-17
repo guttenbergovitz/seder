@@ -132,31 +132,14 @@ impl LoginRateLimiter {
     }
 }
 
-pub(super) fn login_client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(str::trim)
-        .filter(|ip| !ip.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|ip| !ip.is_empty())
-        })
-        .unwrap_or("unknown")
-        .to_string()
-}
-
 pub(super) async fn login(
     Extension(state): Extension<AppState>,
+    peer: crate::client_ip::Peer,
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
     let trimmed_username = form.username.trim();
-    let ip_key = format!("ip:{}", login_client_ip(&headers));
+    let ip_key = format!("ip:{}", crate::client_ip::client_ip(&headers, peer.0));
     let user_key = format!("user:{}", trimmed_username.to_ascii_lowercase());
     let limiter = LoginRateLimiter::global();
 
