@@ -2,9 +2,9 @@ use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
     InvalidReference, Publication, Record, RecordRevision, RecordTranslation, ReferenceInspector,
-    RelationReference, Repository, RevisionConflict, Role, RoleDefinition, RolePermission,
-    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, TrashedRecord, UpdateRecord,
-    User,
+    RelationReference, Repository, ReviewState, ReviewStatus, RevisionConflict, Role,
+    RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
+    SortOptions, TrashedRecord, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -99,6 +99,24 @@ fn ensure_record_column(
         .collect::<Result<Vec<_>, _>>()?;
     if !columns.iter().any(|name| name == column) {
         connection.execute(&format!("ALTER TABLE records ADD COLUMN {declaration}"), [])?;
+    }
+    Ok(())
+}
+
+fn ensure_role_permission_column(
+    connection: &Connection,
+    column: &str,
+    declaration: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut statement = connection.prepare("PRAGMA table_info(role_permissions)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|name| name == column) {
+        connection.execute(
+            &format!("ALTER TABLE role_permissions ADD COLUMN {declaration}"),
+            [],
+        )?;
     }
     Ok(())
 }
@@ -263,6 +281,15 @@ impl SqliteRepository {
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (record_id, revision)
                 );
+                CREATE TABLE IF NOT EXISTS record_reviews (
+                    record_id TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    requested_by TEXT,
+                    decided_by TEXT,
+                    note TEXT,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS record_translations (
                     record_id TEXT NOT NULL,
                     locale TEXT NOT NULL,
@@ -319,6 +346,8 @@ impl SqliteRepository {
                     update_scope TEXT NOT NULL DEFAULT 'none',
                     delete_scope TEXT NOT NULL DEFAULT 'none',
                     publish_scope TEXT NOT NULL DEFAULT 'none',
+                    approve_scope TEXT NOT NULL DEFAULT 'none',
+                    request_review_scope TEXT NOT NULL DEFAULT 'none',
                     field_rules TEXT NOT NULL DEFAULT '{}',
                     PRIMARY KEY (role_slug, record_type)
                 );
@@ -434,6 +463,8 @@ impl SqliteRepository {
                 CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id);",
             )?;
             ensure_user_column(&conn, "email", "email TEXT")?;
+            ensure_role_permission_column(&conn, "approve_scope", "approve_scope TEXT NOT NULL DEFAULT 'none'")?;
+            ensure_role_permission_column(&conn, "request_review_scope", "request_review_scope TEXT NOT NULL DEFAULT 'none'")?;
             conn.execute_batch(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL",
             )?;
@@ -667,6 +698,10 @@ impl Repository for SqliteRepository {
                 "DELETE FROM record_revisions WHERE record_id = ?1",
                 params![&id],
             )?;
+            transaction.execute(
+                "DELETE FROM record_reviews WHERE record_id = ?1",
+                params![&id],
+            )?;
             let affected =
                 transaction.execute("DELETE FROM records WHERE id = ?1", params![&id])?;
             transaction.commit()?;
@@ -781,6 +816,78 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn review_state(
+        &self,
+        id: &str,
+    ) -> Result<Option<ReviewState>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let review = conn
+                .query_row(
+                    "SELECT record_id, revision, status, requested_by, decided_by, note, updated_at
+                     FROM record_reviews WHERE record_id = ?1",
+                    params![id],
+                    |row| {
+                        let status: String = row.get(2)?;
+                        Ok(ReviewState {
+                            record_id: row.get(0)?,
+                            revision: row.get(1)?,
+                            status: ReviewStatus::parse(&status).unwrap_or(ReviewStatus::InReview),
+                            requested_by: row.get(3)?,
+                            decided_by: row.get(4)?,
+                            note: row.get(5)?,
+                            updated_at: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(review)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn set_review_state(
+        &self,
+        review: &ReviewState,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let review = review.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "INSERT INTO record_reviews
+                    (record_id, revision, status, requested_by, decided_by, note, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(record_id) DO UPDATE SET
+                    revision = excluded.revision,
+                    status = excluded.status,
+                    requested_by = excluded.requested_by,
+                    decided_by = excluded.decided_by,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at",
+                params![
+                    review.record_id,
+                    review.revision,
+                    review.status.as_str(),
+                    review.requested_by,
+                    review.decided_by,
+                    review.note,
+                    review.updated_at,
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn purge_trashed(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let conn = self.conn.clone();
@@ -803,6 +910,10 @@ impl Repository for SqliteRepository {
             )?;
             transaction.execute(
                 "DELETE FROM record_revisions WHERE record_id = ?1",
+                params![&id],
+            )?;
+            transaction.execute(
+                "DELETE FROM record_reviews WHERE record_id = ?1",
                 params![&id],
             )?;
             transaction.execute("DELETE FROM records WHERE id = ?1", params![&id])?;
@@ -2009,13 +2120,13 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut stmt = conn.prepare(
-                "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules
+                "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, approve_scope, request_review_scope, field_rules
                  FROM role_permissions
                  WHERE role_slug = ?1
                  ORDER BY record_type ASC",
             )?;
             let rows = stmt.query_map([&role_slug], |row| {
-                let rules_json: String = row.get(7)?;
+                let rules_json: String = row.get(9)?;
                 let field_rules: BTreeMap<String, FieldAccess> =
                     serde_json::from_str(&rules_json).unwrap_or_default();
                 Ok(RolePermission {
@@ -2026,6 +2137,8 @@ impl Repository for SqliteRepository {
                     update_scope: AccessScope::parse(&row.get::<_, String>(4)?).unwrap_or_default(),
                     delete_scope: AccessScope::parse(&row.get::<_, String>(5)?).unwrap_or_default(),
                     publish_scope: AccessScope::parse(&row.get::<_, String>(6)?).unwrap_or_default(),
+                    approve_scope: AccessScope::parse(&row.get::<_, String>(7)?).unwrap_or_default(),
+                    request_review_scope: AccessScope::parse(&row.get::<_, String>(8)?).unwrap_or_default(),
                     field_rules,
                 })
             })?;
@@ -2049,12 +2162,12 @@ impl Repository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let perm = conn
                 .query_row(
-                    "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules
+                    "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, approve_scope, request_review_scope, field_rules
                      FROM role_permissions
                      WHERE role_slug = ?1 AND record_type = ?2",
                     params![role_slug, record_type],
                     |row| {
-                        let rules_json: String = row.get(7)?;
+                        let rules_json: String = row.get(9)?;
                         let field_rules: BTreeMap<String, FieldAccess> =
                             serde_json::from_str(&rules_json).unwrap_or_default();
                         Ok(RolePermission {
@@ -2069,6 +2182,10 @@ impl Repository for SqliteRepository {
                             delete_scope: AccessScope::parse(&row.get::<_, String>(5)?)
                                 .unwrap_or_default(),
                             publish_scope: AccessScope::parse(&row.get::<_, String>(6)?)
+                                .unwrap_or_default(),
+                            approve_scope: AccessScope::parse(&row.get::<_, String>(7)?)
+                                .unwrap_or_default(),
+                            request_review_scope: AccessScope::parse(&row.get::<_, String>(8)?)
                                 .unwrap_or_default(),
                             field_rules,
                         })
@@ -2094,14 +2211,16 @@ impl Repository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             conn.execute(
                 "INSERT INTO role_permissions
-                    (role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    (role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, approve_scope, request_review_scope, field_rules)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(role_slug, record_type) DO UPDATE SET
                     create_scope = excluded.create_scope,
                     read_scope = excluded.read_scope,
                     update_scope = excluded.update_scope,
                     delete_scope = excluded.delete_scope,
                     publish_scope = excluded.publish_scope,
+                    approve_scope = excluded.approve_scope,
+                    request_review_scope = excluded.request_review_scope,
                     field_rules = excluded.field_rules",
                 params![
                     perm_clone.role_slug,
@@ -2111,6 +2230,8 @@ impl Repository for SqliteRepository {
                     perm_clone.update_scope.as_str(),
                     perm_clone.delete_scope.as_str(),
                     perm_clone.publish_scope.as_str(),
+                    perm_clone.approve_scope.as_str(),
+                    perm_clone.request_review_scope.as_str(),
                     rules_json,
                 ],
             )?;

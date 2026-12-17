@@ -2,9 +2,9 @@ use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
     InvalidReference, Publication, Record, RecordRevision, RecordTranslation, ReferenceInspector,
-    RelationReference, Repository, RevisionConflict, Role, RoleDefinition, RolePermission,
-    Schedule, ScheduleChange, Session, SingletonExists, SortOptions, TrashedRecord, UpdateRecord,
-    User,
+    RelationReference, Repository, ReviewState, ReviewStatus, RevisionConflict, Role,
+    RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
+    SortOptions, TrashedRecord, UpdateRecord, User,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -202,6 +202,18 @@ impl PostgresRepository {
         // ponytail: ALTER TABLE for existing DBs - safe to run, errors ignored
         let _ = client
             .execute(
+                "ALTER TABLE role_permissions ADD COLUMN IF NOT EXISTS approve_scope TEXT NOT NULL DEFAULT 'none'",
+                &[],
+            )
+            .await;
+        let _ = client
+            .execute(
+                "ALTER TABLE role_permissions ADD COLUMN IF NOT EXISTS request_review_scope TEXT NOT NULL DEFAULT 'none'",
+                &[],
+            )
+            .await;
+        let _ = client
+            .execute(
                 "ALTER TABLE records ADD COLUMN IF NOT EXISTS locale TEXT",
                 &[],
             )
@@ -245,6 +257,20 @@ impl PostgresRepository {
             )
             .await?;
 
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS record_reviews (
+                    record_id TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    requested_by TEXT,
+                    decided_by TEXT,
+                    note TEXT,
+                    updated_at TEXT NOT NULL
+                )",
+                &[],
+            )
+            .await?;
         client
             .execute(
                 "CREATE TABLE IF NOT EXISTS record_translations (
@@ -414,6 +440,8 @@ impl PostgresRepository {
                     update_scope TEXT NOT NULL DEFAULT 'none',
                     delete_scope TEXT NOT NULL DEFAULT 'none',
                     publish_scope TEXT NOT NULL DEFAULT 'none',
+                    approve_scope TEXT NOT NULL DEFAULT 'none',
+                    request_review_scope TEXT NOT NULL DEFAULT 'none',
                     field_rules TEXT NOT NULL DEFAULT '{}',
                     PRIMARY KEY (role_slug, record_type)
                 )",
@@ -785,6 +813,9 @@ impl Repository for PostgresRepository {
         transaction
             .execute("DELETE FROM record_revisions WHERE record_id = $1", &[&id])
             .await?;
+        transaction
+            .execute("DELETE FROM record_reviews WHERE record_id = $1", &[&id])
+            .await?;
         let affected = transaction
             .execute("DELETE FROM records WHERE id = $1", &[&id])
             .await?;
@@ -888,6 +919,65 @@ impl Repository for PostgresRepository {
             .collect::<Result<Vec<_>, _>>()?)
     }
 
+    async fn review_state(
+        &self,
+        id: &str,
+    ) -> Result<Option<ReviewState>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT record_id, revision, status, requested_by, decided_by, note, updated_at
+                 FROM record_reviews WHERE record_id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(row.map(|row| {
+            let status: String = row.get(2);
+            ReviewState {
+                record_id: row.get(0),
+                revision: row.get::<_, i32>(1) as i64,
+                status: ReviewStatus::parse(&status).unwrap_or(ReviewStatus::InReview),
+                requested_by: row.get(3),
+                decided_by: row.get(4),
+                note: row.get(5),
+                updated_at: row.get(6),
+            }
+        }))
+    }
+
+    async fn set_review_state(
+        &self,
+        review: &ReviewState,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let revision = review.revision as i32;
+        let status = review.status.as_str();
+        client
+            .execute(
+                "INSERT INTO record_reviews
+                    (record_id, revision, status, requested_by, decided_by, note, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (record_id) DO UPDATE SET
+                    revision = EXCLUDED.revision,
+                    status = EXCLUDED.status,
+                    requested_by = EXCLUDED.requested_by,
+                    decided_by = EXCLUDED.decided_by,
+                    note = EXCLUDED.note,
+                    updated_at = EXCLUDED.updated_at",
+                &[
+                    &review.record_id,
+                    &revision,
+                    &status,
+                    &review.requested_by,
+                    &review.decided_by,
+                    &review.note,
+                    &review.updated_at,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn purge_trashed(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let mut conn = self.conn.lock().await;
         let transaction = conn
@@ -916,6 +1006,9 @@ impl Repository for PostgresRepository {
             .await?;
         transaction
             .execute("DELETE FROM record_revisions WHERE record_id = $1", &[&id])
+            .await?;
+        transaction
+            .execute("DELETE FROM record_reviews WHERE record_id = $1", &[&id])
             .await?;
         transaction
             .execute("DELETE FROM records WHERE id = $1", &[&id])
@@ -1985,7 +2078,7 @@ impl Repository for PostgresRepository {
         let role_slug = role_slug.trim().to_ascii_lowercase();
         let rows = client
             .query(
-                "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules
+                "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, approve_scope, request_review_scope, field_rules
                  FROM role_permissions
                  WHERE role_slug = $1
                  ORDER BY record_type ASC",
@@ -1995,7 +2088,7 @@ impl Repository for PostgresRepository {
         Ok(rows
             .into_iter()
             .map(|row| {
-                let rules_json: String = row.get(7);
+                let rules_json: String = row.get(9);
                 let field_rules: BTreeMap<String, FieldAccess> =
                     serde_json::from_str(&rules_json).unwrap_or_default();
                 RolePermission {
@@ -2006,6 +2099,9 @@ impl Repository for PostgresRepository {
                     update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
                     delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
                     publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
+                    approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
+                    request_review_scope: AccessScope::parse(&row.get::<_, String>(8))
+                        .unwrap_or_default(),
                     field_rules,
                 }
             })
@@ -2021,14 +2117,14 @@ impl Repository for PostgresRepository {
         let role_slug = role_slug.trim().to_ascii_lowercase();
         let row = client
             .query_opt(
-                "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules
+                "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, approve_scope, request_review_scope, field_rules
                  FROM role_permissions
                  WHERE role_slug = $1 AND record_type = $2",
                 &[&role_slug, &record_type],
             )
             .await?;
         Ok(row.map(|row| {
-            let rules_json: String = row.get(7);
+            let rules_json: String = row.get(9);
             let field_rules: BTreeMap<String, FieldAccess> =
                 serde_json::from_str(&rules_json).unwrap_or_default();
             RolePermission {
@@ -2039,6 +2135,9 @@ impl Repository for PostgresRepository {
                 update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
                 delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
                 publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
+                approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
+                request_review_scope: AccessScope::parse(&row.get::<_, String>(8))
+                    .unwrap_or_default(),
                 field_rules,
             }
         }))
@@ -2055,17 +2154,21 @@ impl Repository for PostgresRepository {
         let update_s = permission.update_scope.as_str();
         let delete_s = permission.delete_scope.as_str();
         let publish_s = permission.publish_scope.as_str();
+        let approve_s = permission.approve_scope.as_str();
+        let request_review_s = permission.request_review_scope.as_str();
         client
             .execute(
                 "INSERT INTO role_permissions
-                    (role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, field_rules)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    (role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, approve_scope, request_review_scope, field_rules)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                  ON CONFLICT (role_slug, record_type) DO UPDATE SET
                     create_scope = EXCLUDED.create_scope,
                     read_scope = EXCLUDED.read_scope,
                     update_scope = EXCLUDED.update_scope,
                     delete_scope = EXCLUDED.delete_scope,
                     publish_scope = EXCLUDED.publish_scope,
+                    approve_scope = EXCLUDED.approve_scope,
+                    request_review_scope = EXCLUDED.request_review_scope,
                     field_rules = EXCLUDED.field_rules",
                 &[
                     &permission.role_slug,
@@ -2075,6 +2178,8 @@ impl Repository for PostgresRepository {
                     &update_s,
                     &delete_s,
                     &publish_s,
+                    &approve_s,
+                    &request_review_s,
                     &rules_json,
                 ],
             )

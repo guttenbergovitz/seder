@@ -73,7 +73,11 @@ impl Role {
             Self::Admin => true,
             Self::Editor => matches!(
                 action,
-                Action::Create | Action::Read | Action::Update | Action::Publish
+                Action::Create
+                    | Action::Read
+                    | Action::Update
+                    | Action::Publish
+                    | Action::RequestReview
             ),
             Self::Viewer => matches!(action, Action::Read),
             Self::Custom(_) => false,
@@ -203,6 +207,12 @@ pub struct RolePermission {
     pub update_scope: AccessScope,
     pub delete_scope: AccessScope,
     pub publish_scope: AccessScope,
+    /// Approving a revision of an approval-enabled type (ADR 0085).
+    #[serde(default)]
+    pub approve_scope: AccessScope,
+    /// Requesting review of a draft of an approval-enabled type (ADR 0085).
+    #[serde(default)]
+    pub request_review_scope: AccessScope,
     #[serde(default)]
     pub field_rules: BTreeMap<String, FieldAccess>,
 }
@@ -215,6 +225,8 @@ impl RolePermission {
             Action::Update => self.update_scope,
             Action::Delete => self.delete_scope,
             Action::Publish => self.publish_scope,
+            Action::Approve => self.approve_scope,
+            Action::RequestReview => self.request_review_scope,
         }
     }
 
@@ -234,6 +246,8 @@ pub enum Action {
     Update,
     Delete,
     Publish,
+    Approve,
+    RequestReview,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

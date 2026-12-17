@@ -373,6 +373,48 @@ pub struct TrashedRecord {
     pub deleted_by: Option<String>,
 }
 
+/// Status of a review request (ADR 0085).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewStatus {
+    InReview,
+    Approved,
+    Rejected,
+}
+
+impl ReviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InReview => "in_review",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "in_review" => Some(Self::InReview),
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            _ => None,
+        }
+    }
+}
+
+/// Review decision for one draft revision (ADR 0085). The state applies only while
+/// `revision` is still the record's current draft revision: any save makes it stale,
+/// so an approval never covers text that changed afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewState {
+    pub record_id: String,
+    pub revision: i64,
+    pub status: ReviewStatus,
+    pub requested_by: Option<String>,
+    pub decided_by: Option<String>,
+    pub note: Option<String>,
+    /// Unix seconds, like the other record timestamps.
+    pub updated_at: String,
+}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
     async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
@@ -464,6 +506,16 @@ pub trait Repository: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<TrashedRecord>, Box<dyn Error + Send + Sync>>;
+    /// Review state of the record's draft, if one was recorded (ADR 0085).
+    async fn review_state(
+        &self,
+        id: &str,
+    ) -> Result<Option<ReviewState>, Box<dyn Error + Send + Sync>>;
+    /// Records or replaces the review state of a record.
+    async fn set_review_state(
+        &self,
+        review: &ReviewState,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
     /// Permanently removes a trashed record with its revisions and translations.
     /// Active records are never purged.
     async fn purge_trashed(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
