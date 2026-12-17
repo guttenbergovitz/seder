@@ -91,6 +91,12 @@ fields. `accept` is therefore checked when a record references a media item, as 
 fields already were. The schema rejects unknown format names and non-image names in
 `image` fields at load time.
 
+## Amendment (2026-12-17): `file` and `image` stay separate types
+
+Both fields reference media items and share `accept`. `image` additionally requires an
+image format, and rich text does the same. The types remain separate so that a schema
+says what it means, and so that existing schemas do not change.
+
 ## Consequences
 
 - Editors can attach the formats they use, and developers can restrict each field.
