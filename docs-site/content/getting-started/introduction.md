@@ -14,20 +14,19 @@ is a deliberate split, and most of this introduction is about why.
 
 ## Why it exists
 
-Most sites need the same handful of things: someone to sign in, a way to write and
-schedule a page, a few forms, some files, and an API for the front end to read. Getting
-those right takes longer than it should, and each project pays for them again, usually
-with a larger dependency tree than the job needs and a platform that is harder to leave
-each year.
+Most sites need the same basic parts: accounts, pages that can be drafted and scheduled,
+forms, files, and an API for the front end. Seder provides those parts in one program. The
+content model is a YAML file, so it can be reviewed and versioned like code. The content
+itself is in a SQLite file, or PostgreSQL if you prefer, and you can back it up with one
+command. Seder is dual-licensed under MIT and Apache 2.0, and it has no usage fees.
 
-Seder starts from the other end. It does the common things once, in one small program
-you can read, run on a machine you control, and keep for as long as the site lives. It is
-not meant to suit every project. Where a site needs something unusual, your application
-should provide it, and Seder gets out of the way.
+It does not cover every case. It does not render pages, and it does not offer plugins.
+When a site needs something outside its scope, your application provides it, and the
+content API is the boundary between the two.
 
-If you are evaluating it, the sections that matter first depend on your role. Owners and
-managers can start with the problems table below. Editors can skip to the admin guide.
-Developers and operators can go straight to the quick start and the reference pages.
+Where to start depends on your role. Owners and managers can read the problems table
+below. Editors can read the admin guide. Developers and operators can go straight to the
+quick start and the reference pages.
 
 ## The name
 
