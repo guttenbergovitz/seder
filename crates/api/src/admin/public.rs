@@ -33,9 +33,12 @@ pub(super) async fn consumer_preview_record(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let (token, _) = state
-        .preview
-        .sign_now(&record.id, &record.record_type, locale);
+    let (token, _) = state.preview.sign_now(
+        &record.id,
+        &record.record_type,
+        locale,
+        (&session.user_id, &session.role),
+    );
     let slug = record.data.get("slug").and_then(Value::as_str);
     let Some(consumer_url) = state.preview.render_consumer_url(
         type_override,

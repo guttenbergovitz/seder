@@ -37,10 +37,12 @@ pub(super) async fn create_preview_token(
         .and_then(|Json(body)| body.locale)
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let (token, expires_at) =
-        state
-            .preview
-            .sign_now(&existing.id, &existing.record_type, locale.as_deref());
+    let (token, expires_at) = state.preview.sign_now(
+        &existing.id,
+        &existing.record_type,
+        locale.as_deref(),
+        (&user.id, &user.role),
+    );
     let type_override = state
         .content_registry
         .get_type(&existing.record_type)
@@ -83,12 +85,35 @@ pub(super) async fn get_signed_preview(
             None,
         );
     };
+    // A token without its issuer cannot be checked against a policy, so it is refused.
+    let (Some(uid), Some(role)) = (claims.uid.as_deref(), claims.role.as_ref()) else {
+        return problem(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "Preview token is invalid or has expired.",
+            None,
+        );
+    };
     match state
         .service
         .preview_record_view_localized(&claims.sub, claims.loc.as_deref())
         .await
     {
-        Ok(Some(resolved)) if resolved.record.record_type == claims.typ => {
+        Ok(Some(mut resolved)) if resolved.record.record_type == claims.typ => {
+            let policy = state.service.resolve_policy(&claims.typ, role).await;
+            if !policy.allows_record(
+                Action::Read,
+                Some(uid),
+                resolved.record.created_by.as_deref(),
+            ) {
+                return problem(
+                    StatusCode::NOT_FOUND,
+                    "Not found",
+                    format!("Record '{}' was not found.", claims.sub),
+                    None,
+                );
+            }
+            resolved.record = policy.filter_read_record(resolved.record);
             let mut response = (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
             response.headers_mut().insert(
                 header::CACHE_CONTROL,

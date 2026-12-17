@@ -7,6 +7,7 @@ use std::{
     env,
     time::{SystemTime, UNIX_EPOCH},
 };
+use storage::Role;
 
 const DEFAULT_TTL_SECONDS: u64 = 900;
 const MIN_TTL_SECONDS: u64 = 60;
@@ -65,8 +66,9 @@ impl PreviewConfig {
         record_id: &str,
         record_type: &str,
         locale: Option<&str>,
+        issuer: (&str, &Role),
     ) -> (String, u64) {
-        self.sign_at(record_id, record_type, locale, unix_now())
+        self.sign_at(record_id, record_type, locale, issuer, unix_now())
     }
 
     pub fn sign_at(
@@ -74,6 +76,7 @@ impl PreviewConfig {
         record_id: &str,
         record_type: &str,
         locale: Option<&str>,
+        issuer: (&str, &Role),
         now: u64,
     ) -> (String, u64) {
         let exp = now.saturating_add(self.ttl_seconds);
@@ -81,6 +84,8 @@ impl PreviewConfig {
             sub: record_id.to_string(),
             typ: record_type.to_string(),
             loc: locale.map(str::to_string),
+            uid: Some(issuer.0.to_string()),
+            role: Some(issuer.1.clone()),
             exp,
         };
         let payload = serde_json::to_vec(&claims).unwrap_or_default();
@@ -140,6 +145,12 @@ pub struct PreviewClaims {
     pub typ: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loc: Option<String>,
+    /// The user and role that issued the token. Redemption applies this role's read
+    /// policy, so a preview never shows more than the issuer could read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
     pub exp: u64,
 }
 
@@ -291,7 +302,13 @@ mod tests {
                     .to_string(),
             ),
         };
-        let (token, exp) = cfg.sign_at("rec-1", "articles", Some("pl"), 1_000);
+        let (token, exp) = cfg.sign_at(
+            "rec-1",
+            "articles",
+            Some("pl"),
+            ("u-1", &Role::Editor),
+            1_000,
+        );
         assert_eq!(exp, 1_600);
 
         let claims = cfg.verify_at(&token, 1_500).expect("valid token");

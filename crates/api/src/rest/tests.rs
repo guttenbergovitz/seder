@@ -2656,3 +2656,130 @@ async fn publication_schedule_rest_contract() {
     assert_eq!(status, StatusCode::OK, "body: {cleared}");
     assert!(cleared["publish_at"].is_null());
 }
+
+#[tokio::test]
+async fn signed_preview_applies_the_issuers_field_read_policy() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      priority: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false)
+        .with_preview(crate::preview_token::PreviewConfig::from_env());
+    let app = auth_router(state, false);
+
+    // A custom role that can read articles but must never see `priority`.
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "limited".to_string(),
+        name: "Limited".to_string(),
+        description: "Reads articles without the internal priority field.".to_string(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let mut field_rules = std::collections::BTreeMap::new();
+    field_rules.insert("priority".to_string(), storage::FieldAccess::Hidden);
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "limited".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::None,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules,
+    })
+    .await
+    .unwrap();
+
+    for (id, role) in [
+        ("u-editor", Role::Editor),
+        ("u-limited", Role::Custom("limited".into())),
+    ] {
+        repo.create_user(&User {
+            email: None,
+            id: id.into(),
+            username: id.into(),
+            password_hash: "hash".into(),
+            role,
+            active: true,
+            created_at: "0".into(),
+            updated_at: "0".into(),
+        })
+        .await
+        .unwrap();
+    }
+    let (_, editor_tok) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+    let (_, limited_tok) = auth::create_user_api_token(repo.as_ref(), "u-limited", "limited")
+        .await
+        .unwrap();
+
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"data":{"title":"Plan","priority":"internal-only-42"}}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap();
+
+    // The limited role mints a token for the draft it is allowed to read.
+    let (status, _, minted) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/content/articles/{id}/preview-token"))
+            .header(header::AUTHORIZATION, format!("Bearer {limited_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {minted}");
+    let preview_url = minted["preview_api_url"].as_str().unwrap().to_string();
+
+    // Redeeming it without credentials must not reveal the hidden field.
+    let (status, _, preview) = send_json(
+        &app,
+        Request::builder()
+            .uri(preview_url)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {preview}");
+    assert_eq!(preview["data"]["title"], "Plan");
+    assert!(preview["data"].get("priority").is_none(), "body: {preview}");
+    assert!(!preview.to_string().contains("internal-only-42"));
+}

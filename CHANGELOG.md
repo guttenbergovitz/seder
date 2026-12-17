@@ -8,6 +8,9 @@ to the product contract.
 
 ### Fixed
 
+- Signed consumer previews apply the issuing user's read policy when redeemed. Fields
+  hidden from that role stay hidden, and a token without its issuer is refused. Tokens
+  minted before this release stop working once they expire or are reissued.
 - Review decisions are written only while the request is still waiting. Two reviewers
   deciding at once can no longer overwrite each other; the second gets a conflict. An
   approval is recorded before publication, so a failed publish leaves it approved and
