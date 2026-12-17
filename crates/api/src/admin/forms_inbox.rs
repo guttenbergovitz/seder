@@ -370,10 +370,37 @@ fn format_cell_value(value: &Value) -> String {
     }
 }
 
+/// Quotes a CSV cell. A cell that starts like a formula is prefixed with an
+/// apostrophe, so spreadsheets show it as text instead of running it (OWASP
+/// CSV injection guidance). Numbers such as `-5` get the prefix too.
 fn csv_escape(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    let neutral = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{value}")
     } else {
         value.to_string()
+    };
+    if neutral.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutral.replace('"', "\"\""))
+    } else {
+        neutral
+    }
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::csv_escape;
+
+    #[test]
+    fn formula_like_cells_are_neutralised_and_plain_cells_are_unchanged() {
+        assert_eq!(
+            csv_escape("=HYPERLINK(\"http://x\")"),
+            "\"'=HYPERLINK(\"\"http://x\"\")\""
+        );
+        assert_eq!(csv_escape("+1"), "'+1");
+        assert_eq!(csv_escape("-5"), "'-5");
+        assert_eq!(csv_escape("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_escape("\tcmd"), "'\tcmd");
+        assert_eq!(csv_escape("plain, text"), "\"plain, text\"");
+        assert_eq!(csv_escape("Harbour"), "Harbour");
     }
 }
