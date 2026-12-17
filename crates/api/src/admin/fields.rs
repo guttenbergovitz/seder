@@ -211,7 +211,7 @@ pub(super) fn render_publish_panel(
         action(ButtonVariant::Primary, publish, Some(Icon::Check), true, "", &format!(" form='editor-form' name='__intent' value='publish' data-publish{publish_hidden}{allow_clean_publish}")),
     );
     if let Some(view) = review {
-        html.push_str(&super::review::render(view, csrf_token));
+        html.push_str(&super::review::render(view));
     }
     if let Some(state) = publication {
         let latest = state

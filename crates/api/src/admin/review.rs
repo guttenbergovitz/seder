@@ -49,9 +49,10 @@ pub(super) async fn review_view(
     })
 }
 
-pub(super) fn render(view: &ReviewView, csrf_token: &str) -> String {
+/// Renders inside the editor's form, so the actions submit it with a `formaction`.
+/// The CSRF token comes from that form; nesting forms here would break submission.
+pub(super) fn render(view: &ReviewView) -> String {
     let id = escape_html(&view.record_id);
-    let csrf = escape_html(csrf_token);
     let status = view.state.as_ref().map(|review| review.status);
     let (label, tone) = match status {
         None => ("Review needed", BadgeTone::Neutral),
@@ -72,24 +73,35 @@ pub(super) fn render(view: &ReviewView, csrf_token: &str) -> String {
     }
     match status {
         None | Some(ReviewStatus::Rejected) if view.can_request => {
-            html.push_str(&format!(
-                "<form class='ui-stack u-gap-small' method='post' action='/admin/records/{id}/review/request'><input type='hidden' name='csrf_token' value='{csrf}'>{}</form>",
-                ui::action(ButtonVariant::Secondary, "Request review", Some(Icon::Check), true, "", ""),
+            html.push_str(&ui::action(
+                ButtonVariant::Secondary,
+                "Request review",
+                Some(Icon::Check),
+                true,
+                "",
+                &format!(" form='editor-form' formaction='/admin/records/{id}/review/request'"),
             ));
         }
         Some(ReviewStatus::InReview) if view.can_approve => {
-            html.push_str(&format!(
-                "<form class='ui-stack u-gap-small' method='post' action='/admin/records/{id}/review/approve'><input type='hidden' name='csrf_token' value='{csrf}'><label class='field-label'>Note <textarea name='note' rows='2' maxlength='1000'></textarea></label><div class='ui-cluster u-gap-small'>{}{}</div></form>",
-                ui::action(ButtonVariant::Primary, "Approve", Some(Icon::Check), true, "", ""),
-                ui::action(
-                    ButtonVariant::Secondary,
-                    "Reject",
-                    None,
-                    true,
-                    "",
-                    &format!(" formaction='/admin/records/{id}/review/reject'"),
-                ),
+            html.push_str("<label class='field-label'>Note <textarea name='note' form='editor-form' rows='2' maxlength='1000'></textarea></label>");
+            html.push_str("<div class='ui-cluster u-gap-small'>");
+            html.push_str(&ui::action(
+                ButtonVariant::Primary,
+                "Approve",
+                Some(Icon::Check),
+                true,
+                "",
+                &format!(" form='editor-form' formaction='/admin/records/{id}/review/approve'"),
             ));
+            html.push_str(&ui::action(
+                ButtonVariant::Secondary,
+                "Reject",
+                None,
+                true,
+                "",
+                &format!(" form='editor-form' formaction='/admin/records/{id}/review/reject'"),
+            ));
+            html.push_str("</div>");
         }
         Some(ReviewStatus::InReview) => {
             html.push_str(
