@@ -201,6 +201,34 @@ impl Mailer {
             .body(rendered.body)
             .map_err(|e| format!("could not build email message: {e}"))?;
 
+        Self::deliver(cfg, message).await?;
+        Ok(true)
+    }
+
+    /// Sends a plain-text message to one recipient, such as a password reset link (ADR 0087).
+    pub async fn send_text(&self, to: &str, subject: &str, body: String) -> Result<bool, String> {
+        let Some(cfg) = &self.config else {
+            return Ok(false);
+        };
+        let from: Mailbox = cfg
+            .from
+            .parse()
+            .map_err(|e| format!("invalid SMTP_FROM address: {e}"))?;
+        let to: Mailbox = to
+            .parse()
+            .map_err(|e| format!("invalid recipient address: {e}"))?;
+        let message = Message::builder()
+            .from(from)
+            .to(to)
+            .subject(subject)
+            .header(ContentType::TEXT_PLAIN)
+            .body(body)
+            .map_err(|e| format!("could not build email message: {e}"))?;
+        Self::deliver(cfg, message).await?;
+        Ok(true)
+    }
+
+    async fn deliver(cfg: &SmtpConfig, message: Message) -> Result<(), String> {
         let mut transport_builder = match cfg.tls {
             SmtpTlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&cfg.host),
             SmtpTlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.host)
@@ -222,7 +250,7 @@ impl Mailer {
             .send(message)
             .await
             .map_err(|e| format!("SMTP delivery failed: {e}"))?;
-        Ok(true)
+        Ok(())
     }
 }
 
