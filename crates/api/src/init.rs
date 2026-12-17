@@ -190,6 +190,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         scaffold(&dir, false).unwrap();
+        // The scaffold must load through the same path the server uses (seder-67p).
+        let loaded = crate::schema_files::load(&dir.join("contenttypes.yaml"), None).unwrap();
+        assert!(loaded.registry.locales.is_some());
         assert!(dir.join("contenttypes.yaml").is_file());
         assert!(dir.join(".env.example").is_file());
         assert!(dir.join("README.md").is_file());

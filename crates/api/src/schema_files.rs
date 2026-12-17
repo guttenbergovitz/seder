@@ -107,6 +107,18 @@ fn visit(
             target.extend(items);
             continue;
         }
+        if section_name == "locales" {
+            if !values.is_mapping() {
+                return Err(
+                    format!("{}: section 'locales' must be a mapping", path.display()).into(),
+                );
+            }
+            if merged.contains_key(&section) {
+                return Err(format!("Duplicate locales in {}", path.display()).into());
+            }
+            merged.insert(section.clone(), values);
+            continue;
+        }
         if !matches!(
             section_name,
             "collections" | "singletons" | "taxonomies" | "components" | "forms"
@@ -195,6 +207,16 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("topics.yaml"));
+        // Locales are a single top-level mapping, defined once.
+        fs::write(&topics, "locales: {default: en, supported: [en]}\n").unwrap();
+        fs::write(&articles, "locales: {default: en, supported: [en]}\n").unwrap();
+        fs::write(
+            &entry,
+            "imports: [models/articles.yaml, models/topics.yaml]\n",
+        )
+        .unwrap();
+        let error = load(&entry, None).err().unwrap().to_string();
+        assert!(error.contains("Duplicate locales"), "{error}");
         fs::remove_dir_all(directory).unwrap();
     }
 }
