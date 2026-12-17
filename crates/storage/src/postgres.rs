@@ -1,4 +1,3 @@
-use crate::TotpRecord;
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
@@ -7,6 +6,7 @@ use crate::{
     Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
     SortOptions, TrashedRecord, UpdateRecord, User,
 };
+use crate::{TotpRecord, WebhookDelivery};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -573,6 +573,22 @@ impl PostgresRepository {
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     expires_at BIGINT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                    id BIGSERIAL PRIMARY KEY,
+                    webhook TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    signature TEXT,
+                    status TEXT NOT NULL,
+                    attempts BIGINT NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    next_attempt_at BIGINT NOT NULL,
+                    created_at BIGINT NOT NULL,
+                    updated_at BIGINT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
+                    ON webhook_deliveries(status, next_attempt_at);
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS user_identities (
@@ -1990,6 +2006,96 @@ impl Repository for PostgresRepository {
         Ok(())
     }
 
+    async fn enqueue_webhook_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+    ) -> Result<i64, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_one(
+                "INSERT INTO webhook_deliveries
+                    (webhook, url, event, body, signature, status, attempts, last_error,
+                     next_attempt_at, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                 RETURNING id",
+                &[
+                    &delivery.webhook,
+                    &delivery.url,
+                    &delivery.event,
+                    &delivery.body,
+                    &delivery.signature,
+                    &delivery.status,
+                    &delivery.attempts,
+                    &delivery.last_error,
+                    &delivery.next_attempt_at,
+                    &delivery.created_at,
+                    &delivery.updated_at,
+                ],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    async fn due_webhook_deliveries(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let rows = client
+            .query(
+                "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
+                        next_attempt_at, created_at, updated_at
+                   FROM webhook_deliveries
+                  WHERE status = 'pending' AND next_attempt_at <= $1
+                  ORDER BY next_attempt_at, id
+                  LIMIT $2",
+                &[&now, &limit],
+            )
+            .await?;
+        Ok(rows.iter().map(webhook_delivery_from_row).collect())
+    }
+
+    async fn save_webhook_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "UPDATE webhook_deliveries
+                    SET status = $1, attempts = $2, last_error = $3,
+                        next_attempt_at = $4, updated_at = $5
+                  WHERE id = $6",
+                &[
+                    &delivery.status,
+                    &delivery.attempts,
+                    &delivery.last_error,
+                    &delivery.next_attempt_at,
+                    &delivery.updated_at,
+                    &delivery.id,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn recent_webhook_deliveries(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let rows = client
+            .query(
+                "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
+                        next_attempt_at, created_at, updated_at
+                   FROM webhook_deliveries ORDER BY id DESC LIMIT $1",
+                &[&limit],
+            )
+            .await?;
+        Ok(rows.iter().map(webhook_delivery_from_row).collect())
+    }
+
     async fn get_login_challenge(
         &self,
         token_hash: &str,
@@ -3105,6 +3211,23 @@ fn user_from_pg_row(row: tokio_postgres::Row) -> Result<User, Box<dyn Error + Se
         updated_at: row.get(6),
         email: row.get(7),
     })
+}
+
+fn webhook_delivery_from_row(row: &tokio_postgres::Row) -> WebhookDelivery {
+    WebhookDelivery {
+        id: row.get(0),
+        webhook: row.get(1),
+        url: row.get(2),
+        event: row.get(3),
+        body: row.get(4),
+        signature: row.get(5),
+        status: row.get(6),
+        attempts: row.get(7),
+        last_error: row.get(8),
+        next_attempt_at: row.get(9),
+        created_at: row.get(10),
+        updated_at: row.get(11),
+    }
 }
 
 #[cfg(test)]

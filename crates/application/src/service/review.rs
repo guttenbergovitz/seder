@@ -87,11 +87,8 @@ impl ContentService {
             .set_review_state(&review)
             .await
             .map_err(ApplicationError::Storage)?;
-        webhooks::dispatch_async(
-            &self.registry.webhooks,
-            WebhookEvent::ReviewRequested,
-            &record,
-        );
+        self.emit_webhooks(WebhookEvent::ReviewRequested, &record)
+            .await;
         Ok(review)
     }
 
@@ -138,11 +135,8 @@ impl ContentService {
                 "This review was decided or replaced while you were acting on it. Reload and check its state.",
             ));
         }
-        webhooks::dispatch_async(
-            &self.registry.webhooks,
-            WebhookEvent::ReviewDecided,
-            &record,
-        );
+        self.emit_webhooks(WebhookEvent::ReviewDecided, &record)
+            .await;
         let publish_on_approve = self
             .registry
             .get_type(&record.record_type)

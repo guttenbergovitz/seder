@@ -6,6 +6,13 @@ to the product contract.
 
 ## [Unreleased]
 
+### Changed
+
+- Content webhooks are durable. Each delivery is stored before its first attempt and
+  retried with backoff (up to six attempts, then `failed`), and it survives a restart.
+  Previously a delivery that failed three times, or was in flight during a restart, was
+  lost. The worker starts with the server.
+
 ### Fixed
 
 - Expanded REST reads carry an `ETag` computed from the body that is sent, so a change to a

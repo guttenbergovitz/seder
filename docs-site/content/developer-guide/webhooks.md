@@ -83,16 +83,23 @@ on the receiving side.
 
 ### Delivery
 
+Every matching webhook is written to the `webhook_deliveries` table before the first
+attempt, so a restart or a crash after a publish does not lose the notification.
+A background worker sends queued deliveries and records each outcome.
+
 - Each attempt has a 10-second timeout.
 - A response in the `2xx` range is success. Any other status, or a network error,
   counts as a failed attempt.
-- A delivery makes up to three attempts. Seder waits 1 second before the second attempt
-  and 5 seconds before the third.
-- After the last failed attempt, Seder logs the webhook name, the record and the error.
-  The event is not stored and is not retried later.
+- A delivery makes up to six attempts: the first, then retries after 1, 5, 25, 125 and
+  625 seconds. Failed attempts are logged with the webhook name and the error.
+- After the last failed attempt the delivery is marked `failed` and is kept, not
+  deleted.
+- The body and signature are fixed when the event is queued. A secret changed after
+  queueing does not change the signature of a queued delivery.
 
-Delivery is not persisted. If a receiver is down for longer than the retry window, the
-event is lost. To reconcile, use the REST API or the audit log.
+If the database cannot store the delivery, Seder logs the failure. The change that
+triggered it has already been committed, so the event is not sent. Reconcile from the
+REST API or the audit log in that case.
 
 ## Form webhooks
 

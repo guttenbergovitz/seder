@@ -24,11 +24,8 @@ impl ContentService {
         if trashed {
             let _ = self.repository.delete_search_document(id, None, None).await;
             if let Some(record) = pre_delete {
-                webhooks::dispatch_async(
-                    &self.registry.webhooks,
-                    schema::WebhookEvent::RecordDeleted,
-                    &record,
-                );
+                self.emit_webhooks(schema::WebhookEvent::RecordDeleted, &record)
+                    .await;
             }
         }
         Ok(trashed)

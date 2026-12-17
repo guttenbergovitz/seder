@@ -1,9 +1,9 @@
-//! Outbound content lifecycle webhooks (ADR 0018).
+//! Outbound content lifecycle webhooks (ADR 0018, durable since 0.45).
 //!
-//! Dispatches asynchronous HTTP POST notifications with HMAC-SHA256 signatures
-//! (`X-Seder-Signature`), 10-second per-attempt timeout, and 3-attempt
-//! exponential backoff (1s, 5s, 25s) on `record.published`, `record.unpublished`,
-//! and `record.deleted`.
+//! Each matching delivery is stored before its first attempt and retried with
+//! exponential backoff (1 s, 5 s, 25 s, 125 s, 625 s) until it succeeds or is marked
+//! `failed`. Deliveries survive restarts. Requests are HMAC-SHA256 signed
+//! (`X-Seder-Signature`) with a 10-second per-attempt timeout.
 
 use schema::{WebhookDefinition, WebhookEvent};
 use serde_json::{json, Value};
@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage::Record;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const RETRY_DELAYS_SECS: [u64; 2] = [1, 5];
 
 /// Computes lowercase hex HMAC-SHA256 of `body` keyed by `secret` (ADR 0018).
 pub fn sign_payload(secret: &str, body: &[u8]) -> String {
@@ -103,9 +102,21 @@ pub fn build_payload(event: WebhookEvent, record: &Record) -> Value {
     })
 }
 
+/// Backoff after each failed attempt, in seconds. One delivery gets this many
+/// retries after its first attempt, then it is marked `failed`.
+const BACKOFF_SECS: [i64; 5] = [1, 5, 25, 125, 625];
+const MAX_ATTEMPTS: i64 = BACKOFF_SECS.len() as i64 + 1;
+
+/// Current time as Unix seconds, the clock used by stored deliveries.
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 fn deliver_once(
     url: &str,
-    event: WebhookEvent,
+    event: &str,
     body: &[u8],
     signature: Option<&str>,
 ) -> Result<(), String> {
@@ -121,7 +132,7 @@ fn deliver_once(
             "User-Agent",
             concat!("seder-cms/", env!("CARGO_PKG_VERSION")),
         )
-        .header("X-Seder-Event", event.as_str());
+        .header("X-Seder-Event", event);
     if let Some(sig) = signature {
         req = req.header("X-Seder-Signature", sig);
     }
@@ -136,70 +147,86 @@ fn deliver_once(
     }
 }
 
-async fn deliver_with_retries(
-    webhook: WebhookDefinition,
+/// Stores one delivery per matching webhook before any attempt is made. A restart
+/// after this point does not lose the notification. Returns how many were queued.
+pub async fn enqueue(
+    repository: &dyn storage::Repository,
+    webhooks: &[WebhookDefinition],
     event: WebhookEvent,
-    body: Vec<u8>,
-    retry_delays: &[Duration],
-) -> Result<(), String> {
-    let signature = resolve_secret(webhook.secret.as_deref()).map(|s| sign_payload(&s, &body));
-    let mut last_error = String::new();
-    let total_attempts = retry_delays.len() + 1;
-    for attempt in 0..total_attempts {
-        if attempt > 0 {
-            tokio::time::sleep(retry_delays[attempt - 1]).await;
-        }
-        let url = webhook.url.clone();
-        let body_clone = body.clone();
-        let sig_clone = signature.clone();
+    record: &Record,
+) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    let matching: Vec<&WebhookDefinition> = webhooks
+        .iter()
+        .filter(|wh| wh.events.contains(&event) && wh.types.matches(&record.record_type))
+        .collect();
+    if matching.is_empty() {
+        return Ok(0);
+    }
+    let body = serde_json::to_string(&build_payload(event, record))?;
+    let now = unix_now();
+    for webhook in &matching {
+        let signature = resolve_secret(webhook.secret.as_deref())
+            .map(|secret| sign_payload(&secret, body.as_bytes()));
+        repository
+            .enqueue_webhook_delivery(&storage::WebhookDelivery {
+                id: 0,
+                webhook: webhook.name.clone(),
+                url: webhook.url.clone(),
+                event: event.as_str().to_string(),
+                body: body.clone(),
+                signature,
+                status: "pending".to_string(),
+                attempts: 0,
+                last_error: None,
+                next_attempt_at: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+    }
+    Ok(matching.len())
+}
+
+/// Attempts every due delivery once and records the outcome. Returns how many
+/// deliveries were attempted.
+pub async fn process_due(
+    repository: &dyn storage::Repository,
+    limit: i64,
+) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    let now = unix_now();
+    let due = repository.due_webhook_deliveries(now, limit).await?;
+    let attempted = due.len();
+    for mut delivery in due {
+        let url = delivery.url.clone();
+        let event = delivery.event.clone();
+        let body = delivery.body.clone().into_bytes();
+        let signature = delivery.signature.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            deliver_once(&url, event, &body_clone, sig_clone.as_deref())
+            deliver_once(&url, &event, &body, signature.as_deref())
         })
         .await
         .map_err(|e| format!("webhook task join error: {e}"))?;
+        let now = unix_now();
+        delivery.attempts += 1;
+        delivery.updated_at = now;
         match outcome {
-            Ok(()) => return Ok(()),
-            Err(error) => last_error = error,
-        }
-    }
-    Err(last_error)
-}
-
-/// Fires all matching configured webhooks asynchronously without blocking the caller.
-pub fn dispatch_async(webhooks: &[WebhookDefinition], event: WebhookEvent, record: &Record) {
-    let matching: Vec<WebhookDefinition> = webhooks
-        .iter()
-        .filter(|wh| wh.events.contains(&event) && wh.types.matches(&record.record_type))
-        .cloned()
-        .collect();
-    if matching.is_empty() {
-        return;
-    }
-    let payload = build_payload(event, record);
-    let Ok(body) = serde_json::to_vec(&payload) else {
-        return;
-    };
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let delays: Vec<Duration> = RETRY_DELAYS_SECS
-        .iter()
-        .map(|secs| Duration::from_secs(*secs))
-        .collect();
-    for webhook in matching {
-        let body = body.clone();
-        let delays = delays.clone();
-        handle.spawn(async move {
-            let name = webhook.name.clone();
-            if let Err(error) = deliver_with_retries(webhook, event, body, &delays).await {
-                eprintln!(
-                    "webhook '{name}' failed for {} after {} attempts: {error}",
-                    event.as_str(),
-                    delays.len() + 1
-                );
+            Ok(()) => {
+                delivery.status = "delivered".to_string();
+                delivery.last_error = None;
             }
-        });
+            Err(error) => {
+                delivery.last_error = Some(error);
+                if delivery.attempts >= MAX_ATTEMPTS {
+                    delivery.status = "failed".to_string();
+                } else {
+                    let wait = BACKOFF_SECS[(delivery.attempts - 1) as usize];
+                    delivery.next_attempt_at = now + wait;
+                }
+            }
+        }
+        repository.save_webhook_delivery(&delivery).await?;
     }
+    Ok(attempted)
 }
 
 #[cfg(test)]

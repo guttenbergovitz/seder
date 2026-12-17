@@ -3,6 +3,43 @@
 use crate::*;
 
 impl ContentService {
+    /// Queues the webhook deliveries for a lifecycle event. A failure to queue is
+    /// logged, not returned: the change it reports has already been committed.
+    pub(crate) async fn emit_webhooks(
+        &self,
+        event: schema::WebhookEvent,
+        record: &storage::Record,
+    ) {
+        if let Err(error) = crate::webhooks::enqueue(
+            self.repository.as_ref(),
+            &self.registry.webhooks,
+            event,
+            record,
+        )
+        .await
+        {
+            eprintln!(
+                "could not queue webhook {} for record {}: {error}",
+                event.as_str(),
+                record.id
+            );
+        }
+    }
+
+    /// Starts the background worker that delivers queued webhooks and retries failed
+    /// attempts. Call once at startup. Deliveries left over from a previous run resume.
+    pub fn spawn_webhook_worker(&self) {
+        let repository = std::sync::Arc::clone(&self.repository);
+        tokio::spawn(async move {
+            loop {
+                match crate::webhooks::process_due(repository.as_ref(), 20).await {
+                    Ok(0) | Err(_) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                    Ok(_) => {}
+                }
+            }
+        });
+    }
+
     pub fn new(registry: Arc<Registry>, repository: Arc<dyn Repository>) -> Self {
         Self {
             registry,

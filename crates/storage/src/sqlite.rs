@@ -1,4 +1,3 @@
-use crate::TotpRecord;
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
@@ -7,6 +6,7 @@ use crate::{
     Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
     SortOptions, TrashedRecord, UpdateRecord, User,
 };
+use crate::{TotpRecord, WebhookDelivery};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -472,6 +472,22 @@ impl SqliteRepository {
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     expires_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    webhook TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    signature TEXT,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    next_attempt_at INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
+                    ON webhook_deliveries(status, next_attempt_at);
                 CREATE TABLE IF NOT EXISTS user_identities (
                     issuer TEXT NOT NULL,
                     subject TEXT NOT NULL,
@@ -2002,6 +2018,113 @@ impl Repository for SqliteRepository {
                 params![token_hash, user_id, expires_at],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn enqueue_webhook_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+    ) -> Result<i64, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let d = delivery.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO webhook_deliveries
+                    (webhook, url, event, body, signature, status, attempts, last_error,
+                     next_attempt_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    d.webhook,
+                    d.url,
+                    d.event,
+                    d.body,
+                    d.signature,
+                    d.status,
+                    d.attempts,
+                    d.last_error,
+                    d.next_attempt_at,
+                    d.created_at,
+                    d.updated_at
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(conn.last_insert_rowid())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn due_webhook_deliveries(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare(
+                "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
+                        next_attempt_at, created_at, updated_at
+                   FROM webhook_deliveries
+                  WHERE status = 'pending' AND next_attempt_at <= ?1
+                  ORDER BY next_attempt_at, id
+                  LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![now, limit], webhook_delivery_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(rows)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn save_webhook_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let d = delivery.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE webhook_deliveries
+                    SET status = ?1, attempts = ?2, last_error = ?3,
+                        next_attempt_at = ?4, updated_at = ?5
+                  WHERE id = ?6",
+                params![
+                    d.status,
+                    d.attempts,
+                    d.last_error,
+                    d.next_attempt_at,
+                    d.updated_at,
+                    d.id
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn recent_webhook_deliveries(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare(
+                "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
+                        next_attempt_at, created_at, updated_at
+                   FROM webhook_deliveries ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit], webhook_delivery_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(rows)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -3965,4 +4088,21 @@ mod legacy_schema_tests {
         drop(repo);
         let _ = std::fs::remove_file(&path);
     }
+}
+
+fn webhook_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDelivery> {
+    Ok(WebhookDelivery {
+        id: row.get(0)?,
+        webhook: row.get(1)?,
+        url: row.get(2)?,
+        event: row.get(3)?,
+        body: row.get(4)?,
+        signature: row.get(5)?,
+        status: row.get(6)?,
+        attempts: row.get(7)?,
+        last_error: row.get(8)?,
+        next_attempt_at: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
 }

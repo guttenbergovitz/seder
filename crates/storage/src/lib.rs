@@ -415,6 +415,25 @@ pub struct ReviewState {
     pub updated_at: String,
 }
 
+/// One outbound webhook delivery, stored before the first attempt so it survives
+/// a restart. `signature` is computed at enqueue time, so the secret is not stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookDelivery {
+    pub id: i64,
+    pub webhook: String,
+    pub url: String,
+    pub event: String,
+    pub body: String,
+    pub signature: Option<String>,
+    /// `pending`, `delivered` or `failed`.
+    pub status: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub next_attempt_at: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
     async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
@@ -511,6 +530,27 @@ pub trait Repository: Send + Sync {
         &self,
         id: &str,
     ) -> Result<Option<ReviewState>, Box<dyn Error + Send + Sync>>;
+    /// Stores a delivery before its first attempt and returns its id.
+    async fn enqueue_webhook_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+    ) -> Result<i64, Box<dyn Error + Send + Sync>>;
+    /// Pending deliveries whose next attempt time has passed, oldest first.
+    async fn due_webhook_deliveries(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>>;
+    /// Writes back the outcome of an attempt.
+    async fn save_webhook_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Most recent deliveries first, for the delivery history.
+    async fn recent_webhook_deliveries(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>>;
     /// Records or replaces the review state of a record.
     async fn set_review_state(
         &self,

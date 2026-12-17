@@ -34,11 +34,8 @@ impl ContentService {
         {
             self.index_record(record, SearchScope::Published).await;
             self.index_record(record, SearchScope::Draft).await;
-            webhooks::dispatch_async(
-                &self.registry.webhooks,
-                schema::WebhookEvent::RecordPublished,
-                record,
-            );
+            self.emit_webhooks(schema::WebhookEvent::RecordPublished, record)
+                .await;
             Ok(())
         } else {
             Err(ApplicationError::PublicationConflict)
@@ -64,11 +61,8 @@ impl ContentService {
                 .delete_search_document(id, Some(SearchScope::Published), base_locale.as_deref())
                 .await;
             if let Some(record) = record_snapshot {
-                webhooks::dispatch_async(
-                    &self.registry.webhooks,
-                    schema::WebhookEvent::RecordUnpublished,
-                    &record,
-                );
+                self.emit_webhooks(schema::WebhookEvent::RecordUnpublished, &record)
+                    .await;
             }
         }
         Ok(unpublished)
@@ -205,7 +199,7 @@ impl ContentService {
                                 } else {
                                     schema::WebhookEvent::RecordPublished
                                 };
-                                webhooks::dispatch_async(&self.registry.webhooks, event, &record);
+                                self.emit_webhooks(event, &record).await;
                             }
                         }
                         continue;

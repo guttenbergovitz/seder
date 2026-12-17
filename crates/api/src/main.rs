@@ -280,6 +280,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         content_sync::run_cli(&service, &registry, &args).await?;
         return Ok(());
     }
+    service.spawn_webhook_worker();
     if let Ok(content_dir) = env::var("CONTENT_DIR") {
         let trimmed = content_dir.trim();
         if !trimmed.is_empty() {

@@ -1357,3 +1357,107 @@ async fn a_decision_is_refused_when_the_review_already_moved_on() {
     assert_eq!(stored.status, storage::ReviewStatus::Approved);
     assert_eq!(stored.decided_by.as_deref(), Some("editor"));
 }
+
+#[tokio::test]
+async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_clone = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = vec![0u8; 16384];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            *seen_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let yaml = format!(
+        "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {{type: text}}\nwebhooks:\n  - name: rebuild\n    url: http://127.0.0.1:{port}/hook\n    events: [record.published]\n    secret: test-secret\n"
+    );
+    let registry = Arc::new(Registry::from_yaml(&yaml).unwrap());
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let draft = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service.publish_snapshot(&draft).await.unwrap();
+
+    let queued = repository.recent_webhook_deliveries(10).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].status, "pending");
+    assert!(queued[0].signature.is_some(), "signature stored at enqueue");
+
+    let attempted = crate::webhooks::process_due(repository.as_ref(), 10)
+        .await
+        .unwrap();
+    assert_eq!(attempted, 1);
+    let done = repository.recent_webhook_deliveries(1).await.unwrap();
+    assert_eq!(done[0].status, "delivered");
+    assert_eq!(done[0].attempts, 1);
+    let request = seen.lock().unwrap().clone();
+    // HTTP header names are case-insensitive; the client may send them lowercased.
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.contains("x-seder-signature:"), "request: {request}");
+    assert!(
+        lower.contains("x-seder-event: record.published"),
+        "request: {request}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_receiver_is_retried_with_backoff_and_survives_restart() {
+    // Bind and drop to obtain a port that nothing listens on.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let yaml = format!(
+        "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {{type: text}}\nwebhooks:\n  - name: rebuild\n    url: http://127.0.0.1:{port}/hook\n    events: [record.published]\n"
+    );
+    let registry = Arc::new(Registry::from_yaml(&yaml).unwrap());
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let draft = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service.publish_snapshot(&draft).await.unwrap();
+
+    crate::webhooks::process_due(repository.as_ref(), 10)
+        .await
+        .unwrap();
+    let after = repository
+        .recent_webhook_deliveries(1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(after.status, "pending");
+    assert_eq!(after.attempts, 1);
+    assert!(after
+        .last_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("transport"));
+    assert!(after.next_attempt_at > crate::webhooks::unix_now());
+
+    // Not due yet, so a second pass attempts nothing.
+    assert_eq!(
+        crate::webhooks::process_due(repository.as_ref(), 10)
+            .await
+            .unwrap(),
+        0
+    );
+}
