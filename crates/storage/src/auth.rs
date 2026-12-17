@@ -263,6 +263,15 @@ pub struct User {
     pub updated_at: String,
 }
 
+/// A password reset token. Only the SHA-256 digest is stored (ADR 0087).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordReset {
+    pub token_hash: String,
+    pub user_id: String,
+    pub expires_at: i64,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub token_hash: String,

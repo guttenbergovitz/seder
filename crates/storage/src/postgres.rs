@@ -1,9 +1,9 @@
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
-    InvalidReference, Publication, Record, RecordRevision, RecordTranslation, ReferenceInspector,
-    RelationReference, Repository, ReviewState, ReviewStatus, RevisionConflict, Role,
-    RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
+    InvalidReference, PasswordReset, Publication, Record, RecordRevision, RecordTranslation,
+    ReferenceInspector, RelationReference, Repository, ReviewState, ReviewStatus, RevisionConflict,
+    Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
     SortOptions, TrashedRecord, UpdateRecord, User,
 };
 use async_trait::async_trait;
@@ -546,6 +546,14 @@ impl PostgresRepository {
                     created_at BIGINT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS password_resets (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    expires_at BIGINT NOT NULL,
+                    used_at BIGINT,
+                    created_at BIGINT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_password_resets_user_id ON password_resets(user_id);
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS user_identities (
@@ -1799,6 +1807,78 @@ impl Repository for PostgresRepository {
         };
         tx.commit().await?;
         Ok(user)
+    }
+
+    async fn create_password_reset(
+        &self,
+        reset: &PasswordReset,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut client = self.conn.lock().await;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
+            &[&reset.user_id],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO password_resets (token_hash, user_id, expires_at, used_at, created_at)
+             VALUES ($1, $2, $3, NULL, $4)",
+            &[
+                &reset.token_hash,
+                &reset.user_id,
+                &reset.expires_at,
+                &reset.created_at,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn consume_password_reset(
+        &self,
+        token_hash: &str,
+        now: i64,
+        password_hash: &str,
+        updated_at: &str,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let mut client = self.conn.lock().await;
+        let tx = client.transaction().await?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT user_id, expires_at, used_at FROM password_resets
+                 WHERE token_hash = $1 FOR UPDATE",
+                &[&token_hash],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let user_id: String = row.get(0);
+        let expires_at: i64 = row.get(1);
+        let used_at: Option<i64> = row.get(2);
+        if used_at.is_some() || expires_at <= now {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE password_resets SET used_at = $1 WHERE token_hash = $2",
+            &[&now, &token_hash],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3",
+            &[&password_hash, &updated_at, &user_id],
+        )
+        .await?;
+        tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&user_id])
+            .await?;
+        tx.execute(
+            "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
+            &[&user_id],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(user_id))
     }
 
     async fn create_session(&self, session: &Session) -> Result<(), Box<dyn Error + Send + Sync>> {

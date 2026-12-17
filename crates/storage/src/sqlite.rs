@@ -1,9 +1,9 @@
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
-    InvalidReference, Publication, Record, RecordRevision, RecordTranslation, ReferenceInspector,
-    RelationReference, Repository, ReviewState, ReviewStatus, RevisionConflict, Role,
-    RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
+    InvalidReference, PasswordReset, Publication, Record, RecordRevision, RecordTranslation,
+    ReferenceInspector, RelationReference, Repository, ReviewState, ReviewStatus, RevisionConflict,
+    Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
     SortOptions, TrashedRecord, UpdateRecord, User,
 };
 use async_trait::async_trait;
@@ -445,6 +445,14 @@ impl SqliteRepository {
                     created_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS password_resets (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    expires_at INTEGER NOT NULL,
+                    used_at INTEGER,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_password_resets_user_id ON password_resets(user_id);
                 CREATE TABLE IF NOT EXISTS user_identities (
                     issuer TEXT NOT NULL,
                     subject TEXT NOT NULL,
@@ -1768,6 +1776,83 @@ impl Repository for SqliteRepository {
             };
             tx.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(user)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn create_password_reset(
+        &self,
+        reset: &PasswordReset,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let reset = reset.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL",
+                [&reset.user_id],
+            )?;
+            tx.execute(
+                "INSERT INTO password_resets (token_hash, user_id, expires_at, used_at, created_at)
+                 VALUES (?1, ?2, ?3, NULL, ?4)",
+                params![
+                    reset.token_hash,
+                    reset.user_id,
+                    reset.expires_at,
+                    reset.created_at
+                ],
+            )?;
+            tx.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn consume_password_reset(
+        &self,
+        token_hash: &str,
+        now: i64,
+        password_hash: &str,
+        updated_at: &str,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let token_hash = token_hash.to_string();
+        let password_hash = password_hash.to_string();
+        let updated_at = updated_at.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+            let mut conn = conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT user_id, expires_at, used_at FROM password_resets WHERE token_hash = ?1",
+                    [&token_hash],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((user_id, expires_at, used_at)) = row else {
+                return Ok(None);
+            };
+            if used_at.is_some() || expires_at <= now {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE password_resets SET used_at = ?1 WHERE token_hash = ?2",
+                params![now, token_hash],
+            )?;
+            tx.execute(
+                "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                params![password_hash, updated_at, user_id],
+            )?;
+            tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&user_id])?;
+            tx.execute(
+                "DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL",
+                [&user_id],
+            )?;
+            tx.commit()?;
+            Ok(Some(user_id))
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?

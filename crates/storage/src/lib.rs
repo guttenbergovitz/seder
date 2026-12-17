@@ -9,8 +9,8 @@ pub mod postgres;
 mod schedule;
 pub mod sqlite;
 pub use auth::{
-    AccessScope, Action, ApiToken, AuthError, FieldAccess, Role, RoleDefinition, RolePermission,
-    Session, User,
+    AccessScope, Action, ApiToken, AuthError, FieldAccess, PasswordReset, Role, RoleDefinition,
+    RolePermission, Session, User,
 };
 pub use hierarchy::{HierarchyCycle, HierarchyParent};
 pub use schedule::{DuePublication, Schedule, ScheduleChange};
@@ -680,6 +680,20 @@ pub trait Repository: Send + Sync {
     async fn delete_session(&self, token_hash: &str) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn delete_user_sessions(&self, user_id: &str)
         -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Stores a reset token for a user and revokes that user's earlier unused tokens.
+    async fn create_password_reset(
+        &self,
+        reset: &PasswordReset,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Uses a live token (not used, not expired): sets the password, revokes the
+    /// account's sessions and returns the account id. `None` if the token cannot be used.
+    async fn consume_password_reset(
+        &self,
+        token_hash: &str,
+        now: i64,
+        password_hash: &str,
+        updated_at: &str,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>>;
     async fn create_api_token(&self, token: &ApiToken) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn list_api_tokens(
         &self,
