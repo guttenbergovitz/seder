@@ -573,7 +573,7 @@ impl ContentService {
                 )
                 .await?;
                 let references = self.validate_shape(&current.record_type, &prepared)?;
-                self.check_image_references(&current.record_type, &prepared)
+                self.check_media_references(&current.record_type, &prepared)
                     .await?;
                 self.check_translation_slug_uniqueness(
                     &current.record_type,

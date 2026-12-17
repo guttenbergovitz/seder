@@ -1175,3 +1175,73 @@ async fn types_without_workflow_publish_without_review() {
         .unwrap();
     service.publish_snapshot(&draft).await.unwrap();
 }
+
+#[tokio::test]
+async fn accept_lists_limit_which_media_a_field_may_reference() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      handout: {type: file, accept: [pdf, docx]}\n      cover: {type: image, accept: [png]}\n      plain_file: {type: file}\n",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-accept-{}", std::process::id()));
+    let service =
+        ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 4096));
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0";
+    let pdf = service
+        .upload_media("brief.pdf", b"%PDF-1.7\n")
+        .await
+        .unwrap();
+    let csv = service
+        .upload_media("table.csv", b"a,b\n1,2\n")
+        .await
+        .unwrap();
+    let text = service
+        .upload_media("note.txt", b"plain words")
+        .await
+        .unwrap();
+    let photo = service.upload_media("photo.png", png).await.unwrap();
+    let other_photo = service.upload_media("other.jpg", jpeg).await.unwrap();
+    for id in [&pdf.id, &csv.id, &text.id, &photo.id, &other_photo.id] {
+        service.publish(id).await.unwrap();
+    }
+
+    // A file field with accept takes only the listed formats.
+    assert!(service
+        .create_draft("pages", json!({"title": "ok", "handout": pdf.id}))
+        .await
+        .is_ok());
+    let Err(ApplicationError::Validation(errors)) = service
+        .create_draft("pages", json!({"title": "x", "handout": csv.id}))
+        .await
+    else {
+        panic!("csv accepted by a pdf/docx field");
+    };
+    assert_eq!(errors[0].path, "handout");
+    assert_eq!(errors[0].message, "expected a file of type: pdf, docx");
+
+    // An image field with accept is narrower than images in general.
+    assert!(service
+        .create_draft("pages", json!({"title": "ok", "cover": photo.id}))
+        .await
+        .is_ok());
+    let Err(ApplicationError::Validation(errors)) = service
+        .create_draft("pages", json!({"title": "x", "cover": other_photo.id}))
+        .await
+    else {
+        panic!("jpg accepted by a png-only image field");
+    };
+    assert_eq!(errors[0].path, "cover");
+
+    // A file field without accept keeps taking any format, as before.
+    assert!(service
+        .create_draft("pages", json!({"title": "ok", "plain_file": text.id}))
+        .await
+        .is_ok());
+}

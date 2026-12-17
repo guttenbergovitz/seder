@@ -86,7 +86,7 @@ impl ContentService {
         )
         .await?;
         let references = self.validate_shape(record_type, &data)?;
-        self.check_image_references(record_type, &data).await?;
+        self.check_media_references(record_type, &data).await?;
         self.check_slug_uniqueness(record_type, &data, locale.as_deref(), None)
             .await?;
         let record = self
@@ -126,7 +126,7 @@ impl ContentService {
         }
         self.prepare_record(record_type, &mut data);
         let references = self.validate_shape(record_type, &data)?;
-        self.check_image_references(record_type, &data).await?;
+        self.check_media_references(record_type, &data).await?;
         self.check_slug_uniqueness(record_type, &data, locale, exclude_id)
             .await?;
         let mut ref_errors = Vec::new();
@@ -196,7 +196,7 @@ impl ContentService {
         )
         .await?;
         let references = self.validate_shape(&current.record_type, &data)?;
-        self.check_image_references(&current.record_type, &data)
+        self.check_media_references(&current.record_type, &data)
             .await?;
         self.check_slug_uniqueness(
             &current.record_type,
@@ -434,27 +434,45 @@ impl ContentService {
         Ok(())
     }
 
-    /// Rejects `image` field values that point at media without an image
-    /// original. A media item's type is fixed at upload, so this holds once
-    /// checked; missing records are reported by the storage reference check.
-    pub(crate) async fn check_image_references(
+    /// Rejects media references that break the rule of the field holding
+    /// them: image fields and rich text need images, and a field with `accept`
+    /// needs one of the listed formats (ADR 0086). A media item's type is fixed
+    /// at upload, so this holds once checked; missing records are reported by
+    /// the storage reference check.
+    pub(crate) async fn check_media_references(
         &self,
         record_type: &str,
         data: &Value,
     ) -> Result<(), ApplicationError> {
         let mut errors = Vec::new();
-        for reference in image_references(&self.registry, record_type, data) {
-            if let Some(target) = self.preview(&reference.target_id).await? {
-                let is_image = target.record_type == MEDIA_TYPE
-                    && target.data["mime"]
+        for (reference, rule) in media_references(&self.registry, record_type, data) {
+            let Some(target) = self.preview(&reference.target_id).await? else {
+                continue;
+            };
+            let kind = (target.record_type == MEDIA_TYPE)
+                .then(|| {
+                    target.data["mime"]
                         .as_str()
-                        .is_some_and(|mime| mime.starts_with("image/"));
-                if !is_image {
-                    errors.push(FieldError {
-                        path: reference.path,
-                        message: "expected an image from the media library".to_string(),
-                    });
+                        .and_then(crate::media::MediaKind::from_mime)
+                })
+                .flatten();
+            let allowed = match (&kind, &rule.accept) {
+                (None, _) => false,
+                (Some(kind), Some(accept)) => {
+                    accept.iter().any(|name| name == kind.extension)
+                        && (!rule.images_only || kind.mime.starts_with("image/"))
                 }
+                (Some(kind), None) => !rule.images_only || kind.mime.starts_with("image/"),
+            };
+            if !allowed {
+                let message = match &rule.accept {
+                    Some(accept) => format!("expected a file of type: {}", accept.join(", ")),
+                    None => "expected an image from the media library".to_string(),
+                };
+                errors.push(FieldError {
+                    path: reference.path,
+                    message,
+                });
             }
         }
         if errors.is_empty() {

@@ -696,6 +696,30 @@ fn validate_field_definition(
             None
         }
         Field::File(asset) | Field::Image(asset) => {
+            if let Some(accept) = &asset.accept {
+                let is_image_field = matches!(field, Field::Image(_));
+                if accept.is_empty() {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "accept must list at least one format".to_string(),
+                    });
+                }
+                for name in accept {
+                    match crate::MEDIA_FORMATS.iter().find(|(known, _)| known == name) {
+                        None => errors.push(FieldError {
+                            path: path.to_string(),
+                            message: format!("unknown format '{name}' in accept"),
+                        }),
+                        Some((_, false)) if is_image_field => errors.push(FieldError {
+                            path: path.to_string(),
+                            message: format!(
+                                "image fields accept image formats only, not '{name}'"
+                            ),
+                        }),
+                        Some(_) => {}
+                    }
+                }
+            }
             match (asset.multiple, asset.limit) {
                 (false, Some(_)) => errors.push(FieldError {
                     path: path.to_string(),

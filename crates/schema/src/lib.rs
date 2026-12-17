@@ -142,6 +142,23 @@ pub const TAXONOMY_PARENT: &str = "parent";
 /// Media fields that only an upload may set (ADR 0049).
 pub const MEDIA_FILE_FIELDS: [&str; 5] = ["filename", "mime", "bytes", "width", "height"];
 
+/// Format names a `file` or `image` field may list in `accept` (ADR 0086), with
+/// whether the format is an image. The names are the media extensions.
+pub const MEDIA_FORMATS: [(&str, bool); 12] = [
+    ("jpg", true),
+    ("png", true),
+    ("gif", true),
+    ("webp", true),
+    ("avif", true),
+    ("svg", true),
+    ("pdf", false),
+    ("docx", false),
+    ("xlsx", false),
+    ("pptx", false),
+    ("csv", false),
+    ("txt", false),
+];
+
 const MEDIA_DEFINITION: &str = r#"
 name: Media
 singular_name: Media item
@@ -733,6 +750,10 @@ pub struct AssetField {
     pub multiple: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Format names from `MEDIA_FORMATS` that uploads must match. Omitted: `file`
+    /// takes any format, `image` takes image formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept: Option<Vec<String>>,
 }
 
 /// Editor placement overrides for a top-level field.
@@ -1014,5 +1035,37 @@ collections:
         let article = registry.collections.get("articles").unwrap();
         assert_eq!(article.name, "Articles");
         assert_eq!(article.fields.len(), 3);
+    }
+
+    #[test]
+    fn accept_names_known_formats_and_image_fields_take_images_only() {
+        let parse = |yaml: &str| {
+            let registry = Registry::from_yaml(&format!(
+                "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n{yaml}"
+            ))
+            .unwrap();
+            validate::validate_registry(&registry)
+        };
+        assert!(parse("      handout: {type: file, accept: [pdf, docx]}\n").is_ok());
+        let unknown = parse("      handout: {type: file, accept: [pdf, exe]}\n");
+        assert!(unknown.is_err());
+        let image_with_pdf = parse("      cover: {type: image, accept: [pdf]}\n");
+        assert!(image_with_pdf.is_err());
+        let empty = parse("      handout: {type: file, accept: []}\n");
+        assert!(empty.is_err());
+    }
+
+    #[test]
+    fn media_formats_match_the_upload_kinds() {
+        let names: std::collections::BTreeSet<&str> =
+            MEDIA_FORMATS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names.len(), MEDIA_FORMATS.len());
+        for (name, is_image) in MEDIA_FORMATS {
+            assert_eq!(
+                is_image,
+                matches!(name, "jpg" | "png" | "gif" | "webp" | "avif" | "svg"),
+                "{name}"
+            );
+        }
     }
 }

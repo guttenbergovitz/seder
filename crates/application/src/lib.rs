@@ -290,31 +290,40 @@ fn record_references(
 }
 
 /// References held by `image` fields in `data`.
-fn image_references(
+/// What a media reference must be, from the field that holds it (ADR 0086).
+#[derive(Clone)]
+pub(crate) struct MediaRule {
+    /// Only images are allowed (`image` fields and rich text).
+    pub images_only: bool,
+    /// Format extensions allowed, when the field lists them in `accept`.
+    pub accept: Option<Vec<String>>,
+}
+
+fn media_references(
     registry: &Registry,
     record_type: &str,
     data: &Value,
-) -> Vec<RelationReference> {
-    let mut images = Vec::new();
+) -> Vec<(RelationReference, MediaRule)> {
+    let mut media = Vec::new();
     if let Some(definition) = registry.get_type(record_type) {
         for (name, field) in &definition.fields {
             if let Some(value) = data.get(name) {
-                collect_references(name, field, value, &mut |reference, image| {
-                    if image {
-                        images.push(reference);
+                collect_references(name, field, value, &mut |reference, rule| {
+                    if let Some(rule) = rule {
+                        media.push((reference, rule));
                     }
                 });
             }
         }
     }
-    images
+    media
 }
 
 fn collect_object_relation_references(
     path: &str,
     fields: &FieldMap,
     value: &Value,
-    references: &mut dyn FnMut(RelationReference, bool),
+    references: &mut dyn FnMut(RelationReference, Option<MediaRule>),
 ) {
     for (name, field) in fields {
         if let Some(value) = value.get(name) {
@@ -334,23 +343,40 @@ fn collect_relation_references(
     });
 }
 
-/// Visits every reference in `value`; the flag marks `image` fields.
+/// Visits every reference in `value`. Media references carry the rule of the
+/// field that holds them; relations carry `None`.
 fn collect_references(
     field_path: &str,
     field: &Field,
     value: &Value,
-    references: &mut dyn FnMut(RelationReference, bool),
+    references: &mut dyn FnMut(RelationReference, Option<MediaRule>),
 ) {
-    let (target, multiple, image, filter) = match field {
+    let (target, multiple, media, filter) = match field {
         Field::Relation {
             to,
             multiple,
             filter,
             ..
-        } => (to.as_str(), *multiple, false, Some(filter)),
-        Field::File(asset) => (MEDIA_TYPE, asset.multiple, false, None),
-        Field::Image(asset) => (MEDIA_TYPE, asset.multiple, true, None),
-        _ => ("", false, false, None),
+        } => (to.as_str(), *multiple, None, Some(filter)),
+        Field::File(asset) => (
+            MEDIA_TYPE,
+            asset.multiple,
+            Some(MediaRule {
+                images_only: false,
+                accept: asset.accept.clone(),
+            }),
+            None,
+        ),
+        Field::Image(asset) => (
+            MEDIA_TYPE,
+            asset.multiple,
+            Some(MediaRule {
+                images_only: true,
+                accept: asset.accept.clone(),
+            }),
+            None,
+        ),
+        _ => ("", false, None, None),
     };
     match field {
         Field::Richtext { .. } | Field::Table(_) => {
@@ -362,7 +388,10 @@ fn collect_references(
                         target_id: id,
                         filter: Map::new(),
                     },
-                    true,
+                    Some(MediaRule {
+                        images_only: true,
+                        accept: None,
+                    }),
                 );
             }
         }
@@ -392,7 +421,7 @@ fn collect_references(
                         target_id: id.to_string(),
                         filter: filter.cloned().unwrap_or_default(),
                     },
-                    image,
+                    media.clone(),
                 );
             }
         }
@@ -438,7 +467,7 @@ fn collect_references(
                                         target_id: id.to_string(),
                                         filter: Map::new(),
                                     },
-                                    false,
+                                    None,
                                 );
                             }
                         }
