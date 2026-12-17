@@ -32,8 +32,8 @@ to the product contract.
   own request. `publish_on_approve: true` publishes on approval. Permissions `request_review`
   and `approve` join the role matrix and the YAML `permissions:` block. Scheduled publication
   requires an approved revision. Endpoints: `POST /api/v1/content/{type}/{id}/review/{request,approve,reject}`.
-  Webhook events `review.requested` and `review.decided`. The admin approval panel is not
-  yet built. Types without a workflow are unchanged.
+  Webhook events `review.requested` and `review.decided`. The record editor's Publishing
+  panel shows the review state and its controls. Types without a workflow are unchanged.
 
 ### Changed
 

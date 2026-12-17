@@ -67,5 +67,7 @@ Seder does not send e-mail for reviews. Types with a workflow emit two webhook e
 
 ## Current limits
 
-Reviews are handled through the REST API for now. The approval panel in the admin
-interface is planned. The audit log records every review action.
+Reviews are handled in the record editor, in the **Publishing** panel. The panel shows
+the review state of the saved draft and the controls your role allows: request a review,
+approve, or reject with a note. Publishing is blocked until the current revision is
+approved. The audit log records every review action.
