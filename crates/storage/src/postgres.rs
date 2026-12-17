@@ -1,3 +1,4 @@
+use crate::TotpRecord;
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
@@ -554,6 +555,24 @@ impl PostgresRepository {
                     created_at BIGINT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_password_resets_user_id ON password_resets(user_id);
+                CREATE TABLE IF NOT EXISTS user_totp (
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    secret TEXT NOT NULL,
+                    confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+                    last_step BIGINT NOT NULL DEFAULT -1,
+                    created_at BIGINT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS totp_recovery_codes (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    code_hash TEXT NOT NULL,
+                    used_at BIGINT,
+                    PRIMARY KEY (user_id, code_hash)
+                );
+                CREATE TABLE IF NOT EXISTS login_challenges (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    expires_at BIGINT NOT NULL
+                );
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS user_identities (
@@ -1807,6 +1826,172 @@ impl Repository for PostgresRepository {
         };
         tx.commit().await?;
         Ok(user)
+    }
+
+    async fn get_totp(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<TotpRecord>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT secret, confirmed, last_step FROM user_totp WHERE user_id = $1",
+                &[&user_id],
+            )
+            .await?;
+        Ok(row.map(|row| TotpRecord {
+            user_id: user_id.to_string(),
+            secret: row.get(0),
+            confirmed: row.get(1),
+            last_step: row.get(2),
+        }))
+    }
+
+    async fn store_totp_pending(
+        &self,
+        user_id: &str,
+        secret: &str,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let changed = client
+            .execute(
+                "INSERT INTO user_totp (user_id, secret, confirmed, last_step, created_at)
+                 VALUES ($1, $2, FALSE, -1, $3)
+                 ON CONFLICT (user_id) DO UPDATE SET secret = EXCLUDED.secret, last_step = -1,
+                     created_at = EXCLUDED.created_at
+                 WHERE user_totp.confirmed = FALSE",
+                &[&user_id, &secret, &now],
+            )
+            .await?;
+        Ok(changed == 1)
+    }
+
+    async fn confirm_totp(
+        &self,
+        user_id: &str,
+        step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut client = self.conn.lock().await;
+        let tx = client.transaction().await?;
+        let changed = tx
+            .execute(
+                "UPDATE user_totp SET confirmed = TRUE, last_step = $2
+                 WHERE user_id = $1 AND confirmed = FALSE",
+                &[&user_id, &step],
+            )
+            .await?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM totp_recovery_codes WHERE user_id = $1",
+            &[&user_id],
+        )
+        .await?;
+        for hash in recovery_hashes {
+            tx.execute(
+                "INSERT INTO totp_recovery_codes (user_id, code_hash, used_at)
+                 VALUES ($1, $2, NULL)",
+                &[&user_id, hash],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn advance_totp_step(
+        &self,
+        user_id: &str,
+        step: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let changed = client
+            .execute(
+                "UPDATE user_totp SET last_step = $2
+                 WHERE user_id = $1 AND confirmed = TRUE AND last_step < $2",
+                &[&user_id, &step],
+            )
+            .await?;
+        Ok(changed == 1)
+    }
+
+    async fn use_recovery_code(
+        &self,
+        user_id: &str,
+        code_hash: &str,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let changed = client
+            .execute(
+                "UPDATE totp_recovery_codes SET used_at = $3
+                 WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL",
+                &[&user_id, &code_hash, &now],
+            )
+            .await?;
+        Ok(changed == 1)
+    }
+
+    async fn delete_totp(&self, user_id: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut client = self.conn.lock().await;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "DELETE FROM totp_recovery_codes WHERE user_id = $1",
+            &[&user_id],
+        )
+        .await?;
+        tx.execute("DELETE FROM user_totp WHERE user_id = $1", &[&user_id])
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn create_login_challenge(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        expires_at: i64,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "INSERT INTO login_challenges (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
+                &[&token_hash, &user_id, &expires_at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn get_login_challenge(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let row = client
+            .query_opt(
+                "SELECT user_id FROM login_challenges WHERE token_hash = $1 AND expires_at > $2",
+                &[&token_hash, &now],
+            )
+            .await?;
+        Ok(row.map(|row| row.get(0)))
+    }
+
+    async fn delete_login_challenge(
+        &self,
+        token_hash: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        client
+            .execute(
+                "DELETE FROM login_challenges WHERE token_hash = $1",
+                &[&token_hash],
+            )
+            .await?;
+        Ok(())
     }
 
     async fn create_password_reset(

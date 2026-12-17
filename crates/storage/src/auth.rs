@@ -263,6 +263,15 @@ pub struct User {
     pub updated_at: String,
 }
 
+/// A TOTP record. `secret` is stored encrypted by the API layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TotpRecord {
+    pub user_id: String,
+    pub secret: String,
+    pub confirmed: bool,
+    pub last_step: i64,
+}
+
 /// A password reset token. Only the SHA-256 digest is stored (ADR 0087).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasswordReset {

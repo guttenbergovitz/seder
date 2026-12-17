@@ -1,3 +1,4 @@
+use crate::TotpRecord;
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
@@ -453,6 +454,24 @@ impl SqliteRepository {
                     created_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_password_resets_user_id ON password_resets(user_id);
+                CREATE TABLE IF NOT EXISTS user_totp (
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    secret TEXT NOT NULL,
+                    confirmed INTEGER NOT NULL DEFAULT 0,
+                    last_step INTEGER NOT NULL DEFAULT -1,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS totp_recovery_codes (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    code_hash TEXT NOT NULL,
+                    used_at INTEGER,
+                    PRIMARY KEY (user_id, code_hash)
+                );
+                CREATE TABLE IF NOT EXISTS login_challenges (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    expires_at INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS user_identities (
                     issuer TEXT NOT NULL,
                     subject TEXT NOT NULL,
@@ -1776,6 +1795,224 @@ impl Repository for SqliteRepository {
             };
             tx.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(user)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_totp(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<TotpRecord>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user_id = user_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let row = conn
+                .query_row(
+                    "SELECT secret, confirmed, last_step FROM user_totp WHERE user_id = ?1",
+                    [&user_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(row.map(|(secret, confirmed, last_step)| {
+                TotpRecord {
+                    user_id,
+                    secret,
+                    confirmed: confirmed != 0,
+                    last_step,
+                }
+            }))
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn store_totp_pending(
+        &self,
+        user_id: &str,
+        secret: &str,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user_id = user_id.to_string();
+        let secret = secret.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let changed = conn.execute(
+                "INSERT INTO user_totp (user_id, secret, confirmed, last_step, created_at)
+                 VALUES (?1, ?2, 0, -1, ?3)
+                 ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, last_step = -1,
+                     created_at = excluded.created_at
+                 WHERE user_totp.confirmed = 0",
+                params![user_id, secret, now],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed == 1)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn confirm_totp(
+        &self,
+        user_id: &str,
+        step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user_id = user_id.to_string();
+        let recovery_hashes = recovery_hashes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE user_totp SET confirmed = 1, last_step = ?2
+                 WHERE user_id = ?1 AND confirmed = 0",
+                params![user_id, step],
+            )?;
+            if changed == 0 {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+            }
+            tx.execute(
+                "DELETE FROM totp_recovery_codes WHERE user_id = ?1",
+                [&user_id],
+            )?;
+            for hash in &recovery_hashes {
+                tx.execute(
+                    "INSERT INTO totp_recovery_codes (user_id, code_hash, used_at)
+                     VALUES (?1, ?2, NULL)",
+                    params![user_id, hash],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn advance_totp_step(
+        &self,
+        user_id: &str,
+        step: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user_id = user_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let changed = conn.execute(
+                "UPDATE user_totp SET last_step = ?2
+                 WHERE user_id = ?1 AND confirmed = 1 AND last_step < ?2",
+                params![user_id, step],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed == 1)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn use_recovery_code(
+        &self,
+        user_id: &str,
+        code_hash: &str,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user_id = user_id.to_string();
+        let code_hash = code_hash.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let changed = conn.execute(
+                "UPDATE totp_recovery_codes SET used_at = ?3
+                 WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL",
+                params![user_id, code_hash, now],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed == 1)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn delete_totp(&self, user_id: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let user_id = user_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM totp_recovery_codes WHERE user_id = ?1",
+                [&user_id],
+            )?;
+            tx.execute("DELETE FROM user_totp WHERE user_id = ?1", [&user_id])?;
+            tx.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn create_login_challenge(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        expires_at: i64,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let token_hash = token_hash.to_string();
+        let user_id = user_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO login_challenges (token_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",
+                params![token_hash, user_id, expires_at],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn get_login_challenge(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let token_hash = token_hash.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let user_id = conn
+                .query_row(
+                    "SELECT user_id FROM login_challenges WHERE token_hash = ?1 AND expires_at > ?2",
+                    params![token_hash, now],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(user_id)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn delete_login_challenge(
+        &self,
+        token_hash: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let token_hash = token_hash.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM login_challenges WHERE token_hash = ?1",
+                [&token_hash],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?

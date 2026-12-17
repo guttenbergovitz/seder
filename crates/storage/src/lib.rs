@@ -10,7 +10,7 @@ mod schedule;
 pub mod sqlite;
 pub use auth::{
     AccessScope, Action, ApiToken, AuthError, FieldAccess, PasswordReset, Role, RoleDefinition,
-    RolePermission, Session, User,
+    RolePermission, Session, TotpRecord, User,
 };
 pub use hierarchy::{HierarchyCycle, HierarchyParent};
 pub use schedule::{DuePublication, Schedule, ScheduleChange};
@@ -680,6 +680,58 @@ pub trait Repository: Send + Sync {
     async fn delete_session(&self, token_hash: &str) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn delete_user_sessions(&self, user_id: &str)
         -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Returns the account's TOTP record, pending or confirmed (ADR 0087).
+    async fn get_totp(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<TotpRecord>, Box<dyn Error + Send + Sync>>;
+    /// Stores a new pending secret. Returns false if the account already has a confirmed one.
+    async fn store_totp_pending(
+        &self,
+        user_id: &str,
+        secret: &str,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Confirms the pending secret at `step` and stores recovery code digests.
+    /// Returns false if there is no pending secret.
+    async fn confirm_totp(
+        &self,
+        user_id: &str,
+        step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Records a used time step. Returns false if `step` was already used or not confirmed.
+    async fn advance_totp_step(
+        &self,
+        user_id: &str,
+        step: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Consumes an unused recovery code digest. Returns false if unknown or already used.
+    async fn use_recovery_code(
+        &self,
+        user_id: &str,
+        code_hash: &str,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Removes the account's TOTP secret and recovery codes.
+    async fn delete_totp(&self, user_id: &str) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Stores the digest of a sign-in challenge that awaits a second factor.
+    async fn create_login_challenge(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        expires_at: i64,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Returns the account for a live challenge.
+    async fn get_login_challenge(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>>;
+    async fn delete_login_challenge(
+        &self,
+        token_hash: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
     /// Stores a reset token for a user and revokes that user's earlier unused tokens.
     async fn create_password_reset(
         &self,
