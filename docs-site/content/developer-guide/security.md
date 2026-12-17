@@ -158,4 +158,3 @@ service unit file. Set it only for the command, and remove it afterwards. See th
 
 | Issue | Effect | Status |
 | --- | --- | --- |
-| Required text fields accept empty and whitespace-only strings | Validation is weaker than the schema states. | Open, P1. See [Field types](@/developer-guide/field-types.md#required). |

@@ -36,6 +36,8 @@ to the product contract.
 
 ### Fixed
 
+- **Required text.** A required text or textarea field holding only whitespace is reported
+  as missing on save, publish and form submission.
 - Release workflow builds Intel macOS on `macos-15-intel`; `macos-13` is retired.
 - CI and Pages workflows use action majors that run on Node 24.
 

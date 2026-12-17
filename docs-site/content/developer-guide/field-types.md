@@ -32,12 +32,8 @@ These options apply to most field types. The table says where each one is accept
 on publish. A field that declares a `fallback` is never required, because a blank
 value is read from the fallback instead.
 
-{% notice() %}
-**Known issue.** An empty string or a string of spaces counts as a value for
-`required`, so `""` is accepted on save and on publish. Tracked in the issue tracker
-as a P1 bug. Until it is fixed, validate blank strings in your frontend or
-in a publishing step.
-{% end %}
+A text value made only of spaces or other whitespace counts as missing for `required`,
+on save, on publish and in form submissions. Optional fields may hold it.
 
 ### Fallback
 
