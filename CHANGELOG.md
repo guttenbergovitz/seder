@@ -10,6 +10,12 @@ to the product contract.
 
 ### Added
 
+- **Publication schedule API.** `GET` and `PUT /api/v1/content/{type}/{id}/schedule` read,
+  set and clear a draft's schedule, guarded by the revision and version you read. GraphQL
+  gains `setPublicationSchedule` and a `version` field on `publicationSchedule`. Both apply
+  the approval rules of ADR 0085.
+- **Editorial review panel** in the record editor's Publishing panel: request review,
+  approve or reject with a note, within the role's permissions.
 - **Optional OpenID Connect single sign-on ([ADR 0084](documentation/adr/0084-oidc-single-sign-on.md)).**
   - Configure with `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and
     `OIDC_REDIRECT_URL`. With none of them set, nothing changes.

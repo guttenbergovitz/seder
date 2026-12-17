@@ -44,9 +44,10 @@ Queries never return drafts, even with a token. For draft content, use the REST 
 | `tableGrid` | `table: JSON!` | `[TableSlot!]!` |
 | `publicationSchedule` | `id: String!` | `PublicationSchedule` |
 
-`publicationSchedule` returns the scheduled publish and unpublish times of a record, and
-the last scheduling error, if any. It is read-only: there is no GraphQL mutation to set
-or clear a schedule. See [ADR 0085](https://github.com/guttenbergovitz/seder/blob/main/documentation/adr/0085-editorial-approval-and-scheduled-revisions.md).
+`publicationSchedule` returns the scheduled publish and unpublish times of a record, the
+revision and `version` the schedule applies to, and the last scheduling error, if any.
+Pass `revision` and `version` back when you change the schedule. See
+[ADR 0085](https://github.com/guttenbergovitz/seder/blob/main/documentation/adr/0085-editorial-approval-and-scheduled-revisions.md).
 
 ### `listDocuments` options
 
@@ -94,6 +95,7 @@ offset and limit apply afterwards. See [REST API: sorting and filtering](@/devel
 | `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean` | `Document!` | Saves a new draft revision. |
 | `deleteDocument` | `id: String!` | `Boolean!` | Moves the record to the Trash. |
 | `publishDocument` | `id: String!` | `Boolean!` | Publishes the current draft. |
+| `setPublicationSchedule` | `id: String!`, `input: PublicationScheduleInput!` | `PublicationSchedule!` | Sets or clears the schedule of a draft. Times are RFC 3339 in UTC; omit both to clear. A stale `revision` or `version` is refused. |
 | `saveTranslation` | `id: String!`, `locale: String!`, `data: JSON!`, `publish: Boolean` | `Document!` | Saves a translation. |
 | `publishTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Publishes one locale. |
 | `unpublishTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Unpublishes one locale. |

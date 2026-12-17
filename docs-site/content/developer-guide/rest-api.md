@@ -283,6 +283,18 @@ A record that another live record still references cannot be trashed, and return
 
 ## Publishing
 
+### Schedule
+
+| Request | Effect | Returns |
+| --- | --- | --- |
+| `GET /api/v1/content/{type}/{id}/schedule` | Reads the schedule of a draft. | `200` with `{"publish_at", "unpublish_at", "revision", "version", "error"}` |
+| `PUT /api/v1/content/{type}/{id}/schedule` | Sets or clears the schedule. Body `{"revision", "version", "publish_at", "unpublish_at"}`. | `200` with the new schedule |
+
+Send the `revision` and `version` you read. A stale pair returns `409` with the title
+`Schedule conflict`. Times are RFC 3339 in UTC, for example `2026-12-18T09:00:00Z`; `null`
+or an omitted time clears it. A malformed time returns `422`. For a type with
+`workflow: approval`, scheduling needs an approved review of the current revision.
+
 | Request | Effect | Returns |
 | --- | --- | --- |
 | `POST /api/v1/content/{type}/{id}/publish` | Publishes the current draft. | `200` with `{"id", "published": true}` |
@@ -439,6 +451,8 @@ page. Generate TypeScript types from the same schema with
 | GET | `/content/{type}/by-slug/{slug}` | public, token for drafts | Read by slug. |
 | POST | `/content/{type}/{id}/publish` | token | Publish. |
 | POST | `/content/{type}/{id}/unpublish` | token | Unpublish. |
+| GET | `/content/{type}/{id}/schedule` | token | Read the publication schedule. |
+| PUT | `/content/{type}/{id}/schedule` | token | Set or clear the publication schedule. |
 | POST | `/content/{type}/{id}/review/request` | token | Send a draft for review. |
 | POST | `/content/{type}/{id}/review/approve` | token | Approve the current revision. |
 | POST | `/content/{type}/{id}/review/reject` | token | Reject the current revision. |
