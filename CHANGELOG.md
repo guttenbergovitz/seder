@@ -36,6 +36,8 @@ to the product contract.
 
 ### Fixed
 
+- **`seder init` starts.** The schema loader accepts the top-level `locales` section the
+  scaffold writes, so the quick start serves without editing the generated files.
 - **Required text.** A required text or textarea field holding only whitespace is reported
   as missing on save, publish and form submission.
 - Release workflow builds Intel macOS on `macos-15-intel`; `macos-13` is retired.
