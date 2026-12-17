@@ -52,6 +52,12 @@ collections:
     fields:
       name: {type: text, required: true}
       active: {type: boolean}
+  reviewed_notes:
+    name: Reviewed notes
+    singular_name: Reviewed note
+    workflow: approval
+    fields:
+      title: {type: text, required: true}
 taxonomies:
   topics:
     name: Topics
