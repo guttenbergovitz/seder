@@ -115,8 +115,21 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
 - **OpenID Connect single sign-on (`v0.43.1`, `seder-aze.75`, ADR 0084):** opt-in OIDC
   login with verified-email account matching. Password reset by SMTP and TOTP 2FA
   follow under their own ADR.
+- **Password reset and TOTP two-factor sign-in (`v0.44.0`, `seder-aze.78`, ADR 0087):**
+  e-mail reset links that work once and expire after 30 minutes, and optional authenticator
+  codes with single-use recovery codes. Secrets are sealed with `TOTP_ENCRYPTION_KEY`.
+  Two-factor applies to password sign-in only; SSO and API tokens are not covered.
+- **Downloadable documents and media folders (`v0.44.0`, ADR 0086):** DOCX, XLSX, PPTX,
+  CSV and TXT as attachments, `accept` lists on file and image fields, optional ClamAV
+  scanning (`MEDIA_SCAN`) and a separate origin for documents (`MEDIA_PUBLIC_URL`).
+- **Editorial approval and scheduled revisions (`v0.44.0`, ADR 0085):** per-type approval
+  workflow, with scheduled publication through REST and GraphQL.
 
 ## Next horizons
+
+Open work is tracked in [Beads](guides/beads.md) as individual issues. Known gaps:
+PostgreSQL has no live test for password reset or TOTP; SSO sign-ins and API tokens bypass
+two-factor; the GraphQL review and unpublish mutations are not yet exposed.
 
 All four pillars of [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)
 are implemented. Future tasks and priorities are tracked in [Beads](guides/beads.md)
