@@ -1245,3 +1245,45 @@ async fn accept_lists_limit_which_media_a_field_may_reference() {
         .await
         .is_ok());
 }
+
+#[tokio::test]
+async fn uploads_file_into_logical_folders_and_pickers_filter_by_them() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n      cover: {type: image, folder: pages/covers}\n",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-folders-{}", std::process::id()));
+    let service =
+        ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 4096));
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let cover = service
+        .upload_media_in(Some("pages/covers"), "cover.png", png)
+        .await
+        .unwrap();
+    let loose = service.upload_media("loose.png", png).await.unwrap();
+    assert_eq!(cover.data["folder"], "pages/covers");
+    assert!(loose.data.get("folder").is_none());
+
+    assert!(matches!(
+        service
+            .upload_media_in(Some("../escape"), "x.png", png)
+            .await,
+        Err(ApplicationError::Validation(_))
+    ));
+
+    let mut filter = serde_json::Map::new();
+    filter.insert("folder".into(), json!("pages/covers"));
+    let options = service
+        .filtered_record_options("media", "", 50, &filter)
+        .await
+        .unwrap();
+    let ids: Vec<_> = options.iter().map(|option| option.id.as_str()).collect();
+    assert_eq!(ids, [cover.id.as_str()]);
+}

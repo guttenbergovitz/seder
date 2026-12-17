@@ -177,7 +177,23 @@ fields:
   bytes: {type: integer, required: true, min: 1}
   width: {type: integer, min: 1}
   height: {type: integer, min: 1}
+  folder: {type: text, max_length: 200}
 "#;
+
+/// A logical media folder: up to three `/`-separated segments of lowercase
+/// letters, digits, `-` and `_`. Folders group uploads; they are not paths.
+pub fn is_valid_folder(folder: &str) -> bool {
+    let segments: Vec<&str> = folder.split('/').collect();
+    (1..=3).contains(&segments.len())
+        && folder.len() <= 200
+        && segments.iter().all(|segment| {
+            !segment.is_empty()
+                && segment.len() <= 40
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        })
+}
 
 impl Registry {
     /// Parses project YAML and adds the built-in media type, whose key is
@@ -754,6 +770,10 @@ pub struct AssetField {
     /// takes any format, `image` takes image formats.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept: Option<Vec<String>>,
+    /// Logical media folder: uploads through this field land there, and the
+    /// picker only offers media from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 /// Editor placement overrides for a top-level field.
@@ -1066,6 +1086,18 @@ collections:
                 matches!(name, "jpg" | "png" | "gif" | "webp" | "avif" | "svg"),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn folders_are_short_lowercase_segment_paths() {
+        for ok in ["covers", "pages/covers", "a-b/c_d/e1"] {
+            assert!(is_valid_folder(ok), "{ok}");
+        }
+        for bad in [
+            "", "/covers", "covers/", "a//b", "Covers", "a/b/c/d", "a b", "../etc", "a.b",
+        ] {
+            assert!(!is_valid_folder(bad), "{bad}");
         }
     }
 }

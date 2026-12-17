@@ -112,6 +112,23 @@ pub(super) async fn record_list(
         .filter(|p| *p >= 1)
         .unwrap_or(1);
 
+    // Library folders group uploads (ADR 0086 follow-up). A folder includes its subfolders.
+    let folder_filter = if is_media {
+        query
+            .get("folder")
+            .map(|s| s.trim().to_string())
+            .filter(|s| schema::is_valid_folder(s))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut folders: Vec<String> = all_records
+        .iter()
+        .filter_map(|record| record.data["folder"].as_str().map(str::to_string))
+        .collect();
+    folders.sort();
+    folders.dedup();
+
     let total_unfiltered = all_records.len();
     let search_lower = search_q.to_lowercase();
     let mut filtered: Vec<(storage::Record, String)> = all_records
@@ -126,6 +143,12 @@ pub(super) async fn record_list(
                 && !record.id.to_lowercase().contains(&search_lower)
             {
                 return false;
+            }
+            if is_media && !folder_filter.is_empty() {
+                let folder = record.data["folder"].as_str().unwrap_or_default();
+                if folder != folder_filter && !folder.starts_with(&format!("{folder_filter}/")) {
+                    return false;
+                }
             }
             if is_media && kind_filter != "all" {
                 let is_image = record.data["mime"]
@@ -222,6 +245,20 @@ pub(super) async fn record_list(
     {
         content.push_str("<div class='ui-stack u-gap-large'>");
         content.push_str(&media::dropzone_form(&session.csrf_token));
+        if !folders.is_empty() {
+            content.push_str("<nav class='ui-row u-gap-small' aria-label='Media folders'>");
+            content.push_str(&format!(
+                "<a class='button button-secondary' href='/admin/{record_type_html}'>All</a>"
+            ));
+            for folder in &folders {
+                content.push_str(&format!(
+                    "<a class='button button-secondary' href='/admin/{record_type_html}?folder={}'>{}</a>",
+                    escape_html(folder),
+                    escape_html(folder)
+                ));
+            }
+            content.push_str("</nav>");
+        }
     }
     let count_label = if record_count == total_unfiltered {
         format!(

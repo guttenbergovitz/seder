@@ -696,6 +696,14 @@ fn validate_field_definition(
             None
         }
         Field::File(asset) | Field::Image(asset) => {
+            if let Some(folder) = &asset.folder {
+                if !crate::is_valid_folder(folder) {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "folder uses up to three segments of lowercase letters, digits, '-' or '_', separated by '/'".to_string(),
+                    });
+                }
+            }
             if let Some(accept) = &asset.accept {
                 let is_image_field = matches!(field, Field::Image(_));
                 if accept.is_empty() {

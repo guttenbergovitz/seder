@@ -1,5 +1,14 @@
 const root = document.documentElement;
 
+// The folder a picker's filter restricts it to, if any (ADR 0086 follow-up).
+function folderOf(filterJson) {
+  try {
+    return JSON.parse(filterJson || '{}').folder || '';
+  } catch {
+    return '';
+  }
+}
+
 function saveTheme(theme) {
   try {
     localStorage.setItem(root.dataset.themeKey, theme);
@@ -640,6 +649,7 @@ function enhanceReference(picker) {
     document.dispatchEvent(new CustomEvent('seder:open-media-drawer', {
       detail: {
         type: picker.dataset.referenceType,
+        folder: folderOf(picker.dataset.referenceFilter),
         onSelect: option => choose(option),
       },
     }));
@@ -1268,6 +1278,7 @@ if (mediaDrawer) {
   const searchInput = mediaDrawer.querySelector('[data-media-drawer-search]');
   const results = mediaDrawer.querySelector('[data-media-drawer-results]');
   let currentType = 'media';
+  let currentFolder = '';
   let onSelect = null;
   let searchSeq = 0;
   let searchTimer;
@@ -1331,6 +1342,7 @@ if (mediaDrawer) {
     const form = new FormData();
     form.append('csrf_token', csrf);
     if (currentType === 'media:image') form.append('kind', 'image');
+    if (currentFolder) form.append('folder', currentFolder);
     form.append('file', file);
     setError('');
     statusNote.textContent = 'Uploading…';
@@ -1360,6 +1372,7 @@ if (mediaDrawer) {
 
   document.addEventListener('seder:open-media-drawer', event => {
     currentType = event.detail?.type || 'media';
+    currentFolder = event.detail?.folder || '';
     onSelect = event.detail?.onSelect || null;
     const accepted = /^media:accept:(.+)$/.exec(currentType || '');
     fileInput.accept = accepted

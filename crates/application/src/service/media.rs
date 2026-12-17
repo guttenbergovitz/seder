@@ -9,6 +9,22 @@ impl ContentService {
         filename: &str,
         bytes: &[u8],
     ) -> Result<Record, ApplicationError> {
+        self.upload_media_in(None, filename, bytes).await
+    }
+
+    /// Stores an upload in a logical folder (ADR 0086 follow-up).
+    pub async fn upload_media_in(
+        &self,
+        folder: Option<&str>,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<Record, ApplicationError> {
+        if folder.is_some_and(|folder| !schema::is_valid_folder(folder)) {
+            return Err(upload_error(
+                "Folders use up to three lowercase segments of letters, digits, '-' or '_', separated by '/'."
+                    .to_string(),
+            ));
+        }
         let store = self.media.as_ref().ok_or_else(|| {
             upload_error("Media uploads are not configured on this server.".to_string())
         })?;
@@ -38,6 +54,9 @@ impl ContentService {
         if let Some((width, height)) = media::dimensions(kind, bytes) {
             data["width"] = width.into();
             data["height"] = height.into();
+        }
+        if let Some(folder) = folder {
+            data["folder"] = folder.into();
         }
         let record = self
             .insert_draft(MEDIA_TYPE, data, None, None, None)

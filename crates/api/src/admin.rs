@@ -157,6 +157,16 @@ fn media_target(field: &Field, asset: &schema::AssetField) -> String {
     }
 }
 
+/// A folder restricts the picker to that folder; the upload drawer files new
+/// media there.
+fn media_folder_filter(asset: &schema::AssetField) -> Map<String, Value> {
+    let mut filter = Map::new();
+    if let Some(folder) = &asset.folder {
+        filter.insert("folder".to_string(), Value::String(folder.clone()));
+    }
+    filter
+}
+
 /// The record type behind a picker target: strips `:image` and `:accept:…`.
 fn picker_record_type(target: &str) -> &str {
     let base = target
@@ -181,7 +191,7 @@ fn editor_registry(registry: &Registry) -> Registry {
                 admin: asset.admin.clone(),
                 to: media_target(field, asset),
                 multiple: asset.multiple,
-                filter: Map::new(),
+                filter: media_folder_filter(asset),
             },
             Field::Set {
                 required,

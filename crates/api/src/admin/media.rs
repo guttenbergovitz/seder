@@ -73,6 +73,7 @@ pub(super) async fn upload(
     }
     let mut csrf = None;
     let mut kind = None;
+    let mut folder: Option<String> = None;
     let mut file = None;
     loop {
         let field = match multipart.next_field().await {
@@ -98,6 +99,10 @@ pub(super) async fn upload(
                 Ok(text) => kind = Some(text),
                 Err(error) => return (error.status(), error.body_text()).into_response(),
             },
+            Some("folder") => match field.text().await {
+                Ok(text) => folder = Some(text.trim().to_string()).filter(|text| !text.is_empty()),
+                Err(error) => return (error.status(), error.body_text()).into_response(),
+            },
             Some("file") => {
                 let name = field.file_name().unwrap_or("upload").to_string();
                 match field.bytes().await {
@@ -119,7 +124,11 @@ pub(super) async fn upload(
         return StatusCode::FORBIDDEN.into_response();
     }
     let (name, bytes) = file.unwrap_or_default();
-    match state.service.upload_media(&name, &bytes).await {
+    match state
+        .service
+        .upload_media_in(folder.as_deref(), &name, &bytes)
+        .await
+    {
         Ok(record) => {
             let mime = record
                 .data
