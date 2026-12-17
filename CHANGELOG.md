@@ -6,45 +6,7 @@ to the product contract.
 
 ## [Unreleased]
 
-### Added
-
-- **Editorial approval workflow (ADR 0085, opt-in).** A content type can set
-  `workflow: approval`. Its records then publish only after a reviewer approves the
-  current revision. Approval is cleared by any later save. An author cannot approve their
-  own request. `publish_on_approve: true` publishes on approval. Permissions `request_review`
-  and `approve` join the role matrix and the YAML `permissions:` block. Scheduled publication
-  requires an approved revision. Endpoints: `POST /api/v1/content/{type}/{id}/review/{request,approve,reject}`.
-  Webhook events `review.requested` and `review.decided`. The admin approval panel is not
-  yet built. Types without a workflow are unchanged.
-
-### Changed
-
-- **Documentation rewritten.** README, the Zola site and `.env.example` now match
-  the code, and the Zola site covers single sign-on in its own guide. No behaviour
-  changes.
-  - Corrected the `HOST` default (`0.0.0.0`) and the `SMTP_FROM` default.
-  - `.env.example` now lists the SMTP, `MCP_MODE`, `RECOVERY_PASSWORD`, `PHOTON_URL`
-    and `MASTODON_INSTANCES` variables, and uses the `seder schema-plan` command.
-  - Form webhook payload and rate-limit behaviour are described as the code
-    implements them.
-  - Added a complete reference for content modelling, every field type, rich text,
-    tables and embeds, the REST API, webhooks, errors, the command line, and upgrading
-    and migrations. Each page describes the code as it is; known defects are named where
-    they affect the reader.
-  - Added an introduction covering the name, the reasons for a headless, self-hosted
-    CMS, the problems addressed for each role, and the role of AI.
-- **Accepted ADR 0085** for opt-in editorial approval, approval bound to a revision,
-  and scheduling through GraphQL and REST. No behaviour change yet.
-- **Documentation gaps closed.** Added the GraphQL reference, a glossary and a security
-  page. Rewrote the MCP agent server page and the forms inbox page to match the code. Removed
-  the combined REST and GraphQL page, which the REST and GraphQL references replace.
-- **User guide completed.** Rewrote editing and publishing, workspace and localisation
-  (the last states that translations cannot be configured yet). Added a troubleshooting
-  reference keyed to the exact messages the server returns.
-- **Known issues recorded.** Forms CSV export does not neutralise spreadsheet formulas (P1).
-  GraphQL has no mutation to unpublish a whole record; REST does.
-
-## [0.43.0] - 2026-12-16
+## [0.43.0] - 2026-12-17
 
 ### Added
 
@@ -64,11 +26,45 @@ to the product contract.
 - Shared `ui::link_button` primitive for navigation styled as a button, with a
   catalogue example and a component-spec section.
 
+- **Editorial approval workflow (ADR 0085, opt-in).** A content type can set
+  `workflow: approval`. Its records then publish only after a reviewer approves the
+  current revision. Approval is cleared by any later save. An author cannot approve their
+  own request. `publish_on_approve: true` publishes on approval. Permissions `request_review`
+  and `approve` join the role matrix and the YAML `permissions:` block. Scheduled publication
+  requires an approved revision. Endpoints: `POST /api/v1/content/{type}/{id}/review/{request,approve,reject}`.
+  Webhook events `review.requested` and `review.decided`. The admin approval panel is not
+  yet built. Types without a workflow are unchanged.
+
 ### Changed
 
 - User emails are stored lower-cased. Two accounts cannot share an email.
 - Existing SQLite and PostgreSQL databases gain the `users.email` column and
   the `user_identities` table on start-up. No data is rewritten.
+
+- **Documentation rewritten.** README, the Zola site and `.env.example` now match
+  the code, and the Zola site covers single sign-on in its own guide. No behaviour
+  changes.
+  - Corrected the `HOST` default (`0.0.0.0`) and the `SMTP_FROM` default.
+  - `.env.example` now lists the SMTP, `MCP_MODE`, `RECOVERY_PASSWORD`, `PHOTON_URL`
+    and `MASTODON_INSTANCES` variables, and uses the `seder schema-plan` command.
+  - Form webhook payload and rate-limit behaviour are described as the code
+    implements them.
+  - Added a complete reference for content modelling, every field type, rich text,
+    tables and embeds, the REST API, webhooks, errors, the command line, and upgrading
+    and migrations. Each page describes the code as it is; known defects are named where
+    they affect the reader.
+  - Added an introduction covering the name, the reasons for a headless, self-hosted
+    CMS, the problems addressed for each role, and the role of AI.
+- **ADR 0085 accepted** for opt-in editorial approval. Its first slice ships in the
+  Added section above.
+- **Documentation gaps closed.** Added the GraphQL reference, a glossary and a security
+  page. Rewrote the MCP agent server page and the forms inbox page to match the code. Removed
+  the combined REST and GraphQL page, which the REST and GraphQL references replace.
+- **User guide completed.** Rewrote editing and publishing, workspace and localisation
+  (the last states that translations cannot be configured yet). Added a troubleshooting
+  reference keyed to the exact messages the server returns.
+- **Known issues recorded.** Forms CSV export does not neutralise spreadsheet formulas (P1).
+  GraphQL has no mutation to unpublish a whole record; REST does.
 
 ## [0.42.1] - 2026-12-16
 
