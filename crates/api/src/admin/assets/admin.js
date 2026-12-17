@@ -972,6 +972,10 @@ if (editorForm && publishPanel) {
     scheduled: 'Publication schedule saved.',
     'schedule-cancelled': 'Publication schedule cancelled.',
     uploaded: 'File uploaded and published.',
+    'review-requested': 'Sent for review.',
+    'review-approved': 'Approved. The current revision can now be published.',
+    'review-rejected': 'Review rejected. Changes are needed before publication.',
+    'review-failed': 'The review could not be changed. Reload to see its current state.',
   };
   const url = new URL(location.href);
   const notice = notices[url.searchParams.get('notice')];

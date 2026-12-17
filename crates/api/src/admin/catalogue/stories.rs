@@ -539,7 +539,7 @@ fn publish_panel_markup() -> String {
             first_published_at: time.clone(),
             last_published_at: time,
         };
-        let (panel, dialogs) = render_publish_panel(Some(key), Some(&state), "csrf", None);
+        let (panel, dialogs) = render_publish_panel(Some(key), Some(&state), "csrf", None, None);
         // Confirmation examples open but do not submit.
         let dialogs = dialogs
             .replace("<form", "<div")

@@ -56,6 +56,7 @@ mod lookups;
 mod public;
 mod record_actions;
 mod records;
+mod review;
 mod session;
 
 use audit::*;
@@ -334,6 +335,18 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             get(consumer_preview_record),
         )
         .route("/records/{id}/publish", post(publish_record))
+        .route(
+            "/records/{id}/review/request",
+            post(review::request_review_record),
+        )
+        .route(
+            "/records/{id}/review/approve",
+            post(review::approve_record_review),
+        )
+        .route(
+            "/records/{id}/review/reject",
+            post(review::reject_record_review),
+        )
         .route("/records/{id}/duplicate", post(duplicate_record))
         .route("/records/{id}/schedule", post(schedule::change))
         .route("/records/{id}/unpublish", post(unpublish_record))

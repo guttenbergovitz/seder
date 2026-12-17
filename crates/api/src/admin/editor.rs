@@ -177,6 +177,10 @@ async fn editor_response_inner(
         .registry
         .get_type(record_type)
         .is_some_and(|def| state.preview.has_consumer_url(def.preview_url.as_deref()));
+    let review = match record_id {
+        Some(id) => super::review::review_view(state, record_type, id, policy).await,
+        None => None,
+    };
     let (ai_settings, _) =
         application::ai::current_settings(state.service.repository().as_ref()).await;
     let ai_enabled = ai_settings.is_enabled();
@@ -196,6 +200,7 @@ async fn editor_response_inner(
                 locale: locale_ctx.as_ref(),
                 has_consumer_preview,
                 used_in: &used_in,
+                review: review.as_ref(),
             }),
             csrf_token,
             errors,
@@ -363,6 +368,7 @@ pub(super) struct EditorRecord<'a> {
     pub(super) locale: Option<&'a EditorLocaleContext>,
     pub(super) has_consumer_preview: bool,
     pub(super) used_in: &'a [(storage::Record, String)],
+    pub(super) review: Option<&'a super::review::ReviewView>,
 }
 
 #[cfg(test)]
@@ -409,6 +415,7 @@ pub(super) fn render_editor_with_policy(
     let has_consumer_preview = record
         .as_ref()
         .is_some_and(|record| record.has_consumer_preview);
+    let review = record.as_ref().and_then(|record| record.review);
     let schedule_feedback = record.and_then(|record| record.schedule_feedback);
     let Some(definition) = editable_type(registry, record_type) else {
         return document(
@@ -814,8 +821,13 @@ pub(super) fn render_editor_with_policy(
     }
     content.push_str(relation_datalists);
     content.push_str("</div><div id='editor-rail' class='editor-rail ui-stack' data-editor-rail>");
-    let (panel, dialogs) =
-        render_publish_panel(record_id, publication, csrf_token, schedule_feedback);
+    let (panel, dialogs) = render_publish_panel(
+        record_id,
+        publication,
+        csrf_token,
+        schedule_feedback,
+        review,
+    );
     content.push_str(&panel);
     if !sidebar.is_empty() {
         content.push_str("<section class='ui-box editor-sidebar' aria-labelledby='editor-sidebar-heading'><h2 id='editor-sidebar-heading'>Details</h2>");

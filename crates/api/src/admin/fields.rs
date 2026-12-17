@@ -173,6 +173,7 @@ pub(super) fn render_publish_panel(
     publication: Option<&Publication>,
     csrf_token: &str,
     schedule_feedback: Option<&schedule::Feedback<'_>>,
+    review: Option<&super::review::ReviewView>,
 ) -> (String, String) {
     let status = publication.map(|state| state.status);
     let (key, label, tone, publish) = match status {
@@ -209,6 +210,9 @@ pub(super) fn render_publish_panel(
         action(ButtonVariant::Secondary, "Save draft", Some(Icon::Save), true, "", " form='editor-form' name='__intent' value='save' data-save-draft"),
         action(ButtonVariant::Primary, publish, Some(Icon::Check), true, "", &format!(" form='editor-form' name='__intent' value='publish' data-publish{publish_hidden}{allow_clean_publish}")),
     );
+    if let Some(view) = review {
+        html.push_str(&super::review::render(view, csrf_token));
+    }
     if let Some(state) = publication {
         let latest = state
             .last_published_at

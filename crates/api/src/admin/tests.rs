@@ -2243,3 +2243,190 @@ async fn ready_probe_reports_database_ok() {
     assert_eq!(payload["status"], "ready");
     assert_eq!(payload["database"], "ok");
 }
+
+#[tokio::test]
+async fn editorial_review_panel_requests_approves_and_gates_publication() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    workflow: approval
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        registry.clone(),
+        repository.clone(),
+    ));
+    let draft = service
+        .create_draft("articles", serde_json::json!({"title": "Review me"}))
+        .await
+        .unwrap();
+    let password_hash = {
+        use argon2::{
+            password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
+            Argon2,
+        };
+        Argon2::default()
+            .hash_password(b"test-admin-password", &SaltString::generate(&mut OsRng))
+            .unwrap()
+            .to_string()
+    };
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry.clone())
+        .data(service.clone())
+        .finish();
+    let state = AppState::new(
+        service.clone(),
+        registry.clone(),
+        graphql_schema,
+        Some("write-token".to_string()),
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=admin&password=test-admin-password"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let edit_uri = format!("/admin/records/{}/edit", draft.id);
+    let page = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(&edit_uri)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let page = to_bytes(page.into_body(), usize::MAX).await.unwrap();
+    let page = std::str::from_utf8(&page).unwrap();
+    assert!(page.contains("Review needed"));
+    assert!(page.contains("Request review"));
+    let marker = "name='csrf_token' value='";
+    let csrf_token = page
+        .split_once(marker)
+        .and_then(|(_, tail)| tail.split_once('\''))
+        .map(|(value, _)| value.to_string())
+        .unwrap();
+
+    let post = |uri: String, body: String| {
+        router.clone().oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+
+    let publish_blocked = post(
+        format!("/admin/records/{}/publish", draft.id),
+        format!("csrf_token={csrf_token}"),
+    )
+    .await
+    .unwrap();
+    assert_ne!(publish_blocked.status(), StatusCode::SEE_OTHER);
+    assert!(service.public_record(&draft.id).await.unwrap().is_none());
+
+    let requested = post(
+        format!("/admin/records/{}/review/request", draft.id),
+        format!("csrf_token={csrf_token}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(requested.status(), StatusCode::SEE_OTHER);
+    assert!(requested
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .ends_with("notice=review-requested"));
+
+    let page = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(&edit_uri)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let page = to_bytes(page.into_body(), usize::MAX).await.unwrap();
+    let page = std::str::from_utf8(&page).unwrap();
+    assert!(page.contains("In review"));
+    assert!(page.contains(&format!("/admin/records/{}/review/approve", draft.id)));
+
+    // The requester cannot approve their own request.
+    let self_approval = post(
+        format!("/admin/records/{}/review/approve", draft.id),
+        format!("csrf_token={csrf_token}&note=Looks+fine"),
+    )
+    .await
+    .unwrap();
+    assert!(self_approval
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .ends_with("notice=review-failed"));
+
+    // A second reviewer approves the current revision, then the admin publishes.
+    service
+        .decide_review(
+            &draft.id,
+            application::ReviewDecision::Approve,
+            "u-reviewer",
+            Some("Checked".to_string()),
+        )
+        .await
+        .unwrap();
+    let published = post(
+        format!("/admin/records/{}/publish", draft.id),
+        format!("csrf_token={csrf_token}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(published.status(), StatusCode::SEE_OTHER);
+    assert!(service.public_record(&draft.id).await.unwrap().is_some());
+}
