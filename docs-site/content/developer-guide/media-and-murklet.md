@@ -13,6 +13,45 @@ Every uploaded file is stored as a record in the built-in `media` collection alo
 - **Original files** are written under `{MEDIA_PATH}/originals/{id}.{ext}` (defaulting to `./data/media`).
 - **Content sniffing:** Seder inspects file magic bytes rather than trusting the client's `Content-Type` header or filename extension. Original client filenames are sanitised (path segments and control characters stripped, capped at 255 characters).
 - **Size limit:** uploads are bounded by `MEDIA_MAX_BYTES` (default `20971520` / 20 MiB, hard cap `104857600` / 100 MiB).
+- **Folders:** an optional logical `folder` on the record groups uploads. It is metadata only; the file is stored by ID.
+
+## Accepted formats
+
+Seder decides the format from the file's content. The name and the declared type are
+ignored.
+
+| Format | Recognised by | MIME type |
+| --- | --- | --- |
+| JPEG, PNG, GIF, WebP, AVIF | Magic bytes | `image/*` |
+| SVG | UTF-8 text whose first element is `<svg>` | `image/svg+xml` |
+| PDF | `%PDF-` prefix | `application/pdf` |
+| DOCX, XLSX, PPTX | ZIP package whose main part and content type match | Office OOXML types |
+| CSV | UTF-8 text with at least two lines and the same comma or semicolon count on each | `text/csv` |
+| TXT | UTF-8 text without control characters other than tab, newline and carriage return | `text/plain` |
+
+Refused: empty files, markup that starts with `<` (apart from SVG), legacy `DOC`, `XLS` and
+`PPT`, and Office packages that contain a macro project or a macro-enabled content type.
+
+Office packages are checked from their index only. Seder reads the list of entries and
+`[Content_Types].xml`, and never extracts the package. Limits on what a package may
+declare:
+
+- at most 10 000 entries;
+- at most 200 MiB of declared uncompressed data;
+- a compression ratio of at most 100:1 for each entry;
+- no encrypted entries.
+
+These limits are fixed. They are a best estimate, not a measured threshold.
+
+## Delivery
+
+- **Images** (including SVG) are served inline. SVG also carries a `sandbox` policy.
+- **Everything else** is served as an attachment, with `sandbox` and `nosniff`, so that
+  a browser downloads it and never renders it inside Seder's origin.
+
+Seder does not scan uploads for malware. Use the `accept` list on fields to narrow what
+editors can attach, and review documents before publishing them.
+
 - **Dimensions:** raster image pixel dimensions (`width`, `height`) are read from the file header on upload and stored as read-only metadata on the `media` record.
 
 ## Publication visibility and URL structure

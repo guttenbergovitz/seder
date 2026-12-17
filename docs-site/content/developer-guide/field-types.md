@@ -334,18 +334,37 @@ references to them. See [Media and Murklet](@/developer-guide/media-and-murklet.
 
 ### `file`
 
-A reference to any media item: image, SVG or PDF.
+A reference to a media item: any format Seder accepts (see
+[Media and Murklet](@/developer-guide/media-and-murklet.md#accepted-formats)).
 
 | Option | Meaning |
 | --- | --- |
 | `multiple` | Allows several files, kept in order. |
 | `limit` | Maximum files when `multiple: true`. From 1 to 100. |
+| `accept` | List of format names the field takes, for example `[pdf, docx]`. Omit it to take any format. |
+| `folder` | Logical media folder, for example `pages/covers`. Uploads through this field are filed there, and the picker offers only media from that folder. |
+
+Format names are the file extensions: `jpg`, `png`, `gif`, `webp`, `avif`, `svg`, `pdf`,
+`docx`, `xlsx`, `pptx`, `csv`, `txt`. An unknown name, or an empty list, is a schema
+error. A record that references a file outside `accept` is refused on save, with a
+message that names the accepted formats.
 
 Stored as a media ID string, or an array of IDs. Resolved reads return an asset object.
 
+```yaml
+handout:
+  type: file
+  accept: [pdf, docx]
+  folder: pages/handouts
+```
+
 ### `image`
 
-A reference to a raster or SVG image. Options and storage are as for `file`.
+A reference to a raster or SVG image. Options and storage are as for `file`, except
+that `accept` lists image formats only (`jpg`, `png`, `gif`, `webp`, `avif`, `svg`).
+
+`file` and `image` stay separate types. An `image` field always requires an image, even
+without `accept`.
 
 Use `image` for pictures so that editors see the image picker, and so that focal
 points and presets apply.

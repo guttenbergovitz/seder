@@ -8,7 +8,18 @@ Open **Library → Media** (`/admin/media`) to browse, upload, and organise file
 
 ## Uploading files
 
-Drag and drop files directly onto the dropzone at the top of the Media library, or click to select from disk. Supported formats include JPEG, PNG, GIF, WebP, AVIF, SVG, and PDF. New uploads start as drafts until published.
+Drag and drop files directly onto the dropzone at the top of the Media library, or click to select from disk. Supported formats are JPEG, PNG, GIF, WebP, AVIF, SVG, PDF, Word (DOCX), Excel (XLSX), PowerPoint (PPTX), CSV and plain text. Seder recognises the format from the file's content, not its name. Files with macros, and legacy Office formats such as DOC, XLS and PPT, are refused. New uploads start as drafts until published.
+
+Documents download when opened. Images show in place.
+
+## Folders
+
+Uploads can be grouped in folders, for example `pages/covers`. A folder has up to three
+levels, each made of lowercase letters, digits, `-` and `_`. The Library lists the folders
+in use; choose one to see its contents and any subfolders. A field in the content type
+can set a folder, so that its uploads land there and its picker offers only that
+folder's media. Folders group files for editors. They do not change where files are
+stored or their addresses.
 
 ## Focal points, crop boxes, and derivatives
 

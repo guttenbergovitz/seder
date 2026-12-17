@@ -6,6 +6,21 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- **Document uploads.** Media accepts DOCX, XLSX, PPTX, CSV and plain text, recognised by
+  content. Office packages are checked from their index, and macro projects are refused.
+- **`accept` on `file` and `image` fields** limits the formats a field takes. The media
+  picker and the upload drawer offer only those formats.
+- **`folder` on `file` and `image` fields and on media.** Groups uploads logically. The
+  field's picker offers only that folder, and new uploads are filed there. The Library
+  lists folders and filters by them.
+
+### Changed
+
+- PDF and other non-image media download as attachments instead of rendering inline, with
+  a sandbox policy. Images are unchanged.
+
 ## [0.43.1] - 2026-12-17
 
 ### Fixed
