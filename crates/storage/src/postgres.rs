@@ -192,13 +192,6 @@ impl PostgresRepository {
             )
             .await?;
 
-        // Email is nullable; the partial unique index keeps linked addresses unique (ADR 0084).
-        client
-            .batch_execute(
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
-                 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;",
-            )
-            .await?;
         // ponytail: ALTER TABLE for existing DBs - safe to run, errors ignored
         let _ = client
             .execute(
@@ -553,6 +546,8 @@ impl PostgresRepository {
                     created_at BIGINT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS user_identities (
                     issuer TEXT NOT NULL,
                     subject TEXT NOT NULL,
