@@ -291,6 +291,24 @@ A record that another live record still references cannot be trashed, and return
 Publishing checks the rules for the whole record, including required fields, and the
 references it uses.
 
+### Editorial review
+
+For a type with `workflow: approval`, publishing needs an approved review of the
+current revision. Otherwise publish returns `409` with the title `Review required`.
+
+| Request | Effect | Returns |
+| --- | --- | --- |
+| `POST /api/v1/content/{type}/{id}/review/request` | Sends the current draft for review. Idempotent while in review. | `200` with the review state |
+| `POST /api/v1/content/{type}/{id}/review/approve` | Approves the current revision. Optional body `{"note"}`. | `200` with the review state |
+| `POST /api/v1/content/{type}/{id}/review/reject` | Rejects the current revision. Optional body `{"note"}`. | `200` with the review state |
+
+The review state is `{"id", "revision", "status", "requested_by", "decided_by", "note",
+"updated_at"}`, where `status` is `in_review`, `approved` or `rejected`. A decision
+on a revision that has since changed is refused: the record has no pending review.
+The author of a request cannot decide it; that returns `409` with the title
+`Invalid review`. Callers need the `request_review` or `approve` scope for the type,
+otherwise `403`.
+
 ## Revisions
 
 Every save creates a revision. Revisions are never overwritten.
@@ -421,6 +439,9 @@ page. Generate TypeScript types from the same schema with
 | GET | `/content/{type}/by-slug/{slug}` | public, token for drafts | Read by slug. |
 | POST | `/content/{type}/{id}/publish` | token | Publish. |
 | POST | `/content/{type}/{id}/unpublish` | token | Unpublish. |
+| POST | `/content/{type}/{id}/review/request` | token | Send a draft for review. |
+| POST | `/content/{type}/{id}/review/approve` | token | Approve the current revision. |
+| POST | `/content/{type}/{id}/review/reject` | token | Reject the current revision. |
 | GET | `/content/{type}/{id}/revisions` | token | List revisions. |
 | POST | `/content/{type}/{id}/revisions/{revision}/restore` | token | Restore a revision as draft. |
 | PUT | `/content/{type}/{id}/translations/{locale}` | token | Save a translation. |
