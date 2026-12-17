@@ -3562,3 +3562,56 @@ mod tests {
             .is_none());
     }
 }
+
+#[cfg(test)]
+mod legacy_schema_tests {
+    use super::*;
+    use crate::{AccessScope, Repository};
+
+    /// A database created before approval scopes existed must open and keep its grants.
+    #[tokio::test]
+    async fn role_permissions_gain_approval_scopes_without_losing_grants() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-legacy-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path_str = path.to_string_lossy().into_owned();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE role_permissions (
+                    role_slug TEXT NOT NULL,
+                    record_type TEXT NOT NULL,
+                    create_scope TEXT NOT NULL DEFAULT 'none',
+                    read_scope TEXT NOT NULL DEFAULT 'none',
+                    update_scope TEXT NOT NULL DEFAULT 'none',
+                    delete_scope TEXT NOT NULL DEFAULT 'none',
+                    publish_scope TEXT NOT NULL DEFAULT 'none',
+                    field_rules TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (role_slug, record_type)
+                );
+                INSERT INTO role_permissions (role_slug, record_type, read_scope, publish_scope)
+                    VALUES ('copywriter', 'articles', 'all', 'own');",
+            )
+            .unwrap();
+        }
+
+        let repo = SqliteRepository::connect(&path_str).await.unwrap();
+        let permission = repo
+            .get_role_permission("copywriter", "articles")
+            .await
+            .unwrap()
+            .expect("legacy grant survives migration");
+        assert_eq!(permission.read_scope, AccessScope::All);
+        assert_eq!(permission.publish_scope, AccessScope::Own);
+        assert_eq!(permission.approve_scope, AccessScope::None);
+        assert_eq!(permission.request_review_scope, AccessScope::None);
+
+        drop(repo);
+        let _ = std::fs::remove_file(&path);
+    }
+}
