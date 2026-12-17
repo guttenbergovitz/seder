@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod office;
+
 /// A file type the media library accepts, recognised from its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaKind {
@@ -12,7 +14,7 @@ pub struct MediaKind {
     pub extension: &'static str,
 }
 
-const KINDS: [MediaKind; 7] = [
+const KINDS: [MediaKind; 12] = [
     MediaKind {
         mime: "image/jpeg",
         extension: "jpg",
@@ -41,6 +43,26 @@ const KINDS: [MediaKind; 7] = [
         mime: "application/pdf",
         extension: "pdf",
     },
+    MediaKind {
+        mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        extension: "docx",
+    },
+    MediaKind {
+        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        extension: "xlsx",
+    },
+    MediaKind {
+        mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        extension: "pptx",
+    },
+    MediaKind {
+        mime: "text/csv",
+        extension: "csv",
+    },
+    MediaKind {
+        mime: "text/plain",
+        extension: "txt",
+    },
 ];
 
 impl MediaKind {
@@ -66,10 +88,13 @@ impl MediaKind {
             "image/avif"
         } else if starts(b"%PDF-") {
             "application/pdf"
+        } else if starts(b"PK\x03\x04") {
+            // Office packages are ZIP files; anything else in a ZIP is refused.
+            return office::inspect(bytes).and_then(Self::from_mime);
         } else if is_svg(bytes) {
             "image/svg+xml"
         } else {
-            return None;
+            text_mime(bytes)?
         };
         Self::from_mime(mime)
     }
@@ -77,6 +102,45 @@ impl MediaKind {
     pub fn is_raster(self) -> bool {
         self.mime.starts_with("image/") && self.mime != "image/svg+xml"
     }
+}
+
+/// Plain text is UTF-8 without control characters other than tab, newline
+/// and carriage return. Markup is refused, as before: a file that opens with
+/// `<` is HTML or XML, not a document. It is CSV when at least two lines
+/// are present, the first few share one comma or semicolon count, and that
+/// count is above zero. The heuristic only chooses between two text kinds.
+fn text_mime(bytes: &[u8]) -> Option<&'static str> {
+    let text = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}');
+    if text.trim().is_empty()
+        || text.trim_start().starts_with('<')
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return None;
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(20)
+        .collect();
+    let first = lines.first()?;
+    if lines.len() < 2 {
+        return Some("text/plain");
+    }
+    for delimiter in [',', ';'] {
+        let count = first.matches(delimiter).count();
+        if count > 0
+            && lines
+                .iter()
+                .all(|line| line.matches(delimiter).count() == count)
+        {
+            return Some("text/csv");
+        }
+    }
+    Some("text/plain")
 }
 
 /// An SVG is UTF-8 text whose first element, after an optional prolog,
@@ -621,6 +685,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recognises_plain_text_and_csv_by_content() {
+        assert_eq!(
+            MediaKind::sniff(b"Hello, world.\n").unwrap().extension,
+            "txt"
+        );
+        assert_eq!(MediaKind::sniff(b"a,b\n").unwrap().mime, "text/plain");
+        let csv = b"name,amount\nHarbour,12\nQuay,7\n";
+        assert_eq!(MediaKind::sniff(csv).unwrap().mime, "text/csv");
+        let semicolons = "nazwa;kwota\nPort;12\n".as_bytes();
+        assert_eq!(MediaKind::sniff(semicolons).unwrap().mime, "text/csv");
+        // Uneven delimiter counts are plain text, not CSV.
+        assert_eq!(MediaKind::sniff(b"a,b\nc\n").unwrap().mime, "text/plain");
+    }
+
+    #[test]
+    fn refuses_binary_empty_and_non_utf8_text() {
+        assert_eq!(MediaKind::sniff(b""), None);
+        assert_eq!(MediaKind::sniff(b"   \n\t "), None);
+        assert_eq!(MediaKind::sniff(b"text with a \x00 nul"), None);
+        assert_eq!(MediaKind::sniff(b"bell \x07 inside"), None);
+        assert_eq!(MediaKind::sniff(b"caf\xe9 in latin-1"), None);
+    }
+
+    #[test]
+    fn markup_is_refused_not_stored_as_text() {
+        assert_eq!(
+            MediaKind::sniff(b"<!doctype html><script>alert(1)</script>"),
+            None
+        );
+        assert_eq!(MediaKind::sniff(b"  \n<p>page</p>"), None);
+    }
+
+    #[test]
+    fn legacy_office_containers_are_refused() {
+        let ole2 = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0, 0, 0];
+        assert_eq!(MediaKind::sniff(&ole2), None);
+    }
+
+    #[test]
     fn recognises_supported_files_by_content() {
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
         let kind = MediaKind::sniff(png).unwrap();
@@ -638,10 +741,11 @@ mod tests {
             b"<svgx/>",
             b"MZ\x90\0",
             b"",
-            b"GIF8",
         ] {
             assert_eq!(MediaKind::sniff(rejected), None, "{rejected:?}");
         }
+        // A truncated GIF header is plain ASCII, so it is text, not a GIF.
+        assert_eq!(MediaKind::sniff(b"GIF8").unwrap().mime, "text/plain");
     }
 
     #[test]

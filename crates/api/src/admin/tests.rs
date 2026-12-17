@@ -127,7 +127,7 @@ async fn media_uploads_are_checked_and_originals_follow_publication() {
 
     let (status, _, _) = send(&router, upload("wrong", "a.png", png)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, headers, _) = send(&router, upload(&csrf, "a.exe", b"MZ")).await;
+    let (status, headers, _) = send(&router, upload(&csrf, "a.exe", b"MZ\x90\x00\x03\x00")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(headers[header::LOCATION]
         .to_str()
