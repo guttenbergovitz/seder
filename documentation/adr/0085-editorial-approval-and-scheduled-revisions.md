@@ -111,3 +111,21 @@ when a scheduled publication runs.
 5. Documentation: user guide for approval, reference for the new fields and endpoints.
 
 Slices 1 and 2 are required before 3. Slice 4 is independent and can land first.
+
+## Amendment (2026-12-17): publication is a separate step
+
+Approval and publication are separate decisions, as in Drupal's content moderation and
+WordPress's pending-review flow. An approver approves a revision; a user with `publish`
+permission publishes it. Approval alone does not publish.
+
+- Default: approval does not publish. A publish action is required afterwards.
+- Opt-in: `publish_on_approve: true` on the type makes approval publish the same revision.
+  Use it when the reviewer is always the publisher.
+- Scheduling an approved revision works the same either way.
+
+Optional features, each off by default:
+
+- **Assignment.** A record may name one reviewer. Without an assignment, any user with
+  `approve` permission for the type may decide.
+- **Notifications.** Two webhook events, `review.requested` and `review.decided`, are
+  emitted only for types with `workflow: approval`. No e-mail is sent by Seder.
