@@ -22,6 +22,7 @@ mod forms;
 mod lifecycle;
 mod preview;
 mod records;
+mod review;
 mod search;
 mod translations;
 
@@ -32,6 +33,7 @@ use forms::*;
 use lifecycle::*;
 use preview::*;
 use records::*;
+use review::*;
 use search::*;
 use translations::*;
 
@@ -50,6 +52,18 @@ pub fn router() -> Router {
             get(get_content).put(update_content).delete(delete_content),
         )
         .route("/content/{record_type}/{id}/publish", post(publish_content))
+        .route(
+            "/content/{record_type}/{id}/review/request",
+            post(request_review),
+        )
+        .route(
+            "/content/{record_type}/{id}/review/approve",
+            post(approve_review),
+        )
+        .route(
+            "/content/{record_type}/{id}/review/reject",
+            post(reject_review),
+        )
         .route(
             "/content/{record_type}/{id}/unpublish",
             post(unpublish_content),
@@ -137,6 +151,15 @@ fn map_app_error(error: ApplicationError) -> Response {
             message,
             None,
         ),
+        ApplicationError::ReviewRequired => problem(
+            StatusCode::CONFLICT,
+            "Review required",
+            "This record needs an approved review before it can be published.",
+            None,
+        ),
+        ApplicationError::InvalidReview(message) => {
+            problem(StatusCode::CONFLICT, "Invalid review", message, None)
+        }
         ApplicationError::RecordReferenced(inbound) => problem(
             StatusCode::CONFLICT,
             "Record is referenced",

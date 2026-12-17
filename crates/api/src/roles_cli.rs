@@ -52,6 +52,11 @@ pub struct ExportedPermission {
     pub update_scope: AccessScope,
     pub delete_scope: AccessScope,
     pub publish_scope: AccessScope,
+    /// Absent in bundles exported before ADR 0085; defaults to no access.
+    #[serde(default)]
+    pub approve_scope: AccessScope,
+    #[serde(default)]
+    pub request_review_scope: AccessScope,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub field_rules: BTreeMap<String, FieldAccess>,
 }
@@ -212,6 +217,8 @@ pub async fn export_roles(
                     update_scope: p.update_scope,
                     delete_scope: p.delete_scope,
                     publish_scope: p.publish_scope,
+                    approve_scope: p.approve_scope,
+                    request_review_scope: p.request_review_scope,
                     field_rules: p.field_rules,
                 })
                 .collect(),
@@ -326,6 +333,8 @@ pub async fn import_roles(
                 update_scope: perm.update_scope,
                 delete_scope: perm.delete_scope,
                 publish_scope: perm.publish_scope,
+                approve_scope: perm.approve_scope,
+                request_review_scope: perm.request_review_scope,
                 field_rules: perm.field_rules.clone(),
             })
             .await?;
@@ -386,6 +395,8 @@ mod tests {
                 update_scope: AccessScope::Own,
                 delete_scope: AccessScope::None,
                 publish_scope: AccessScope::None,
+                approve_scope: AccessScope::None,
+                request_review_scope: AccessScope::None,
                 field_rules,
             })
             .await

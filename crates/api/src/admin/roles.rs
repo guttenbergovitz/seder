@@ -270,6 +270,8 @@ pub(super) async fn save_permissions(
         update_scope: scope_of("update_scope"),
         delete_scope: scope_of("delete_scope"),
         publish_scope: scope_of("publish_scope"),
+        approve_scope: scope_of("approve_scope"),
+        request_review_scope: scope_of("request_review_scope"),
         field_rules,
     };
     if let Err(error) = state.service.upsert_role_permission(permission).await {
@@ -530,6 +532,8 @@ async fn render_role_detail(
                       {}\
                       {}\
                       {}\
+                      {}\
+                      {}\
                     </div>\
                     <div class='ui-stack u-gap-small'>\
                       <h3>Field-level access</h3>\
@@ -546,6 +550,8 @@ async fn render_role_detail(
                 scope_select("update_scope", "Update", effective.scope_for(Action::Update)),
                 scope_select("delete_scope", "Delete", effective.scope_for(Action::Delete)),
                 scope_select("publish_scope", "Publish", effective.scope_for(Action::Publish)),
+                scope_select("request_review_scope", "Request review", effective.scope_for(Action::RequestReview)),
+                scope_select("approve_scope", "Approve", effective.scope_for(Action::Approve)),
                 action(ButtonVariant::Primary, "Save permissions", Some(Icon::Save), true, "", ""),
             ));
         }

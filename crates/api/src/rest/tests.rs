@@ -1632,6 +1632,8 @@ async fn custom_roles_ownership_and_field_permissions_contract() {
         update_scope: storage::AccessScope::Own,
         delete_scope: storage::AccessScope::None,
         publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
         field_rules,
     })
     .await
@@ -2329,4 +2331,190 @@ collections:
         expanded["_expanded"]["author"]["_expanded"]["team"]["data"]["name"],
         "Editorial"
     );
+}
+
+async fn review_setup() -> (Router, String, String) {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    workflow: approval
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        Arc::clone(&registry),
+        gql,
+        Some("legacy-graphql-secret".to_string()),
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let mut tokens = Vec::new();
+    for (id, name, role) in [
+        ("u-admin", "admin", Role::Admin),
+        ("u-editor", "editor", Role::Editor),
+    ] {
+        repo.create_user(&User {
+            email: None,
+            id: id.into(),
+            username: name.into(),
+            password_hash: "hash".into(),
+            role,
+            active: true,
+            created_at: "0".into(),
+            updated_at: "0".into(),
+        })
+        .await
+        .unwrap();
+        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, name)
+            .await
+            .unwrap();
+        tokens.push(raw);
+    }
+    (app, tokens[0].clone(), tokens[1].clone())
+}
+
+#[tokio::test]
+async fn approval_workflow_rest_contract() {
+    let (app, admin_token, editor_token) = review_setup().await;
+    let post = |uri: String, token: &str, body: Body, json: bool| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if json {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        builder.body(body).unwrap()
+    };
+
+    let (status, _, created) = send_json(
+        &app,
+        post(
+            "/api/v1/content/articles".into(),
+            &editor_token,
+            Body::from(r#"{"data":{"title":"Needs review"}}"#),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let (status, _, body) = send_json(
+        &app,
+        post(
+            format!("/api/v1/content/articles/{id}/publish"),
+            &editor_token,
+            Body::empty(),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert_eq!(body["title"], "Review required");
+
+    let (status, _, body) = send_json(
+        &app,
+        post(
+            format!("/api/v1/content/articles/{id}/review/request"),
+            &editor_token,
+            Body::empty(),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["status"], "in_review");
+
+    let (status, _, _) = send_json(
+        &app,
+        post(
+            format!("/api/v1/content/articles/{id}/review/approve"),
+            &editor_token,
+            Body::empty(),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, body) = send_json(
+        &app,
+        post(
+            format!("/api/v1/content/articles/{id}/review/approve"),
+            &admin_token,
+            Body::from(r#"{"note":"Looks right"}"#),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["status"], "approved");
+    assert_eq!(body["decided_by"], "u-admin");
+
+    let (status, _, body) = send_json(
+        &app,
+        post(
+            format!("/api/v1/content/articles/{id}/publish"),
+            &admin_token,
+            Body::empty(),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let (status, _, created) = send_json(
+        &app,
+        post(
+            "/api/v1/content/articles".into(),
+            &admin_token,
+            Body::from(r#"{"data":{"title":"Self review"}}"#),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let own = created["id"].as_str().unwrap().to_string();
+    let (status, _, _) = send_json(
+        &app,
+        post(
+            format!("/api/v1/content/articles/{own}/review/request"),
+            &admin_token,
+            Body::empty(),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send_json(
+        &app,
+        post(
+            format!("/api/v1/content/articles/{own}/review/approve"),
+            &admin_token,
+            Body::empty(),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
 }
