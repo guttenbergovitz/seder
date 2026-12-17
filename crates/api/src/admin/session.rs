@@ -34,10 +34,18 @@ pub(super) async fn require_authentication(
 }
 
 pub(super) async fn login_page(Extension(state): Extension<AppState>) -> Html<String> {
-    Html(render_login(None, state.oidc.is_some()))
+    Html(render_login_full(
+        None,
+        state.oidc.is_some(),
+        password_reset::enabled(&state),
+    ))
 }
 
 pub(super) fn render_login(error: Option<&str>, sso: bool) -> String {
+    render_login_full(error, sso, false)
+}
+
+pub(super) fn render_login_full(error: Option<&str>, sso: bool, reset: bool) -> String {
     let error = error.map_or_else(String::new, |message| alert(" login-error", message));
     let sso_link = if sso {
         format!(
@@ -51,14 +59,20 @@ pub(super) fn render_login(error: Option<&str>, sso: bool) -> String {
     } else {
         String::new()
     };
+    let reset_link = if reset {
+        "<p class='login-footer'><a href='/admin/password/forgot'>Forgot your password?</a></p>"
+    } else {
+        ""
+    };
     let body = format!(
-        "<main class='login-page'><div class='login-theme'>{}</div><section class='login-card'><a class='brand login-brand' href='/admin/login'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><p class='eyebrow'>Your editorial workspace</p><h1>Welcome back.</h1><p class='login-intro'>Sign in to shape something worth reading.</p>{}<form method='post'>{}<input id='username' type='text' name='username' autocomplete='username' required autofocus></div>{}<input id='password' type='password' name='password' autocomplete='current-password' required></div>{}</form>{}<p class='login-footer'>CONTENT, THOUGHTFULLY KEPT.</p></section></main>",
+        "<main class='login-page'><div class='login-theme'>{}</div><section class='login-card'><a class='brand login-brand' href='/admin/login'><span class='brand-mark'>S</span><span><strong>Seder</strong><small>A little order.</small></span></a><p class='eyebrow'>Your editorial workspace</p><h1>Welcome back.</h1><p class='login-intro'>Sign in to shape something worth reading.</p>{}<form method='post'>{}<input id='username' type='text' name='username' autocomplete='username' required autofocus></div>{}<input id='password' type='password' name='password' autocomplete='current-password' required></div>{}</form>{}{}<p class='login-footer'>CONTENT, THOUGHTFULLY KEPT.</p></section></main>",
         theme_toggle(),
         error,
         labelled_field("username", "Username", "", ""),
         labelled_field("password", "Password", "", ""),
         ui::button(ButtonVariant::Primary, "Sign in", Some(Icon::ChevronRight), true, false),
-        sso_link
+        sso_link,
+        reset_link
     );
     document("Sign in", &body)
 }
@@ -157,9 +171,10 @@ pub(super) async fn login(
             .await;
         let mut response = (
             StatusCode::TOO_MANY_REQUESTS,
-            Html(render_login(
+            Html(render_login_full(
                 Some("Too many failed sign-in attempts. Please wait a few minutes and try again."),
                 state.oidc.is_some(),
+                password_reset::enabled(&state),
             )),
         )
             .into_response();
@@ -218,9 +233,10 @@ pub(super) async fn login(
             .await;
         return (
             StatusCode::UNAUTHORIZED,
-            Html(render_login(
+            Html(render_login_full(
                 Some("Invalid username or password. Please try again."),
                 state.oidc.is_some(),
+                password_reset::enabled(&state),
             )),
         )
             .into_response();

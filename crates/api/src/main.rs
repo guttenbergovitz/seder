@@ -338,6 +338,11 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     if let Some(config) = oidc_config {
         app_state = app_state.with_oidc(oidc::OidcService::new(config));
     }
+    // PUBLIC_BASE_URL enables reset links in e-mail (ADR 0087).
+    if let Ok(value) = env::var("PUBLIC_BASE_URL") {
+        app_state =
+            app_state.with_public_base_url(admin::password_reset::parse_public_base(&value)?);
+    }
 
     let editor = if env::var("ENABLE_SCHEMA_EDITOR").as_deref() == Ok("1") {
         Some(admin::settings::Editor::new(

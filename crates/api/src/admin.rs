@@ -53,6 +53,7 @@ mod audit;
 mod command;
 mod home;
 mod lookups;
+pub(crate) mod password_reset;
 mod public;
 mod record_actions;
 mod records;
@@ -88,6 +89,8 @@ pub struct AppState {
     pub preview: crate::preview_token::PreviewConfig,
     pub git_mirror: Option<crate::content_sync::GitMirror>,
     pub oidc: Option<Arc<crate::oidc::OidcService>>,
+    /// Origin for reset links, from `PUBLIC_BASE_URL` (ADR 0087).
+    pub public_base_url: Option<String>,
 }
 
 impl AppState {
@@ -113,7 +116,13 @@ impl AppState {
             preview: crate::preview_token::PreviewConfig::from_env(),
             git_mirror: None,
             oidc: None,
+            public_base_url: None,
         }
+    }
+
+    pub fn with_public_base_url(mut self, origin: String) -> Self {
+        self.public_base_url = Some(origin);
+        self
     }
 
     pub fn with_oidc(mut self, service: crate::oidc::OidcService) -> Self {
@@ -289,6 +298,14 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
 pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enabled: bool) -> Router {
     let login = Router::new()
         .route("/login", get(login_page).post(login))
+        .route(
+            "/password/forgot",
+            get(password_reset::forgot_page).post(password_reset::forgot),
+        )
+        .route(
+            "/password/reset",
+            get(password_reset::reset_page).post(password_reset::reset),
+        )
         .route("/oidc/login", get(oidc::start))
         .route("/oidc/callback", get(oidc::callback))
         .route("/assets/{*path}", get(admin_asset));
