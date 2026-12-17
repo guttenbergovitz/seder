@@ -43,6 +43,12 @@ pub enum WebhookEvent {
     RecordUnpublished,
     #[serde(rename = "record.deleted")]
     RecordDeleted,
+    /// A draft was sent for review (ADR 0085). Emitted only for approval workflows.
+    #[serde(rename = "review.requested")]
+    ReviewRequested,
+    /// A reviewer approved or rejected a draft (ADR 0085).
+    #[serde(rename = "review.decided")]
+    ReviewDecided,
 }
 
 impl WebhookEvent {
@@ -51,6 +57,8 @@ impl WebhookEvent {
             Self::RecordPublished => "record.published",
             Self::RecordUnpublished => "record.unpublished",
             Self::RecordDeleted => "record.deleted",
+            Self::ReviewRequested => "review.requested",
+            Self::ReviewDecided => "review.decided",
         }
     }
 }
@@ -271,6 +279,20 @@ pub struct RecordType {
     /// `https://site.example.com/api/preview?token={token}&type={type}&id={id}&slug={slug}&locale={locale}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_url: Option<String>,
+    /// Editorial workflow for this type (ADR 0085). Absent means direct publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<Workflow>,
+    /// With `workflow: approval`, approving a revision also publishes it (ADR 0085).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publish_on_approve: bool,
+}
+
+/// Editorial workflows a content type can opt into (ADR 0085).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Workflow {
+    /// Authors request review; a reviewer approves the exact revision before it can publish.
+    Approval,
 }
 
 /// How top-level field groups (`tab`) are presented in the admin editor.
@@ -304,6 +326,12 @@ pub struct CollectionPermissions {
     pub delete: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<Vec<String>>,
+    /// Who may approve a pending review (ADR 0085).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve: Option<Vec<String>>,
+    /// Who may send a draft for review (ADR 0085).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_review: Option<Vec<String>>,
 }
 
 impl CollectionPermissions {
@@ -316,6 +344,8 @@ impl CollectionPermissions {
             "update" => self.update.as_ref(),
             "delete" => self.delete.as_ref(),
             "publish" => self.publish.as_ref(),
+            "approve" => self.approve.as_ref(),
+            "request_review" => self.request_review.as_ref(),
             _ => None,
         }?;
         Some(list.iter().any(|allowed| allowed == role))

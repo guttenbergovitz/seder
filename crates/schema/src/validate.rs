@@ -63,6 +63,12 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
                 definition,
                 &mut errors,
             );
+            if definition.publish_on_approve && definition.workflow.is_none() {
+                errors.push(FieldError {
+                    path: format!("{kind}.{key}.publish_on_approve"),
+                    message: "publish_on_approve requires workflow: approval".to_owned(),
+                });
+            }
             if !definition.hierarchical {
                 continue;
             }
@@ -132,6 +138,8 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
                 ("update", &permissions.update),
                 ("delete", &permissions.delete),
                 ("publish", &permissions.publish),
+                ("approve", &permissions.approve),
+                ("request_review", &permissions.request_review),
             ] {
                 if let Some(roles) = roles {
                     for (index, role) in roles.iter().enumerate() {
