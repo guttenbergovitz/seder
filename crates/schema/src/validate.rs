@@ -1078,6 +1078,12 @@ pub(crate) fn validate_field(
 ) {
     let value =
         value.filter(|value| field.fallback().is_none() || !crate::fallback::is_blank(value));
+    // A required field holding only whitespace counts as missing (seder-c04).
+    let value = value.filter(|value| {
+        !(field.is_required()
+            && field.fallback().is_none()
+            && value.as_str().is_some_and(|text| text.trim().is_empty()))
+    });
     match value {
         None | Some(Value::Null) => {
             if field.is_required() && field.fallback().is_none() {
@@ -1446,6 +1452,36 @@ collections:
 
         let result = validate("articles", &data, &registry);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn required_text_rejects_whitespace_only_values() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+      summary:
+        type: text
+"#;
+        let registry = Registry::from_yaml(yaml).unwrap();
+        for blank in ["   ", "\t\n"] {
+            let errors = validate("articles", &json!({"title": blank}), &registry).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].path, "title");
+            assert_eq!(errors[0].message, "required field missing");
+        }
+        // Optional text may hold whitespace.
+        assert!(validate(
+            "articles",
+            &json!({"title": "Hello", "summary": "  "}),
+            &registry
+        )
+        .is_ok());
     }
 
     #[test]
