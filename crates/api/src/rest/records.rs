@@ -598,11 +598,20 @@ pub(super) async fn update_content(
         return forbidden_fields_response(&fields);
     }
     let merged_data = policy.preserve_unwritable_fields(&payload.data, Some(&existing.data));
-    let if_match_revision = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .map(|raw| raw.trim().trim_matches('"'))
-        .and_then(|raw| raw.parse::<i64>().ok());
+    let if_match_revision = match parse_if_match(&headers) {
+        Ok(revision) => revision,
+        Err(response) => return *response,
+    };
+    if let (Some(body), Some(header)) = (payload.expected_revision, if_match_revision) {
+        if body != header {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "Conflicting preconditions",
+                "expected_revision in the body and If-Match name different revisions.",
+                None,
+            );
+        }
+    }
     let expected_revision = payload.expected_revision.or(if_match_revision);
     let record = match state
         .service
@@ -646,4 +655,25 @@ pub(super) async fn update_content(
         }
         Err(error) => map_app_error(error),
     }
+}
+
+/// Reads `If-Match` for an optimistic-concurrency check. `*` asks for no revision check.
+/// Anything else must be a quoted or bare revision number, so a malformed precondition
+/// is refused rather than silently dropped.
+fn parse_if_match(headers: &HeaderMap) -> Result<Option<i64>, Box<Response>> {
+    let Some(value) = headers.get(header::IF_MATCH) else {
+        return Ok(None);
+    };
+    let raw = value.to_str().unwrap_or_default().trim();
+    if raw == "*" {
+        return Ok(None);
+    }
+    raw.trim_matches('"').parse::<i64>().map(Some).map_err(|_| {
+        Box::new(problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid precondition",
+            "If-Match must be the record's revision, for example \"3\", or *.",
+            None,
+        ))
+    })
 }

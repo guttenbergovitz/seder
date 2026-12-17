@@ -446,12 +446,15 @@ impl MutationRoot {
         Ok(resolved.into())
     }
 
+    /// Updates a draft. Pass `expectedRevision` (read from the record) to refuse the
+    /// update when the draft has changed since it was read.
     async fn update_document(
         &self,
         ctx: &Context<'_>,
         id: String,
         data: Value,
         publish: Option<bool>,
+        expected_revision: Option<i64>,
     ) -> Result<Document> {
         let service = ctx.data::<Arc<ContentService>>()?;
         let existing = service
@@ -490,7 +493,7 @@ impl MutationRoot {
             data
         };
         let record = service
-            .update_draft(&id, data)
+            .update_draft_checked(&id, data, expected_revision)
             .await
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {

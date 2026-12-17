@@ -8,6 +8,12 @@ to the product contract.
 
 ### Fixed
 
+- Expanded REST reads carry an `ETag` computed from the body that is sent, so a change to a
+  related record is no longer answered with `304 Not Modified` and stale data. Plain reads
+  include the locale in their tag.
+- A malformed `If-Match` header returns `400` instead of being ignored, and `If-Match` that
+  disagrees with `expected_revision` also returns `400`. GraphQL `updateDocument` accepts
+  `expectedRevision`.
 - Signed consumer previews apply the issuing user's read policy when redeemed. Fields
   hidden from that role stay hidden, and a token without its issuer is refused. Tokens
   minted before this release stop working once they expire or are reissued.

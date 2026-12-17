@@ -2783,3 +2783,211 @@ collections:
     assert!(preview["data"].get("priority").is_none(), "body: {preview}");
     assert!(!preview.to_string().contains("internal-only-42"));
 }
+
+#[tokio::test]
+async fn expanded_etag_changes_when_only_a_related_record_changes() {
+    let yaml = r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: { type: text, required: true }
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+      author: { type: relation, to: authors }
+"#;
+    let registry: Registry = serde_yaml::from_str(yaml).unwrap();
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::new(registry.clone()),
+        repo.clone(),
+    ));
+    let schema = async_graphql::Schema::build(
+        crate::graphql::QueryRoot,
+        crate::graphql::MutationRoot,
+        async_graphql::EmptySubscription,
+    )
+    .data(service.clone())
+    .finish();
+    let state = AppState::new(
+        service,
+        Arc::new(registry),
+        schema,
+        None,
+        None,
+        std::path::PathBuf::from("themes/default/templates/record.html"),
+        false,
+    );
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+
+    let (_, _, author) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/authors")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"name":"Ada"},"publish":true}"#))
+            .unwrap(),
+    )
+    .await;
+    let author_id = author["id"].as_str().unwrap().to_string();
+    let (_, _, article) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"data":{{"title":"Cached","author":"{author_id}"}},"publish":true}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    let article_id = article["id"].as_str().unwrap().to_string();
+    let uri = format!("/api/v1/content/articles/{article_id}?expand=author");
+
+    let (status, headers, first) = send_json(
+        &app,
+        Request::builder().uri(&uri).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["_expanded"]["author"]["data"]["name"], "Ada");
+    let etag = headers[header::ETAG].to_str().unwrap().to_string();
+
+    // Only the related author changes. The article's revision stays the same.
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/content/authors/{author_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"name":"Grace"},"publish":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The stale tag must not return 304 with the old name.
+    let (status, _, fresh) = send_json(
+        &app,
+        Request::builder()
+            .uri(&uri)
+            .header(header::IF_NONE_MATCH, etag.as_str())
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {fresh}");
+    assert_eq!(fresh["_expanded"]["author"]["data"]["name"], "Grace");
+}
+
+#[tokio::test]
+async fn if_match_is_exact_and_must_agree_with_the_body() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+    let (_, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"One"}}"#))
+            .unwrap(),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("/api/v1/content/articles/{id}");
+    let put = |if_match: Option<&str>, body: &str| {
+        let mut builder = Request::builder()
+            .method("PUT")
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(value) = if_match {
+            builder = builder.header(header::IF_MATCH, value);
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    };
+
+    // A malformed precondition is refused, not ignored.
+    let (status, _, _) = send_json(
+        &app,
+        put(Some("revision-one"), r#"{"data":{"title":"Two"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A precondition that disagrees with the body is refused.
+    let (status, _, _) = send_json(
+        &app,
+        put(
+            Some("\"99\""),
+            r#"{"data":{"title":"Two"},"expected_revision":1}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A stale but well-formed precondition conflicts, and the draft is untouched.
+    let (status, _, _) = send_json(&app, put(Some("\"99\""), r#"{"data":{"title":"Two"}}"#)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // `*` asks for no check and succeeds.
+    let (status, _, _) = send_json(&app, put(Some("*"), r#"{"data":{"title":"Two"}}"#)).await;
+    assert_eq!(status, StatusCode::OK);
+}

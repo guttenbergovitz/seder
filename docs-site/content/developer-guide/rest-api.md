@@ -264,7 +264,13 @@ PUT /api/v1/content/{type}/{id}
 Optimistic concurrency is available in two forms. Use `expected_revision` in the body,
 or `If-Match: "3"` in the header. When the revision on the server is different, Seder
 returns `409 Conflict` and the current revision. Read the record first, and send the
-revision you read.
+revision you read. `If-Match: *` asks for no check. A malformed `If-Match`, or one that
+names a different revision from `expected_revision`, returns `400 Bad Request` and
+changes nothing.
+
+Expanded reads (`?expand=…`) carry their own `ETag`, computed from the body that is sent,
+so a change to a related record invalidates the cached copy even when the record itself
+has not changed.
 
 Returns `200 OK` and the record.
 

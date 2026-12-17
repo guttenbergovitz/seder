@@ -66,36 +66,81 @@ pub(super) async fn public_record_response(
     expand_param: Option<&str>,
 ) -> Response {
     let is_markdown = crate::llms::wants_markdown(headers, format_param);
-    let etag = if is_markdown {
-        format!("\"{}-md\"", resolved.record.revision)
-    } else {
-        format!("\"{}\"", resolved.record.revision)
-    };
     let cache_control = public_cache_control(state, Some(&resolved.record.record_type));
-    if if_none_match_matches(headers, &etag) {
-        let mut response = StatusCode::NOT_MODIFIED.into_response();
-        let h = response.headers_mut();
-        h.insert(header::CACHE_CONTROL, cache_control);
-        h.insert(header::VARY, HeaderValue::from_static("Accept"));
-        if let Ok(value) = HeaderValue::from_str(&etag) {
-            h.insert(header::ETAG, value);
-        }
-        return response;
-    }
-    let mut response = if is_markdown {
-        crate::llms::markdown_record_response(&state.content_registry, &resolved, true)
+    // Markdown ignores `expand`, so only the JSON representation can carry related data.
+    let expand_specs = if is_markdown {
+        Vec::new()
     } else {
-        let mut rest_record = RestRecord::from(resolved);
-        let expand_specs = parse_expand_param(expand_param);
-        if !expand_specs.is_empty() {
-            expand_rest_record(state, &mut rest_record, locale, &expand_specs).await;
-        }
-        (StatusCode::OK, Json(rest_record)).into_response()
+        parse_expand_param(expand_param)
     };
+
+    if expand_specs.is_empty() {
+        // The record alone decides the representation, so its revision is a valid tag.
+        // A locale changes the body without changing the revision, so it is part of the tag.
+        let locale_tag: String = locale
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let suffix = if is_markdown { "-md" } else { "" };
+        let locale_suffix = if locale_tag.is_empty() {
+            String::new()
+        } else {
+            format!("-l{locale_tag}")
+        };
+        let etag = format!("\"{}{suffix}{locale_suffix}\"", resolved.record.revision);
+        if if_none_match_matches(headers, &etag) {
+            return not_modified_response(cache_control, &etag);
+        }
+        let response = if is_markdown {
+            crate::llms::markdown_record_response(&state.content_registry, &resolved, true)
+        } else {
+            (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
+        };
+        return with_cache_headers(response, cache_control, &etag);
+    }
+
+    // Expanded output depends on other records, which can change while this record's
+    // revision stays the same. The tag therefore covers the exact body that is sent.
+    let mut rest_record = RestRecord::from(resolved);
+    expand_rest_record(state, &mut rest_record, locale, &expand_specs).await;
+    let body = serde_json::to_vec(&rest_record).unwrap_or_default();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&body);
+    let etag = format!(
+        "\"{}\"",
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    if if_none_match_matches(headers, &etag) {
+        return not_modified_response(cache_control, &etag);
+    }
+    let response = (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response();
+    with_cache_headers(response, cache_control, &etag)
+}
+
+fn not_modified_response(cache_control: HeaderValue, etag: &str) -> Response {
+    with_cache_headers(
+        StatusCode::NOT_MODIFIED.into_response(),
+        cache_control,
+        etag,
+    )
+}
+
+fn with_cache_headers(mut response: Response, cache_control: HeaderValue, etag: &str) -> Response {
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, cache_control);
     h.insert(header::VARY, HeaderValue::from_static("Accept"));
-    if let Ok(value) = HeaderValue::from_str(&etag) {
+    if let Ok(value) = HeaderValue::from_str(etag) {
         h.insert(header::ETAG, value);
     }
     response
