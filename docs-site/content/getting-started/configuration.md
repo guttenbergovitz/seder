@@ -58,6 +58,8 @@ The complete variable reference is in
 | --- | --- | --- |
 | `MEDIA_PATH` | `./data/media` | Directory for originals and cached derivatives. |
 | `MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Largest accepted upload. The hard cap is 100 MiB. |
+| `MEDIA_SCAN` | unset | `clamd://host:port` of a ClamAV daemon. Every upload is scanned before it is stored. If the daemon cannot be reached, uploads are refused. |
+| `MEDIA_PUBLIC_URL` | unset | Origin, such as `https://files.example.org`, from which published documents are linked. Images stay on this server's origin. The same instance must answer on that origin. |
 | `MEDIA_PRESETS` | unset | TOML file of `[presets.<name>]` tables. Replaces the built-in `thumb`, `card`, `large` and `lqip` presets. |
 | `MEDIA_S3_BUCKET` | unset | Turns on S3-compatible storage for originals. The other `MEDIA_S3_*` variables apply once it is set. |
 | `MEDIA_S3_ENDPOINT` | **required** with a bucket | API endpoint, for example `https://<account>.r2.cloudflarestorage.com`. |

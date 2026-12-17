@@ -49,8 +49,29 @@ These limits are fixed. They are a best estimate, not a measured threshold.
 - **Everything else** is served as an attachment, with `sandbox` and `nosniff`, so that
   a browser downloads it and never renders it inside Seder's origin.
 
-Seder does not scan uploads for malware. Use the `accept` list on fields to narrow what
-editors can attach, and review documents before publishing them.
+## Malware scanning
+
+Set `MEDIA_SCAN=clamd://host:port` to scan every upload with a ClamAV daemon. Seder sends
+the file over the `INSTREAM` command and stores it only if the daemon reports it clean.
+
+- An infected file is refused. The scanner's signature name is not shown to editors.
+- If the daemon cannot be reached, or answers with anything other than a clean or
+  infected verdict, the upload is refused. Nothing is stored, so the upload can be retried.
+- Files larger than the daemon's own `StreamMaxLength` are refused by the daemon. Keep
+  `MEDIA_MAX_BYTES` within that limit.
+
+Scanning is synchronous: the verdict comes back with the upload. Scans do not run again
+later, so update the daemon's signatures on its own schedule.
+
+## Public origin for documents
+
+Set `MEDIA_PUBLIC_URL` to give published documents a separate origin, for example
+`https://files.example.org`. Their public links then point there, so a parser flaw in a
+document cannot run in the site's own origin. Images keep relative links.
+
+Seder does not provision the second origin. Point a second host name at the same instance,
+or at a reverse proxy in front of it, and make sure `/media/…` answers on that host. The
+admin interface still shows the path on this server.
 
 - **Dimensions:** raster image pixel dimensions (`width`, `height`) are read from the file header on upload and stored as read-only metadata on the `media` record.
 

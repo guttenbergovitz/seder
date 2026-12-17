@@ -97,6 +97,13 @@ Both fields reference media items and share `accept`. `image` additionally requi
 image format, and rich text does the same. The types remain separate so that a schema
 says what it means, and so that existing schemas do not change.
 
+## Amendment (2026-12-17): scanning is synchronous
+
+The scan runs inside the upload request, before anything is stored. A clean verdict
+stores the file; anything else refuses it. A `scanning` state is therefore not needed,
+and the record keeps no scan result or hash. Unreachable scanners refuse uploads, as the
+decision above requires. The scanner's signature name is not shown to editors.
+
 ## Consequences
 
 - Editors can attach the formats they use, and developers can restrict each field.
