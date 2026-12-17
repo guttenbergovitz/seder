@@ -49,8 +49,9 @@ downloads:
 ```
 
 - An unknown format name is a schema error at load time.
-- An upload whose detected format is not in the list is refused with a message that
-  names the accepted formats.
+- A record that references a file outside the list is refused, with a message that
+  names the accepted formats. Uploads are not tied to a field, so the check runs when
+  the record is saved, not when the file is uploaded.
 - Without `accept`, a `file` field keeps today's behaviour (every enabled format).
   An `image` field accepts image formats only.
 
@@ -82,6 +83,13 @@ the parser against zip bombs. They are fixed in this ADR and are not configurabl
 Uploaded documents may be served from a separate origin set by `MEDIA_PUBLIC_URL`.
 This is optional. Without it, the attachment and sandbox headers are the protection,
 and the docs say so.
+
+## Amendment (2026-12-17): where `accept` is enforced
+
+Media uploads belong to the library, not to a field, so one file can serve several
+fields. `accept` is therefore checked when a record references a media item, as image
+fields already were. The schema rejects unknown format names and non-image names in
+`image` fields at load time.
 
 ## Consequences
 
