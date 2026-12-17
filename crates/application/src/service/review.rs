@@ -1,0 +1,155 @@
+//! Editorial approval for content types with `workflow: approval` (ADR 0085).
+//!
+//! A review decision is bound to one draft revision. Saving the draft creates a new
+//! revision, which makes an earlier decision stale, so an approval never covers text
+//! that changed after it was given.
+
+use crate::*;
+use schema::{WebhookEvent, Workflow};
+use storage::{ReviewState, ReviewStatus};
+
+/// The reviewer's decision on a pending request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDecision {
+    Approve,
+    Reject,
+}
+
+fn now_seconds() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs().to_string())
+        .unwrap_or_else(|_| "0".to_string())
+}
+
+impl ContentService {
+    /// Whether the record's type requires review before publication.
+    pub fn requires_review(&self, record_type: &str) -> bool {
+        self.registry
+            .get_type(record_type)
+            .and_then(|definition| definition.workflow)
+            == Some(Workflow::Approval)
+    }
+
+    /// The review decision that applies to the record's current draft revision.
+    /// Returns `None` when the decision was made for an earlier revision.
+    pub async fn current_review(
+        &self,
+        record: &Record,
+    ) -> Result<Option<ReviewState>, ApplicationError> {
+        Ok(self
+            .repository
+            .review_state(&record.id)
+            .await
+            .map_err(ApplicationError::Storage)?
+            .filter(|review| review.revision == record.revision))
+    }
+
+    /// Fails unless the record's current revision is approved. Types without a
+    /// workflow pass unchanged.
+    pub async fn ensure_publishable(&self, record: &Record) -> Result<(), ApplicationError> {
+        if !self.requires_review(&record.record_type) {
+            return Ok(());
+        }
+        match self.current_review(record).await? {
+            Some(review) if review.status == ReviewStatus::Approved => Ok(()),
+            _ => Err(ApplicationError::ReviewRequired),
+        }
+    }
+
+    /// Sends the current draft to review. Idempotent for a revision already in review.
+    pub async fn request_review(
+        &self,
+        id: &str,
+        requested_by: &str,
+    ) -> Result<ReviewState, ApplicationError> {
+        let record = self.read_active_record(id).await?;
+        if !self.requires_review(&record.record_type) {
+            return Err(ApplicationError::InvalidReview(
+                "This content type does not use an approval workflow.",
+            ));
+        }
+        if let Some(current) = self.current_review(&record).await? {
+            if current.status == ReviewStatus::InReview {
+                return Ok(current);
+            }
+        }
+        let review = ReviewState {
+            record_id: record.id.clone(),
+            revision: record.revision,
+            status: ReviewStatus::InReview,
+            requested_by: Some(requested_by.to_string()),
+            decided_by: None,
+            note: None,
+            updated_at: now_seconds(),
+        };
+        self.repository
+            .set_review_state(&review)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        webhooks::dispatch_async(
+            &self.registry.webhooks,
+            WebhookEvent::ReviewRequested,
+            &record,
+        );
+        Ok(review)
+    }
+
+    /// Approves or rejects the pending request. The author of the request cannot
+    /// decide it. With `publish_on_approve`, an approval also publishes the revision.
+    pub async fn decide_review(
+        &self,
+        id: &str,
+        decision: ReviewDecision,
+        decided_by: &str,
+        note: Option<String>,
+    ) -> Result<ReviewState, ApplicationError> {
+        let record = self.read_active_record(id).await?;
+        let Some(mut review) = self
+            .current_review(&record)
+            .await?
+            .filter(|review| review.status == ReviewStatus::InReview)
+        else {
+            return Err(ApplicationError::InvalidReview(
+                "Nothing is waiting for review on the current draft.",
+            ));
+        };
+        if review.requested_by.as_deref() == Some(decided_by) {
+            return Err(ApplicationError::InvalidReview(
+                "The author of a review request cannot decide it.",
+            ));
+        }
+        review.status = match decision {
+            ReviewDecision::Approve => ReviewStatus::Approved,
+            ReviewDecision::Reject => ReviewStatus::Rejected,
+        };
+        review.decided_by = Some(decided_by.to_string());
+        review.note = note.filter(|value| !value.trim().is_empty());
+        review.updated_at = now_seconds();
+        self.repository
+            .set_review_state(&review)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        webhooks::dispatch_async(
+            &self.registry.webhooks,
+            WebhookEvent::ReviewDecided,
+            &record,
+        );
+        let publish_on_approve = self
+            .registry
+            .get_type(&record.record_type)
+            .is_some_and(|definition| definition.publish_on_approve);
+        if decision == ReviewDecision::Approve && publish_on_approve {
+            self.publish_snapshot(&record).await?;
+        }
+        Ok(review)
+    }
+
+    async fn read_active_record(&self, id: &str) -> Result<Record, ApplicationError> {
+        self.repository
+            .read(id)
+            .await
+            .map_err(ApplicationError::Storage)?
+            .ok_or_else(|| ApplicationError::NotFound(id.to_string()))
+    }
+}

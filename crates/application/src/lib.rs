@@ -57,6 +57,8 @@ pub enum ApplicationError {
     RevisionConflict { expected: i64, actual: i64 },
     ScheduleConflict,
     InvalidSchedule(&'static str),
+    InvalidReview(&'static str),
+    ReviewRequired,
     InvalidRelation(String),
     RecordReferenced(InboundReference),
     InvalidQuery(String),
@@ -72,6 +74,8 @@ impl fmt::Display for ApplicationError {
             Self::RevisionConflict { .. } => formatter.write_str("This record was modified by another editor while you were working. Reload and review the latest version before saving again."),
             Self::ScheduleConflict => formatter.write_str("The draft or its schedule changed. Review the current state and try again."),
             Self::InvalidSchedule(message) => formatter.write_str(message),
+            Self::InvalidReview(message) => formatter.write_str(message),
+            Self::ReviewRequired => formatter.write_str("This record needs an approved review before it can be published."),
             Self::InvalidRelation(message) => formatter.write_str(message),
             Self::RecordReferenced(reference) => reference.fmt(formatter),
             Self::InvalidQuery(message) => formatter.write_str(message),
@@ -134,6 +138,7 @@ pub enum RenderMode {
 }
 
 mod service;
+pub use service::ReviewDecision;
 
 fn field_default(field: &Field, top_level: bool) -> Option<Value> {
     match field {

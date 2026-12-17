@@ -17,6 +17,7 @@ impl ContentService {
     }
 
     pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
+        self.ensure_publishable(record).await?;
         let references = self.validate_shape(&record.record_type, &record.data)?;
         self.check_slug_uniqueness(
             &record.record_type,
@@ -148,6 +149,7 @@ impl ContentService {
             ));
         }
         let references = if change.publish_at.is_some() {
+            self.ensure_publishable(&current).await?;
             self.validate_shape(&current.record_type, &current.data)?
         } else {
             Vec::new()

@@ -1070,3 +1070,108 @@ collections:
     assert_eq!(service.purge_expired_trash(i64::MAX, 1).await.unwrap(), 2);
     assert!(service.list_trash(None, 10, 0).await.unwrap().is_empty());
 }
+
+async fn review_service(extra: &str) -> ContentService {
+    let registry = Arc::new(
+        Registry::from_yaml(&format!(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {{type: text}}
+{extra}
+"#
+        ))
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    ContentService::new(registry, repository)
+}
+
+#[tokio::test]
+async fn approval_workflow_blocks_publication_until_another_reviewer_approves() {
+    let service = review_service("    workflow: approval").await;
+    let draft = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+
+    let blocked = service.publish_snapshot(&draft).await;
+    assert!(matches!(blocked, Err(ApplicationError::ReviewRequired)));
+
+    service.request_review(&draft.id, "author").await.unwrap();
+    let self_approval = service
+        .decide_review(&draft.id, ReviewDecision::Approve, "author", None)
+        .await;
+    assert!(matches!(
+        self_approval,
+        Err(ApplicationError::InvalidReview(_))
+    ));
+
+    service
+        .decide_review(&draft.id, ReviewDecision::Approve, "editor", None)
+        .await
+        .unwrap();
+    let current = service.preview(&draft.id).await.unwrap().unwrap();
+    service.publish_snapshot(&current).await.unwrap();
+}
+
+#[tokio::test]
+async fn editing_after_approval_invalidates_the_decision() {
+    let service = review_service("    workflow: approval").await;
+    let draft = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service.request_review(&draft.id, "author").await.unwrap();
+    service
+        .decide_review(&draft.id, ReviewDecision::Approve, "editor", None)
+        .await
+        .unwrap();
+
+    service
+        .update_draft(&draft.id, json!({"title": "Changed after approval"}))
+        .await
+        .unwrap();
+    let edited = service.preview(&draft.id).await.unwrap().unwrap();
+    assert!(matches!(
+        service.publish_snapshot(&edited).await,
+        Err(ApplicationError::ReviewRequired)
+    ));
+}
+
+#[tokio::test]
+async fn publish_on_approve_publishes_the_approved_revision() {
+    let service = review_service("    workflow: approval\n    publish_on_approve: true").await;
+    let draft = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service.request_review(&draft.id, "author").await.unwrap();
+    service
+        .decide_review(&draft.id, ReviewDecision::Approve, "editor", None)
+        .await
+        .unwrap();
+
+    let publication = service
+        .publication(std::slice::from_ref(&draft.id))
+        .await
+        .unwrap();
+    assert_eq!(publication[&draft.id].status, PublicationStatus::Published);
+}
+
+#[tokio::test]
+async fn types_without_workflow_publish_without_review() {
+    let service = review_service("").await;
+    let draft = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service.publish_snapshot(&draft).await.unwrap();
+}

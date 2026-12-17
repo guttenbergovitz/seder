@@ -13,6 +13,8 @@ pub struct TypePolicy {
     pub update: AccessScope,
     pub delete: AccessScope,
     pub publish: AccessScope,
+    pub approve: AccessScope,
+    pub request_review: AccessScope,
     pub field_rules: BTreeMap<String, FieldAccess>,
 }
 
@@ -25,6 +27,8 @@ impl TypePolicy {
             update: AccessScope::All,
             delete: AccessScope::All,
             publish: AccessScope::All,
+            approve: AccessScope::All,
+            request_review: AccessScope::All,
             field_rules: BTreeMap::new(),
         }
     }
@@ -37,6 +41,8 @@ impl TypePolicy {
             update: AccessScope::None,
             delete: AccessScope::None,
             publish: AccessScope::None,
+            approve: AccessScope::None,
+            request_review: AccessScope::None,
             field_rules: BTreeMap::new(),
         }
     }
@@ -48,6 +54,8 @@ impl TypePolicy {
             update: permission.update_scope,
             delete: permission.delete_scope,
             publish: permission.publish_scope,
+            approve: permission.approve_scope,
+            request_review: permission.request_review_scope,
             field_rules: permission.field_rules,
         }
     }
@@ -76,6 +84,8 @@ impl TypePolicy {
             update: scope(Action::Update, "update"),
             delete: scope(Action::Delete, "delete"),
             publish: scope(Action::Publish, "publish"),
+            approve: scope(Action::Approve, "approve"),
+            request_review: scope(Action::RequestReview, "request_review"),
             field_rules: BTreeMap::new(),
         }
     }
@@ -87,6 +97,8 @@ impl TypePolicy {
             Action::Update => self.update,
             Action::Delete => self.delete,
             Action::Publish => self.publish,
+            Action::Approve => self.approve,
+            Action::RequestReview => self.request_review,
         }
     }
 
@@ -228,6 +240,8 @@ mod tests {
             update_scope: AccessScope::Own,
             delete_scope: AccessScope::None,
             publish_scope: AccessScope::None,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
             field_rules,
         });
 
