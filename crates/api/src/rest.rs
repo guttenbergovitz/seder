@@ -23,6 +23,7 @@ mod lifecycle;
 mod preview;
 mod records;
 mod review;
+mod schedule;
 mod search;
 mod translations;
 
@@ -34,6 +35,7 @@ use lifecycle::*;
 use preview::*;
 use records::*;
 use review::*;
+use schedule::*;
 use search::*;
 use translations::*;
 
@@ -52,6 +54,10 @@ pub fn router() -> Router {
             get(get_content).put(update_content).delete(delete_content),
         )
         .route("/content/{record_type}/{id}/publish", post(publish_content))
+        .route(
+            "/content/{record_type}/{id}/schedule",
+            get(get_schedule).put(set_schedule),
+        )
         .route(
             "/content/{record_type}/{id}/review/request",
             post(request_review),
@@ -184,7 +190,13 @@ fn map_app_error(error: ApplicationError) -> Response {
             format!("Expected revision {expected}, but current revision is {actual}."),
             None,
         ),
-        ApplicationError::ScheduleConflict | ApplicationError::InvalidSchedule(_) => problem(
+        ApplicationError::ScheduleConflict => problem(
+            StatusCode::CONFLICT,
+            "Schedule conflict",
+            "The draft or its schedule changed. Read the schedule again and retry.",
+            None,
+        ),
+        ApplicationError::InvalidSchedule(_) => problem(
             StatusCode::BAD_REQUEST,
             "Invalid schedule",
             error.to_string(),

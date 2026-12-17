@@ -2518,3 +2518,141 @@ async fn approval_workflow_rest_contract() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
 }
+
+#[tokio::test]
+async fn publication_schedule_rest_contract() {
+    let (app, admin_token, editor_token) = review_setup().await;
+    let json_request = |method: &str, uri: String, token: &str, body: Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (status, _, created) = send_json(
+        &app,
+        json_request(
+            "POST",
+            "/api/v1/content/articles".into(),
+            &editor_token,
+            json!({"data": {"title": "Scheduled"}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let (_, draft_headers, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{id}?draft=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let revision: i64 = draft_headers
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim_matches('"'))
+        .and_then(|value| value.parse().ok())
+        .expect("draft revision in ETag");
+    let schedule_uri = format!("/api/v1/content/articles/{id}/schedule");
+
+    let (status, _, current) = send_json(
+        &app,
+        Request::builder()
+            .uri(&schedule_uri)
+            .header(header::AUTHORIZATION, format!("Bearer {editor_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {current}");
+    assert!(current["publish_at"].is_null());
+    let version = current["version"].as_i64().unwrap();
+
+    let future = schema::value::rfc3339_from_unix(
+        &(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600)
+            .to_string(),
+    )
+    .unwrap();
+    let (status, _, body) = send_json(
+        &app,
+        json_request(
+            "PUT",
+            schedule_uri.clone(),
+            &editor_token,
+            json!({"revision": revision, "version": version, "publish_at": future}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "unapproved: {body}");
+
+    send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/content/articles/{id}/review/request"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/content/articles/{id}/review/approve"))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let (status, _, scheduled) = send_json(
+        &app,
+        json_request(
+            "PUT",
+            schedule_uri.clone(),
+            &editor_token,
+            json!({"revision": revision, "version": version, "publish_at": future}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {scheduled}");
+    assert_eq!(scheduled["publish_at"], future);
+    let next_version = scheduled["version"].as_i64().unwrap();
+    assert!(next_version > version);
+
+    let (status, _, stale) = send_json(
+        &app,
+        json_request(
+            "PUT",
+            schedule_uri.clone(),
+            &editor_token,
+            json!({"revision": revision, "version": version, "publish_at": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "stale version: {stale}");
+
+    let (status, _, cleared) = send_json(
+        &app,
+        json_request(
+            "PUT",
+            schedule_uri,
+            &editor_token,
+            json!({"revision": revision, "version": next_version, "publish_at": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {cleared}");
+    assert!(cleared["publish_at"].is_null());
+}

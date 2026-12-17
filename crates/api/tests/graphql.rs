@@ -2077,7 +2077,7 @@ async fn publication_schedule_requires_write_access_and_reports_utc_times() {
         .await
         .unwrap();
     let query = format!(
-        r#"{{ publicationSchedule(id: "{}") {{ publishAt unpublishAt revision error }} }}"#,
+        r#"{{ publicationSchedule(id: "{}") {{ publishAt unpublishAt revision version error }} }}"#,
         record.id
     );
     let schema = |access| {
@@ -2093,8 +2093,13 @@ async fn publication_schedule_requires_write_access_and_reports_utc_times() {
 
     let response = schema(true).execute(query.as_str()).await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let mut schedule = response.data.into_json().unwrap()["publicationSchedule"].clone();
+    assert!(schedule["version"]
+        .as_str()
+        .is_some_and(|version| !version.is_empty()));
+    schedule.as_object_mut().unwrap().remove("version");
     assert_eq!(
-        response.data.into_json().unwrap()["publicationSchedule"],
+        schedule,
         serde_json::json!({
             "publishAt": "2100-01-01T00:00:00Z",
             "unpublishAt": "2100-01-01T01:00:00Z",
@@ -2292,4 +2297,88 @@ singletons:
         .await
         .errors
         .is_empty());
+}
+
+#[tokio::test]
+async fn set_publication_schedule_applies_versioned_changes_and_clears() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repo));
+    let record = service
+        .create_draft("pages", serde_json::json!({"title": "Later"}))
+        .await
+        .unwrap();
+    let schema = |access| {
+        Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .data(MutationAccess(access))
+            .finish()
+    };
+    let state = service
+        .publication(std::slice::from_ref(&record.id))
+        .await
+        .unwrap()
+        .remove(&record.id)
+        .unwrap();
+    let revision = state.draft_revision.to_string();
+    let version = state.schedule.version.to_string();
+    let set = |publish_at: &str| {
+        format!(
+            r#"mutation {{ setPublicationSchedule(id: "{}", input: {{ revision: "{revision}", version: "{version}", publishAt: {publish_at}, unpublishAt: null }}) {{ publishAt version }} }}"#,
+            record.id
+        )
+    };
+
+    let denied = schema(false)
+        .execute(set("\"2100-01-01T00:00:00Z\"").as_str())
+        .await;
+    assert!(denied.errors[0].message.contains("write access"));
+
+    let scheduled = schema(true)
+        .execute(set("\"2100-01-01T00:00:00Z\"").as_str())
+        .await;
+    assert!(scheduled.errors.is_empty(), "{:?}", scheduled.errors);
+    let scheduled = scheduled.data.into_json().unwrap()["setPublicationSchedule"].clone();
+    assert_eq!(scheduled["publishAt"], "2100-01-01T00:00:00Z");
+    let next_version = scheduled["version"].as_str().unwrap().to_string();
+    assert_ne!(next_version, version);
+
+    let stale = schema(true).execute(set("null").as_str()).await;
+    assert!(
+        stale.errors[0].message.contains("changed"),
+        "{:?}",
+        stale.errors
+    );
+
+    let malformed = schema(true)
+        .execute(
+            format!(
+                r#"mutation {{ setPublicationSchedule(id: "{}", input: {{ revision: "{revision}", version: "{next_version}", publishAt: "tomorrow" }}) {{ publishAt }} }}"#,
+                record.id
+            )
+            .as_str(),
+        )
+        .await;
+    assert!(malformed.errors[0].message.contains("RFC 3339"));
+
+    let cleared = schema(true)
+        .execute(
+            format!(
+                r#"mutation {{ setPublicationSchedule(id: "{}", input: {{ revision: "{revision}", version: "{next_version}" }}) {{ publishAt unpublishAt }} }}"#,
+                record.id
+            )
+            .as_str(),
+        )
+        .await;
+    assert!(cleared.errors.is_empty(), "{:?}", cleared.errors);
+    assert_eq!(
+        cleared.data.into_json().unwrap()["setPublicationSchedule"],
+        serde_json::json!({"publishAt": null, "unpublishAt": null})
+    );
 }

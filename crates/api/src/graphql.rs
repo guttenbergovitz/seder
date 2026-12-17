@@ -155,12 +155,7 @@ impl QueryRoot {
         require_action(ctx, Action::Publish)?;
         Ok(publication(ctx, &id)
             .await?
-            .map(|state| PublicationSchedule {
-                publish_at: schedule_timestamp(state.schedule.publish_at),
-                unpublish_at: schedule_timestamp(state.schedule.unpublish_at),
-                revision: state.schedule.revision.map(|revision| revision.to_string()),
-                error: state.schedule.error,
-            }))
+            .map(|state| schedule_view(&state)))
     }
 
     /// Returns the published singleton for a declared type.
@@ -569,6 +564,47 @@ impl MutationRoot {
             .map_err(|error| error.to_string().into())
     }
 
+    /// Sets or clears the publication schedule of a draft (ADR 0085 approval rules apply).
+    /// Pass the `revision` and `version` read from `publicationSchedule`.
+    async fn set_publication_schedule(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        input: PublicationScheduleInput,
+    ) -> Result<PublicationSchedule> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let existing = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Record '{id}' was not found"))?;
+        let (actor_id, policy) =
+            resolve_graphql_policy(ctx, service, &existing.record_type, Action::Publish).await?;
+        if let Some(ref policy) = policy {
+            if !policy.allows_record(
+                Action::Publish,
+                actor_id.as_deref(),
+                existing.created_by.as_deref(),
+            ) {
+                return Err("Your role may only schedule its own records".into());
+            }
+        }
+        let change = storage::ScheduleChange {
+            version: schedule_number(&input.version, "version")?,
+            revision: schedule_number(&input.revision, "revision")?,
+            publish_at: schedule_deadline(input.publish_at)?,
+            unpublish_at: schedule_deadline(input.unpublish_at)?,
+        };
+        service
+            .change_schedule(&id, change, unix_now())
+            .await
+            .map_err(|error| error.to_string())?;
+        let state = publication(ctx, &id)
+            .await?
+            .ok_or_else(|| format!("Record '{id}' was not found"))?;
+        Ok(schedule_view(&state))
+    }
+
     /// Saves a non-default locale overlay (`fields` mode) or edition (`document` mode).
     async fn save_translation(
         &self,
@@ -659,11 +695,62 @@ struct PublicationSchedule {
     publish_at: Option<String>,
     unpublish_at: Option<String>,
     revision: Option<String>,
+    /// Pass back as `version` when changing the schedule.
+    version: String,
     error: Option<String>,
+}
+
+/// Input for `setPublicationSchedule`. Times are RFC 3339 in UTC; omit both to clear.
+#[derive(InputObject)]
+struct PublicationScheduleInput {
+    /// Draft revision read from `publicationSchedule`.
+    revision: String,
+    /// Schedule version read from `publicationSchedule`; a stale value is refused.
+    version: String,
+    publish_at: Option<String>,
+    unpublish_at: Option<String>,
+}
+
+fn schedule_view(state: &application::Publication) -> PublicationSchedule {
+    PublicationSchedule {
+        publish_at: schedule_timestamp(state.schedule.publish_at),
+        unpublish_at: schedule_timestamp(state.schedule.unpublish_at),
+        revision: state.schedule.revision.map(|revision| revision.to_string()),
+        version: state.schedule.version.to_string(),
+        error: state.schedule.error.clone(),
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
 }
 
 fn schedule_timestamp(time: Option<i64>) -> Option<String> {
     time.and_then(|time| schema::value::rfc3339_from_unix(&time.to_string()))
+}
+
+fn schedule_deadline(value: Option<String>) -> Result<Option<i64>> {
+    match value
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        None => Ok(None),
+        Some(text) => schema::value::unix_from_datetime(text)
+            .map(Some)
+            .ok_or_else(|| {
+                "Schedule times must be RFC 3339 in UTC, for example 2026-12-18T09:00:00Z.".into()
+            }),
+    }
+}
+
+fn schedule_number(value: &str, field: &str) -> Result<i64> {
+    value
+        .parse()
+        .map_err(|_| format!("{field} must be an integer.").into())
 }
 
 #[derive(SimpleObject)]
