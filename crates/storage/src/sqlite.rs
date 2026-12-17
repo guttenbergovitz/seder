@@ -878,6 +878,35 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn decide_review_state(
+        &self,
+        review: &ReviewState,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let review = review.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let changed = conn.execute(
+                "UPDATE record_reviews
+                    SET status = ?1, decided_by = ?2, note = ?3, updated_at = ?4
+                  WHERE record_id = ?5 AND revision = ?6 AND status = 'in_review'",
+                params![
+                    review.status.as_str(),
+                    review.decided_by,
+                    review.note,
+                    review.updated_at,
+                    review.record_id,
+                    review.revision,
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed == 1)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn set_review_state(
         &self,
         review: &ReviewState,

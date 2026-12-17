@@ -6,6 +6,13 @@ to the product contract.
 
 ## [Unreleased]
 
+### Fixed
+
+- Review decisions are written only while the request is still waiting. Two reviewers
+  deciding at once can no longer overwrite each other; the second gets a conflict. An
+  approval is recorded before publication, so a failed publish leaves it approved and
+  unpublished rather than rolled back silently.
+
 ## [0.44.0] - 2026-12-17
 
 ### Security

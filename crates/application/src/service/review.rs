@@ -126,10 +126,18 @@ impl ContentService {
         review.decided_by = Some(decided_by.to_string());
         review.note = note.filter(|value| !value.trim().is_empty());
         review.updated_at = now_seconds();
-        self.repository
-            .set_review_state(&review)
+        // The write is conditional: if a second reviewer or a new request got in
+        // between the read above and this write, the decision is refused, not stacked.
+        let decided = self
+            .repository
+            .decide_review_state(&review)
             .await
             .map_err(ApplicationError::Storage)?;
+        if !decided {
+            return Err(ApplicationError::InvalidReview(
+                "This review was decided or replaced while you were acting on it. Reload and check its state.",
+            ));
+        }
         webhooks::dispatch_async(
             &self.registry.webhooks,
             WebhookEvent::ReviewDecided,
@@ -139,6 +147,9 @@ impl ContentService {
             .registry
             .get_type(&record.record_type)
             .is_some_and(|definition| definition.publish_on_approve);
+        // The approval is recorded before publishing. If publication fails, the
+        // approval stands and the error is returned, so the record shows as approved
+        // but unpublished and can be published again without a second review.
         if decision == ReviewDecision::Approve && publish_on_approve {
             self.publish_snapshot(&record).await?;
         }

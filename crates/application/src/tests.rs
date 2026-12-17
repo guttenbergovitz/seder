@@ -1317,3 +1317,43 @@ async fn unreachable_scanner_refuses_the_upload_and_stores_nothing() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn a_decision_is_refused_when_the_review_already_moved_on() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    workflow: approval\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let draft = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service.request_review(&draft.id, "author").await.unwrap();
+
+    // A second reviewer read the request while it was still waiting.
+    let waiting = repository.review_state(&draft.id).await.unwrap().unwrap();
+    assert_eq!(waiting.status, storage::ReviewStatus::InReview);
+
+    service
+        .decide_review(&draft.id, ReviewDecision::Approve, "editor", None)
+        .await
+        .unwrap();
+
+    // Its late rejection must not overwrite the approval.
+    let mut late = waiting.clone();
+    late.status = storage::ReviewStatus::Rejected;
+    late.decided_by = Some("second-editor".to_string());
+    assert!(!repository.decide_review_state(&late).await.unwrap());
+
+    let stored = repository.review_state(&draft.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, storage::ReviewStatus::Approved);
+    assert_eq!(stored.decided_by.as_deref(), Some("editor"));
+}

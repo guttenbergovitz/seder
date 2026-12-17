@@ -967,6 +967,31 @@ impl Repository for PostgresRepository {
         }))
     }
 
+    async fn decide_review_state(
+        &self,
+        review: &ReviewState,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let revision = review.revision as i32;
+        let status = review.status.as_str();
+        let changed = client
+            .execute(
+                "UPDATE record_reviews
+                    SET status = $1, decided_by = $2, note = $3, updated_at = $4
+                  WHERE record_id = $5 AND revision = $6 AND status = 'in_review'",
+                &[
+                    &status,
+                    &review.decided_by,
+                    &review.note,
+                    &review.updated_at,
+                    &review.record_id,
+                    &revision,
+                ],
+            )
+            .await?;
+        Ok(changed == 1)
+    }
+
     async fn set_review_state(
         &self,
         review: &ReviewState,

@@ -516,6 +516,12 @@ pub trait Repository: Send + Sync {
         &self,
         review: &ReviewState,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Writes a decision only while the stored review is still waiting at the same
+    /// revision. Returns `false` when another decision or a new request got there first.
+    async fn decide_review_state(
+        &self,
+        review: &ReviewState,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Permanently removes a trashed record with its revisions and translations.
     /// Active records are never purged.
     async fn purge_trashed(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
