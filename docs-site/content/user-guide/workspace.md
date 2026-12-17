@@ -1,30 +1,58 @@
 +++
-title = "Editorial workspace"
-description = "Navigate collections with the icon rail, searchable records pane, and Command+K palette."
+title = "Workspace"
+description = "A tour of the admin interface: the sidebar, records and editor panes, the publishing panel, search, themes and settings pages."
 weight = 1
 +++
 
-Seder's admin workspace is designed for calm, focused editing without visual clutter. It works in both light (warm paper) and dark (warm charcoal) themes using the toggle in the top bar.
+The admin is the editor's workspace. It is server-rendered, so it works without a build
+step, and it keeps the same rules as the API.
 
-## Multi-pane navigation
+## Layout
 
-- **Primary sidebar:** groups your workspace into **Overview**, **Content**, **Components**, **Vocabularies**, **Library**, **Forms**, and **Settings**. Drag the right edge to resize it (double-click to reset).
-- **Collapsed icon rail:** click the collapse arrow in the sidebar header to shrink navigation into a `68px` icon rail. Hovering or focusing any icon reveals a floating tooltip with its label. Your choice persists across reloads.
-- **Records pane:** clicking any collection opens a searchable second pane listing its entries with status badges and a quick `+` create action. Collapse it whenever you want maximum editor width.
+- **Sidebar.** Overview, one entry per collection, singleton and form, Media, and Settings.
+  **Collapse sidebar** hides it.
+- **Records pane.** The list of records for the type you are viewing. It has a filter, sorting,
+  pagination and bulk selection. **Collapse records pane** and **Show records pane** toggle it.
+- **Editor.** The fields of the record, grouped by tab or section as the schema declares.
+- **Publishing panel.** Status, publishing actions, schedule and revision history. **Collapse
+  publishing panel** hides it.
 
-## Quick search (`⌘K` / `Ctrl+K`)
+You can resize the sidebar and the records pane by dragging their edges.
 
-Press `⌘K` (macOS) or `Ctrl+K` (Windows/Linux) from any screen to open the Command Palette. It searches:
+## Searching
 
-- Content types, vocabularies, singletons, and form inboxes.
-- Quick create actions (`New Article`, etc.).
-- Live records across all locales using Seder's native full-text search index, linking straight to the matching locale in the editor.
+**Quick search** (Ctrl+K, or ⌘K) opens a search across records and pages. The records pane has its
+own **Filter records** box for the current type. Media and submissions have their own search boxes.
 
-## Keyboard shortcuts
+## Settings
 
-| Shortcut | Action |
+Settings contains the pages that change how Seder runs, and who may use it.
+
+| Page | Purpose |
 | --- | --- |
-| `⌘K` / `Ctrl+K` | Open or close the Command Palette. |
-| `⌘S` / `Ctrl+S` | Save the current draft in the editor. |
-| `⌘Enter` / `Ctrl+Enter` | Save and publish the current record. |
-| `Esc` | Close an open drawer, dialog, or command palette. |
+| **Users & access** | Accounts, passwords and personal tokens. See [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md). |
+| **Roles & permissions** | Custom roles and the permission matrix per type. |
+| **Audit log** | Filterable record of sign-ins, changes and publication. |
+| **Trash** | Restore or purge deleted records. See [Trash and recovery](@/user-guide/trash.md). |
+| **Agent access (MCP)** | Sets the mode for AI agents. See [MCP agent server](@/developer-guide/mcp-agent-server.md). |
+| **AI assistant** | Configures the drafting assistant. |
+| **Site** | Editing of singleton records, such as site settings. |
+| **Content schema** | Shows the loaded schema. Read-only unless the server was started with `ENABLE_SCHEMA_EDITOR=1`. |
+
+Pages you cannot use do not appear in the sidebar.
+
+## Themes and display
+
+The interface offers **Light**, **Dark** and **Royal** themes under **Colour theme**. The
+choice is stored in your browser, so each browser keeps its own.
+
+## Keyboard
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+S, ⌘S | Save draft |
+| Ctrl+Enter, ⌘Enter | Publish |
+| Ctrl+K, ⌘K | Quick search |
+| Escape | Close the open dialog, or the search list |
+
+Shortcuts for saving and publishing do not fire while a dialog is open.

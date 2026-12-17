@@ -27,6 +27,9 @@ to the product contract.
 - **Documentation gaps closed.** Added the GraphQL reference, a glossary and a security
   page. Rewrote the MCP agent server page and the forms inbox page to match the code. Removed
   the combined REST and GraphQL page, which the REST and GraphQL references replace.
+- **User guide completed.** Rewrote editing and publishing, workspace and localisation
+  (the last states that translations cannot be configured yet). Added a troubleshooting
+  reference keyed to the exact messages the server returns.
 - **Known issues recorded.** Forms CSV export does not neutralise spreadsheet formulas (P1).
   GraphQL has no mutation to unpublish a whole record; REST does.
 

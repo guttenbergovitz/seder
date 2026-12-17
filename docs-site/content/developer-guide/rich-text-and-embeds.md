@@ -191,7 +191,7 @@ The rich text toolbar offers:
 | Move block up or down | `Alt-↑`, `Alt-↓` | Reorder top-level blocks. |
 | Undo, redo | | History. |
 
-Keyboard shortcuts for save and publish are listed in [Workspace](@/user-guide/workspace.md#keyboard-shortcuts).
+Keyboard shortcuts for save and publish are listed in [Workspace](@/user-guide/workspace.md#keyboard).
 
 ## Responses
 
