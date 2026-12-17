@@ -22,6 +22,7 @@ mod rest;
 mod roles_cli;
 mod schema_change;
 mod schema_files;
+mod totp;
 use admin::{AdminCredentials, AppState};
 use graphql::{AuthenticatedRole, MutationAccess, MutationRoot, QueryRoot};
 
@@ -38,7 +39,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -102,6 +103,19 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         Arc::from(storage::create_repository(&database_url).await?);
     if args.get(1).map(String::as_str) == Some("roles") {
         roles_cli::run_cli(repository.as_ref(), &args).await?;
+        return Ok(());
+    }
+    if env::args().nth(1).as_deref() == Some("reset-totp") {
+        // Operator recovery for a lost authenticator (ADR 0087): removes TOTP and recovery codes.
+        let username = env::args()
+            .nth(2)
+            .ok_or("usage: seder reset-totp <username>")?;
+        let user = repository
+            .get_user_by_username(&username)
+            .await?
+            .ok_or_else(|| format!("no account named '{username}'"))?;
+        repository.delete_totp(&user.id).await?;
+        println!("Two-factor sign-in is off for '{}'.", user.username);
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("reset-admin") {
@@ -337,6 +351,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
 
     if let Some(config) = oidc_config {
         app_state = app_state.with_oidc(oidc::OidcService::new(config));
+    }
+    // TOTP_ENCRYPTION_KEY seals authenticator secrets (ADR 0087).
+    if let Ok(value) = env::var("TOTP_ENCRYPTION_KEY") {
+        app_state = app_state.with_totp_key(totp::parse_key(&value)?);
     }
     // PUBLIC_BASE_URL enables reset links in e-mail (ADR 0087).
     if let Ok(value) = env::var("PUBLIC_BASE_URL") {

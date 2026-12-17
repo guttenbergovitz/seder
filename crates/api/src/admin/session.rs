@@ -241,6 +241,17 @@ pub(super) async fn login(
         )
             .into_response();
     };
+    match second_factor::requires_second_factor(repository.as_ref(), &user.id).await {
+        Ok(true) => {
+            // The password is right; the rate limit clears only when the second factor passes.
+            return match second_factor::begin_challenge(&state, &user.id).await {
+                Ok(response) => response,
+                Err(error) => internal_error(error),
+            };
+        }
+        Ok(false) => {}
+        Err(error) => return internal_error(error),
+    }
     limiter.clear_user(&user_key);
     let (token, _) = match auth::create_browser_session(repository.as_ref(), &user.id).await {
         Ok(tokens) => tokens,

@@ -354,7 +354,7 @@ pub(super) async fn revoke_own_token(
     }
 }
 
-async fn render_account_page(
+pub(super) async fn render_account_page(
     state: &AppState,
     session: &AuthenticatedSession,
     status_notice: Option<&str>,
@@ -426,13 +426,15 @@ async fn render_account_page(
     ));
 
     // 2. Password & security
-    let password_body = format!(
+    let mut password_body = format!(
         "<div class='ui-box'><form class='ui-stack' method='post' action='{ACCOUNT_PATH}/password'><input type='hidden' name='csrf_token' value='{csrf}'>{}<input id='current-password' class='ui-input' type='password' name='current_password' autocomplete='current-password' required></div>{}<input id='new-password' class='ui-input' type='password' name='new_password' autocomplete='new-password' minlength='{MIN_PASSWORD_LEN}' required></div>{}<input id='confirm-password' class='ui-input' type='password' name='confirm_password' autocomplete='new-password' minlength='{MIN_PASSWORD_LEN}' required></div><div>{}</div></form></div>",
         labelled_field("current-password", "Current password", "", ""),
         labelled_field("new-password", "New password (at least 8 characters)", "", ""),
         labelled_field("confirm-password", "Confirm new password", "", ""),
         action(ButtonVariant::Primary, "Update password", Some(Icon::Check), true, "", ""),
     );
+    password_body
+        .push_str(&super::second_factor::account_box(state, &user, &session.csrf_token).await);
     content.push_str(&setting_section(
         "account-security",
         "Password & security",

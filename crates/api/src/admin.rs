@@ -58,6 +58,7 @@ mod public;
 mod record_actions;
 mod records;
 mod review;
+mod second_factor;
 mod session;
 
 use audit::*;
@@ -91,6 +92,8 @@ pub struct AppState {
     pub oidc: Option<Arc<crate::oidc::OidcService>>,
     /// Origin for reset links, from `PUBLIC_BASE_URL` (ADR 0087).
     pub public_base_url: Option<String>,
+    /// Key for TOTP secrets, from `TOTP_ENCRYPTION_KEY` (ADR 0087).
+    pub totp_key: Option<[u8; 32]>,
 }
 
 impl AppState {
@@ -117,7 +120,13 @@ impl AppState {
             git_mirror: None,
             oidc: None,
             public_base_url: None,
+            totp_key: None,
         }
+    }
+
+    pub fn with_totp_key(mut self, key: [u8; 32]) -> Self {
+        self.totp_key = Some(key);
+        self
     }
 
     pub fn with_public_base_url(mut self, origin: String) -> Self {
@@ -299,6 +308,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
     let login = Router::new()
         .route("/login", get(login_page).post(login))
         .route(
+            "/login/totp",
+            get(second_factor::challenge_page).post(second_factor::challenge),
+        )
+        .route(
             "/password/forgot",
             get(password_reset::forgot_page).post(password_reset::forgot),
         )
@@ -315,6 +328,9 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route("/settings/content/{record_type}", get(singleton_editor))
         .route("/account", get(users::account_page))
         .route("/account/password", post(users::change_own_password))
+        .route("/account/totp/setup", post(second_factor::setup))
+        .route("/account/totp/confirm", post(second_factor::confirm))
+        .route("/account/totp/disable", post(second_factor::disable))
         .route("/account/tokens", post(users::create_own_token))
         .route("/account/tokens/{id}/revoke", post(users::revoke_own_token))
         .route("/forms/{form_key}", get(forms_inbox::inbox_page))
