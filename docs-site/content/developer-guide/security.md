@@ -49,12 +49,10 @@ Failed sign-in attempts and blocked attempts are audited. Attempts are limited t
 returns `429 Too Many Requests` with the number of seconds to wait.
 
 {% notice() %}
-**Known weakness.** The client address used for this limit is taken from the
-`X-Forwarded-For` or `X-Real-IP` header when one is present. A client that can set that
-header can change its address on every attempt. Run Seder behind a proxy that overwrites
-these headers, and do not expose it directly to the internet with a header-setting
-client in front. Tracked as a P1 issue; the same weakness affects the form rate limit
-(see below).
+**Client address.** The address used for this limit is the TCP peer. `X-Forwarded-For`
+and `X-Real-IP` count only when the peer is listed in `TRUSTED_PROXIES`, so a client cannot
+change its address by setting a header. Behind a reverse proxy, list the proxy's address
+there and let it overwrite those headers.
 {% end %}
 
 ## Single sign-on
@@ -115,9 +113,8 @@ Preview responses are served with `Cache-Control: private, no-store`.
   background, and a mail failure does not lose the submission.
 
 {% notice() %}
-**Known weakness.** The form rate limit takes its client address from the first entry of
-`X-Forwarded-For`. Without that header, all clients share one bucket. See the known
-weakness under [Sign-in rate limit](#sign-in-rate-limit), and [Forms, e-mail and form webhooks](@/developer-guide/forms-and-mailer.md#rate-limiting).
+**Client address.** The form rate limit uses the same client address as sign-in, so the
+`TRUSTED_PROXIES` rule above applies. See [Forms, e-mail and form webhooks](@/developer-guide/forms-and-mailer.md#rate-limiting).
 {% end %}
 
 ## Webhooks
@@ -150,7 +147,7 @@ service unit file. Set it only for the command, and remove it afterwards. See th
 | Item | Recommendation |
 | --- | --- |
 | HTTPS | Terminate TLS in front of Seder. Keep `COOKIE_SECURE` unset. |
-| Proxy headers | Overwrite `X-Forwarded-For` and `X-Real-IP` at the edge. Until the known weakness is fixed, this is required for the rate limits to mean anything. |
+| Proxy headers | Set `TRUSTED_PROXIES` to the proxy's address, and have the proxy overwrite `X-Forwarded-For` and `X-Real-IP`. |
 | `PREVIEW_SECRET` | Set it explicitly, to a long random value. |
 | `GRAPHQL_ADMIN_TOKEN` | Do not set it. Use personal tokens. |
 | Network access to `/admin` | Restrict it to editors' networks where you can. |
@@ -161,5 +158,4 @@ service unit file. Set it only for the command, and remove it afterwards. See th
 
 | Issue | Effect | Status |
 | --- | --- | --- |
-| Client address taken from `X-Forwarded-For` and `X-Real-IP` without a trusted-proxy list | Rate limits for sign-in and forms can be bypassed, and one missing header puts all clients in one bucket. | Open, P1. |
 | Required text fields accept empty and whitespace-only strings | Validation is weaker than the schema states. | Open, P1. See [Field types](@/developer-guide/field-types.md#required). |

@@ -109,15 +109,14 @@ curl -X POST https://cms.example.com/api/v1/forms/contact/submissions \
 
 ### Rate limiting
 
-Seder takes the client address from the first entry of the `X-Forwarded-For`
-header. Two consequences follow:
+Seder limits by the client's address. That is the TCP peer, unless the peer is listed
+in `TRUSTED_PROXIES`. A listed peer's `X-Forwarded-For` (first entry) or `X-Real-IP`
+header is used instead. Two consequences follow:
 
-- **Behind a reverse proxy,** make sure the proxy sets this header and overwrites
-  any value the client sends. Otherwise a client can choose its own address and
-  bypass the limit.
-- **Without the header,** every request shares one bucket. Ten submissions from
-  anyone, in a minute, will block everyone else for that form. Run a proxy that
-  sets the header, or accept this behaviour for a low-traffic site.
+- **Behind a reverse proxy,** list the proxy in `TRUSTED_PROXIES` and have it overwrite
+  those headers. Without this, every visitor shares the proxy's address and one bucket.
+- **Without a proxy,** leave `TRUSTED_PROXIES` unset. Clients cannot choose their address
+  by setting a header.
 
 ## E-mail
 

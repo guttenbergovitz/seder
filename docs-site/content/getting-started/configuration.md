@@ -44,6 +44,7 @@ switched on. Everything else has a sensible default.
 | `RECOVERY_PASSWORD` | unset | Used by `seder reset-admin` to set a new administrator password from the command line. |
 | `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL` | unset | Optional single sign-on through an OpenID Connect provider. Set all four or none. Local passwords keep working. |
 | `OIDC_AUTO_PROVISION` | `false` | Create an account for a verified e-mail that has none yet. Off by default. |
+| `TRUSTED_PROXIES` | unset | Comma-separated IP addresses of reverse proxies. Only these peers may supply the client address through `X-Forwarded-For` or `X-Real-IP`, used for sign-in and form rate limits. Other peers are always identified by their socket address. |
 | `OIDC_DEFAULT_ROLE` | unset | **Required** when `OIDC_AUTO_PROVISION` is on. The role given to new accounts. It cannot be `admin`. |
 | `GRAPHQL_ADMIN_TOKEN` | unset | Legacy static token for GraphQL writes. Prefer personal API tokens from **My account**. |
 | `MCP_MODE` | database setting (`read_only`) | Overrides **Settings → Agent access (MCP)**: `disabled`, `read_only` or `draft_write`. |

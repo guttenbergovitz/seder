@@ -44,12 +44,9 @@ Choose **Export CSV** to download the form's submissions.
 - Values containing commas, quotes or line breaks are quoted.
 
 {% notice() %}
-**Warning: spreadsheet formulas.** The export does not neutralise cells that begin with
-`=`, `+`, `-`, `@`, a tab or a carriage return. Form input is public. A submission that
-begins with `=HYPERLINK(...)` can become a live formula when an administrator opens the
-file in a spreadsheet application. Until this is fixed, open exports in a plain-text editor
-or import them without evaluating formulas, and do not trust a value that looks like a
-formula. Tracked as a P1 issue.
+**Spreadsheet formulas.** Form input is public. The export prefixes any cell that begins with
+`=`, `+`, `-`, `@`, a tab or a carriage return with an apostrophe, so a spreadsheet shows it
+as text instead of running it. Still, do not trust a value that looks like a formula.
 {% end %}
 
 ## Permissions

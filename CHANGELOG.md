@@ -6,6 +6,14 @@ to the product contract.
 
 ## [Unreleased]
 
+### Security
+
+- **Client address for rate limits.** `X-Forwarded-For` and `X-Real-IP` are honoured only
+  from peers listed in `TRUSTED_PROXIES`. Sign-in and form limits can no longer be bypassed
+  by a forged header, and clients without a proxy no longer share one bucket.
+- **Forms CSV export.** Cells that start with `=`, `+`, `-`, `@`, tab or carriage return are
+  prefixed with an apostrophe, so spreadsheets show them as text.
+
 ### Added
 
 - **Document uploads.** Media accepts DOCX, XLSX, PPTX, CSV and plain text, recognised by
