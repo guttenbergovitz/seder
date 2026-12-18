@@ -72,7 +72,7 @@ pub(super) async fn welcome_page(
     let body = format!(
         "<div class='welcome-page'>\
           <header class='welcome-topbar'>\
-            <a class='brand' href='/'><span class='brand-mark'>S</span><span class='brand-text'><strong>Seder</strong><small>A little order.</small></span></a>\
+            <a class='brand' href='/'><span class='brand-mark'><svg viewBox='0 0 128 128' fill='currentColor' aria-hidden='true'><path fill-rule='evenodd' d='M19 18Q29 31 49 31H85C99 31 106 48 106 64C106 93 88 111 64 111C27 111 11 69 36 48C22 46 25 35 19 18ZM60 47H53C43 47 36 55 36 65C36 81 49 93 66 93C83 93 93 82 93 67C93 55 85 47 73 47V69L66.5 62.5 60 69Z'/></svg></span><span class='brand-text'><strong>Seder</strong><small>A little order.</small></span></a>\
             <div class='ui-cluster u-gap-small'>\
               {}\
               {}\

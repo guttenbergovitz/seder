@@ -487,6 +487,12 @@ h3 {
   box-shadow: 0 5px 14px rgba(130, 83, 49, 0.16);
 }
 
+.brand-mark svg {
+  width: 1.2em;
+  height: 1.2em;
+  display: block;
+}
+
 .brand strong {
   display: block;
   color: var(--text-strong);

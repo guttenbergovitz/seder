@@ -135,7 +135,7 @@ pub(super) async fn page() -> Html<String> {
     let body = format!(
         "<div class='studio' data-studio>
             <header class='studio-topbar'>
-                <a class='studio-brand' href='/design-system'><span class='brand-mark' aria-hidden='true'>S</span><strong>Seder</strong></a>
+                <a class='studio-brand' href='/design-system'><span class='brand-mark' aria-hidden='true'><svg viewBox='0 0 128 128' fill='currentColor' aria-hidden='true'><path fill-rule='evenodd' d='M19 18Q29 31 49 31H85C99 31 106 48 106 64C106 93 88 111 64 111C27 111 11 69 36 48C22 46 25 35 19 18ZM60 47H53C43 47 36 55 36 65C36 81 49 93 66 93C83 93 93 82 93 67C93 55 85 47 73 47V69L66.5 62.5 60 69Z'/></svg></span><strong>Seder</strong></a>
                 <span class='studio-topbar__name'>Component catalogue</span>
                 <div class='studio-topbar__tools'>
                     <button class='studio-text-action studio-topbar__menu' type='button' aria-controls='studio-navigation' aria-expanded='false' data-menu>{} Browse</button>

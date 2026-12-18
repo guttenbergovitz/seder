@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs-site/static/favicon.svg" width="96" alt="Seder logo">
+</p>
+
 # Seder CMS
 
 **A little order in a world of content.**
