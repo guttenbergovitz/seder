@@ -1,10 +1,12 @@
-<p align="center">
-  <img src="docs-site/static/favicon.svg" width="96" alt="Seder logo">
-</p>
+<div align="center">
+
+<img src="docs-site/static/seder-logo.svg" width="160" alt="Seder logo">
 
 # Seder CMS
 
 **A little order in a world of content.**
+
+</div>
 
 Seder is a self-hosted, headless-first CMS written in Rust. It compiles to a
 single `seder` binary, runs on SQLite out of the box or on PostgreSQL, and pairs
