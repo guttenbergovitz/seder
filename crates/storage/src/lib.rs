@@ -1592,3 +1592,71 @@ pub(crate) async fn verify_auth_lifecycle(repo: &dyn Repository) {
     assert!(recovered.active);
     assert_eq!(recovered.password_hash, "hash-recovered");
 }
+
+/// Contract for the paths added in 0.44 and 0.45, run against every backend so that
+/// SQLite and PostgreSQL cannot drift apart.
+#[cfg(test)]
+pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
+    // Webhook deliveries: queued, due, written back, and kept in history.
+    let now = 1_000;
+    let delivery = WebhookDelivery {
+        id: 0,
+        webhook: "rebuild".into(),
+        url: "https://hooks.example.com/x".into(),
+        event: "record.published".into(),
+        body: "{}".into(),
+        signature: Some("abc".into()),
+        status: "pending".into(),
+        attempts: 0,
+        last_error: None,
+        next_attempt_at: now,
+        created_at: now,
+        updated_at: now,
+    };
+    let id = repo.enqueue_webhook_delivery(&delivery).await.unwrap();
+    assert!(id > 0);
+    let due = repo.due_webhook_deliveries(now, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].signature.as_deref(), Some("abc"));
+    assert!(repo
+        .due_webhook_deliveries(now - 1, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let mut done = due[0].clone();
+    done.status = "delivered".into();
+    done.attempts = 1;
+    repo.save_webhook_delivery(&done).await.unwrap();
+    assert!(repo
+        .due_webhook_deliveries(now + 1_000, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let history = repo.recent_webhook_deliveries(5).await.unwrap();
+    assert_eq!(history[0].status, "delivered");
+    assert_eq!(history[0].attempts, 1);
+
+    // Conditional review decision: only the first writer from `in_review` wins.
+    let waiting = ReviewState {
+        record_id: "rec-review".into(),
+        revision: 1,
+        status: ReviewStatus::InReview,
+        requested_by: Some("author".into()),
+        decided_by: None,
+        note: None,
+        updated_at: "1".into(),
+    };
+    repo.set_review_state(&waiting).await.unwrap();
+    let mut first = waiting.clone();
+    first.status = ReviewStatus::Approved;
+    first.decided_by = Some("editor".into());
+    assert!(repo.decide_review_state(&first).await.unwrap());
+    let mut late = waiting.clone();
+    late.status = ReviewStatus::Rejected;
+    late.decided_by = Some("second".into());
+    assert!(!repo.decide_review_state(&late).await.unwrap());
+    let stored = repo.review_state("rec-review").await.unwrap().unwrap();
+    assert_eq!(stored.status, ReviewStatus::Approved);
+    assert_eq!(stored.decided_by.as_deref(), Some("editor"));
+}

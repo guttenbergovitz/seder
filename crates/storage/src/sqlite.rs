@@ -3834,6 +3834,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recent_webhook_review_and_storage_paths_contract() {
+        let repo = test_repo().await;
+        crate::verify_recent_storage_paths(&repo).await;
+    }
+
+    #[tokio::test]
     async fn auth_users_sessions_and_tokens_lifecycle() {
         let repo = test_repo().await;
         crate::verify_auth_lifecycle(&repo).await;
