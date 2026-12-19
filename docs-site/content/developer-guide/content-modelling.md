@@ -239,6 +239,15 @@ still see and edit those fields, and the published search index omits them.
 Names must be fields of the same type; an unknown name fails startup. Changing the
 list takes effect at the next start, which rebuilds the search index.
 
+Limits of the list:
+
+- It names top-level fields only. A field inside a block, set or collection cannot be hidden on
+  its own, so hide the whole block or keep such values out of the type.
+- Public webhook payloads leave out hidden fields. Receivers are treated as public consumers.
+- Published-only exports and the git mirror leave out hidden fields, including inside
+  translations.
+- Signed-in readers with the MCP or REST draft views still see hidden fields, as their role allows.
+
 ## Constants
 
 `constants` holds values that belong to the code, not to the editor, for example a

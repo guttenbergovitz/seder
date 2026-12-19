@@ -9,6 +9,10 @@ to the product contract.
 ### Fixed
 
 - Published-only exports and the git mirror no longer write fields marked `hidden_from_public` inside translations.
+- Hidden fields no longer reach public output through translations: derived fallbacks and SEO
+  are computed from translation data with hidden fields removed, and the GraphQL localised
+  document query applies the public view after resolution.
+- Public webhook payloads leave out fields marked `hidden_from_public`.
 - MCP schema views (`seder://schema`, `seder://schema/{type}`, `describe_content_type`) no longer expose form notification recipients, webhook URLs, constants, permissions or preview URL templates to any token.
 - SQLite enforces foreign keys, as PostgreSQL already did. A session or role link to a missing
   user or role is refused, and deleting a user removes its sessions. SQLite also waits up to five
