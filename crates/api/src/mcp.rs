@@ -1685,9 +1685,12 @@ fn redact_registry(value: &mut Value) {
         }
     }
     if let Some(forms) = value.get_mut("forms").and_then(Value::as_object_mut) {
-        forms
-            .values_mut()
-            .for_each(|form| keep_keys(form, FORM_KEYS));
+        for form in forms.values_mut() {
+            keep_keys(form, FORM_KEYS);
+            if let Some(fields) = form.get_mut("fields") {
+                redact_field_map(fields);
+            }
+        }
     }
     if let Some(hooks) = value.get_mut("webhooks").and_then(Value::as_array_mut) {
         hooks
@@ -1698,6 +1701,90 @@ fn redact_registry(value: &mut Value) {
 
 fn redact_record_type(value: &mut Value) {
     keep_keys(value, CONTENT_TYPE_KEYS);
+    if let Some(fields) = value.get_mut("fields") {
+        redact_field_map(fields);
+    }
+    if let Some(localisation) = value.get_mut("localisation") {
+        keep_keys(localisation, LOCALISATION_KEYS);
+    }
+}
+
+/// Keys of a field definition an MCP client may read, across every field type. Nested
+/// fields, blocks and admin layout are checked the same way, so a key added to a field
+/// later is withheld until it is listed here.
+const FIELD_KEYS: &[&str] = &[
+    "type",
+    "required",
+    "localized",
+    "searchable",
+    "admin",
+    "fallback",
+    "max_length",
+    "default",
+    "uses",
+    "min",
+    "max",
+    "options",
+    "multiple",
+    "limit",
+    "fields",
+    "blocks",
+    "to",
+    "filter",
+    "shape",
+    "write",
+    "max_bytes",
+    "max_depth",
+    "cells",
+    "header",
+    "max_rows",
+    "max_columns",
+    "caption",
+    "accept",
+    "folder",
+];
+/// Keys of a field's admin layout an MCP client may read.
+const FIELD_ADMIN_KEYS: &[&str] = &[
+    "placement",
+    "tab",
+    "section",
+    "collapsible",
+    "collapsed",
+    "display",
+    "label",
+    "help",
+    "hidden",
+    "readonly",
+];
+/// Keys of one block variant an MCP client may read.
+const BLOCK_VARIANT_KEYS: &[&str] = &["fields", "component"];
+/// Keys of a localisation policy an MCP client may read.
+const LOCALISATION_KEYS: &[&str] = &["mode", "fallback", "public_fallback"];
+
+/// Redacts a map of field definitions (a type's fields, a set's or collection's fields,
+/// an inline block's fields).
+fn redact_field_map(value: &mut Value) {
+    if let Some(fields) = value.as_object_mut() {
+        fields.values_mut().for_each(redact_field);
+    }
+}
+
+fn redact_field(value: &mut Value) {
+    keep_keys(value, FIELD_KEYS);
+    if let Some(admin) = value.get_mut("admin") {
+        keep_keys(admin, FIELD_ADMIN_KEYS);
+    }
+    if let Some(nested) = value.get_mut("fields") {
+        redact_field_map(nested);
+    }
+    if let Some(blocks) = value.get_mut("blocks").and_then(Value::as_object_mut) {
+        for variant in blocks.values_mut() {
+            keep_keys(variant, BLOCK_VARIANT_KEYS);
+            if let Some(fields) = variant.get_mut("fields") {
+                redact_field_map(fields);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1812,15 +1899,10 @@ webhooks:
         "mode",
         "events",
         "types",
-        "url",
-        "secret",
         "submit_label",
         "confirmation",
         "honeypot",
         "retention_days",
-        "subject",
-        "reply_to",
-        "to_list",
         "key",
     ];
 
@@ -1868,6 +1950,59 @@ webhooks:
         assert!(
             unexpected.is_empty(),
             "undecided keys reach MCP: {unexpected:?}"
+        );
+    }
+
+    /// A key an operator never meant to expose, planted at every depth a field can nest.
+    /// Each one must be withheld: a key that is not listed is removed, however deep.
+    #[test]
+    fn unlisted_keys_are_withheld_at_every_field_depth() {
+        let mut value = serde_json::json!({
+            "name": "Articles",
+            "singular_name": "Article",
+            "api_key": "planted-field-level",
+            "localisation": {"mode": "shared", "internal_hook": "planted-localisation"},
+            "fields": {
+                "title": {"type": "text", "internal_hook": "planted-field", "admin": {"label": "Title", "internal_hook": "planted-admin"}},
+                "parts": {
+                    "type": "set",
+                    "internal_hook": "planted-set",
+                    "fields": {"inner": {"type": "text", "internal_hook": "planted-nested-field"}}
+                },
+                "blocks": {
+                    "type": "block",
+                    "blocks": {
+                        "hero": {"fields": {"deep": {"type": "text", "internal_hook": "planted-block-field"}}, "internal_hook": "planted-block"},
+                        "ref": {"component": "promo", "internal_hook": "planted-reference"}
+                    }
+                }
+            }
+        });
+        redact_record_type(&mut value);
+        let text = value.to_string();
+        for planted in [
+            "planted-field-level",
+            "planted-localisation",
+            "planted-field",
+            "planted-admin",
+            "planted-set",
+            "planted-nested-field",
+            "planted-block-field",
+            "planted-block",
+            "planted-reference",
+        ] {
+            assert!(!text.contains(planted), "{planted} survived: {text}");
+        }
+        // The listed structure stays: types, labels and nested fields are still described.
+        assert_eq!(value["fields"]["title"]["admin"]["label"], "Title");
+        assert_eq!(value["fields"]["parts"]["fields"]["inner"]["type"], "text");
+        assert_eq!(
+            value["fields"]["blocks"]["blocks"]["hero"]["fields"]["deep"]["type"],
+            "text"
+        );
+        assert_eq!(
+            value["fields"]["blocks"]["blocks"]["ref"]["component"],
+            "promo"
         );
     }
 

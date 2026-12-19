@@ -8,6 +8,9 @@ to the product contract.
 
 ### Fixed
 
+- The MCP schema view keeps only listed keys at every field depth, including nested fields,
+  blocks, admin layout, form fields and localisation. A key added to the schema later is withheld
+  until it is listed.
 - Changing the status of, or deleting, a form submission needs the inbox read rights of its form.
   Before, any role that could update content could do it by ID. A submission is changed only
   through the form it belongs to.
