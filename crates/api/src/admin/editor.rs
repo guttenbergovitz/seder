@@ -46,6 +46,7 @@ pub(super) async fn editor_response(
     let policy = state.service.resolve_policy(record_type, role).await;
     editor_response_inner(
         state,
+        role,
         record_type,
         data,
         record_id,
@@ -62,6 +63,7 @@ pub(super) async fn editor_response(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn editor_response_with_policy(
     state: &AppState,
+    role: &Role,
     record_type: &str,
     data: Option<&Value>,
     record_id: Option<&str>,
@@ -73,6 +75,7 @@ pub(super) async fn editor_response_with_policy(
 ) -> Response {
     editor_response_inner(
         state,
+        role,
         record_type,
         data,
         record_id,
@@ -101,6 +104,7 @@ pub(super) async fn editor_response_with_schedule(
     let policy = state.service.resolve_policy(record_type, role).await;
     editor_response_inner(
         state,
+        role,
         record_type,
         data,
         record_id,
@@ -117,6 +121,7 @@ pub(super) async fn editor_response_with_schedule(
 #[allow(clippy::too_many_arguments)]
 async fn editor_response_inner(
     state: &AppState,
+    role: &Role,
     record_type: &str,
     data: Option<&Value>,
     record_id: Option<&str>,
@@ -220,6 +225,7 @@ async fn editor_response_inner(
         [(header::CACHE_CONTROL, "no-store")],
         Html(render_editor_with_policy(
             &state.registry,
+            role,
             record_type,
             data,
             record_id.map(|id| EditorRecord {
@@ -415,6 +421,7 @@ pub(super) fn render_editor(
 ) -> String {
     render_editor_with_policy(
         registry,
+        &Role::Admin,
         record_type,
         data,
         record,
@@ -430,6 +437,7 @@ pub(super) fn render_editor(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_editor_with_policy(
     registry: &Registry,
+    role: &Role,
     record_type: &str,
     data: Option<&Value>,
     record: Option<EditorRecord<'_>>,
@@ -976,7 +984,14 @@ pub(super) fn render_editor_with_policy(
     if content.contains(" data-rich-editor ") {
         content.push_str(RICH_TEXT_ASSET);
     }
-    admin_page(registry, Some(record_type), &title, &content, csrf_token)
+    admin_page(
+        registry,
+        role,
+        Some(record_type),
+        &title,
+        &content,
+        csrf_token,
+    )
 }
 
 fn inline_media_drawer() -> String {

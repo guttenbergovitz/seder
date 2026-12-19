@@ -384,6 +384,7 @@ pub(super) async fn dashboard(
 
     Html(admin_page(
         &state.registry,
+        &session.role,
         Some("dashboard"),
         "Overview",
         &content,

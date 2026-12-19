@@ -3413,3 +3413,45 @@ forms:
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(status_of("support", "sub-support").await, None);
 }
+
+/// The sidebar lists only the forms whose inbox the role may read, so a name or key of a
+/// restricted form does not reach a role outside its inbox.
+#[test]
+fn sidebar_lists_only_forms_the_role_may_read() {
+    let registry = Registry::from_yaml(
+        r#"
+forms:
+  contact:
+    name: Contact
+    fields:
+      email: {type: text}
+  support:
+    name: Support
+    inbox_roles: [reviewer]
+    fields:
+      email: {type: text}
+"#,
+    )
+    .unwrap();
+    let page = |role: &Role| super::ui::admin_page(&registry, role, None, "t", "", "csrf");
+
+    let editor = page(&Role::Editor);
+    assert!(editor.contains("/admin/forms/contact"));
+    assert!(
+        !editor.contains("/admin/forms/support"),
+        "editor sees a restricted form"
+    );
+
+    let viewer = page(&Role::Viewer);
+    assert!(
+        !viewer.contains("/admin/forms/"),
+        "viewer sees a form group"
+    );
+
+    let reviewer = page(&Role::Custom("reviewer".to_string()));
+    assert!(reviewer.contains("/admin/forms/support"));
+    assert!(!reviewer.contains("/admin/forms/contact"));
+
+    let admin = page(&Role::Admin);
+    assert!(admin.contains("/admin/forms/contact") && admin.contains("/admin/forms/support"));
+}

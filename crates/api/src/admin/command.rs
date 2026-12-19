@@ -82,7 +82,12 @@ pub(super) async fn command_search(
             }));
         }
     }
-    for (key, def) in &state.registry.forms {
+    for (key, def) in state
+        .registry
+        .forms
+        .iter()
+        .filter(|(_, def)| super::forms_inbox::may_read_inbox(def, &session.role))
+    {
         if matches_q(&def.name) || matches_q(key) || matches_q("Form") {
             type_items.push(serde_json::json!({
                 "title": def.name,

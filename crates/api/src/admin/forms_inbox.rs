@@ -33,7 +33,7 @@ pub(super) struct CsrfForm {
 
 /// Whether `role` may read the submissions of `form`. Submissions hold personal data sent
 /// by people outside the team, so the default excludes viewers.
-fn may_read_inbox(form: &schema::FormDefinition, role: &storage::Role) -> bool {
+pub(super) fn may_read_inbox(form: &schema::FormDefinition, role: &storage::Role) -> bool {
     match &form.inbox_roles {
         None => matches!(role, storage::Role::Admin | storage::Role::Editor),
         Some(slugs) => role.is_admin() || slugs.iter().any(|slug| slug == role.as_str()),
@@ -248,6 +248,7 @@ pub(super) async fn inbox_page(
     let active_key = format!("/forms/{form_key}");
     Html(admin_page(
         &state.registry,
+        &session.role,
         Some(&active_key),
         &form.name,
         &content,

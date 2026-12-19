@@ -324,6 +324,27 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     if let Err(error) = service.reindex_search().await {
         eprintln!("Warning: search reindex at startup failed: {error}");
     }
+    // A form's inbox_roles names roles that live in the database, so a typo cannot be caught
+    // when the schema loads. Warn at startup; the form then stays admin-only.
+    match repository.list_roles().await {
+        Ok(roles) => {
+            let known: Vec<&str> = roles
+                .iter()
+                .map(|role| role.slug.as_str())
+                .chain(["admin", "editor", "viewer"])
+                .collect();
+            for (key, form) in &registry.forms {
+                for slug in form.inbox_roles.iter().flatten() {
+                    if !known.contains(&slug.as_str()) {
+                        eprintln!(
+                            "Warning: form '{key}' lists inbox role '{slug}', which does not exist; only administrators can read its inbox"
+                        );
+                    }
+                }
+            }
+        }
+        Err(error) => eprintln!("Warning: inbox role check failed: {error}"),
+    }
     // Records written before slug claims existed get them here (ADR 0089). A clash
     // leaves the later record unclaimed; the message names it so an editor can fix it.
     match service.backfill_slug_claims().await {

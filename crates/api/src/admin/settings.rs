@@ -367,6 +367,7 @@ fn render(
     content.push_str("</section>");
     admin_page(
         &state.registry,
+        &session.role,
         Some("/settings/schema"),
         "Settings",
         &content,
