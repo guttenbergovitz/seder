@@ -30,15 +30,20 @@ pub(super) struct EditorLocaleContext {
     pub(super) field_locales: BTreeMap<String, String>,
 }
 
+/// Renders the editor for `role`: hidden and read-only rules apply to every
+/// error and re-render path, not only to the first render.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn editor_response(
     state: &AppState,
     record_type: &str,
     data: Option<&Value>,
     record_id: Option<&str>,
+    role: &Role,
     csrf_token: &str,
     errors: &[String],
 ) -> Response {
-    editor_response_with_schedule(
+    let policy = state.service.resolve_policy(record_type, role).await;
+    editor_response_inner(
         state,
         record_type,
         data,
@@ -46,6 +51,8 @@ pub(super) async fn editor_response(
         csrf_token,
         errors,
         None,
+        None,
+        Some(&policy),
     )
     .await
 }
@@ -75,15 +82,18 @@ pub(super) async fn editor_response_with_policy(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn editor_response_with_schedule(
     state: &AppState,
     record_type: &str,
     data: Option<&Value>,
     record_id: Option<&str>,
+    role: &Role,
     csrf_token: &str,
     errors: &[String],
     schedule_feedback: Option<&schedule::Feedback<'_>>,
 ) -> Response {
+    let policy = state.service.resolve_policy(record_type, role).await;
     editor_response_inner(
         state,
         record_type,
@@ -93,7 +103,7 @@ pub(super) async fn editor_response_with_schedule(
         errors,
         schedule_feedback,
         None,
-        None,
+        Some(&policy),
     )
     .await
 }
@@ -114,6 +124,11 @@ async fn editor_response_inner(
         Ok(datalists) => datalists,
         Err(error) => return internal_error(error),
     };
+    let data = data.map(|data| match policy {
+        Some(policy) => policy.filter_read_data(data),
+        None => data.clone(),
+    });
+    let data = data.as_ref();
     if let Some(data) = data {
         match state.service.reference_labels(record_type, data).await {
             Ok(labels) if !labels.is_empty() => {
@@ -152,7 +167,16 @@ async fn editor_response_inner(
             Err(error) => return internal_error(error),
         }
         if let Ok(list) = state.service.list_revisions(id).await {
-            revisions = list;
+            revisions = match policy {
+                Some(policy) => list
+                    .into_iter()
+                    .map(|mut revision| {
+                        revision.data = policy.filter_read_data(&revision.data);
+                        revision
+                    })
+                    .collect(),
+                None => list,
+            };
         }
     }
     let used_in = if let Some(id) = record_id {
@@ -975,6 +999,7 @@ fn inline_record_drawer() -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn drawer_form_response(
     state: &AppState,
     record_type: &str,

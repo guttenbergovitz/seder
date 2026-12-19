@@ -21,7 +21,16 @@ pub(super) async fn singleton_editor(
                 Redirect::to(&format!("/admin/records/{}/edit", record.id)).into_response()
             }
             None => {
-                editor_response(&state, &record_type, None, None, &session.csrf_token, &[]).await
+                editor_response(
+                    &state,
+                    &record_type,
+                    None,
+                    None,
+                    &session.role,
+                    &session.csrf_token,
+                    &[],
+                )
+                .await
             }
         },
         Err(error) => internal_error(error),
@@ -833,6 +842,7 @@ pub(super) async fn create_record(
                 &record_type,
                 None,
                 &form.fields,
+                &session.role,
                 &session.csrf_token,
                 error,
             )
@@ -976,6 +986,7 @@ pub(super) async fn update_record(
             &current.record_type,
             Some(&data),
             Some(&id),
+            &session.role,
             &session.csrf_token,
             &input_errors,
         )
@@ -1045,6 +1056,7 @@ pub(super) async fn update_record(
                                         &current.record_type,
                                         Some(&id),
                                         &form.fields,
+                                        &session.role,
                                         &session.csrf_token,
                                         error,
                                     )
@@ -1065,6 +1077,7 @@ pub(super) async fn update_record(
                                 &current.record_type,
                                 Some(&id),
                                 &form.fields,
+                                &session.role,
                                 &session.csrf_token,
                                 error,
                             )
@@ -1106,6 +1119,7 @@ pub(super) async fn update_record(
                 &current.record_type,
                 Some(&id),
                 &form.fields,
+                &session.role,
                 &session.csrf_token,
                 error,
             )
@@ -1140,6 +1154,7 @@ pub(super) async fn render_write_error(
     record_type: &str,
     id: Option<&str>,
     fields: &HashMap<String, String>,
+    role: &Role,
     csrf_token: &str,
     error: ApplicationError,
 ) -> Response {
@@ -1158,6 +1173,7 @@ pub(super) async fn render_write_error(
         record_type,
         Some(&preserved),
         id,
+        role,
         csrf_token,
         &messages,
     )
@@ -1233,6 +1249,7 @@ pub(super) async fn finish_write(
                         &record.record_type,
                         Some(&record.data),
                         Some(id),
+                        &session.role,
                         &session.csrf_token,
                         &messages,
                     )
