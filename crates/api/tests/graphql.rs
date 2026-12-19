@@ -2735,6 +2735,84 @@ collections:
     );
 }
 
+/// GraphQL root fields refused to a role without grants on the record (the matrix below).
+const POLICY_GATED_ROOTS: &[&str] = &[
+    "getDocument",
+    "getDocumentBySlug",
+    "listDocuments",
+    "getLocalizedDocument",
+    "publicationSchedule",
+    "createDocument",
+    "updateDocument",
+    "publishDocument",
+    "unpublishDocument",
+    "deleteDocument",
+    "requestReview",
+    "decideReview",
+    "setPublicationSchedule",
+    "saveTranslation",
+    "publishTranslation",
+    "unpublishTranslation",
+    "deleteTranslation",
+];
+/// GraphQL root fields that answer anyone by design: they return published content only
+/// (`searchDocuments`, `getSingleton`) or do not read stored content (`validateDocument`,
+/// `tableGrid`). A new root field must be listed in one of the two lists.
+const PUBLIC_ROOTS: &[&str] = &[
+    "searchDocuments",
+    "getSingleton",
+    "validateDocument",
+    "tableGrid",
+];
+
+/// Every root field in the served schema is classified above, and no classified name is
+/// missing from the schema. A new operation fails here until someone decides its policy.
+#[tokio::test]
+async fn every_graphql_root_field_is_classified_for_policy() {
+    let registry = Arc::new(Registry::from_yaml("collections: {}").unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository));
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service)
+        .finish();
+    let response = schema
+        .execute(Request::new(
+            "{ __schema { queryType { fields { name } } mutationType { fields { name } } } }",
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let json = response.data.into_json().unwrap();
+    let mut served: Vec<String> = Vec::new();
+    for root in ["queryType", "mutationType"] {
+        for field in json["__schema"][root]["fields"].as_array().unwrap() {
+            served.push(field["name"].as_str().unwrap().to_string());
+        }
+    }
+    let classified: Vec<&str> = POLICY_GATED_ROOTS
+        .iter()
+        .chain(PUBLIC_ROOTS.iter())
+        .copied()
+        .collect();
+    let unclassified: Vec<&String> = served
+        .iter()
+        .filter(|name| !classified.contains(&name.as_str()))
+        .collect();
+    assert!(
+        unclassified.is_empty(),
+        "root fields without a policy decision: {unclassified:?}"
+    );
+    let missing: Vec<&&str> = classified
+        .iter()
+        .filter(|name| !served.iter().any(|served| served == **name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "classified roots not in the schema: {missing:?}"
+    );
+}
+
 /// A custom role with no grants must not change, publish or read a draft through GraphQL,
 /// and its responses must never carry the draft's title.
 #[tokio::test]
@@ -2771,6 +2849,8 @@ collections:
         r#"{ getDocumentBySlug(type: "articles", slug: "secret-title") { id } }"#.to_string(),
         r#"{ listDocuments(type: "articles") { id } }"#.to_string(),
         format!(r#"{{ getLocalizedDocument(id: "{id}", locale: "pl") {{ id }} }}"#),
+        format!(r#"{{ publicationSchedule(id: "{id}") {{ __typename }} }}"#),
+        r#"{ searchDocuments(query: "Secret") { id } }"#.to_string(),
     ];
     let mutations = [
         r#"mutation { createDocument(type: "articles", data: {title: "Injected"}) { id } }"#
@@ -2788,6 +2868,10 @@ collections:
         ),
         format!(r#"mutation {{ publishTranslation(id: "{id}", locale: "pl") }}"#),
         format!(r#"mutation {{ deleteTranslation(id: "{id}", locale: "pl") }}"#),
+        format!(r#"mutation {{ unpublishTranslation(id: "{id}", locale: "pl") }}"#),
+        format!(
+            r#"mutation {{ setPublicationSchedule(id: "{id}", input: {{revision: "1", version: "1"}}) {{ __typename }} }}"#
+        ),
     ];
 
     let mut failures = Vec::new();
@@ -2797,12 +2881,26 @@ collections:
         if data.contains("Secret Title") {
             failures.push(format!("query leaked the title: {query}"));
         }
+        // Policy-gated reads are refused outright, not answered with an empty result.
+        if query.contains("publicationSchedule(") && response.errors.is_empty() {
+            failures.push(format!("schedule read was accepted: {query}"));
+        }
     }
     for mutation in mutations.iter() {
         let response = schema.execute(Request::new(mutation.clone())).await;
         if response.errors.is_empty() {
             failures.push(format!("mutation was accepted: {mutation}"));
         }
+    }
+
+    // Every root field the policy governs is exercised above, so a new policy-gated operation
+    // is added to both lists or fails the enumeration test below.
+    let exercised: Vec<&String> = queries.iter().chain(mutations.iter()).collect();
+    for root in POLICY_GATED_ROOTS {
+        assert!(
+            exercised.iter().any(|op| op.contains(&format!("{root}("))),
+            "policy-gated operation {root} is not exercised by the deny-all matrix"
+        );
     }
     let stored = service.preview(id).await.unwrap().unwrap();
     assert_eq!(stored.data["title"], "Secret Title", "the draft changed");
@@ -2891,6 +2989,7 @@ collections:
     let queries = [
         format!(r#"{{ getDocument(id: "{id}") {{ id title: data }} }}"#),
         format!(r#"{{ getLocalizedDocument(id: "{id}", locale: "pl") {{ id }} }}"#),
+        format!(r#"{{ publicationSchedule(id: "{id}") {{ __typename }} }}"#),
     ];
     let mutations = [
         format!(
@@ -2900,9 +2999,15 @@ collections:
         format!(r#"mutation {{ unpublishDocument(id: "{id}") }}"#),
         format!(r#"mutation {{ deleteDocument(id: "{id}") }}"#),
         format!(r#"mutation {{ requestReview(id: "{id}") }}"#),
+        format!(r#"mutation {{ decideReview(id: "{id}", decision: APPROVE) }}"#),
+        format!(
+            r#"mutation {{ setPublicationSchedule(id: "{id}", input: {{revision: "1", version: "1"}}) {{ __typename }} }}"#
+        ),
         format!(
             r#"mutation {{ saveTranslation(id: "{id}", locale: "pl", data: {{title: "Injected"}}) {{ id }} }}"#
         ),
+        format!(r#"mutation {{ publishTranslation(id: "{id}", locale: "pl") }}"#),
+        format!(r#"mutation {{ unpublishTranslation(id: "{id}", locale: "pl") }}"#),
         format!(r#"mutation {{ deleteTranslation(id: "{id}", locale: "pl") }}"#),
     ];
     let mut failures = Vec::new();
