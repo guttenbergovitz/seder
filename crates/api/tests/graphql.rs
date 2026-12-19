@@ -2686,3 +2686,51 @@ collections:
         assert!(!text.contains(SECRET), "{query} leaked: {text}");
     }
 }
+
+/// The author of a review request cannot decide it, even through GraphQL.
+#[tokio::test]
+async fn review_author_cannot_approve_their_own_request_through_graphql() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    workflow: approval
+    fields:
+      title: {type: text}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let draft = service
+        .create_draft_by(
+            "articles",
+            serde_json::json!({"title": "Mine"}),
+            Some("u-author".into()),
+        )
+        .await
+        .unwrap();
+    service.request_review(&draft.id, "u-author").await.unwrap();
+
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service.clone())
+        .data(graphql::AuthenticatedRole::for_user(
+            "u-author".to_string(),
+            storage::Role::Admin,
+        ))
+        .finish();
+    let response = schema
+        .execute(Request::new(format!(
+            r#"mutation {{ decideReview(id: "{}", decision: APPROVE) }}"#,
+            draft.id
+        )))
+        .await;
+    assert!(!response.errors.is_empty(), "author approved own request");
+    let review = service.current_review(&draft).await.unwrap();
+    assert!(
+        review.is_none_or(|r| r.status != storage::ReviewStatus::Approved),
+        "review was approved"
+    );
+}
