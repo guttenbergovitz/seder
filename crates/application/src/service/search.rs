@@ -101,11 +101,7 @@ impl ContentService {
     pub async fn reindex_search(&self) -> Result<usize, ApplicationError> {
         let mut count = 0usize;
         for (key, _) in self.registry.all_types() {
-            let drafts = self
-                .repository
-                .list(key, 10_000, 0)
-                .await
-                .map_err(ApplicationError::Storage)?;
+            let drafts = self.all_records(key, false).await?;
             for record in &drafts {
                 self.index_record(record, SearchScope::Draft).await;
                 count += 1;
@@ -132,11 +128,7 @@ impl ContentService {
                     }
                 }
             }
-            let published = self
-                .repository
-                .list_published(key, 10_000, 0)
-                .await
-                .map_err(ApplicationError::Storage)?;
+            let published = self.all_records(key, true).await?;
             for record in &published {
                 self.index_record(record, SearchScope::Published).await;
                 count += 1;
