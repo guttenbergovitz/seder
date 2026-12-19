@@ -27,14 +27,22 @@ pub(super) async fn list_audit_events(
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0);
-    match state.service.list_audit_events(limit, offset).await {
-        Ok(events) => {
+    // One extra row tells whether another page exists (`meta.has_next`).
+    match state.service.list_audit_events(limit + 1, offset).await {
+        Ok(mut events) => {
+            let has_next = events.len() > limit;
+            events.truncate(limit);
             let count = events.len();
             (
                 StatusCode::OK,
                 Json(json!({
                     "items": events,
-                    "meta": { "limit": limit, "offset": offset, "count": count }
+                    "meta": {
+                        "limit": limit,
+                        "offset": offset,
+                        "count": count,
+                        "has_next": has_next
+                    }
                 })),
             )
                 .into_response()

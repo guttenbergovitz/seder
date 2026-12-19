@@ -4049,3 +4049,57 @@ collections:
     .await;
     assert_eq!(by_hidden, vec!["Second".to_string()]);
 }
+
+/// `meta.has_next` tells a client whether another page exists, without a count query.
+#[tokio::test]
+async fn list_pages_report_has_next_at_the_last_page() {
+    let yaml = "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n";
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        registry.clone(),
+        repo.clone(),
+    ));
+    for title in ["One", "Two", "Three"] {
+        let draft = service
+            .create_draft("articles", json!({"title": title}))
+            .await
+            .unwrap();
+        service.publish_snapshot(&draft).await.unwrap();
+    }
+    let graphql = crate::build_schema(registry.clone(), service.clone());
+    let state = crate::admin::AppState::new(
+        service,
+        registry,
+        graphql,
+        None,
+        None,
+        std::path::PathBuf::from("themes/default/templates/record.html"),
+        false,
+    );
+    let runtime = Arc::new(crate::admin::settings::Runtime::new(state.clone(), None));
+    let app = crate::admin::router(state, runtime, false);
+
+    let (status, _, first) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=2&offset=0")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    assert_eq!(first["meta"]["has_next"], true);
+
+    let (_, _, last) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=2&offset=2")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert_eq!(last["meta"]["has_next"], false);
+}
