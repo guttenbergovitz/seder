@@ -510,7 +510,8 @@ pub trait Repository: Send + Sync {
         record: &CreateRecord,
         references: Vec<RelationReference>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        self.create_checked(record, references, false, None).await
+        self.create_checked(record, references, false, None, None)
+            .await
     }
     /// `claims` of `None` writes the record without claiming slugs; `Some` claims the
     /// draft values in the same transaction and fails with [`SlugConflict`] on a clash.
@@ -520,6 +521,7 @@ pub trait Repository: Send + Sync {
         references: Vec<RelationReference>,
         singleton: bool,
         claims: Option<Vec<SlugClaim>>,
+        fixed_id: Option<String>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>>;
     async fn update(
@@ -1090,8 +1092,8 @@ async fn verify_singleton_creation(first: &dyn Repository, second: &dyn Reposito
         created_by: None,
     };
     let (a, b) = tokio::join!(
-        first.create_checked(&record, Vec::new(), true, None),
-        second.create_checked(&record, Vec::new(), true, None)
+        first.create_checked(&record, Vec::new(), true, None, None),
+        second.create_checked(&record, Vec::new(), true, None, None)
     );
     assert_ne!(a.is_ok(), b.is_ok());
     let error = if let Err(error) = a {
@@ -1856,18 +1858,36 @@ pub(crate) async fn verify_slug_claims(repo: &dyn Repository) {
         }
     }
     let first = repo
-        .create_checked(&draft("taken"), Vec::new(), false, Some(claim("taken")))
+        .create_checked(
+            &draft("taken"),
+            Vec::new(),
+            false,
+            Some(claim("taken")),
+            None,
+        )
         .await
         .unwrap();
     let clash = repo
-        .create_checked(&draft("taken"), Vec::new(), false, Some(claim("taken")))
+        .create_checked(
+            &draft("taken"),
+            Vec::new(),
+            false,
+            Some(claim("taken")),
+            None,
+        )
         .await
         .expect_err("second record must not claim a held slug");
     assert!(clash.downcast_ref::<SlugConflict>().is_some(), "{clash}");
 
     assert!(repo.trash_checked(&first.id, None, None).await.unwrap());
     let reused = repo
-        .create_checked(&draft("taken"), Vec::new(), false, Some(claim("taken")))
+        .create_checked(
+            &draft("taken"),
+            Vec::new(),
+            false,
+            Some(claim("taken")),
+            None,
+        )
         .await
         .expect("trashing releases the slug");
 
@@ -1893,9 +1913,15 @@ pub(crate) async fn verify_slug_claims(repo: &dyn Repository) {
     )
     .await
     .unwrap();
-    repo.create_checked(&draft("taken"), Vec::new(), false, Some(claim("taken")))
-        .await
-        .expect("the old value is released by the update");
+    repo.create_checked(
+        &draft("taken"),
+        Vec::new(),
+        false,
+        Some(claim("taken")),
+        None,
+    )
+    .await
+    .expect("the old value is released by the update");
 }
 
 /// Storage contract for translation slug claims (ADR 0089): a translation draft holds

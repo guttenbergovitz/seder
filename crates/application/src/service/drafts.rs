@@ -63,7 +63,30 @@ impl ContentService {
                 "Create media by uploading a file.".to_string(),
             ));
         }
-        self.insert_draft(record_type, data, locale, base_id, created_by)
+        self.insert_draft(record_type, data, locale, base_id, created_by, None)
+            .await
+    }
+
+    /// Creates a draft under an ID taken from an export, so relations and media that name
+    /// the record keep resolving on a fresh database. Only import uses this path.
+    pub async fn create_draft_with_id(
+        &self,
+        id: &str,
+        record_type: &str,
+        data: Value,
+    ) -> Result<Record, ApplicationError> {
+        if !is_portable_record_id(id) {
+            return Err(ApplicationError::Validation(vec![FieldError {
+                path: "id".to_string(),
+                message: "record ids use 1 to 64 ASCII letters, digits, '-' or '_'".to_string(),
+            }]));
+        }
+        if self.registry.get_type(record_type).is_none() {
+            return Err(ApplicationError::NotFound(format!(
+                "unknown content type '{record_type}'"
+            )));
+        }
+        self.insert_draft(record_type, data, None, None, None, Some(id.to_string()))
             .await
     }
 
@@ -74,6 +97,7 @@ impl ContentService {
         locale: Option<String>,
         base_id: Option<String>,
         created_by: Option<String>,
+        fixed_id: Option<String>,
     ) -> Result<Record, ApplicationError> {
         let generated_slugs = self.missing_slug_fields(record_type, &data);
         self.prepare_record(record_type, &mut data);
@@ -109,6 +133,7 @@ impl ContentService {
                 references,
                 self.registry.singletons.contains_key(record_type),
                 Some(claims),
+                fixed_id,
             )
             .await
             .map_err(record_write_error)?;
@@ -725,4 +750,12 @@ impl ContentService {
             }
         }
     }
+}
+
+/// Record IDs that can appear in URLs and file names without escaping.
+pub fn is_portable_record_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }

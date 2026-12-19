@@ -747,8 +747,12 @@ impl Repository for SqliteRepository {
         references: Vec<RelationReference>,
         singleton: bool,
         claims: Option<Vec<SlugClaim>>,
+        fixed_id: Option<String>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        let id = Self::generate_id()?;
+        let id = match fixed_id {
+            Some(id) => id,
+            None => Self::generate_id()?,
+        };
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
         let record_type = record.record_type.clone();
