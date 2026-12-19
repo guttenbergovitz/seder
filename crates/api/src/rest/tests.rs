@@ -3148,3 +3148,80 @@ collections:
         .unwrap();
     assert_eq!(drafts.len(), 1, "editors still find their own notes");
 }
+
+#[tokio::test]
+async fn hidden_from_public_singletons_are_stripped_on_rest_and_graphql() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+singletons:
+  site_settings:
+    name: Site settings
+    singular_name: Site settings
+    fields:
+      site_name: {type: text}
+      contact_margin: {type: text}
+    permissions:
+      hidden_from_public: [contact_margin]
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let settings = service
+        .create_draft(
+            "site_settings",
+            serde_json::json!({"site_name": "Seder", "contact_margin": "margin-secret"}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&settings.id).await.unwrap());
+
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/singletons/site_settings")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["data"]["site_name"], "Seder");
+    assert!(!body.to_string().contains("margin-secret"), "{body}");
+
+    let (status, _, response) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"query":"{ getSingleton(type: \"site_settings\") { data } }"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !response.to_string().contains("margin-secret"),
+        "{response}"
+    );
+}
