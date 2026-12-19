@@ -1115,6 +1115,93 @@ collections:
         (app, repo, editor_token, viewer_token)
     }
 
+    /// A custom role with no grants must be refused by every MCP read and write tool and
+    /// resource, even with draft writes switched on, and never see the draft's title.
+    #[tokio::test]
+    async fn deny_all_role_is_refused_by_every_mcp_tool_and_resource() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#;
+        let (app, repo, _editor, _viewer) = test_app_with(yaml).await;
+        save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
+        let service = application::ContentService::new(
+            Arc::new(Registry::from_yaml(yaml).unwrap()),
+            repo.clone(),
+        );
+        let record = service
+            .create_draft("articles", json!({"title": "Secret Title"}))
+            .await
+            .unwrap();
+        repo.upsert_role(storage::RoleDefinition {
+            slug: "outsider".into(),
+            name: "Outsider".into(),
+            description: "No grants at all.".into(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        repo.create_user(&User {
+            email: None,
+            id: "u-outsider".into(),
+            username: "outsider".into(),
+            password_hash: "unused".into(),
+            role: Role::Custom("outsider".into()),
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-outsider", "agent")
+            .await
+            .unwrap();
+
+        let calls = [
+            json!({"name": "search_records", "arguments": {"type": "articles", "q": "Secret"}}),
+            json!({"name": "get_record", "arguments": {"id": record.id}}),
+            json!({"name": "preview_document", "arguments": {"id": record.id}}),
+            json!({"name": "create_draft", "arguments": {"type": "articles", "data": {"title": "Injected"}}}),
+            json!({"name": "update_draft", "arguments": {"id": record.id, "data": {"title": "Injected"}}}),
+        ];
+        let mut failures = Vec::new();
+        for (index, params) in calls.into_iter().enumerate() {
+            let (_, body) = mcp_call(
+                &app,
+                &token,
+                json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call", "params": params}),
+            )
+            .await;
+            let text = body.to_string();
+            let refused = body["result"]["isError"] == json!(true);
+            if !refused || text.contains("Secret Title") {
+                failures.push(format!("{} -> {text}", params["name"]));
+            }
+        }
+        let uri = format!("seder://content/articles/{}", record.id);
+        let (_, body) = mcp_call(
+            &app,
+            &token,
+            json!({"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": uri}}),
+        )
+        .await;
+        if body.to_string().contains("Secret Title") {
+            failures.push(format!("resources/read {uri} -> {body}"));
+        }
+        assert!(
+            failures.is_empty(),
+            "deny-all role reached:\n{}",
+            failures.join("\n")
+        );
+    }
+
     #[tokio::test]
     async fn schema_reads_never_expose_operator_settings_to_a_viewer() {
         let yaml = r#"

@@ -3567,3 +3567,144 @@ singletons:
         "{response}"
     );
 }
+
+/// A custom role with no grants at all must be refused on every content route for a record
+/// that exists, and must never see the record's data in a refusal body.
+#[tokio::test]
+async fn deny_all_role_is_refused_on_every_rest_content_route() {
+    let (app, repo, admin_token, _editor, _viewer) = setup().await;
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"Secret Title"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    // Left as a draft: the outsider must not see it through any public or draft route.
+
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: "No grants at all.".to_string(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.create_user(&User {
+        email: None,
+        id: "u-outsider".to_string(),
+        username: "outsider".to_string(),
+        password_hash: "unused".to_string(),
+        role: Role::Custom("outsider".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let (_, raw) = auth::create_user_api_token(repo.as_ref(), "u-outsider", "rest")
+        .await
+        .unwrap();
+
+    let base = format!("/api/v1/content/articles/{id}");
+    let json_body = |data: &str| Body::from(format!(r#"{{"data":{data}}}"#));
+    let routes: Vec<(&str, String, Body)> = vec![
+        (
+            "GET",
+            "/api/v1/content/articles?draft=true".into(),
+            Body::empty(),
+        ),
+        (
+            "POST",
+            "/api/v1/content/articles".into(),
+            json_body(r#"{"title":"Injected"}"#),
+        ),
+        (
+            "GET",
+            "/api/v1/content/articles/by-slug/secret-title".into(),
+            Body::empty(),
+        ),
+        ("GET", format!("{base}?draft=true"), Body::empty()),
+        ("PUT", base.clone(), json_body(r#"{"title":"Injected"}"#)),
+        ("DELETE", base.clone(), Body::empty()),
+        ("POST", format!("{base}/publish"), Body::empty()),
+        ("GET", format!("{base}/schedule"), Body::empty()),
+        (
+            "PUT",
+            format!("{base}/schedule"),
+            Body::from(r#"{"revision":1,"version":0,"publish_at":"2030-01-01T00:00:00Z"}"#),
+        ),
+        ("POST", format!("{base}/review/request"), Body::empty()),
+        ("POST", format!("{base}/review/approve"), Body::from("{}")),
+        ("POST", format!("{base}/review/reject"), Body::from("{}")),
+        ("POST", format!("{base}/unpublish"), Body::empty()),
+        (
+            "PUT",
+            format!("{base}/translations/fr"),
+            json_body(r#"{"title":"Injected"}"#),
+        ),
+        ("DELETE", format!("{base}/translations/fr"), Body::empty()),
+        (
+            "POST",
+            format!("{base}/translations/fr/publish"),
+            Body::empty(),
+        ),
+        (
+            "POST",
+            format!("{base}/translations/fr/unpublish"),
+            Body::empty(),
+        ),
+        ("GET", format!("{base}/revisions"), Body::empty()),
+        ("POST", format!("{base}/revisions/1/restore"), Body::empty()),
+        ("POST", format!("{base}/preview-token"), Body::from("{}")),
+    ];
+
+    // Listings and slug lookups are public reads: they answer with what the public may see
+    // (here nothing, the record is a draft), never with the record itself.
+    let public_reads = [
+        "GET /api/v1/content/articles?draft=true",
+        "GET /api/v1/content/articles/by-slug/secret-title",
+    ];
+    let mut failures = Vec::new();
+    for (method, uri, body) in routes {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {raw}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let leaked = String::from_utf8_lossy(&bytes).contains("Secret Title");
+        let public_read = public_reads.contains(&format!("{method} {uri}").as_str());
+        let expected_ok = if public_read {
+            status.is_success() || status == StatusCode::NOT_FOUND
+        } else {
+            status == StatusCode::FORBIDDEN
+        };
+        if !expected_ok || leaked {
+            failures.push(format!("{method} {uri} -> {status} leaked={leaked}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "deny-all role reached:\n{}",
+        failures.join("\n")
+    );
+}
