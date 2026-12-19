@@ -263,6 +263,12 @@ fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
             message: error.to_string(),
         }]);
     }
+    if let Some(error) = error.downcast_ref::<storage::SlugConflict>() {
+        return ApplicationError::Validation(vec![FieldError {
+            path: error.field.clone(),
+            message: error.to_string(),
+        }]);
+    }
     if let Some(error) = error.downcast_ref::<RevisionConflict>() {
         return ApplicationError::RevisionConflict {
             expected: error.expected,

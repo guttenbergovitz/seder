@@ -2021,3 +2021,51 @@ collections:
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn slug_backfill_claims_existing_records_and_reports_duplicates() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  pages:
+    name: Pages
+    singular_name: Page
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    // Written straight to storage, as records from before claims existed were.
+    for title in ["Same", "Same", "Unique"] {
+        repository
+            .create(&storage::CreateRecord {
+                record_type: "pages".into(),
+                data: json!({"title": title, "slug": title.to_lowercase()}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+    }
+    let service = ContentService::new(registry, repository.clone());
+    let problems = service.backfill_slug_claims().await.unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    // The claimed record now holds its slug: a new draft with it is refused.
+    let error = service
+        .create_draft("pages", json!({"title": "Unique", "slug": "unique"}))
+        .await
+        .expect_err("claimed slug is taken");
+    assert!(
+        matches!(error, ApplicationError::Validation(_)),
+        "{error:?}"
+    );
+}

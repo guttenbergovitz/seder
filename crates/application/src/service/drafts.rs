@@ -89,6 +89,12 @@ impl ContentService {
         self.check_media_references(record_type, &data).await?;
         self.check_slug_uniqueness(record_type, &data, locale.as_deref(), None)
             .await?;
+        let claims = self.slug_claims(
+            record_type,
+            &data,
+            storage::ClaimSource::Draft,
+            locale.as_deref(),
+        );
         let record = self
             .repository
             .create_checked(
@@ -101,6 +107,7 @@ impl ContentService {
                 },
                 references,
                 self.registry.singletons.contains_key(record_type),
+                Some(claims),
             )
             .await
             .map_err(record_write_error)?;
@@ -205,6 +212,12 @@ impl ContentService {
             Some(id),
         )
         .await?;
+        let claims = self.slug_claims(
+            &current.record_type,
+            &data,
+            storage::ClaimSource::Draft,
+            current.locale.as_deref(),
+        );
         let parent = self
             .registry
             .taxonomies
@@ -225,6 +238,7 @@ impl ContentService {
                 references,
                 parent,
                 expected_revision,
+                Some(claims),
             )
             .await
             .map_err(record_write_error)?;
@@ -371,6 +385,82 @@ impl ContentService {
             }
         }
         Ok(())
+    }
+
+    /// Slug values a record claims in storage: one claim per non-empty slug field.
+    /// Storage refuses a write whose claims are held by another record (ADR 0089).
+    pub(crate) fn slug_claims(
+        &self,
+        record_type: &str,
+        data: &Value,
+        source: storage::ClaimSource,
+        locale: Option<&str>,
+    ) -> Vec<storage::SlugClaim> {
+        let Some(definition) = self.registry.get_type(record_type) else {
+            return Vec::new();
+        };
+        definition
+            .fields
+            .iter()
+            .filter(|(_, field)| matches!(field, Field::Slug { .. }))
+            .filter_map(|(name, _)| {
+                data.get(name)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| storage::SlugClaim {
+                        field: name.clone(),
+                        locale: locale.unwrap_or("").to_owned(),
+                        value: value.to_owned(),
+                        source,
+                    })
+            })
+            .collect()
+    }
+
+    /// Gives every existing record its slug claims. Records whose slugs clash with
+    /// another record's claim are returned as messages and left unclaimed.
+    pub async fn backfill_slug_claims(&self) -> Result<Vec<String>, ApplicationError> {
+        let mut problems = Vec::new();
+        let types: Vec<String> = self
+            .registry
+            .collections
+            .keys()
+            .chain(self.registry.singletons.keys())
+            .cloned()
+            .collect();
+        for record_type in &types {
+            for record in self.all_records(record_type, false).await? {
+                let claims = self.slug_claims(
+                    record_type,
+                    &record.data,
+                    storage::ClaimSource::Draft,
+                    record.locale.as_deref(),
+                );
+                if let Err(error) = self
+                    .repository
+                    .replace_slug_claims(&record.id, storage::ClaimSource::Draft, claims)
+                    .await
+                {
+                    problems.push(format!("{}: {error}", record.id));
+                }
+            }
+            for record in self.all_records(record_type, true).await? {
+                let claims = self.slug_claims(
+                    record_type,
+                    &record.data,
+                    storage::ClaimSource::Published,
+                    record.locale.as_deref(),
+                );
+                if let Err(error) = self
+                    .repository
+                    .replace_slug_claims(&record.id, storage::ClaimSource::Published, claims)
+                    .await
+                {
+                    problems.push(format!("{}: {error}", record.id));
+                }
+            }
+        }
+        Ok(problems)
     }
 
     pub(crate) async fn check_slug_uniqueness(
