@@ -975,6 +975,7 @@ fn inline_record_drawer() -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn drawer_form_response(
     state: &AppState,
     record_type: &str,
