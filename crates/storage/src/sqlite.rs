@@ -692,7 +692,7 @@ impl Repository for SqliteRepository {
             }
             let (record_type, current_revision, next_revision): (String, i64, i64) = transaction.query_row(
                 "SELECT type, revision, (SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = ?1)
-                 FROM records WHERE id = ?1",
+                 FROM records WHERE id = ?1 AND deleted_at IS NULL",
                 params![&id_clone],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
@@ -825,6 +825,7 @@ impl Repository for SqliteRepository {
         &self,
         id: &str,
         references: Vec<RelationReference>,
+        singleton: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let conn = self.conn.clone();
@@ -833,6 +834,28 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if singleton {
+                let trashed_type: Option<String> = transaction
+                    .query_row(
+                        "SELECT type FROM records WHERE id = ?1 AND deleted_at IS NOT NULL",
+                        params![&id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(record_type) = trashed_type else {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                };
+                let exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE type = ?1 AND deleted_at IS NULL)",
+                    [&record_type],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    return Err(
+                        Box::new(SingletonExists(record_type)) as Box<dyn Error + Send + Sync>
+                    );
+                }
+            }
             check_relation_targets(&transaction, references)?;
             let changed = transaction.execute(
                 "UPDATE records SET deleted_at = NULL, deleted_by = NULL
@@ -1049,7 +1072,7 @@ impl Repository for SqliteRepository {
                 &format!(
                     "UPDATE records SET published_revision = revision, last_published_at = ?2,
                    first_published_at = COALESCE(first_published_at, ?2), {}
-                 WHERE id = ?1 AND (?3 IS NULL OR revision = ?3)",
+                 WHERE id = ?1 AND deleted_at IS NULL AND (?3 IS NULL OR revision = ?3)",
                     schedule::CLEAR
                 ),
                 params![id, now, expected],
@@ -1155,7 +1178,7 @@ impl Repository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let changed = conn.execute(
                 &format!(
-                    "UPDATE records SET published_revision = NULL, {} WHERE id = ?1",
+                    "UPDATE records SET published_revision = NULL, {} WHERE id = ?1 AND deleted_at IS NULL",
                     schedule::CLEAR
                 ),
                 params![id],
