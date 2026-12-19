@@ -96,6 +96,25 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     }
     let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    // Bind and check the bootstrap credentials before anything touches the database.
+    // A second instance on a busy port, or with bad credentials, then fails without
+    // running the schema check, the bootstrap, workers or the scheduler.
+    if let (Ok(username), Ok(password)) = (env::var("ADMIN_USERNAME"), env::var("ADMIN_PASSWORD")) {
+        if username.trim().is_empty() || password.is_empty() {
+            return Err("ADMIN_USERNAME and ADMIN_PASSWORD must not be empty".into());
+        }
+    }
+    // Only the server binds here; maintenance subcommands (migrate, content, ...) run
+    // alongside a live server and must not compete for its port.
+    let early_listener = if args.len() <= 1 {
+        Some(
+            tokio::net::TcpListener::bind(format!("{host}:{port}"))
+                .await
+                .map_err(|error| format!("cannot listen on {host}:{port}: {error}"))?,
+        )
+    } else {
+        None
+    };
     let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| "./data/seder.db".to_string());
     if let Some(parent) = std::path::Path::new(&database_url).parent() {
         if !parent.as_os_str().is_empty() {
@@ -418,7 +437,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         });
     }
 
-    let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
+    let listener = match early_listener {
+        Some(listener) => listener,
+        None => tokio::net::TcpListener::bind(format!("{host}:{port}")).await?,
+    };
     println!("Seder listening on http://{host}:{port}");
     let catalogue_enabled = env::var("ENABLE_COMPONENT_CATALOGUE").as_deref() == Ok("1");
     // Forwarded client headers are trusted only from these peers (seder-dcf).
