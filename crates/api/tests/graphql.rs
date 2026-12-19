@@ -2382,3 +2382,40 @@ async fn set_publication_schedule_applies_versioned_changes_and_clears() {
         serde_json::json!({"publishAt": null, "unpublishAt": null})
     );
 }
+
+#[tokio::test]
+async fn publish_document_refuses_a_stale_expected_revision() {
+    let schema = create_test_schema().await;
+    let created = schema
+        .execute(
+            r#"mutation { createDocument(type: "articles", publish: false, data: {title: "Draft"}) { id revision } }"#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let id = created["createDocument"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let read_revision = created["createDocument"]["revision"].as_i64().unwrap();
+    // A save after the read moves the draft on.
+    let saved = schema
+        .execute(
+            Request::new("mutation ($id: String!) { updateDocument(id: $id, data: {title: \"Newer\"}, publish: false) { revision } }")
+                .variables(Variables::from_json(serde_json::json!({ "id": id }))),
+        )
+        .await;
+    assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+    let stale = schema
+        .execute(
+            Request::new("mutation ($id: String!, $rev: Int) { publishDocument(id: $id, expectedRevision: $rev) }")
+                .variables(Variables::from_json(
+                    serde_json::json!({ "id": id, "rev": read_revision }),
+                )),
+        )
+        .await;
+    assert!(!stale.errors.is_empty(), "stale publish must be refused");
+}

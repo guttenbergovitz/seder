@@ -91,10 +91,10 @@ offset and limit apply afterwards. See [REST API: sorting and filtering](@/devel
 
 | Field | Arguments | Returns | Effect |
 | --- | --- | --- | --- |
-| `createDocument` | `type: String!`, `data: JSON!`, `locale: String`, `baseId: String`, `publish: Boolean` | `Document!` | Creates a record. |
-| `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. With `expectedRevision`, the update is refused if the draft has moved on. |
+| `createDocument` | `type: String!`, `data: JSON!`, `locale: String`, `baseId: String`, `publish: Boolean` | `Document!` | Creates a record. Omitting `publish` publishes for now; see the note on publish defaults below. |
+| `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. With `expectedRevision`, the update is refused if the draft has moved on. Omitting `publish` publishes for now. |
 | `deleteDocument` | `id: String!` | `Boolean!` | Moves the record to the Trash. |
-| `publishDocument` | `id: String!` | `Boolean!` | Publishes the current draft. |
+| `publishDocument` | `id: String!`, `expectedRevision: Int` | `Boolean!` | Publishes the current draft. With `expectedRevision`, the publish is refused unless the draft is still at that revision. |
 | `setPublicationSchedule` | `id: String!`, `input: PublicationScheduleInput!` | `PublicationSchedule!` | Sets or clears the schedule of a draft. Times are RFC 3339 in UTC; omit both to clear. A stale `revision` or `version` is refused. |
 | `saveTranslation` | `id: String!`, `locale: String!`, `data: JSON!`, `publish: Boolean` | `Document!` | Saves a translation. |
 | `publishTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Publishes one locale. |
@@ -111,6 +111,16 @@ GraphQL mutation is added.
 the same call. Publishing checks the same rules as the REST API, including required
 fields.
 
+**Publish defaults.** REST and MCP never publish unless asked. `createDocument` and
+`updateDocument` publish when `publish` is omitted. This is kept for one compatibility
+window: responses carry a `Warning` header while the default applies. Pass `publish`
+explicitly. The default changes to "do not publish" in the next minor release.
+
+**Save, then publish.** A save is kept even when the publish after it fails. The error
+names the saved revision. Retry with `publishDocument(id, expectedRevision: <that revision>)`.
+The REST API reports the same case as `Draft saved, not published` with a
+`saved_revision` field, and its publish endpoint accepts `If-Match` for the same check.
+
 ## Types
 
 ### `Document`
@@ -118,6 +128,7 @@ fields.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | `String!` | Record ID. |
+| `revision` | `Int!` | Draft revision. Pass it back as `expectedRevision` to refuse a stale write or publish. |
 | `type` | `String!` | Type key. |
 | `data` | `JSON!` | Field values. See [Field types](@/developer-guide/field-types.md). |
 | `derivedFields` | `[String!]!` | Values filled from a fallback rather than stored. |

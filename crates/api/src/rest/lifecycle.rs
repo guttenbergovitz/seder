@@ -31,7 +31,16 @@ pub(super) async fn publish_content(
     ) {
         return forbidden_ownership_response(&user.role, &record_type);
     }
-    match state.service.publish(&id).await {
+    // `If-Match` pins the publish to a revision, as on record writes.
+    let expected = match super::records::parse_if_match(&headers) {
+        Ok(expected) => expected,
+        Err(response) => return *response,
+    };
+    let outcome = match expected {
+        Some(revision) => state.service.publish_expected(&id, revision).await,
+        None => state.service.publish(&id).await,
+    };
+    match outcome {
         Ok(true) => {
             state
                 .service

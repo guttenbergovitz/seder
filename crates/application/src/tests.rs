@@ -1553,3 +1553,48 @@ singletons:
     assert!(service.restore_record(&first.id).await.is_err());
     assert!(service.read_trashed(&first.id).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn publish_pinned_to_a_revision_refuses_text_saved_after_the_read() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      slug: {type: slug}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let draft = service
+        .create_draft("articles", json!({"title": "One", "slug": "pinned"}))
+        .await
+        .unwrap();
+    let read_revision = draft.revision;
+    // Someone saves a newer draft after the client read revision N.
+    let newer = service
+        .update_draft_checked(&draft.id, json!({"title": "Two", "slug": "pinned"}), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.publish_expected(&draft.id, read_revision).await,
+        Err(ApplicationError::PublicationConflict)
+    ));
+    assert!(service.public_record(&draft.id).await.unwrap().is_none());
+    // Publishing the revision the client actually saved succeeds.
+    assert!(service
+        .publish_expected(&draft.id, newer.revision)
+        .await
+        .unwrap());
+    assert!(service.public_record(&draft.id).await.unwrap().is_some());
+}
