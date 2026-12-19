@@ -10,12 +10,21 @@ impl ContentService {
         if role.is_admin() {
             return TypePolicy::full_access();
         }
-        if let Ok(Some(permission)) = self
+        match self
             .repository
             .get_role_permission(role.as_str(), record_type)
             .await
         {
-            return TypePolicy::from_permission(permission);
+            Ok(Some(permission)) => return TypePolicy::from_permission(permission),
+            Ok(None) => {}
+            // A failed lookup must not widen access to the fallback defaults.
+            Err(error) => {
+                eprintln!(
+                    "role policy lookup failed for '{}' on '{record_type}': {error}",
+                    role.as_str()
+                );
+                return TypePolicy::deny_all();
+            }
         }
         let yaml_permissions = self
             .registry

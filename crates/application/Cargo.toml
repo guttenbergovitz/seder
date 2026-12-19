@@ -24,4 +24,6 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 
 [dev-dependencies]
+# Injects a storage failure into the role lookup; already in the lockfile via storage.
+rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
