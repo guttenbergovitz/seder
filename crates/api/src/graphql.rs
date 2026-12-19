@@ -189,6 +189,7 @@ impl QueryRoot {
         let resolved = service
             .public_record_view_localized(&id, locale.as_deref())
             .await
+            .map(|found| found.map(|r| service.public_resolved_view(r)))
             .map_err(|error| error.to_string())?;
         Ok(resolved.map(Document::from))
     }
@@ -205,6 +206,7 @@ impl QueryRoot {
         let resolved = service
             .public_record_by_slug(&record_type, &slug, locale.as_deref())
             .await
+            .map(|found| found.map(|r| service.public_resolved_view(r)))
             .map_err(|error| error.to_string())?;
         Ok(resolved.map(Document::from))
     }
@@ -220,6 +222,7 @@ impl QueryRoot {
         let base = service
             .public_record(&base_id)
             .await
+            .map(|found| found.map(|r| service.public_record_view(r)))
             .map_err(|error| error.to_string())?;
         let record_type = match base.as_ref() {
             Some(record) => record.record_type.clone(),
@@ -230,6 +233,11 @@ impl QueryRoot {
         let records = service
             .public_records(&record_type)
             .await
+            .map(|list| {
+                list.into_iter()
+                    .map(|r| service.public_record_view(r))
+                    .collect::<Vec<_>>()
+            })
             .map_err(|error| error.to_string())?;
         let record = records
             .into_iter()
@@ -325,6 +333,11 @@ impl QueryRoot {
                 },
             )
             .await
+            .map(|list| {
+                list.into_iter()
+                    .map(|r| service.public_resolved_view(r))
+                    .collect::<Vec<_>>()
+            })
             .map_err(|error| error.to_string())?;
 
         Ok(records.into_iter().map(Document::from).collect())

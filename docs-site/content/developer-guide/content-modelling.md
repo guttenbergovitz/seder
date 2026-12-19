@@ -227,6 +227,18 @@ Database-managed roles in **Settings → Roles & permissions** take priority ove
 They can also restrict record ownership and fields. See
 [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
 
+`hidden_from_public` lists fields that anonymous readers never receive. The list
+applies to every public surface: REST, GraphQL, MCP, llms output and search. Editors
+still see and edit those fields, and the published search index omits them.
+
+```yaml
+    permissions:
+      hidden_from_public: [internal_notes, margin]
+```
+
+Names must be fields of the same type; an unknown name fails startup. Changing the
+list takes effect at the next start, which rebuilds the search index.
+
 ## Constants
 
 `constants` holds values that belong to the code, not to the editor, for example a

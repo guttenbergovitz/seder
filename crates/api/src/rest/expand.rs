@@ -59,6 +59,7 @@ pub(super) async fn resolve_single_expanded_target(
                 .service
                 .public_record_view_localized(target_id, locale)
                 .await
+                .map(|found| found.map(|r| state.service.public_resolved_view(r)))
                 .ok()??;
             if resolved.record.record_type != *to {
                 return None;
@@ -70,6 +71,7 @@ pub(super) async fn resolve_single_expanded_target(
                 .service
                 .public_record_view_localized(target_id, None)
                 .await
+                .map(|found| found.map(|r| state.service.public_resolved_view(r)))
                 .ok()??;
             if resolved.record.record_type != schema::MEDIA_TYPE {
                 return None;

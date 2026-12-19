@@ -3070,3 +3070,81 @@ async fn graphql_translation_mutations_apply_the_record_policy() {
         .unwrap_or_default();
     assert!(message.contains("may only"), "{response}");
 }
+
+#[tokio::test]
+async fn hidden_from_public_fields_stay_out_of_public_reads_and_search() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      internal_notes: {type: text, searchable: true}
+    permissions:
+      hidden_from_public: [internal_notes]
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Public title", "internal_notes": "margin-secret"}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{}", article.id))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["data"]["title"], "Public title");
+    assert!(body["data"].get("internal_notes").is_none(), "{body}");
+    assert!(!body.to_string().contains("margin-secret"));
+
+    let hits = service
+        .search(
+            "margin",
+            None,
+            None,
+            storage::SearchScope::Published,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(hits.is_empty(), "published search leaked a hidden field");
+    let drafts = service
+        .search("margin", None, None, storage::SearchScope::Draft, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(drafts.len(), 1, "editors still find their own notes");
+}

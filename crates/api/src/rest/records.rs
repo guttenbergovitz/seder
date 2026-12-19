@@ -213,7 +213,11 @@ pub(super) async fn list_content(
             },
         )
         .await
-    {
+        .map(|list| {
+            list.into_iter()
+                .map(|r| state.service.public_resolved_view(r))
+                .collect::<Vec<_>>()
+        }) {
         Ok(records) => {
             let mut items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
             let expand_specs = parse_expand_param(query.expand.as_deref());
@@ -266,6 +270,7 @@ pub(super) async fn get_content_by_slug(
         .service
         .public_record_by_slug(&record_type, &slug, query.locale.as_deref())
         .await
+        .map(|found| found.map(|r| state.service.public_resolved_view(r)))
     {
         Ok(Some(resolved)) => {
             public_record_response(
@@ -354,6 +359,7 @@ pub(super) async fn get_content(
         .service
         .public_record_view_localized(&id, query.locale.as_deref())
         .await
+        .map(|found| found.map(|r| state.service.public_resolved_view(r)))
     {
         Ok(Some(resolved)) if resolved.record.record_type == record_type => {
             public_record_response(

@@ -323,6 +323,11 @@ pub async fn build_llms_index(state: &AppState) -> Result<String, String> {
                 },
             )
             .await
+            .map(|list| {
+                list.into_iter()
+                    .map(|r| state.service.public_resolved_view(r))
+                    .collect::<Vec<_>>()
+            })
         else {
             continue;
         };
@@ -396,6 +401,11 @@ async fn llms_full(Extension(state): Extension<AppState>) -> Response {
                 },
             )
             .await
+            .map(|list| {
+                list.into_iter()
+                    .map(|r| state.service.public_resolved_view(r))
+                    .collect::<Vec<_>>()
+            })
         {
             for resolved in &records {
                 let (doc, _) = render_record_markdown(&state.content_registry, resolved);
