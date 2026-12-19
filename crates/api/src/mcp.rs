@@ -1518,6 +1518,112 @@ webhooks:
         assert_eq!(value["collections"]["articles"]["name"], "Articles");
     }
 
+    /// Every key name that the schema views may return. A key that appears in a view
+    /// without being listed here fails this test: a new operator setting has to be
+    /// decided (kept, redacted, or allowed here) before it can reach MCP clients.
+    const ALLOWED_VIEW_KEYS: &[&str] = &[
+        "locales",
+        "collections",
+        "singletons",
+        "taxonomies",
+        "components",
+        "forms",
+        "webhooks",
+        "name",
+        "singular_name",
+        "fields",
+        "label",
+        "localisation",
+        "versioning",
+        "admin",
+        "requires_review",
+        "workflow",
+        "hierarchy",
+        "description",
+        "seo",
+        "default",
+        "required",
+        "localized",
+        "searchable",
+        "max_length",
+        "min",
+        "max",
+        "uses",
+        "to",
+        "options",
+        "items",
+        "blocks",
+        "variants",
+        "limit",
+        "many",
+        "kind",
+        "type",
+        "default_locale",
+        "supported",
+        "fallback",
+        "public_fallback",
+        "mode",
+        "events",
+        "types",
+        "url",
+        "secret",
+        "submit_label",
+        "confirmation",
+        "honeypot",
+        "retention_days",
+        "subject",
+        "reply_to",
+        "to_list",
+        "key",
+    ];
+
+    #[test]
+    fn schema_views_expose_only_allowed_keys() {
+        // Names chosen by the operator (type keys, field names, form keys) are data, not
+        // structure, so they are not checked; the keys of the settings around them are.
+        const OPERATOR_NAMED: &[&str] = &[
+            "collections",
+            "singletons",
+            "taxonomies",
+            "components",
+            "forms",
+            "fields",
+            "variants",
+        ];
+        fn collect(
+            value: &Value,
+            parent: Option<&str>,
+            keys: &mut std::collections::BTreeSet<String>,
+        ) {
+            match value {
+                Value::Object(map) => {
+                    let named = parent.is_some_and(|p| OPERATOR_NAMED.contains(&p));
+                    for (key, child) in map {
+                        if !named {
+                            keys.insert(key.clone());
+                        }
+                        collect(child, Some(key), keys);
+                    }
+                }
+                Value::Array(items) => {
+                    items.iter().for_each(|item| collect(item, parent, keys));
+                }
+                _ => {}
+            }
+        }
+        let value = schema_for_clients(&registry());
+        let mut keys = std::collections::BTreeSet::new();
+        collect(&value, None, &mut keys);
+        let unexpected: Vec<&String> = keys
+            .iter()
+            .filter(|key| !ALLOWED_VIEW_KEYS.contains(&key.as_str()))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "undecided keys reach MCP: {unexpected:?}"
+        );
+    }
+
     #[test]
     fn single_type_view_matches_the_registry_view() {
         let registry = registry();
