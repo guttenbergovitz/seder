@@ -3828,9 +3828,11 @@ impl Repository for SqliteRepository {
 
     async fn set_form_submission_status(
         &self,
+        form_key: &str,
         id: &str,
         status: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let form_key = form_key.to_string();
         let id = id.to_string();
         let status = status.to_string();
         let conn = self.conn.clone();
@@ -3839,8 +3841,8 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let updated = conn.execute(
-                "UPDATE form_submissions SET status = ?1 WHERE id = ?2",
-                params![&status, &id],
+                "UPDATE form_submissions SET status = ?1 WHERE id = ?2 AND form_key = ?3",
+                params![&status, &id, &form_key],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(updated > 0)
         })
@@ -3848,15 +3850,22 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn delete_form_submission(
+        &self,
+        form_key: &str,
+        id: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let form_key = form_key.to_string();
         let id = id.to_string();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let deleted =
-                conn.execute("DELETE FROM form_submissions WHERE id = ?1", params![&id])?;
+            let deleted = conn.execute(
+                "DELETE FROM form_submissions WHERE id = ?1 AND form_key = ?2",
+                params![&id, &form_key],
+            )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
         })
         .await

@@ -40,6 +40,13 @@ fn may_read_inbox(form: &schema::FormDefinition, role: &storage::Role) -> bool {
     }
 }
 
+/// Whether `role` may change or delete submissions of `form`: it must be able to read the
+/// inbox, and its role must allow updates. A role listed in `inbox_roles` that cannot update
+/// can read and export, but not change or delete.
+fn may_manage_inbox(form: &schema::FormDefinition, role: &storage::Role) -> bool {
+    may_read_inbox(form, role) && role.can(Action::Update)
+}
+
 pub(super) async fn inbox_page(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -255,7 +262,12 @@ pub(super) async fn update_status(
     Path((form_key, id)): Path<(String, String)>,
     Form(form): Form<StatusForm>,
 ) -> Response {
-    if !session.role.can(Action::Update) || !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    let Some(definition) = state.registry.forms.get(&form_key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !may_manage_inbox(definition, &session.role)
+        || !csrf_valid(&form.csrf_token, &session.csrf_token)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     let next = match form.status.as_str() {
@@ -263,7 +275,12 @@ pub(super) async fn update_status(
         "unread" => "unread",
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    match state.service.set_form_submission_status(&id, next).await {
+    // The submission must belong to this form: an ID from another form is not found.
+    match state
+        .service
+        .set_form_submission_status(&form_key, &id, next)
+        .await
+    {
         Ok(_) => Redirect::to(&format!("/admin/forms/{form_key}")).into_response(),
         Err(error) => internal_error(error),
     }
@@ -275,10 +292,15 @@ pub(super) async fn delete_submission(
     Path((form_key, id)): Path<(String, String)>,
     Form(form): Form<CsrfForm>,
 ) -> Response {
-    if !session.role.can(Action::Update) || !csrf_valid(&form.csrf_token, &session.csrf_token) {
+    let Some(definition) = state.registry.forms.get(&form_key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !may_manage_inbox(definition, &session.role)
+        || !csrf_valid(&form.csrf_token, &session.csrf_token)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match state.service.delete_form_submission(&id).await {
+    match state.service.delete_form_submission(&form_key, &id).await {
         Ok(_) => Redirect::to(&format!("/admin/forms/{form_key}")).into_response(),
         Err(error) => internal_error(error),
     }

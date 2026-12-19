@@ -1073,12 +1073,19 @@ pub trait Repository: Send + Sync {
         &self,
         form_key: &str,
     ) -> Result<(usize, usize), Box<dyn Error + Send + Sync>>;
+    /// Sets a submission's status, only when it belongs to `form_key`.
     async fn set_form_submission_status(
         &self,
+        form_key: &str,
         id: &str,
         status: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
-    async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Deletes a submission, only when it belongs to `form_key`.
+    async fn delete_form_submission(
+        &self,
+        form_key: &str,
+        id: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn list_applied_migrations(
         &self,
     ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>>;
