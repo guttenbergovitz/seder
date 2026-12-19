@@ -2340,6 +2340,12 @@ impl Repository for PostgresRepository {
             .await?;
             tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&existing.id])
                 .await?;
+            // Recovery replaces the credential, so tokens issued under the old one end too.
+            tx.execute(
+                "UPDATE api_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+                &[&now, &existing.id],
+            )
+            .await?;
             user_from_pg_row(
                 tx.query_one(
                     "SELECT id, username, password_hash, role, active, created_at, updated_at, email
@@ -2704,6 +2710,12 @@ impl Repository for PostgresRepository {
         .await?;
         tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&user_id])
             .await?;
+        // API tokens are credentials too: a reset ends them, not only the sessions.
+        tx.execute(
+            "UPDATE api_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+            &[&updated_at, &user_id],
+        )
+        .await?;
         tx.execute(
             "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
             &[&user_id],
@@ -3610,23 +3622,31 @@ impl Repository for PostgresRepository {
 
     async fn set_form_submission_status(
         &self,
+        form_key: &str,
         id: &str,
         status: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let client = self.pool.get().await;
         let updated = client
             .execute(
-                "UPDATE form_submissions SET status = $1 WHERE id = $2",
-                &[&status, &id],
+                "UPDATE form_submissions SET status = $1 WHERE id = $2 AND form_key = $3",
+                &[&status, &id, &form_key],
             )
             .await?;
         Ok(updated > 0)
     }
 
-    async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn delete_form_submission(
+        &self,
+        form_key: &str,
+        id: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let client = self.pool.get().await;
         let deleted = client
-            .execute("DELETE FROM form_submissions WHERE id = $1", &[&id])
+            .execute(
+                "DELETE FROM form_submissions WHERE id = $1 AND form_key = $2",
+                &[&id, &form_key],
+            )
             .await?;
         Ok(deleted > 0)
     }
@@ -3961,6 +3981,7 @@ mod tests {
     async fn api_tokens_end_with_reset_and_deactivation() {
         let repo = test_repo().await;
         crate::verify_api_tokens_end_with_reset_and_deactivation(&repo).await;
+        crate::verify_reset_link_and_recovery_end_api_tokens(&repo).await;
     }
 
     #[tokio::test]

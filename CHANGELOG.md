@@ -6,6 +6,19 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.48.2] - 2026-12-20
+
+### Fixed
+
+- Changing the status of, or deleting, a form submission needs the inbox read rights of its form.
+  Before, any role that could update content could do it by ID. A submission is changed only
+  through the form it belongs to.
+- A password reset through the emailed link ends the account's API tokens, as an administrator
+  reset already did. Admin recovery ends them too. Before, a token issued before the reset kept
+  working.
+- `meta.has_next` is true when a page of 100 records has more behind it. Before, it was always
+  false at the maximum page size.
+
 ## [0.48.1] - 2026-12-20
 
 ### Fixed
