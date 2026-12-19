@@ -1509,6 +1509,55 @@ collections:
 }
 
 #[tokio::test]
+async fn published_composition_strips_hidden_fields_without_the_caller() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    permissions:
+      hidden_from_public: [internal_notes]
+    fields:
+      title: {type: text}
+      internal_notes: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    // The caller passes the unstripped record, as a regression in a handler would.
+    let record = service
+        .create_draft(
+            "articles",
+            json!({"title": "Visible", "internal_notes": "render-secret"}),
+        )
+        .await
+        .unwrap();
+    let template = "{{ record.data.title }}|{{ record.data.internal_notes }}";
+    let published = service
+        .render_composition(template, &record, RenderMode::Published)
+        .await
+        .unwrap();
+    assert!(published.contains("Visible"), "{published}");
+    assert!(!published.contains("render-secret"), "{published}");
+    let draft = service
+        .render_composition(template, &record, RenderMode::Draft)
+        .await
+        .unwrap();
+    assert!(
+        draft.contains("render-secret"),
+        "editors preview keeps hidden fields: {draft}"
+    );
+}
+
+#[tokio::test]
 async fn webhook_payloads_leave_out_fields_hidden_from_the_public() {
     let yaml = "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    permissions:\n      hidden_from_public: [internal_notes]\n    fields:\n      title: {type: text}\n      internal_notes: {type: text}\nwebhooks:\n  - name: rebuild\n    url: http://127.0.0.1:9/hook\n    events: [record.published]\n";
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());

@@ -300,6 +300,15 @@ impl ContentService {
         record: &Record,
         mode: RenderMode,
     ) -> Result<String, Box<dyn Error + Send + Sync>> {
+        // A published render never trusts its caller to have stripped the record: the
+        // public view is applied here, before any component or template value is read.
+        let public_copy;
+        let record = if mode == RenderMode::Published {
+            public_copy = self.public_record_view(record.clone());
+            &public_copy
+        } else {
+            record
+        };
         let mut components = BTreeMap::new();
         let mut unresolved = Vec::new();
         let mut cache: HashMap<&str, Option<Record>> = HashMap::new();

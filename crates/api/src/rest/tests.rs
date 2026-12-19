@@ -3286,6 +3286,164 @@ collections:
 }
 
 #[tokio::test]
+async fn hidden_value_stays_out_of_public_expansions() {
+    const SECRET: &str = "expand-secret";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text, required: true}
+      private_note: {type: text}
+    permissions:
+      hidden_from_public: [private_note]
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      author: {type: relation, to: authors}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let author = service
+        .create_draft(
+            "authors",
+            serde_json::json!({"name": "Ada", "private_note": SECRET}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&author.id).await.unwrap());
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Expanded", "author": author.id}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/content/articles/{}?expand=author",
+                article.id
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["_expanded"]["author"]["data"]["name"], "Ada", "{body}");
+    assert!(
+        !body.to_string().contains(SECRET),
+        "expansion leaked: {body}"
+    );
+}
+
+#[tokio::test]
+async fn hidden_value_stays_out_of_public_html() {
+    const SECRET: &str = "html-secret";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    permissions:
+      hidden_from_public: [internal_notes]
+    fields:
+      title: {type: text}
+      internal_notes: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Page", "internal_notes": SECRET}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+    let template =
+        std::env::temp_dir().join(format!("seder-html-matrix-{}.html", std::process::id()));
+    std::fs::write(
+        &template,
+        "{{ record.data.title }}|{{ record.data.internal_notes }}",
+    )
+    .unwrap();
+
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        template.clone(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/articles/{}", article.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&template);
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("Page"), "{html}");
+    assert!(!html.contains(SECRET), "public HTML leaked: {html}");
+}
+
+#[tokio::test]
 async fn rest_update_keeps_fields_the_client_omits() {
     let (app, _repo, admin_token, _editor_token, _viewer_token) = setup().await;
     let (status, _, created) = send_json(
