@@ -1630,37 +1630,74 @@ fn schema_for_clients(registry: &schema::Registry) -> Value {
     value
 }
 
+/// Keys of the registry an MCP client may read. Anything not listed is withheld, so a
+/// key added to the schema later stays private until it is reviewed and listed here.
+const REGISTRY_KEYS: &[&str] = &[
+    "locales",
+    "collections",
+    "singletons",
+    "taxonomies",
+    "components",
+    "forms",
+    "webhooks",
+];
+/// Keys of a content type an MCP client may read. Constants, permissions and preview
+/// URLs are withheld: they can carry hidden values, tokens or internal addresses.
+const CONTENT_TYPE_KEYS: &[&str] = &[
+    "name",
+    "singular_name",
+    "fields",
+    "taxonomies",
+    "versioning",
+    "hierarchical",
+    "seo",
+    "label",
+    "localisation",
+    "workflow",
+    "publish_on_approve",
+];
+/// Keys of a form an MCP client may read. Notification addresses, endpoint URLs and
+/// inbox roles are withheld.
+const FORM_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "submit_label",
+    "confirmation",
+    "honeypot",
+    "retention_days",
+    "fields",
+];
+/// Keys of a webhook an MCP client may read. Its URL and signing secret are withheld.
+const WEBHOOK_KEYS: &[&str] = &["name", "events", "types"];
+
+/// Keeps only the listed keys of a JSON object; other values are left as they are.
+fn keep_keys(value: &mut Value, keys: &[&str]) {
+    if let Some(map) = value.as_object_mut() {
+        map.retain(|key, _| keys.contains(&key.as_str()));
+    }
+}
+
 fn redact_registry(value: &mut Value) {
+    keep_keys(value, REGISTRY_KEYS);
     for section in ["collections", "singletons", "taxonomies", "components"] {
         if let Some(types) = value.get_mut(section).and_then(Value::as_object_mut) {
             types.values_mut().for_each(redact_record_type);
         }
     }
     if let Some(forms) = value.get_mut("forms").and_then(Value::as_object_mut) {
-        for form in forms.values_mut() {
-            if let Some(form) = form.as_object_mut() {
-                form.remove("notify");
-                form.remove("webhook_url");
-                form.remove("inbox_roles");
-            }
-        }
+        forms
+            .values_mut()
+            .for_each(|form| keep_keys(form, FORM_KEYS));
     }
     if let Some(hooks) = value.get_mut("webhooks").and_then(Value::as_array_mut) {
-        for hook in hooks {
-            if let Some(hook) = hook.as_object_mut() {
-                hook.remove("url");
-                hook.remove("secret");
-            }
-        }
+        hooks
+            .iter_mut()
+            .for_each(|hook| keep_keys(hook, WEBHOOK_KEYS));
     }
 }
 
 fn redact_record_type(value: &mut Value) {
-    if let Some(record_type) = value.as_object_mut() {
-        record_type.remove("constants");
-        record_type.remove("permissions");
-        record_type.remove("preview_url");
-    }
+    keep_keys(value, CONTENT_TYPE_KEYS);
 }
 
 #[cfg(test)]
@@ -1842,5 +1879,24 @@ webhooks:
         let text = value.to_string();
         assert_no_leaks(&text);
         assert!(value["fields"]["title"].is_object());
+    }
+}
+
+#[cfg(test)]
+mod schema_allowlist_tests {
+    use super::*;
+
+    /// A key added to the schema later is withheld until it is listed, not shown by default.
+    #[test]
+    fn unlisted_content_type_keys_are_withheld() {
+        let mut value = json!({
+            "name": "Articles",
+            "fields": {"title": {"type": "text"}},
+            "future_internal_setting": "do-not-expose"
+        });
+        redact_record_type(&mut value);
+        assert!(value.get("future_internal_setting").is_none());
+        assert_eq!(value["name"], "Articles");
+        assert!(value.get("fields").is_some());
     }
 }
