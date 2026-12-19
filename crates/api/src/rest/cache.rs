@@ -75,29 +75,28 @@ pub(super) async fn public_record_response(
     };
 
     if expand_specs.is_empty() {
-        // The record alone decides the representation, so its revision is a valid tag.
-        // A locale changes the body without changing the revision, so it is part of the tag.
-        let locale_tag: String = locale
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        let suffix = if is_markdown { "-md" } else { "" };
-        let locale_suffix = if locale_tag.is_empty() {
-            String::new()
-        } else {
-            format!("-l{locale_tag}")
-        };
-        let etag = format!("\"{}{suffix}{locale_suffix}\"", resolved.record.revision);
-        if if_none_match_matches(headers, &etag) {
-            return not_modified_response(cache_control, &etag);
-        }
+        // The tag is a digest of the exact body. A revision alone is not enough: a
+        // translation publish, a schema change or a hidden-field change alters the body
+        // while the record's revision stays the same.
         let response = if is_markdown {
             crate::llms::markdown_record_response(&state.content_registry, &resolved, true)
         } else {
             (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
         };
-        return with_cache_headers(response, cache_control, &etag);
+        let (parts, body) = response.into_parts();
+        let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+            Ok(bytes) => bytes,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        let etag = body_etag(&bytes);
+        if if_none_match_matches(headers, &etag) {
+            return not_modified_response(cache_control, &etag);
+        }
+        return with_cache_headers(
+            Response::from_parts(parts, axum::body::Body::from(bytes)),
+            cache_control,
+            &etag,
+        );
     }
 
     // Expanded output depends on other records, which can change while this record's
@@ -105,14 +104,7 @@ pub(super) async fn public_record_response(
     let mut rest_record = RestRecord::from(resolved);
     expand_rest_record(state, &mut rest_record, locale, &expand_specs).await;
     let body = serde_json::to_vec(&rest_record).unwrap_or_default();
-    let digest = <sha2::Sha256 as sha2::Digest>::digest(&body);
-    let etag = format!(
-        "\"{}\"",
-        digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
+    let etag = body_etag(&body);
     if if_none_match_matches(headers, &etag) {
         return not_modified_response(cache_control, &etag);
     }
@@ -144,4 +136,16 @@ fn with_cache_headers(mut response: Response, cache_control: HeaderValue, etag: 
         h.insert(header::ETAG, value);
     }
     response
+}
+
+/// A strong ETag: SHA-256 of the exact bytes sent.
+fn body_etag(body: &[u8]) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(body);
+    format!(
+        "\"{}\"",
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    )
 }
