@@ -707,6 +707,7 @@ pub trait Repository: Send + Sync {
         due: &DuePublication,
         now: i64,
         references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn fail_due_publication(
         &self,
@@ -1502,12 +1503,12 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     assert!(!due[0].expires);
     assert_eq!(due[0].data, Some(json!({"title": "Pinned"})));
     assert!(repo
-        .apply_due_publication(&due[0], 100, Vec::new())
+        .apply_due_publication(&due[0], 100, Vec::new(), None)
         .await
         .unwrap());
     // Applying the same action twice does nothing.
     assert!(!repo
-        .apply_due_publication(&due[0], 100, Vec::new())
+        .apply_due_publication(&due[0], 100, Vec::new(), None)
         .await
         .unwrap());
     let published = repo.read_published(id).await.unwrap().unwrap();
@@ -1521,7 +1522,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     let due = repo.due_publications(200, 10).await.unwrap();
     assert!(due[0].expires);
     assert!(repo
-        .apply_due_publication(&due[0], 200, Vec::new())
+        .apply_due_publication(&due[0], 200, Vec::new(), None)
         .await
         .unwrap());
     assert!(repo.read_published(id).await.unwrap().is_none());
@@ -1536,7 +1537,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     let due = repo.due_publications(500, 10).await.unwrap();
     assert_eq!(due.len(), 1);
     assert!(due[0].expires);
-    repo.apply_due_publication(&due[0], 500, Vec::new())
+    repo.apply_due_publication(&due[0], 500, Vec::new(), None)
         .await
         .unwrap();
     let after = state(repo, &late.id).await;

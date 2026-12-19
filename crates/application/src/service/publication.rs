@@ -198,6 +198,65 @@ impl ContentService {
         }
     }
 
+    /// Checks a scheduled publish when it is due, not only when it was set. The
+    /// scheduled revision must still be approved (if the type has a workflow), and its
+    /// slugs must still be free. Returns the references and slug claims to write.
+    async fn prepare_scheduled_publish(
+        &self,
+        action: &storage::DuePublication,
+    ) -> Result<
+        (
+            Vec<storage::RelationReference>,
+            Option<Vec<storage::SlugClaim>>,
+        ),
+        ApplicationError,
+    > {
+        let data = action
+            .data
+            .as_ref()
+            .ok_or(ApplicationError::InvalidSchedule(
+                "The scheduled revision is unavailable.",
+            ))?;
+        let record = self
+            .repository
+            .read(&action.id)
+            .await
+            .map_err(ApplicationError::Storage)?
+            .ok_or(ApplicationError::InvalidSchedule(
+                "The record is no longer active.",
+            ))?;
+        if self.requires_review(&action.record_type) {
+            let approved = self
+                .repository
+                .review_state(&action.id)
+                .await
+                .map_err(ApplicationError::Storage)?
+                .is_some_and(|review| {
+                    review.status == storage::ReviewStatus::Approved
+                        && Some(review.revision) == action.revision
+                });
+            if !approved {
+                return Err(ApplicationError::ReviewRequired);
+            }
+        }
+        self.check_slug_uniqueness(
+            &action.record_type,
+            data,
+            record.locale.as_deref(),
+            Some(&action.id),
+        )
+        .await?;
+        let references = self.validate_shape(&action.record_type, data)?;
+        let claims = self.slug_claims(
+            &action.record_type,
+            data,
+            storage::ClaimScope::Record,
+            storage::ClaimSource::Published,
+            record.locale.as_deref(),
+        );
+        Ok((references, Some(claims)))
+    }
+
     pub async fn apply_due_schedules(&self, now: i64) -> Result<(), ApplicationError> {
         const BATCH: i64 = 50;
         loop {
@@ -208,21 +267,15 @@ impl ContentService {
                 .map_err(ApplicationError::Storage)?;
             let full = due.len() == BATCH as usize;
             for action in due {
-                let references = if action.expires {
-                    Ok(Vec::new())
+                let prepared = if action.expires {
+                    Ok((Vec::new(), None))
                 } else {
-                    action
-                        .data
-                        .as_ref()
-                        .ok_or(ApplicationError::InvalidSchedule(
-                            "The scheduled revision is unavailable.",
-                        ))
-                        .and_then(|data| self.validate_shape(&action.record_type, data))
+                    self.prepare_scheduled_publish(&action).await
                 };
-                let result = match references {
-                    Ok(references) => self
+                let result = match prepared {
+                    Ok((references, claims)) => self
                         .repository
-                        .apply_due_publication(&action, now, references)
+                        .apply_due_publication(&action, now, references, claims)
                         .await
                         .map_err(record_write_error)
                         .map(|_| ()),
@@ -249,6 +302,9 @@ impl ContentService {
                         .join("; "),
                     Err(ApplicationError::InvalidRelation(message)) => message,
                     Err(ApplicationError::InvalidSchedule(message)) => message.to_string(),
+                    Err(ApplicationError::ReviewRequired) => {
+                        "The scheduled revision is not approved.".to_owned()
+                    }
                     Err(error) => return Err(error),
                 };
                 self.repository
