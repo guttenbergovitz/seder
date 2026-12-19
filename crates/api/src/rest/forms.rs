@@ -145,30 +145,35 @@ pub(super) async fn submit_form(
         return map_app_error(error);
     }
 
-    // Non-blocking notifications: SMTP email + optional webhook.
-    let form_clone = form.clone();
-    let form_key_clone = form_key.clone();
-    let submission_clone = submission.clone();
-    tokio::spawn(async move {
-        let mailer = application::mailer::Mailer::from_env();
-        if let Err(error) = mailer
-            .send_form_notification(&form_key_clone, &form_clone, &submission_clone)
-            .await
+    // The webhook is queued in the durable delivery table before the response, so a
+    // restart after the submission is stored does not lose it.
+    if let Some(webhook_url) = &form.webhook_url {
+        if let Err(error) = application::webhooks::enqueue_form_webhook(
+            state.service.repository().as_ref(),
+            webhook_url,
+            &form_key,
+            &submission,
+        )
+        .await
         {
-            eprintln!("form email notification failed for '{form_key_clone}': {error}");
+            eprintln!("form webhook could not be queued for '{form_key}': {error}");
         }
-        if let Some(webhook_url) = &form_clone.webhook_url {
-            if let Err(error) = application::mailer::send_form_webhook(
-                webhook_url,
-                &form_key_clone,
-                &submission_clone,
-            )
-            .await
-            {
-                eprintln!("form webhook failed for '{form_key_clone}': {error}");
-            }
+    }
+
+    // Email is queued in the same durable table, so a restart does not lose it.
+    let mailer = application::mailer::Mailer::from_env();
+    if mailer.is_configured() {
+        if let Err(error) = application::webhooks::enqueue_form_email(
+            state.service.repository().as_ref(),
+            &form_key,
+            &form,
+            &submission,
+        )
+        .await
+        {
+            eprintln!("form email could not be queued for '{form_key}': {error}");
         }
-    });
+    }
 
     (
         StatusCode::CREATED,
