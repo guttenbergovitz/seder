@@ -155,6 +155,14 @@ pub async fn run_migrations(
         }
     }
 
+    // Check every pending operation against the schema before writing anything, so a
+    // refused operation does not leave earlier migrations half applied.
+    for migration in &pending {
+        for op in &migration.spec.operations {
+            check_operation(registry, op)?;
+        }
+    }
+
     for migration in pending {
         for op in &migration.spec.operations {
             let (rec_count, trans_count) = apply_operation(repository, op, dry_run).await?;
@@ -206,34 +214,38 @@ async fn apply_operation(
         let mut record_changed = false;
         match op {
             MigrationOp::RenameField { from, to, .. } => {
-                if rename_in_object(&mut draft, from, to) {
+                if rename_in_object(&mut draft, from, to)? {
                     record_changed = true;
                 }
                 if let Some(pub_val) = published.as_mut() {
-                    if rename_in_object(pub_val, from, to) {
+                    if rename_in_object(pub_val, from, to)? {
                         record_changed = true;
                     }
                 }
                 for translation in translations {
                     let mut t_draft = translation.data.clone();
                     let mut t_pub = translation.published_data.clone();
-                    let mut t_changed = rename_in_object(&mut t_draft, from, to);
+                    let mut t_changed = rename_in_object(&mut t_draft, from, to)?;
                     if let Some(pub_val) = t_pub.as_mut() {
-                        if rename_in_object(pub_val, from, to) {
+                        if rename_in_object(pub_val, from, to)? {
                             t_changed = true;
                         }
                     }
                     if t_changed {
                         translations_updated += 1;
                         if !dry_run {
-                            repository
+                            let written = repository
                                 .rewrite_translation_snapshots(
                                     &record.id,
                                     &translation.locale,
+                                    translation.revision,
                                     &t_draft,
                                     t_pub.as_ref(),
                                 )
                                 .await?;
+                            if !written {
+                                return Err(changed_during_migration(&record.id).into());
+                            }
                         }
                     }
                 }
@@ -259,14 +271,18 @@ async fn apply_operation(
                     if t_changed {
                         translations_updated += 1;
                         if !dry_run {
-                            repository
+                            let written = repository
                                 .rewrite_translation_snapshots(
                                     &record.id,
                                     &translation.locale,
+                                    translation.revision,
                                     &t_draft,
                                     t_pub.as_ref(),
                                 )
                                 .await?;
+                            if !written {
+                                return Err(changed_during_migration(&record.id).into());
+                            }
                         }
                     }
                 }
@@ -321,14 +337,18 @@ async fn apply_operation(
                         if t_changed {
                             translations_updated += 1;
                             if !dry_run {
-                                repository
+                                let written = repository
                                     .rewrite_translation_snapshots(
                                         &record.id,
                                         &translation.locale,
+                                        translation.revision,
                                         &t_draft,
                                         t_pub.as_ref(),
                                     )
                                     .await?;
+                                if !written {
+                                    return Err(changed_during_migration(&record.id).into());
+                                }
                             }
                         }
                     }
@@ -341,9 +361,17 @@ async fn apply_operation(
         if record_changed {
             records_updated += 1;
             if !dry_run {
-                repository
-                    .rewrite_record_snapshots(&record.id, &draft, published.as_ref())
+                let written = repository
+                    .rewrite_record_snapshots(
+                        &record.id,
+                        record.revision,
+                        &draft,
+                        published.as_ref(),
+                    )
                     .await?;
+                if !written {
+                    return Err(changed_during_migration(&record.id).into());
+                }
             }
         }
     }
@@ -351,18 +379,68 @@ async fn apply_operation(
     Ok((records_updated, translations_updated))
 }
 
-fn rename_in_object(value: &mut Value, from: &str, to: &str) -> bool {
+fn changed_during_migration(id: &str) -> String {
+    format!("record '{id}' changed while the migration ran; nothing was written for it, rerun the migration")
+}
+
+/// Rejects an operation that contradicts the schema it runs against. Disabling
+/// `localized` strips overlay values, which is only safe when the schema has
+/// already stopped localising that field.
+fn check_operation(
+    registry: &Registry,
+    op: &MigrationOp,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let record_type = match op {
+        MigrationOp::RenameField { record_type, .. }
+        | MigrationOp::ConvertField { record_type, .. }
+        | MigrationOp::ToggleLocalized { record_type, .. } => record_type,
+    };
+    let definition = registry
+        .get_type(record_type)
+        .ok_or_else(|| format!("migration targets unknown content type '{record_type}'"))?;
+    if let MigrationOp::ToggleLocalized {
+        field, localized, ..
+    } = op
+    {
+        let current = definition
+            .fields
+            .get(field)
+            .ok_or_else(|| format!("'{record_type}' has no field '{field}' to toggle"))?;
+        if current.is_localized() != *localized {
+            return Err(format!(
+                "toggle_localized {localized} for '{record_type}.{field}' refused: the schema says localized = {}; update the schema first",
+                current.is_localized()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Renames `from` to `to` inside one stored object. A record that already holds
+/// `to` is refused: keeping one of the two values would silently drop the other.
+fn rename_in_object(
+    value: &mut Value,
+    from: &str,
+    to: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let Some(obj) = value.as_object_mut() else {
-        return false;
+        return Ok(false);
     };
     if !obj.contains_key(from) {
-        return false;
+        return Ok(false);
+    }
+    if obj.contains_key(to) {
+        return Err(format!(
+            "rename_field '{from}' -> '{to}' refused: the target field already holds a value"
+        )
+        .into());
     }
     if let Some(moved) = obj.remove(from) {
-        obj.entry(to.to_owned()).or_insert(moved);
-        return true;
+        obj.insert(to.to_owned(), moved);
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 fn convert_in_object(
@@ -615,5 +693,60 @@ operations:
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rename_guard_tests {
+    use super::rename_in_object;
+    use serde_json::json;
+
+    #[test]
+    fn rename_onto_existing_field_is_refused_and_keeps_both_values() {
+        let mut value = json!({"old": "a", "new": "b"});
+        assert!(rename_in_object(&mut value, "old", "new").is_err());
+        assert_eq!(value, json!({"old": "a", "new": "b"}));
+    }
+
+    #[test]
+    fn rename_moves_a_value_when_the_target_is_free() {
+        let mut value = json!({"old": "a"});
+        assert!(rename_in_object(&mut value, "old", "new").unwrap());
+        assert_eq!(value, json!({"new": "a"}));
+    }
+}
+
+#[cfg(test)]
+mod toggle_guard_tests {
+    use super::{check_operation, MigrationOp};
+    use schema::Registry;
+
+    #[test]
+    fn disabling_localisation_is_refused_while_the_schema_still_localises() {
+        let registry = Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, localized: true}
+"#,
+        )
+        .unwrap();
+        let disable = MigrationOp::ToggleLocalized {
+            record_type: "articles".into(),
+            field: "title".into(),
+            localized: false,
+            prefer_locale: None,
+        };
+        assert!(check_operation(&registry, &disable).is_err());
+        let enable = MigrationOp::ToggleLocalized {
+            record_type: "articles".into(),
+            field: "title".into(),
+            localized: true,
+            prefer_locale: None,
+        };
+        assert!(check_operation(&registry, &enable).is_ok());
     }
 }
