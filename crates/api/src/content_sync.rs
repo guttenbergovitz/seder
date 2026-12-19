@@ -594,8 +594,22 @@ fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&st
         if let Some(b) = branch {
             cmd.arg(b);
         }
-        if !matches!(cmd.status(), Ok(s) if s.success()) {
-            eprintln!("Git mirror: `git push` failed in {}", dir.display());
+        // Transient network failures are retried; the commit is already local, so a
+        // push that finally succeeds carries every earlier commit too.
+        let attempts = 4;
+        for attempt in 1..=attempts {
+            let pushed = matches!(cmd.status(), Ok(s) if s.success());
+            if pushed {
+                break;
+            }
+            if attempt == attempts {
+                eprintln!(
+                    "Git mirror: `git push` failed in {} after {attempts} attempts",
+                    dir.display()
+                );
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2u64.pow(attempt)));
         }
     }
 }
