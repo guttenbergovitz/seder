@@ -36,6 +36,10 @@ impl ContentService {
             self.index_record(record, SearchScope::Draft).await;
             self.emit_webhooks(schema::WebhookEvent::RecordPublished, record)
                 .await;
+            self.notify_change(format!(
+                "content({}): publish {}",
+                record.record_type, record.id
+            ));
             Ok(())
         } else {
             Err(ApplicationError::PublicationConflict)
@@ -63,6 +67,7 @@ impl ContentService {
             if let Some(record) = record_snapshot {
                 self.emit_webhooks(schema::WebhookEvent::RecordUnpublished, &record)
                     .await;
+                self.notify_change(format!("content({}): unpublish {}", record.record_type, id));
             }
         }
         Ok(unpublished)

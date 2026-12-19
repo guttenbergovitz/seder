@@ -1553,3 +1553,34 @@ singletons:
     assert!(service.restore_record(&first.id).await.is_err());
     assert!(service.read_trashed(&first.id).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn every_publication_reaches_the_change_notifier() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    service.set_change_notifier(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let record = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    service.publish(&record.id).await.unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    service.unpublish(&record.id).await.unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+}

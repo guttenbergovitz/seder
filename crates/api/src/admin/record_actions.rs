@@ -311,9 +311,6 @@ pub(super) async fn publish_record(
                     serde_json::json!({}),
                 )
                 .await;
-            if let Some(mirror) = &state.git_mirror {
-                mirror.notify(format!("content({record_type}): publish {id}"));
-            }
             Redirect::to(&format!("/admin/records/{id}/edit")).into_response()
         }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
