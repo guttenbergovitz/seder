@@ -2419,3 +2419,28 @@ async fn publish_document_refuses_a_stale_expected_revision() {
         .await;
     assert!(!stale.errors.is_empty(), "stale publish must be refused");
 }
+
+#[tokio::test]
+async fn graphql_refuses_alias_amplification_beyond_the_complexity_limit() {
+    let schema = graphql::limited_schema_builder()
+        .data(Arc::new(
+            Registry::from_yaml("collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n").unwrap(),
+        ))
+        .finish();
+    let query = format!(
+        "{{ {} }}",
+        (0..graphql::MAX_QUERY_COMPLEXITY + 500)
+            .map(|n| format!("a{n}: listDocuments(type: \"articles\") {{ id }}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let response = schema.execute(query).await;
+    assert!(
+        response
+            .errors
+            .iter()
+            .any(|e| e.message.to_lowercase().contains("complex")),
+        "{:?}",
+        response.errors
+    );
+}

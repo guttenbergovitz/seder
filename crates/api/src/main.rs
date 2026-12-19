@@ -435,7 +435,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
 }
 
 fn build_schema(registry: Arc<Registry>, service: Arc<ContentService>) -> AppSchema {
-    Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+    graphql::limited_schema_builder()
         .data(registry)
         .data(service)
         .finish()

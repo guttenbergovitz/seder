@@ -960,3 +960,16 @@ fn warn_implicit_publish(ctx: &Context<'_>, publish: Option<bool>) {
         );
     }
 }
+
+/// Depth and complexity limits for every GraphQL schema. Complexity counts aliased
+/// fields too, so repeating an expensive list query under many aliases is refused
+/// before it runs.
+pub const MAX_QUERY_DEPTH: usize = 12;
+pub const MAX_QUERY_COMPLEXITY: usize = 2_000;
+
+pub fn limited_schema_builder(
+) -> async_graphql::SchemaBuilder<QueryRoot, MutationRoot, async_graphql::EmptySubscription> {
+    async_graphql::Schema::build(QueryRoot, MutationRoot, async_graphql::EmptySubscription)
+        .limit_depth(MAX_QUERY_DEPTH)
+        .limit_complexity(MAX_QUERY_COMPLEXITY)
+}
