@@ -6,6 +6,14 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.48.1] - 2026-12-20
+
+### Fixed
+
+- `seder roles`, `seder content`, `seder migrate`, `seder schema-plan`, `seder reset-admin` and
+  `seder reset-totp` were refused as unknown commands in 0.48.0. They run again. Commands are
+  checked against an explicit list, and a test keeps that list in step with the handlers.
+
 ## [0.48.0] - 2026-12-19
 
 ### Added
