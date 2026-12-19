@@ -28,6 +28,22 @@ use graphql::{AuthenticatedRole, MutationAccess, MutationRoot, QueryRoot};
 
 pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
+/// Every subcommand `main` handles before starting the server. A word not listed here is
+/// refused, so a mistyped command never starts the server. A test checks this list against
+/// the handlers, so a new subcommand cannot be left out.
+const SUBCOMMANDS: &[&str] = &[
+    "init",
+    "migrate",
+    "schema-plan",
+    "content",
+    "codegen",
+    "backup",
+    "roles",
+    "reset-admin",
+    "reset-totp",
+    "reindex-search",
+];
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
@@ -39,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -92,7 +108,11 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
 
     // Only a bare `seder` starts the server; a mistyped command must not.
     if let Some(unknown) = args.get(1) {
-        return Err(format!("unknown command '{unknown}'; run `seder --help` for usage").into());
+        if !SUBCOMMANDS.contains(&unknown.as_str()) {
+            return Err(
+                format!("unknown command '{unknown}'; run `seder --help` for usage").into(),
+            );
+        }
     }
     let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
@@ -301,6 +321,13 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let service = Arc::new(
         ContentService::new(registry.clone(), repository.clone()).with_media_store(media_store),
     );
+    if args.get(1).map(String::as_str) == Some("reindex-search") {
+        // Rebuilds the search index from stored data. Nothing is republished, and no
+        // webhook fires. Use it after a failed index write, reported at startup or in logs.
+        let count = service.reindex_search().await?;
+        println!("Reindexed {count} search rows.");
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("content") {
         content_sync::run_cli(&service, &registry, &args).await?;
         return Ok(());
@@ -571,5 +598,31 @@ mod switch_tests {
             assert!(parse_switch("X", on).unwrap(), "{on} must enable");
         }
         assert!(parse_switch("ENABLE_PUBLIC_HTML", "of").is_err());
+    }
+}
+
+#[cfg(test)]
+mod subcommand_tests {
+    use super::SUBCOMMANDS;
+
+    /// Every command word `main` handles is in SUBCOMMANDS, so none is refused as unknown.
+    #[test]
+    fn every_handled_subcommand_is_accepted() {
+        let source = include_str!("main.rs");
+        let handled: std::collections::BTreeSet<&str> = source
+            .split("Some(\"")
+            .skip(1)
+            .chain(source.split("== Some(\"").skip(1))
+            .filter_map(|chunk| chunk.split('"').next())
+            // Flags such as --help and --version are handled before the list applies.
+            .filter(|word| {
+                !word.starts_with('-') && word.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            })
+            .collect();
+        let missing: Vec<&&str> = handled
+            .iter()
+            .filter(|word| !SUBCOMMANDS.contains(word))
+            .collect();
+        assert!(missing.is_empty(), "handled but not accepted: {missing:?}");
     }
 }
