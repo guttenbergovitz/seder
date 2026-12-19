@@ -17,6 +17,9 @@ to the product contract.
 
 ### Fixed
 
+- `seder roles`, `seder content`, `seder migrate`, `seder schema-plan`, `seder reset-admin` and
+  `seder reset-totp` were refused as unknown commands in 0.48.0. They run again. Commands are
+  checked against an explicit list, and a test keeps that list in step with the handlers.
 - The MCP schema view keeps only listed keys at every field depth, including nested fields,
   blocks, admin layout, form fields and localisation. A key added to the schema later is withheld
   until it is listed.
