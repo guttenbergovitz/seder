@@ -428,6 +428,20 @@ pub async fn import_dir(
         }
     }
 
+    // Every base record is validated before anything is written, so one bad item cannot
+    // leave earlier items in the store. Translations are checked when they are saved.
+    for item in &parsed_files {
+        let exists = service.repository().read(&item.id).await?.is_some();
+        service
+            .validate_draft_dry_run(
+                &item.record_type,
+                item.data.clone(),
+                None,
+                exists.then_some(item.id.as_str()),
+            )
+            .await?;
+    }
+
     if dry_run {
         for item in &parsed_files {
             records_imported += 1;
@@ -653,6 +667,61 @@ mod tests {
     use super::*;
     use serde_json::json;
     use storage::{sqlite::SqliteRepository, Repository};
+
+    #[tokio::test]
+    async fn import_refuses_a_bad_item_before_writing_any_item() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true, max_length: 8}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source);
+        source_service
+            .create_draft("articles", json!({"title": "Good"}))
+            .await
+            .unwrap();
+        source_service
+            .create_draft("articles", json!({"title": "Bad"}))
+            .await
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("seder-import-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        export_dir(
+            &source_service,
+            &registry,
+            &tmp,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        // Make one file hold a title the schema refuses.
+        for entry in fs::read_dir(tmp.join("articles")).unwrap() {
+            let path = entry.unwrap().path();
+            let text = fs::read_to_string(&path).unwrap();
+            if text.contains("Bad") {
+                fs::write(&path, text.replace("Bad", "Far too long for the schema")).unwrap();
+            }
+        }
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let target_service = ContentService::new(registry.clone(), target.clone());
+        let result = import_dir(&target_service, &registry, &tmp, false).await;
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(result.is_err(), "a bad item must refuse the import");
+        assert!(
+            target.list("articles", 10, 0).await.unwrap().is_empty(),
+            "the good item was written before the bad one was refused"
+        );
+    }
 
     #[tokio::test]
     async fn published_only_export_drops_hidden_fields_from_translations() {
