@@ -6,7 +6,7 @@ use crate::{
     Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
     SortOptions, TrashedRecord, UpdateRecord, User,
 };
-use crate::{ClaimSource, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery};
+use crate::{ClaimScope, ClaimSource, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -187,11 +187,35 @@ fn ensure_user_column(
     Ok(())
 }
 
+/// Publishing a translation copies its draft claims to the published source. Storage
+/// copies rather than asking the application, because the draft already passed the
+/// clash check against every source.
+fn copy_translation_claims(
+    conn: &Connection,
+    record_id: &str,
+    locale: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    conn.execute(
+        "DELETE FROM slug_claims
+         WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2 AND source = 'published'",
+        params![record_id, locale],
+    )?;
+    conn.execute(
+        "INSERT INTO slug_claims (record_type, scope, locale, field, value, source, record_id)
+         SELECT record_type, scope, locale, field, value, 'published', record_id FROM slug_claims
+         WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2 AND source = 'draft'",
+        params![record_id, locale],
+    )?;
+    Ok(())
+}
+
 /// Replaces one source's slug claims for a record. Runs inside the caller's write
 /// transaction, so a clash rolls the whole write back.
 fn write_slug_claims(
     conn: &Connection,
     record_id: &str,
+    scope: &str,
+    locale: Option<&str>,
     source: &str,
     claims: &[SlugClaim],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -201,14 +225,23 @@ fn write_slug_claims(
         |row| row.get(0),
     )?;
     conn.execute(
-        "DELETE FROM slug_claims WHERE record_id = ?1 AND source = ?2",
-        params![record_id, source],
+        "DELETE FROM slug_claims
+         WHERE record_id = ?1 AND scope = ?2 AND source = ?3 AND (?4 IS NULL OR locale = ?4)",
+        params![record_id, scope, source, locale],
     )?;
     for claim in claims {
         let held: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM slug_claims
-             WHERE record_type = ?1 AND locale = ?2 AND field = ?3 AND value = ?4 AND record_id <> ?5)",
-            params![&record_type, &claim.locale, &claim.field, &claim.value, record_id],
+             WHERE record_type = ?1 AND scope = ?2 AND locale = ?3 AND field = ?4 AND value = ?5
+               AND record_id <> ?6)",
+            params![
+                &record_type,
+                scope,
+                &claim.locale,
+                &claim.field,
+                &claim.value,
+                record_id
+            ],
             |row| row.get(0),
         )?;
         if held {
@@ -218,9 +251,9 @@ fn write_slug_claims(
             }));
         }
         conn.execute(
-            "INSERT OR IGNORE INTO slug_claims (record_type, locale, field, value, source, record_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![&record_type, &claim.locale, &claim.field, &claim.value, source, record_id],
+            "INSERT OR IGNORE INTO slug_claims (record_type, scope, locale, field, value, source, record_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&record_type, scope, &claim.locale, &claim.field, &claim.value, source, record_id],
         )?;
     }
     Ok(())
@@ -394,12 +427,13 @@ impl SqliteRepository {
                     ON record_translations(locale);
                 CREATE TABLE IF NOT EXISTS slug_claims (
                     record_type TEXT NOT NULL,
+                    scope TEXT NOT NULL,
                     locale TEXT NOT NULL,
                     field TEXT NOT NULL,
                     value TEXT NOT NULL,
                     source TEXT NOT NULL,
                     record_id TEXT NOT NULL,
-                    PRIMARY KEY (record_type, locale, field, value, source, record_id)
+                    PRIMARY KEY (record_type, scope, locale, field, value, source, record_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_slug_claims_record ON slug_claims(record_id);
                 CREATE TABLE IF NOT EXISTS audit_events (
@@ -643,17 +677,27 @@ impl Repository for SqliteRepository {
     async fn replace_slug_claims(
         &self,
         record_id: &str,
+        scope: ClaimScope,
+        locale: Option<&str>,
         source: ClaimSource,
         claims: Vec<SlugClaim>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
+        let locale = locale.map(str::to_owned);
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            write_slug_claims(&transaction, &record_id, source.as_str(), &claims)?;
+            write_slug_claims(
+                &transaction,
+                &record_id,
+                scope.as_str(),
+                locale.as_deref(),
+                source.as_str(),
+                &claims,
+            )?;
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
@@ -741,7 +785,7 @@ impl Repository for SqliteRepository {
                 params![&id_clone, &data_json_clone, &now_clone],
             )?;
                         if let Some(claims) = &claims {
-                write_slug_claims(&transaction, &id_clone, "draft", claims)?;
+                write_slug_claims(&transaction, &id_clone, "record", None, "draft", claims)?;
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
@@ -837,7 +881,7 @@ impl Repository for SqliteRepository {
                 params![&id_clone, next_revision, &data_json_clone, &now_clone],
             )?;
                         if let Some(claims) = &claims {
-                write_slug_claims(&transaction, &id_clone, "draft", claims)?;
+                write_slug_claims(&transaction, &id_clone, "record", None, "draft", claims)?;
             }
             transaction.commit()?;
 
@@ -950,7 +994,10 @@ impl Repository for SqliteRepository {
                 )?;
             }
                         if changed > 0 {
-                transaction.execute("DELETE FROM slug_claims WHERE record_id = ?1", params![&id])?;
+                transaction.execute(
+                    "DELETE FROM slug_claims WHERE record_id = ?1 AND (scope = 'record' OR source = 'published')",
+                    params![&id],
+                )?;
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
@@ -1002,7 +1049,7 @@ impl Repository for SqliteRepository {
                 params![&id],
             )?;
             if let (true, Some(claims)) = (changed > 0, &claims) {
-                write_slug_claims(&transaction, &id, "draft", claims)?;
+                write_slug_claims(&transaction, &id, "record", None, "draft", claims)?;
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
@@ -1221,7 +1268,7 @@ impl Repository for SqliteRepository {
                 params![id, now, expected],
             )?;
             if let (true, Some(claims)) = (changed > 0, &claims) {
-                write_slug_claims(&transaction, &id, "published", claims)?;
+                write_slug_claims(&transaction, &id, "record", None, "published", claims)?;
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
@@ -1265,13 +1312,13 @@ impl Repository for SqliteRepository {
                 params![&id, &data, &now, revision],
             )?;
             transaction.execute(
-                "DELETE FROM slug_claims WHERE record_id = ?1 AND source = 'draft'",
+                "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'record' AND source = 'draft'",
                 params![&id],
             )?;
             transaction.execute(
-                "INSERT INTO slug_claims (record_type, locale, field, value, source, record_id)
-                 SELECT record_type, locale, field, value, 'draft', record_id FROM slug_claims
-                 WHERE record_id = ?1 AND source = 'published'",
+                "INSERT INTO slug_claims (record_type, scope, locale, field, value, source, record_id)
+                 SELECT record_type, scope, locale, field, value, 'draft', record_id FROM slug_claims
+                 WHERE record_id = ?1 AND scope = 'record' AND source = 'published'",
                 params![&id],
             )?;
             transaction.commit()?;
@@ -3030,6 +3077,7 @@ impl Repository for SqliteRepository {
         locale: &str,
         data: &Value,
         references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
@@ -3062,6 +3110,9 @@ impl Repository for SqliteRepository {
                    updated_at = excluded.updated_at",
                 params![&record_id, &locale, &data_json, &now],
             )?;
+            if let Some(claims) = &claims {
+                write_slug_claims(&transaction, &record_id, "translation", Some(&locale), "draft", claims)?;
+            }
             let translation = transaction.query_row(
                 "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
                  FROM record_translations
@@ -3104,6 +3155,9 @@ impl Repository for SqliteRepository {
                                WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
                 params![&record_id, &locale, &now, expected_revision],
             )?;
+            if affected > 0 {
+                copy_translation_claims(&transaction, &record_id, &locale)?;
+            }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
         })
@@ -3121,10 +3175,11 @@ impl Repository for SqliteRepository {
         let now = Self::now()?;
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let affected = conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let affected = transaction.execute(
                 "UPDATE record_translations
                  SET published_revision = NULL,
                      published_data = NULL,
@@ -3132,6 +3187,12 @@ impl Repository for SqliteRepository {
                  WHERE record_id = ?1 AND locale = ?2",
                 params![&record_id, &locale, &now],
             )?;
+            transaction.execute(
+                "DELETE FROM slug_claims
+                 WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2 AND source = 'published'",
+                params![&record_id, &locale],
+            )?;
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
         })
         .await
@@ -3147,13 +3208,19 @@ impl Repository for SqliteRepository {
         let locale = locale.to_string();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let affected = conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let affected = transaction.execute(
                 "DELETE FROM record_translations WHERE record_id = ?1 AND locale = ?2",
                 params![&record_id, &locale],
             )?;
+            transaction.execute(
+                "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
+                params![&record_id, &locale],
+            )?;
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
         })
         .await
@@ -3711,6 +3778,13 @@ impl Repository for SqliteRepository {
                     expected_revision
                 ],
             )?;
+            if changed > 0 {
+                // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
+                conn.execute(
+                    "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
+                    params![&record_id, &locale],
+                )?;
+            }
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
         .await
@@ -4113,7 +4187,7 @@ mod tests {
             .unwrap();
 
         let pl = repo
-            .upsert_translation(&base.id, "pl", &json!({"title": "Cześć"}), Vec::new())
+            .upsert_translation(&base.id, "pl", &json!({"title": "Cześć"}), Vec::new(), None)
             .await
             .unwrap();
         assert_eq!(pl.revision, 1);
@@ -4132,7 +4206,7 @@ mod tests {
         assert_eq!(pl_pub.published_data.unwrap()["title"], "Cześć");
 
         let pl_v2 = repo
-            .upsert_translation(&base.id, "pl", &json!({"title": "Hej"}), Vec::new())
+            .upsert_translation(&base.id, "pl", &json!({"title": "Hej"}), Vec::new(), None)
             .await
             .unwrap();
         assert_eq!(pl_v2.revision, 2);
@@ -4504,9 +4578,15 @@ mod trash_translation_tests {
             })
             .await
             .unwrap();
-        repo.upsert_translation(&created.id, "pl", &json!({"title": "Polski"}), Vec::new())
-            .await
-            .unwrap();
+        repo.upsert_translation(
+            &created.id,
+            "pl",
+            &json!({"title": "Polski"}),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
         // A stale revision is refused, so a concurrent save cannot be published unchecked.
         assert!(!repo
             .publish_translation(&created.id, "pl", Vec::new(), Some(99))
@@ -4586,5 +4666,11 @@ mod slug_claims_tests {
     async fn slug_claims_refuse_clashes_and_release_on_trash() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn translation_slug_claims_follow_draft_published_and_trash() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_translation_slug_claims(&repo).await;
     }
 }

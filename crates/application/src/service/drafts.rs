@@ -92,6 +92,7 @@ impl ContentService {
         let claims = self.slug_claims(
             record_type,
             &data,
+            storage::ClaimScope::Record,
             storage::ClaimSource::Draft,
             locale.as_deref(),
         );
@@ -215,6 +216,7 @@ impl ContentService {
         let claims = self.slug_claims(
             &current.record_type,
             &data,
+            storage::ClaimScope::Record,
             storage::ClaimSource::Draft,
             current.locale.as_deref(),
         );
@@ -393,6 +395,7 @@ impl ContentService {
         &self,
         record_type: &str,
         data: &Value,
+        scope: storage::ClaimScope,
         source: storage::ClaimSource,
         locale: Option<&str>,
     ) -> Vec<storage::SlugClaim> {
@@ -408,6 +411,7 @@ impl ContentService {
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .map(|value| storage::SlugClaim {
+                        scope,
                         field: name.clone(),
                         locale: locale.unwrap_or("").to_owned(),
                         value: value.to_owned(),
@@ -417,9 +421,10 @@ impl ContentService {
             .collect()
     }
 
-    /// Gives every existing record its slug claims. Records whose slugs clash with
-    /// another record's claim are returned as messages and left unclaimed.
+    /// Gives every existing record and translation its slug claims. A unit that clashes
+    /// with another record's claim is reported and left unclaimed (ADR 0089).
     pub async fn backfill_slug_claims(&self) -> Result<Vec<String>, ApplicationError> {
+        use storage::{ClaimScope, ClaimSource};
         let mut problems = Vec::new();
         let types: Vec<String> = self
             .registry
@@ -428,39 +433,120 @@ impl ContentService {
             .chain(self.registry.singletons.keys())
             .cloned()
             .collect();
+        let translation_locales: Vec<String> = self
+            .registry
+            .locales
+            .as_ref()
+            .map(|locales| {
+                locales
+                    .supported
+                    .iter()
+                    .filter(|locale| **locale != locales.default)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         for record_type in &types {
             for record in self.all_records(record_type, false).await? {
                 let claims = self.slug_claims(
                     record_type,
                     &record.data,
-                    storage::ClaimSource::Draft,
+                    ClaimScope::Record,
+                    ClaimSource::Draft,
                     record.locale.as_deref(),
                 );
-                if let Err(error) = self
-                    .repository
-                    .replace_slug_claims(&record.id, storage::ClaimSource::Draft, claims)
-                    .await
-                {
-                    problems.push(format!("{}: {error}", record.id));
+                self.restore_claims(
+                    &mut problems,
+                    &record.id,
+                    ClaimScope::Record,
+                    None,
+                    ClaimSource::Draft,
+                    claims,
+                )
+                .await;
+                for locale in &translation_locales {
+                    let Some(translation) = self
+                        .repository
+                        .get_translation(&record.id, locale)
+                        .await
+                        .map_err(ApplicationError::Storage)?
+                    else {
+                        continue;
+                    };
+                    let claims = self.slug_claims(
+                        record_type,
+                        &translation.data,
+                        ClaimScope::Translation,
+                        ClaimSource::Draft,
+                        Some(locale),
+                    );
+                    self.restore_claims(
+                        &mut problems,
+                        &record.id,
+                        ClaimScope::Translation,
+                        Some(locale),
+                        ClaimSource::Draft,
+                        claims,
+                    )
+                    .await;
+                    if let Some(published) = &translation.published_data {
+                        let claims = self.slug_claims(
+                            record_type,
+                            published,
+                            ClaimScope::Translation,
+                            ClaimSource::Published,
+                            Some(locale),
+                        );
+                        self.restore_claims(
+                            &mut problems,
+                            &record.id,
+                            ClaimScope::Translation,
+                            Some(locale),
+                            ClaimSource::Published,
+                            claims,
+                        )
+                        .await;
+                    }
                 }
             }
             for record in self.all_records(record_type, true).await? {
                 let claims = self.slug_claims(
                     record_type,
                     &record.data,
-                    storage::ClaimSource::Published,
+                    ClaimScope::Record,
+                    ClaimSource::Published,
                     record.locale.as_deref(),
                 );
-                if let Err(error) = self
-                    .repository
-                    .replace_slug_claims(&record.id, storage::ClaimSource::Published, claims)
-                    .await
-                {
-                    problems.push(format!("{}: {error}", record.id));
-                }
+                self.restore_claims(
+                    &mut problems,
+                    &record.id,
+                    ClaimScope::Record,
+                    None,
+                    ClaimSource::Published,
+                    claims,
+                )
+                .await;
             }
         }
         Ok(problems)
+    }
+
+    async fn restore_claims(
+        &self,
+        problems: &mut Vec<String>,
+        record_id: &str,
+        scope: storage::ClaimScope,
+        locale: Option<&str>,
+        source: storage::ClaimSource,
+        claims: Vec<storage::SlugClaim>,
+    ) {
+        if let Err(error) = self
+            .repository
+            .replace_slug_claims(record_id, scope, locale, source, claims)
+            .await
+        {
+            problems.push(format!("{record_id} ({}): {error}", scope.as_str()));
+        }
     }
 
     pub(crate) async fn check_slug_uniqueness(

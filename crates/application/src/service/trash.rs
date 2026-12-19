@@ -79,6 +79,7 @@ impl ContentService {
                 Some(self.slug_claims(
                     &record.record_type,
                     &record.data,
+                    storage::ClaimScope::Record,
                     storage::ClaimSource::Draft,
                     record.locale.as_deref(),
                 )),

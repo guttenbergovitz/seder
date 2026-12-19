@@ -595,9 +595,22 @@ impl ContentService {
                 )
                 .await?;
 
+                let claims = self.slug_claims(
+                    &current.record_type,
+                    &overlay_val,
+                    storage::ClaimScope::Translation,
+                    storage::ClaimSource::Draft,
+                    Some(locale),
+                );
                 let saved = self
                     .repository
-                    .upsert_translation(id, locale, &Value::Object(overlay), Vec::new())
+                    .upsert_translation(
+                        id,
+                        locale,
+                        &Value::Object(overlay),
+                        Vec::new(),
+                        Some(claims),
+                    )
                     .await
                     .map_err(record_write_error)?;
                 self.invalidate_review_after_translation_edit(&current)
@@ -628,9 +641,16 @@ impl ContentService {
                     Some(id),
                 )
                 .await?;
+                let claims = self.slug_claims(
+                    &current.record_type,
+                    &prepared,
+                    storage::ClaimScope::Translation,
+                    storage::ClaimSource::Draft,
+                    Some(locale),
+                );
                 let saved = self
                     .repository
-                    .upsert_translation(id, locale, &prepared, references)
+                    .upsert_translation(id, locale, &prepared, references, Some(claims))
                     .await
                     .map_err(record_write_error)?;
                 self.invalidate_review_after_translation_edit(&current)
