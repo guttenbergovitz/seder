@@ -69,7 +69,7 @@ pub(super) async fn discard_record(
         }
         // Not published: nothing to return to.
         Ok(false) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
-        Err(error) => record_action_error(&state, &id, &session.csrf_token, error).await,
+        Err(error) => record_action_error(&state, &id, &session, error).await,
     }
 }
 
@@ -317,7 +317,7 @@ pub(super) async fn publish_record(
             Redirect::to(&format!("/admin/records/{id}/edit")).into_response()
         }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(error) => record_action_error(&state, &id, &session.csrf_token, error).await,
+        Err(error) => record_action_error(&state, &id, &session, error).await,
     }
 }
 
@@ -364,14 +364,14 @@ pub(super) async fn restore_record_revision(
                 .await;
             Redirect::to(&format!("/admin/records/{id}/edit?notice=saved")).into_response()
         }
-        Err(error) => record_action_error(&state, &id, &session.csrf_token, error).await,
+        Err(error) => record_action_error(&state, &id, &session, error).await,
     }
 }
 
 pub(super) async fn record_action_error(
     state: &AppState,
     id: &str,
-    csrf_token: &str,
+    session: &AuthenticatedSession,
     error: ApplicationError,
 ) -> Response {
     let Some(messages) = editor_error_messages(&error) else {
@@ -384,8 +384,9 @@ pub(super) async fn record_action_error(
                 &record.record_type,
                 Some(&record.data),
                 Some(id),
-                csrf_token,
+                &session.csrf_token,
                 &messages,
+                Some(&session.user_id),
             )
             .await
         }

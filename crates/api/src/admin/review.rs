@@ -30,6 +30,7 @@ pub(super) async fn review_view(
     record_type: &str,
     id: &str,
     policy: Option<&TypePolicy>,
+    viewer: Option<&str>,
 ) -> Option<ReviewView> {
     if !state.service.requires_review(record_type) {
         return None;
@@ -39,14 +40,26 @@ pub(super) async fn review_view(
         _ => return None,
     };
     let review = state.service.current_review(&record).await.ok().flatten();
+    // The author of a review request cannot approve it (ADR 0085). The service enforces
+    // this too; hiding the control stops the UI offering an action that always fails.
     // No policy means unrestricted access, as for the publish controls.
     let allowed = |action: Action| policy.is_none_or(|p| p.scope_for(action).allows_any());
     Some(ReviewView {
         record_id: id.to_string(),
         state: review,
         can_request: allowed(Action::RequestReview),
-        can_approve: allowed(Action::Approve),
+        can_approve: approve_offered(
+            allowed(Action::Approve),
+            viewer,
+            record.created_by.as_deref(),
+        ),
     })
+}
+
+/// Whether the approve control is offered: the role may approve and the viewer did
+/// not request the review.
+fn approve_offered(role_may_approve: bool, viewer: Option<&str>, author: Option<&str>) -> bool {
+    role_may_approve && !(viewer.is_some() && viewer == author)
 }
 
 /// Renders inside the editor's form, so the actions submit it with a `formaction`.
@@ -200,4 +213,26 @@ pub(super) async fn reject_record_review(
     Form(form): Form<ReviewForm>,
 ) -> Response {
     decide(state, session, id, form, ReviewDecision::Reject).await
+}
+
+#[cfg(test)]
+mod approve_tests {
+    use super::approve_offered;
+
+    #[test]
+    fn author_of_a_request_is_not_offered_approve() {
+        assert!(!approve_offered(true, Some("u-1"), Some("u-1")));
+    }
+
+    #[test]
+    fn other_reviewers_are_offered_approve_when_the_role_allows_it() {
+        assert!(approve_offered(true, Some("u-2"), Some("u-1")));
+        assert!(!approve_offered(false, Some("u-2"), Some("u-1")));
+    }
+
+    #[test]
+    fn unknown_viewer_or_author_is_not_treated_as_the_same_person() {
+        assert!(approve_offered(true, None, None));
+        assert!(approve_offered(true, Some("u-1"), None));
+    }
 }

@@ -37,6 +37,7 @@ pub(super) async fn editor_response(
     record_id: Option<&str>,
     csrf_token: &str,
     errors: &[String],
+    viewer: Option<&str>,
 ) -> Response {
     editor_response_with_schedule(
         state,
@@ -46,6 +47,7 @@ pub(super) async fn editor_response(
         csrf_token,
         errors,
         None,
+        viewer,
     )
     .await
 }
@@ -60,6 +62,7 @@ pub(super) async fn editor_response_with_policy(
     errors: &[String],
     locale_ctx: Option<EditorLocaleContext>,
     policy: Option<&TypePolicy>,
+    viewer: Option<&str>,
 ) -> Response {
     editor_response_inner(
         state,
@@ -71,10 +74,12 @@ pub(super) async fn editor_response_with_policy(
         None,
         locale_ctx,
         policy,
+        viewer,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn editor_response_with_schedule(
     state: &AppState,
     record_type: &str,
@@ -83,6 +88,7 @@ pub(super) async fn editor_response_with_schedule(
     csrf_token: &str,
     errors: &[String],
     schedule_feedback: Option<&schedule::Feedback<'_>>,
+    viewer: Option<&str>,
 ) -> Response {
     editor_response_inner(
         state,
@@ -94,6 +100,7 @@ pub(super) async fn editor_response_with_schedule(
         schedule_feedback,
         None,
         None,
+        viewer,
     )
     .await
 }
@@ -109,6 +116,7 @@ async fn editor_response_inner(
     schedule_feedback: Option<&schedule::Feedback<'_>>,
     locale_ctx: Option<EditorLocaleContext>,
     policy: Option<&TypePolicy>,
+    viewer: Option<&str>,
 ) -> Response {
     let mut datalists = match relation_datalists(state, record_type).await {
         Ok(datalists) => datalists,
@@ -178,7 +186,7 @@ async fn editor_response_inner(
         .get_type(record_type)
         .is_some_and(|def| state.preview.has_consumer_url(def.preview_url.as_deref()));
     let review = match record_id {
-        Some(id) => super::review::review_view(state, record_type, id, policy).await,
+        Some(id) => super::review::review_view(state, record_type, id, policy, viewer).await,
         None => None,
     };
     let (ai_settings, _) =
@@ -975,6 +983,7 @@ fn inline_record_drawer() -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn drawer_form_response(
     state: &AppState,
     record_type: &str,

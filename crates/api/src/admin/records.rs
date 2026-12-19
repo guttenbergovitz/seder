@@ -21,7 +21,16 @@ pub(super) async fn singleton_editor(
                 Redirect::to(&format!("/admin/records/{}/edit", record.id)).into_response()
             }
             None => {
-                editor_response(&state, &record_type, None, None, &session.csrf_token, &[]).await
+                editor_response(
+                    &state,
+                    &record_type,
+                    None,
+                    None,
+                    &session.csrf_token,
+                    &[],
+                    Some(&session.user_id),
+                )
+                .await
             }
         },
         Err(error) => internal_error(error),
@@ -786,6 +795,7 @@ pub(super) async fn new_record(
         &[],
         None,
         Some(&policy),
+        Some(&session.user_id),
     )
     .await
 }
@@ -818,6 +828,7 @@ pub(super) async fn create_record(
             &input_errors,
             None,
             Some(&policy),
+            Some(&session.user_id),
         )
         .await;
     }
@@ -828,15 +839,7 @@ pub(super) async fn create_record(
     {
         Ok(record) => finish_write(&state, &session, &record, &form.intent).await,
         Err(error) => {
-            render_write_error(
-                &state,
-                &record_type,
-                None,
-                &form.fields,
-                &session.csrf_token,
-                error,
-            )
-            .await
+            render_write_error(&state, &record_type, None, &form.fields, &session, error).await
         }
     }
 }
@@ -913,6 +916,7 @@ pub(super) async fn edit_record(
                     field_locales,
                 }),
                 Some(&access_policy),
+                Some(&session.user_id),
             )
             .await;
         }
@@ -926,6 +930,7 @@ pub(super) async fn edit_record(
         &[],
         None,
         Some(&access_policy),
+        Some(&session.user_id),
     )
     .await
 }
@@ -978,6 +983,7 @@ pub(super) async fn update_record(
             Some(&id),
             &session.csrf_token,
             &input_errors,
+            Some(&session.user_id),
         )
         .await;
     }
@@ -1045,7 +1051,7 @@ pub(super) async fn update_record(
                                         &current.record_type,
                                         Some(&id),
                                         &form.fields,
-                                        &session.csrf_token,
+                                        &session,
                                         error,
                                     )
                                     .await;
@@ -1065,7 +1071,7 @@ pub(super) async fn update_record(
                                 &current.record_type,
                                 Some(&id),
                                 &form.fields,
-                                &session.csrf_token,
+                                &session,
                                 error,
                             )
                             .await
@@ -1106,7 +1112,7 @@ pub(super) async fn update_record(
                 &current.record_type,
                 Some(&id),
                 &form.fields,
-                &session.csrf_token,
+                &session,
                 error,
             )
             .await
@@ -1140,7 +1146,7 @@ pub(super) async fn render_write_error(
     record_type: &str,
     id: Option<&str>,
     fields: &HashMap<String, String>,
-    csrf_token: &str,
+    session: &AuthenticatedSession,
     error: ApplicationError,
 ) -> Response {
     let Some(messages) = editor_error_messages(&error) else {
@@ -1158,8 +1164,9 @@ pub(super) async fn render_write_error(
         record_type,
         Some(&preserved),
         id,
-        csrf_token,
+        &session.csrf_token,
         &messages,
+        Some(&session.user_id),
     )
     .await
 }
@@ -1235,6 +1242,7 @@ pub(super) async fn finish_write(
                         Some(id),
                         &session.csrf_token,
                         &messages,
+                        Some(&session.user_id),
                     )
                     .await
                 }
