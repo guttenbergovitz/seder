@@ -209,6 +209,7 @@ pub(super) async fn navigation_records(
 
 pub(super) async fn record_options(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
     Path(record_type): Path<String>,
     Query(query): Query<OptionsQuery>,
 ) -> Response {
@@ -237,9 +238,20 @@ pub(super) async fn record_options(
         Ok(filter) => filter.unwrap_or_default(),
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    let policy = state.service.resolve_policy(target, &session.role).await;
+    if !policy.scope_for(Action::Read).allows_any() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     match state
         .service
-        .filtered_record_options(target, &search, scan, &filter)
+        .readable_record_options(
+            target,
+            &session.role,
+            Some(&session.user_id),
+            &search,
+            scan,
+            &filter,
+        )
         .await
     {
         Ok(options) => {

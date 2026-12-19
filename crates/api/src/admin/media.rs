@@ -223,9 +223,25 @@ pub(super) async fn public_file(
 /// the original in its stored format.
 pub(super) async fn admin_file(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
     Path((id, file)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
+    // Trashed media stay viewable here so the trash list can show thumbnails.
+    let record = match state.service.preview(&id).await {
+        Ok(Some(record)) => Some(record),
+        Ok(None) => match state.service.read_trashed(&id).await {
+            Ok(trashed) => trashed.map(|trashed| trashed.record),
+            Err(error) => return internal_error(error),
+        },
+        Err(error) => return internal_error(error),
+    };
+    let Some(record) = record else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !super::records::record_is_readable(&state, &session, &record).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let mut response = file_response(&state, &id, &file, false, &headers).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,

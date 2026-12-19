@@ -515,6 +515,7 @@ pub(super) async fn drawer_new_record(
         &record_type,
         prefill.as_ref(),
         None,
+        &session.role,
         &session.csrf_token,
         &[],
         StatusCode::OK,
@@ -559,6 +560,7 @@ pub(super) async fn drawer_create_record(
             &record_type,
             Some(&data),
             None,
+            &session.role,
             &session.csrf_token,
             &errors,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -578,6 +580,7 @@ pub(super) async fn drawer_create_record(
                     &record_type,
                     Some(&data),
                     None,
+                    &session.role,
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -595,6 +598,7 @@ pub(super) async fn drawer_create_record(
                     &record_type,
                     Some(&record.data),
                     Some(&record.id),
+                    &session.role,
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -628,11 +632,15 @@ pub(super) async fn drawer_edit_record(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
+    if !record_is_readable(&state, &session, &record).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     drawer_form_response(
         &state,
         &record.record_type,
         Some(&record.data),
         Some(&record.id),
+        &session.role,
         &session.csrf_token,
         &[],
         StatusCode::OK,
@@ -693,6 +701,7 @@ pub(super) async fn drawer_update_record(
             &existing.record_type,
             Some(&data),
             Some(&existing.id),
+            &session.role,
             &session.csrf_token,
             &errors,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -708,6 +717,7 @@ pub(super) async fn drawer_update_record(
                     &existing.record_type,
                     Some(&data),
                     Some(&existing.id),
+                    &session.role,
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -725,6 +735,7 @@ pub(super) async fn drawer_update_record(
                     &existing.record_type,
                     Some(&record.data),
                     Some(&record.id),
+                    &session.role,
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -1167,6 +1178,7 @@ pub(super) fn editor_error_messages(error: &ApplicationError) -> Option<Vec<Stri
 
 pub(super) async fn preview_record(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
     Path(id): Path<String>,
 ) -> Response {
     let record = match state.service.preview(&id).await {
@@ -1174,6 +1186,14 @@ pub(super) async fn preview_record(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),
     };
+    if !record_is_readable(&state, &session, &record).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let policy = state
+        .service
+        .resolve_policy(&record.record_type, &session.role)
+        .await;
+    let record = policy.filter_read_record(record);
     let mut response = render_template(&state, &record, RenderMode::Draft).await;
     response
         .headers_mut()
@@ -1223,4 +1243,21 @@ pub(super) async fn finish_write(
             }
         }
     }
+}
+
+/// Whether `session` may read `record` under its type policy, ownership included.
+pub(super) async fn record_is_readable(
+    state: &AppState,
+    session: &AuthenticatedSession,
+    record: &storage::Record,
+) -> bool {
+    state
+        .service
+        .resolve_policy(&record.record_type, &session.role)
+        .await
+        .allows_record(
+            Action::Read,
+            Some(&session.user_id),
+            record.created_by.as_deref(),
+        )
 }

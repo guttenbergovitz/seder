@@ -385,27 +385,49 @@ impl ContentService {
             MAX_OPTION_SCAN
         };
         let records = self.draft_records(record_type, scan, 0).await?;
-        Ok(records
-            .iter()
+        Ok(option_list(&records, &query, limit, filter, |r| {
+            self.record_label(r)
+        }))
+    }
+
+    /// Picker options for `role`: only records the role may read, with hidden
+    /// fields stripped before labels and filters are evaluated, so neither the
+    /// label nor a filter can reveal them.
+    pub async fn readable_record_options(
+        &self,
+        record_type: &str,
+        role: &Role,
+        actor_id: Option<&str>,
+        query: &str,
+        limit: usize,
+        filter: &Map<String, Value>,
+    ) -> Result<Vec<RecordOption>, ApplicationError> {
+        if self.registry.get_type(record_type).is_none() {
+            return Err(ApplicationError::NotFound(format!(
+                "unknown record type '{record_type}'"
+            )));
+        }
+        let policy = self.resolve_policy(record_type, role).await;
+        let query = query.trim().to_lowercase();
+        // ponytail: ownership is filtered after the scan, so a page can hold fewer
+        // options than `limit`; a storage-level owner filter is the upgrade.
+        let scan = if query.is_empty() && filter.is_empty() {
+            limit
+        } else {
+            MAX_OPTION_SCAN
+        };
+        let records: Vec<Record> = self
+            .draft_records(record_type, scan, 0)
+            .await?
+            .into_iter()
             .filter(|record| {
-                filter
-                    .iter()
-                    .all(|(field, value)| record.data.get(field) == Some(value))
+                policy.allows_record(Action::Read, actor_id, record.created_by.as_deref())
             })
-            .map(|record| RecordOption {
-                label: self.record_label(record),
-                id: record.id.clone(),
-                mime: (record.record_type == MEDIA_TYPE)
-                    .then(|| record.data["mime"].as_str().map(str::to_string))
-                    .flatten(),
-            })
-            .filter(|option| {
-                query.is_empty()
-                    || option.id == query
-                    || option.label.to_lowercase().contains(&query)
-            })
-            .take(limit)
-            .collect())
+            .map(|record| policy.filter_read_record(record))
+            .collect();
+        Ok(option_list(&records, &query, limit, filter, |r| {
+            self.record_label(r)
+        }))
     }
 
     /// Media referenced anywhere in `data`, described by
@@ -585,4 +607,32 @@ impl ContentService {
             .take(query.limit.min(100))
             .collect())
     }
+}
+
+fn option_list(
+    records: &[Record],
+    query: &str,
+    limit: usize,
+    filter: &Map<String, Value>,
+    label: impl Fn(&Record) -> String,
+) -> Vec<RecordOption> {
+    records
+        .iter()
+        .filter(|record| {
+            filter
+                .iter()
+                .all(|(field, value)| record.data.get(field) == Some(value))
+        })
+        .map(|record| RecordOption {
+            label: label(record),
+            id: record.id.clone(),
+            mime: (record.record_type == MEDIA_TYPE)
+                .then(|| record.data["mime"].as_str().map(str::to_string))
+                .flatten(),
+        })
+        .filter(|option| {
+            query.is_empty() || option.id == query || option.label.to_lowercase().contains(query)
+        })
+        .take(limit)
+        .collect()
 }
