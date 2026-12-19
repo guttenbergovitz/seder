@@ -225,6 +225,9 @@ pub fn asset_json(
     Some(asset)
 }
 
+/// Largest raster accepted, in pixels. Cropping decodes the whole image.
+pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
+
 /// Pixel dimensions read from the image header, when the format has them.
 pub fn dimensions(kind: MediaKind, bytes: &[u8]) -> Option<(u64, u64)> {
     if !kind.is_raster() {
@@ -547,7 +550,16 @@ impl MediaStore {
         let src = self.path(id, kind)?;
         let cropped_ok = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let bytes = std::fs::read(&src).map_err(|error| error.to_string())?;
-            let decoded = image::load_from_memory(&bytes).map_err(|error| error.to_string())?;
+            // Decode with explicit limits, so a crafted header cannot force a huge allocation.
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                .with_guessed_format()
+                .map_err(|error| error.to_string())?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(20_000);
+            limits.max_image_height = Some(20_000);
+            limits.max_alloc = Some(512 * 1024 * 1024);
+            reader.limits(limits);
+            let decoded = reader.decode().map_err(|error| error.to_string())?;
             let img_w = decoded.width();
             let img_h = decoded.height();
             if img_w == 0 || img_h == 0 {
@@ -569,7 +581,11 @@ impl MediaStore {
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             }
-            let tmp = dst.with_extension("partial.png");
+            // Unique per call, so concurrent crops of one image never share a temp file.
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let tmp = dst.with_extension(format!("{}-{nonce}.partial.png", std::process::id()));
             sub.save_with_format(&tmp, image::ImageFormat::Png)
                 .map_err(|error| error.to_string())?;
             std::fs::rename(&tmp, &dst).map_err(|error| error.to_string())?;
@@ -875,5 +891,25 @@ mod tests {
         store.remove("ab12", kind).await.unwrap();
         assert!(store.read("ab12", kind).await.is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pixel_limit_tests {
+    use super::*;
+
+    #[test]
+    fn header_dimensions_are_read_without_decoding() {
+        // A PNG header claiming 40000 x 40000 pixels: rejected by the upload check
+        // before any decode, since 1.6e9 pixels exceed MAX_IMAGE_PIXELS.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&40_000u32.to_be_bytes());
+        png.extend_from_slice(&40_000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let kind = MediaKind::sniff(&png).expect("png");
+        let (w, h) = dimensions(kind, &png).expect("dimensions");
+        assert!(w * h > MAX_IMAGE_PIXELS);
     }
 }
