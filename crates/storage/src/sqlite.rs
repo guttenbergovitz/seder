@@ -40,30 +40,46 @@ pub fn backup_database(
     }
     let source = std::path::Path::new(source_path);
     // Connection::open would create a missing file and "back up" an empty database.
-    if !source.is_file() {
-        return Err(format!("source database '{source_path}' does not exist").into());
+    if !source.is_file() || std::fs::metadata(source)?.len() == 0 {
+        return Err(format!("source database '{source_path}' does not exist or is empty").into());
     }
-    if destination.exists() {
-        if !force {
-            return Err(format!(
-                "backup destination '{}' already exists (pass --force to overwrite)",
-                destination.display()
-            )
-            .into());
-        }
-        if std::fs::canonicalize(destination)? == std::fs::canonicalize(source)? {
-            return Err("backup destination is the live database; choose another path".into());
-        }
+    let source_canonical = std::fs::canonicalize(source)?;
+    let destination_parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(destination_parent)?;
+    let destination_name = destination
+        .file_name()
+        .ok_or("backup destination must name a file")?;
+    let destination_path = std::fs::canonicalize(destination_parent)?.join(destination_name);
+    // The live database and its WAL/SHM/journal sidecars must never be a target.
+    let live_files: Vec<std::path::PathBuf> = ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| {
+            let mut name = source_canonical.as_os_str().to_owned();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        })
+        .collect();
+    if live_files.contains(&destination_path) {
+        return Err("backup destination is the live database or one of its sidecar files".into());
     }
-    if let Some(parent) = destination.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if destination.exists() && !force {
+        return Err(format!(
+            "backup destination '{}' already exists (pass --force to overwrite)",
+            destination.display()
+        )
+        .into());
     }
-    let mut partial_name = destination.as_os_str().to_owned();
-    partial_name.push(".partial");
-    let partial = std::path::PathBuf::from(partial_name);
-    let _ = std::fs::remove_file(&partial);
+    // A unique temporary name in the destination directory: concurrent runs never share it,
+    // and an existing file is never removed as a side effect.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let mut partial_name = destination_name.to_owned();
+    partial_name.push(format!(".{}-{nonce}.partial", std::process::id()));
+    let partial = destination_parent.join(partial_name);
     let result = write_verified_snapshot(source, &partial)
         .and_then(|()| std::fs::rename(&partial, destination).map_err(Into::into))
         .and_then(|()| Ok(std::fs::metadata(destination)?.len()));
@@ -3993,6 +4009,34 @@ mod tests {
         assert!(super::backup_database(live_str, &live, true).is_err());
         let kept = crate::create_repository(live_str).await.unwrap();
         assert!(kept.read(&created.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn backup_database_never_targets_the_live_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "seder-backup-sidecar-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.db");
+        let repo = crate::create_repository(live.to_str().unwrap())
+            .await
+            .unwrap();
+        drop(repo);
+        let live_str = live.to_str().unwrap();
+        let before = std::fs::read(&live).unwrap();
+        assert!(super::backup_database(live_str, &dir.join("live.db-wal"), true).is_err());
+        assert!(super::backup_database(live_str, &dir.join("live.db"), true).is_err());
+        assert_eq!(std::fs::read(&live).unwrap(), before);
+
+        let empty = dir.join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let target = dir.join("good.db");
+        assert!(super::backup_database(empty.to_str().unwrap(), &target, true).is_err());
+        assert!(!target.exists());
     }
 
     #[tokio::test]
