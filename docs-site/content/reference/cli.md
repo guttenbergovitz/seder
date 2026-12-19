@@ -58,7 +58,9 @@ seder migrate --dir ./migrations
 ```
 
 Runs the ordered YAML data migrations in the directory. `--dry-run` reports what would
-change without writing. See [Upgrading and migrations](@/getting-started/upgrading.md#data-migrations).
+change without writing. A missing directory is an error, as is any unknown flag. Each
+migration is checked against the schema before anything is written, and a rewrite refuses
+to overwrite a record that changed after the migration read it. See [Upgrading and migrations](@/getting-started/upgrading.md#data-migrations).
 
 ## `seder schema-plan`
 
@@ -113,7 +115,9 @@ seder backup ./backups/seder.db --force
 ```
 
 Creates a consistent SQLite copy while the server runs, using `VACUUM INTO`. It refuses
-to overwrite an existing file unless `--force` is given. Backups are supported for
+to overwrite an existing file unless `--force` is given. It also refuses the live database,
+its `-wal` and `-shm` files, and a missing or empty source. The copy is written to a
+temporary file and renamed into place once it passes an integrity check. Backups are supported for
 SQLite only. For PostgreSQL, use the database's own tools. See
 [Deployment: backups](@/developer-guide/deployment.md#backups).
 
@@ -149,7 +153,7 @@ read a password from the command line, so it does not appear in shell history. S
 
 ## `seder --version`
 
-Prints `seder` followed by the version, for example `seder 0.44.0`.
+Prints `seder` followed by the version, for example `seder 0.45.0`.
 
 ## Exit status
 

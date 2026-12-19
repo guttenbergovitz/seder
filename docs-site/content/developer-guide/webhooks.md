@@ -63,6 +63,10 @@ The request is a `POST` with `Content-Type: application/json`. Two headers are a
 | --- | --- |
 | `X-Seder-Event` | The event name. |
 | `X-Seder-Signature` | Lowercase hexadecimal HMAC-SHA256 of the exact request body, keyed with the secret. Present only when a secret resolves. |
+| `X-Seder-Delivery` | An identifier for the delivery. It is the same on every retry, so a receiver can ignore a repeat. |
+
+A webhook whose secret refers to an environment variable that is not set is not sent.
+Seder logs the skipped delivery. It never sends an unsigned request in its place.
 
 ### Verifying the signature
 
@@ -128,6 +132,9 @@ The request is a `POST` with a JSON body:
   }
 }
 ```
+
+Form notification e-mails are queued in the same way as form webhooks, and the worker sends
+them with the same retry policy. Without SMTP configured, nothing is queued.
 
 Form webhooks have no signature header. They use the same timeout and retry rules as
 content webhooks. Protect the receiving endpoint with a network rule, a secret path, or
