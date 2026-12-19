@@ -90,6 +90,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         _ => {}
     }
 
+    // Only a bare `seder` starts the server; a mistyped command must not.
+    if let Some(unknown) = args.get(1) {
+        return Err(format!("unknown command '{unknown}'; run `seder --help` for usage").into());
+    }
     let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
     let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| "./data/seder.db".to_string());
