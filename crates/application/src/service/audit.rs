@@ -13,10 +13,15 @@ impl ContentService {
         resource_id: &str,
         details: Value,
     ) {
-        static AUDIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = AUDIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The suffix is random, so two processes or a restart cannot reuse an ID.
+        let mut random = [0_u8; 8];
+        if let Err(error) = getrandom::fill(&mut random) {
+            eprintln!("Warning: audit event not recorded: {error}");
+            return;
+        }
         let now = publication_clock().unwrap_or(0);
-        let id = format!("{now:010}-{seq:08x}");
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let id = format!("{now:010}-{suffix}");
         let event = AuditEvent {
             id,
             timestamp: now.to_string(),
@@ -27,7 +32,9 @@ impl ContentService {
             resource_id: resource_id.to_owned(),
             details,
         };
-        let _ = self.repository.append_audit_event(&event).await;
+        if let Err(error) = self.repository.append_audit_event(&event).await {
+            eprintln!("Warning: audit event {} not recorded: {error}", event.id);
+        }
     }
 
     /// Lists recent audit events in reverse chronological order.

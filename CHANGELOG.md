@@ -12,6 +12,8 @@ to the product contract.
   the revision must still be approved, and its slugs must still be free. Before, a revision whose
   approval had lapsed could go live from the schedule.
 - A scheduled publish or expiry keeps the published slug claims in step with the record.
+- Audit event IDs carry a random suffix, so two processes or a restart cannot reuse one. A failed
+  audit write is logged instead of dropped silently.
 
 ## [0.46.0] - 2026-12-19
 
