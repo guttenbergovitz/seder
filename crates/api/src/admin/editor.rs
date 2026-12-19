@@ -41,6 +41,7 @@ pub(super) async fn editor_response(
     role: &Role,
     csrf_token: &str,
     errors: &[String],
+    viewer: Option<&str>,
 ) -> Response {
     let policy = state.service.resolve_policy(record_type, role).await;
     editor_response_inner(
@@ -53,6 +54,7 @@ pub(super) async fn editor_response(
         None,
         None,
         Some(&policy),
+        viewer,
     )
     .await
 }
@@ -67,6 +69,7 @@ pub(super) async fn editor_response_with_policy(
     errors: &[String],
     locale_ctx: Option<EditorLocaleContext>,
     policy: Option<&TypePolicy>,
+    viewer: Option<&str>,
 ) -> Response {
     editor_response_inner(
         state,
@@ -78,6 +81,7 @@ pub(super) async fn editor_response_with_policy(
         None,
         locale_ctx,
         policy,
+        viewer,
     )
     .await
 }
@@ -92,6 +96,7 @@ pub(super) async fn editor_response_with_schedule(
     csrf_token: &str,
     errors: &[String],
     schedule_feedback: Option<&schedule::Feedback<'_>>,
+    viewer: Option<&str>,
 ) -> Response {
     let policy = state.service.resolve_policy(record_type, role).await;
     editor_response_inner(
@@ -104,6 +109,7 @@ pub(super) async fn editor_response_with_schedule(
         schedule_feedback,
         None,
         Some(&policy),
+        viewer,
     )
     .await
 }
@@ -119,6 +125,7 @@ async fn editor_response_inner(
     schedule_feedback: Option<&schedule::Feedback<'_>>,
     locale_ctx: Option<EditorLocaleContext>,
     policy: Option<&TypePolicy>,
+    viewer: Option<&str>,
 ) -> Response {
     let mut datalists = match relation_datalists(state, record_type).await {
         Ok(datalists) => datalists,
@@ -202,7 +209,7 @@ async fn editor_response_inner(
         .get_type(record_type)
         .is_some_and(|def| state.preview.has_consumer_url(def.preview_url.as_deref()));
     let review = match record_id {
-        Some(id) => super::review::review_view(state, record_type, id, policy).await,
+        Some(id) => super::review::review_view(state, record_type, id, policy, viewer).await,
         None => None,
     };
     let (ai_settings, _) =
