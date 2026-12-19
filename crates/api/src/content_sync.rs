@@ -404,6 +404,14 @@ pub async fn import_dir(
     let mut records_published = 0;
     let mut translations_imported = 0;
 
+    // Checked before the dry run, so a dry run reports what a real import would reject.
+    let mut seen_ids = std::collections::HashSet::new();
+    for item in &parsed_files {
+        if !seen_ids.insert(item.id.clone()) {
+            return Err(format!("import contains record id '{}' more than once", item.id).into());
+        }
+    }
+
     if dry_run {
         for item in &parsed_files {
             records_imported += 1;
@@ -421,7 +429,15 @@ pub async fn import_dir(
 
     let repo = service.repository();
     for item in parsed_files {
-        let existing_id = if repo.read(&item.id).await?.is_some() {
+        let existing_id = if let Some(existing) = repo.read(&item.id).await? {
+            // An ID is only ever updated within its own content type.
+            if existing.record_type != item.record_type {
+                return Err(format!(
+                    "record '{}' is a '{}' here but the import declares '{}'",
+                    item.id, existing.record_type, item.record_type
+                )
+                .into());
+            }
             Some(item.id.clone())
         } else if registry.singletons.contains_key(&item.record_type) {
             repo.list(&item.record_type, 1, 0)
@@ -554,10 +570,12 @@ impl GitMirror {
 }
 
 fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&str>) {
+    // Pathspec `.` keeps staging and the commit inside the mirror directory, even when
+    // it sits in a larger repository with unrelated changes or secrets.
     let add = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["add", "-A"])
+        .args(["add", "-A", "--", "."])
         .status();
     if !matches!(add, Ok(s) if s.success()) {
         eprintln!("Git mirror: `git add -A` failed in {}", dir.display());
@@ -566,7 +584,7 @@ fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&st
     let has_diff = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["diff", "--cached", "--quiet"])
+        .args(["diff", "--cached", "--quiet", "--", "."])
         .status();
     if matches!(has_diff, Ok(s) if s.success()) {
         return;
@@ -574,7 +592,7 @@ fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&st
     let commit = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["commit", "-m", message])
+        .args(["commit", "-m", message, "--", "."])
         .status();
     if !matches!(commit, Ok(s) if s.success()) {
         eprintln!("Git mirror: `git commit` failed in {}", dir.display());
