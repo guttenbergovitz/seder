@@ -197,6 +197,7 @@ pub fn admin_page(
         || active == Some("/settings/users")
         || active == Some("/settings/roles")
         || active == Some("/settings/audit")
+        || active == Some("/settings/webhooks")
         || active == Some("/settings/trash")
         || active == Some("/settings/mcp")
         || active == Some("/settings/ai")
@@ -245,6 +246,21 @@ pub fn admin_page(
             ""
         },
         if active == Some("/settings/audit") {
+            " aria-current='page'"
+        } else {
+            ""
+        },
+        icon(Icon::Eye),
+        icon(Icon::ChevronRight),
+    ));
+    body.push_str(&format!(
+        "<a class='nav-link{}' href='/admin/settings/webhooks' data-tooltip='Webhook deliveries'{}>{}<span>Webhook deliveries</span>{}</a>",
+        if active == Some("/settings/webhooks") {
+            " active"
+        } else {
+            ""
+        },
+        if active == Some("/settings/webhooks") {
             " aria-current='page'"
         } else {
             ""

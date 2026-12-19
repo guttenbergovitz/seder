@@ -60,6 +60,7 @@ mod records;
 mod review;
 mod second_factor;
 mod session;
+mod webhook_history;
 
 use audit::*;
 use command::*;
@@ -69,6 +70,7 @@ use public::*;
 use record_actions::*;
 use records::*;
 use session::*;
+use webhook_history::*;
 
 #[derive(Clone)]
 pub struct AdminCredentials {
@@ -413,6 +415,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             post(restore_record_revision),
         )
         .route("/settings/audit", get(audit_log_page))
+        .route("/settings/webhooks", get(delivery_history_page))
         .route("/settings/trash", get(trash::page))
         .route("/settings/trash/{id}/restore", post(trash::restore))
         .route("/settings/trash/{id}/purge", post(trash::purge))
