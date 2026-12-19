@@ -2116,6 +2116,23 @@ impl Repository for PostgresRepository {
         Ok(())
     }
 
+    async fn claim_webhook_delivery(
+        &self,
+        id: i64,
+        expected_next_attempt_at: i64,
+        lease_until: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let changed = client
+            .execute(
+                "UPDATE webhook_deliveries SET next_attempt_at = $3
+                  WHERE id = $1 AND next_attempt_at = $2 AND status = 'pending'",
+                &[&id, &expected_next_attempt_at, &lease_until],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
     async fn recent_webhook_deliveries(
         &self,
         limit: i64,

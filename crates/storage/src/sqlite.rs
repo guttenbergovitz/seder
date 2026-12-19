@@ -2190,6 +2190,26 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn claim_webhook_delivery(
+        &self,
+        id: i64,
+        expected_next_attempt_at: i64,
+        lease_until: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let changed = conn.execute(
+                "UPDATE webhook_deliveries SET next_attempt_at = ?3
+                  WHERE id = ?1 AND next_attempt_at = ?2 AND status = 'pending'",
+                params![id, expected_next_attempt_at, lease_until],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn recent_webhook_deliveries(
         &self,
         limit: i64,
@@ -4379,5 +4399,35 @@ mod trash_translation_tests {
             .expect("translation kept");
         assert!(translation.published_revision.is_none());
         assert!(translation.published_data.is_none());
+    }
+}
+
+#[cfg(test)]
+mod webhook_claim_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_delivery_can_be_claimed_by_one_worker_only() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let id = repo
+            .enqueue_webhook_delivery(&WebhookDelivery {
+                id: 0,
+                webhook: "hook".into(),
+                url: "http://127.0.0.1:1/".into(),
+                event: "record.published".into(),
+                body: "{}".into(),
+                signature: None,
+                status: "pending".into(),
+                attempts: 0,
+                last_error: None,
+                next_attempt_at: 100,
+                created_at: 100,
+                updated_at: 100,
+            })
+            .await
+            .unwrap();
+        assert!(repo.claim_webhook_delivery(id, 100, 160).await.unwrap());
+        // The second worker still sees the old due time and must not send again.
+        assert!(!repo.claim_webhook_delivery(id, 100, 160).await.unwrap());
     }
 }

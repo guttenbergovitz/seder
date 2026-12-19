@@ -104,6 +104,9 @@ pub fn build_payload(event: WebhookEvent, record: &Record) -> Value {
 
 /// Backoff after each failed attempt, in seconds. One delivery gets this many
 /// retries after its first attempt, then it is marked `failed`.
+/// How long a worker holds a delivery while sending it.
+const DELIVERY_LEASE_SECS: i64 = 60;
+
 const BACKOFF_SECS: [i64; 5] = [1, 5, 25, 125, 625];
 const MAX_ATTEMPTS: i64 = BACKOFF_SECS.len() as i64 + 1;
 
@@ -219,6 +222,7 @@ fn deliver_once(
     event: &str,
     body: &[u8],
     signature: Option<&str>,
+    delivery_id: i64,
 ) -> Result<(), String> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
@@ -232,7 +236,9 @@ fn deliver_once(
             "User-Agent",
             concat!("seder-cms/", env!("CARGO_PKG_VERSION")),
         )
-        .header("X-Seder-Event", event);
+        .header("X-Seder-Event", event)
+        // Stable across retries, so a receiver can drop a repeated delivery.
+        .header("X-Seder-Delivery", delivery_id.to_string());
     if let Some(sig) = signature {
         req = req.header("X-Seder-Signature", sig);
     }
@@ -310,6 +316,18 @@ pub async fn process_due(
     let due = repository.due_webhook_deliveries(now, limit).await?;
     let attempted = due.len();
     for mut delivery in due {
+        // Claim before sending. A worker that dies mid-send leaves the lease to expire,
+        // so the delivery is retried later rather than lost; a second worker that finds
+        // the claim taken skips it.
+        let lease_until = now + DELIVERY_LEASE_SECS;
+        if !repository
+            .claim_webhook_delivery(delivery.id, delivery.next_attempt_at, lease_until)
+            .await?
+        {
+            continue;
+        }
+        delivery.next_attempt_at = lease_until;
+        let delivery_id = delivery.id;
         let url = delivery.url.clone();
         let event = delivery.event.clone();
         let body_text = delivery.body.clone();
@@ -319,7 +337,7 @@ pub async fn process_due(
             send_form_email(&body_text).await
         } else {
             tokio::task::spawn_blocking(move || {
-                deliver_once(&url, &event, &body, signature.as_deref())
+                deliver_once(&url, &event, &body, signature.as_deref(), delivery_id)
             })
             .await
             .map_err(|e| format!("webhook task join error: {e}"))?

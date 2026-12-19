@@ -716,7 +716,7 @@ impl ContentService {
             .publish_translation(id, locale, references, Some(translation.revision))
             .await
             .map_err(record_write_error)?;
-if !published {
+        if !published {
             let still_there = self
                 .repository
                 .get_translation(id, locale)
