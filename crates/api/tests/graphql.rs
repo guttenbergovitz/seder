@@ -2734,3 +2734,77 @@ collections:
         "review was approved"
     );
 }
+
+/// A custom role with no grants must not change, publish or read a draft through GraphQL,
+/// and its responses must never carry the draft's title.
+#[tokio::test]
+async fn deny_all_role_is_refused_on_every_graphql_document_operation() {
+    use storage::Role;
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let record = service
+        .create_draft("articles", serde_json::json!({"title": "Secret Title"}))
+        .await
+        .unwrap();
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry.clone())
+        .data(service.clone())
+        .data(graphql::AuthenticatedRole::for_user(
+            "u-outsider".to_string(),
+            Role::Custom("outsider".into()),
+        ))
+        .finish();
+
+    let id = &record.id;
+    let queries = [
+        format!(r#"{{ getDocument(id: "{id}") {{ id title: data }} }}"#),
+        r#"{ getDocumentBySlug(type: "articles", slug: "secret-title") { id } }"#.to_string(),
+        r#"{ listDocuments(type: "articles") { id } }"#.to_string(),
+        format!(r#"{{ getLocalizedDocument(id: "{id}", locale: "pl") {{ id }} }}"#),
+    ];
+    let mutations = [
+        r#"mutation { createDocument(type: "articles", data: {title: "Injected"}) { id } }"#
+            .to_string(),
+        format!(
+            r#"mutation {{ updateDocument(id: "{id}", data: {{title: "Injected"}}) {{ id }} }}"#
+        ),
+        format!(r#"mutation {{ publishDocument(id: "{id}") }}"#),
+        format!(r#"mutation {{ unpublishDocument(id: "{id}") }}"#),
+        format!(r#"mutation {{ deleteDocument(id: "{id}") }}"#),
+        format!(r#"mutation {{ requestReview(id: "{id}") }}"#),
+        format!(r#"mutation {{ decideReview(id: "{id}", decision: APPROVE) }}"#),
+        format!(
+            r#"mutation {{ saveTranslation(id: "{id}", locale: "pl", data: {{title: "Injected"}}) {{ id }} }}"#
+        ),
+        format!(r#"mutation {{ publishTranslation(id: "{id}", locale: "pl") }}"#),
+        format!(r#"mutation {{ deleteTranslation(id: "{id}", locale: "pl") }}"#),
+    ];
+
+    let mut failures = Vec::new();
+    for query in queries.iter() {
+        let response = schema.execute(Request::new(query.clone())).await;
+        let data = response.data.to_string();
+        if data.contains("Secret Title") {
+            failures.push(format!("query leaked the title: {query}"));
+        }
+    }
+    for mutation in mutations.iter() {
+        let response = schema.execute(Request::new(mutation.clone())).await;
+        if response.errors.is_empty() {
+            failures.push(format!("mutation was accepted: {mutation}"));
+        }
+    }
+    let stored = service.preview(id).await.unwrap().unwrap();
+    assert_eq!(stored.data["title"], "Secret Title", "the draft changed");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
