@@ -66,7 +66,10 @@ pub(super) async fn save_translation(
         .preview_record_view_localized(&id, Some(&locale))
         .await
     {
-        Ok(Some(resolved)) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
+        Ok(Some(mut resolved)) => {
+            resolved.record = policy.filter_read_record(resolved.record);
+            (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
+        }
         Ok(None) => problem(
             StatusCode::NOT_FOUND,
             "Not found",
