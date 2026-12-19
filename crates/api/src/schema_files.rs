@@ -62,7 +62,7 @@ fn visit(
     if files.iter().any(|(item, _)| item == path) {
         return Err(format!("Schema file imported more than once: {}", path.display()).into());
     }
-    let disk = fs::read_to_string(path)
+    let disk = schema::read_document(path)
         .map_err(|error| format!("Cannot read schema {}: {error}", path.display()))?;
     let text = replacement
         .filter(|(selected, _)| *selected == path)

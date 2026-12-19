@@ -100,7 +100,7 @@ pub fn load_migrations(dir: &Path) -> Result<Vec<LoadedMigration>, Box<dyn Error
             .and_then(|n| n.to_str())
             .ok_or("invalid migration filename")?
             .to_owned();
-        let raw = fs::read_to_string(&path)?;
+        let raw = schema::read_document(&path)?;
         let checksum = hex_sha256(raw.as_bytes());
         let spec: MigrationFile = schema::parse_yaml(&raw)
             .map_err(|error| format!("failed to parse migration '{id}': {error}"))?;
