@@ -551,6 +551,32 @@ impl MutationRoot {
         Ok(resolved.into())
     }
 
+    /// Unpublishes a record. Needs the same Publish grant, on the same record, as
+    /// REST `POST /content/{type}/{id}/unpublish`.
+    async fn unpublish_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let existing = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Record '{id}' not found"))?;
+        let (actor_id, policy) =
+            resolve_graphql_policy(ctx, service, &existing.record_type, Action::Publish).await?;
+        if let Some(ref policy) = policy {
+            if !policy.allows_record(
+                Action::Publish,
+                actor_id.as_deref(),
+                existing.created_by.as_deref(),
+            ) {
+                return Err("Your role may only unpublish its own records".into());
+            }
+        }
+        service
+            .unpublish(&id)
+            .await
+            .map_err(|error| error.to_string().into())
+    }
+
     async fn delete_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
         let service = ctx.data::<Arc<ContentService>>()?;
         if let Some(existing) = service

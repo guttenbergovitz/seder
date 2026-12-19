@@ -95,6 +95,7 @@ offset and limit apply afterwards. See [REST API: sorting and filtering](@/devel
 | `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. With `expectedRevision`, the update is refused if the draft has moved on. |
 | `deleteDocument` | `id: String!` | `Boolean!` | Moves the record to the Trash. |
 | `publishDocument` | `id: String!` | `Boolean!` | Publishes the current draft. |
+| `unpublishDocument` | `id: String!` | `Boolean!` | Unpublishes the record. Needs the Publish grant on the record, as REST does. |
 | `setPublicationSchedule` | `id: String!`, `input: PublicationScheduleInput!` | `PublicationSchedule!` | Sets or clears the schedule of a draft. Times are RFC 3339 in UTC; omit both to clear. A stale `revision` or `version` is refused. |
 | `saveTranslation` | `id: String!`, `locale: String!`, `data: JSON!`, `publish: Boolean` | `Document!` | Saves a translation. |
 | `publishTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Publishes one locale. |
