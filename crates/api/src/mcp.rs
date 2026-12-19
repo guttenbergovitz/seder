@@ -490,10 +490,14 @@ async fn handle_mcp(
                 };
             }
             let payload = if uri == "seder://schema" {
-                serde_json::to_value(state.registry.as_ref()).unwrap_or(Value::Null)
+                schema_for_clients(state.registry.as_ref())
             } else if let Some(type_key) = uri.strip_prefix("seder://schema/") {
                 match state.registry.get_type(type_key) {
-                    Some(def) => serde_json::to_value(def).unwrap_or(Value::Null),
+                    Some(def) => {
+                        let mut value = serde_json::to_value(def).unwrap_or(Value::Null);
+                        strip_secrets(&mut value);
+                        value
+                    }
                     None => {
                         return rpc_error(
                             request.id,
@@ -1236,5 +1240,47 @@ collections:
         .await;
         assert_eq!(disabled_status, StatusCode::NOT_FOUND);
         assert!(!id.is_empty());
+    }
+}
+
+/// The registry as MCP clients may read it: the full schema without secret
+/// material. Webhook signing secrets and form notification targets are
+/// configuration, not schema, and never leave the server.
+fn schema_for_clients(registry: &schema::Registry) -> Value {
+    let mut value = serde_json::to_value(registry).unwrap_or(Value::Null);
+    strip_secrets(&mut value);
+    value
+}
+
+fn strip_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("secret");
+            map.remove("webhook_url");
+            for child in map.values_mut() {
+                strip_secrets(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_secrets),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::strip_secrets;
+    use serde_json::json;
+
+    #[test]
+    fn schema_for_clients_drops_webhook_secrets_and_notify_targets() {
+        let mut value = json!({
+            "webhooks": [{"name": "deploy", "secret": "hmac-secret-value"}],
+            "forms": {"contact": {"notify": {"webhook_url": "https://hooks.example/?token=abc"}}}
+        });
+        strip_secrets(&mut value);
+        let text = value.to_string();
+        assert!(!text.contains("hmac-secret-value"), "{text}");
+        assert!(!text.contains("token=abc"), "{text}");
+        assert_eq!(value["webhooks"][0]["name"], "deploy");
     }
 }
