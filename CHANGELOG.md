@@ -6,6 +6,12 @@ to the product contract.
 
 ## [Unreleased]
 
+### Changed
+
+- Slug uniqueness for records is enforced by storage in the same transaction as the write (ADR 0089). Two concurrent writes can no longer store the same slug. Existing records are claimed at startup; duplicates left by earlier races are logged as warnings.
+
+## [Unreleased]
+
 ## [0.45.0] - 2026-12-19
 
 ### Upgrade notes

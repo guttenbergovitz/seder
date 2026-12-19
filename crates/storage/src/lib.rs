@@ -352,6 +352,54 @@ fn inspect_active_references(
     Ok(())
 }
 
+/// One slug value a record claims within its type and locale (ADR 0089).
+///
+/// `source` is `draft` for the current draft and `published` for the live revision.
+/// A record holds at most one claim per (field, value, source); no two records may
+/// hold the same (type, locale, field, value) in any source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlugClaim {
+    pub field: String,
+    pub locale: String,
+    pub value: String,
+    pub source: ClaimSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimSource {
+    Draft,
+    Published,
+}
+
+impl ClaimSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Published => "published",
+        }
+    }
+}
+
+/// Raised when a slug claim is already held by another record. The write that
+/// asked for it is rolled back in the same transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlugConflict {
+    pub field: String,
+    pub value: String,
+}
+
+impl std::fmt::Display for SlugConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "slug '{}' is already in use by another record",
+            self.value
+        )
+    }
+}
+
+impl std::error::Error for SlugConflict {}
+
 #[derive(Debug)]
 pub struct SingletonExists(pub String);
 
@@ -444,13 +492,16 @@ pub trait Repository: Send + Sync {
         record: &CreateRecord,
         references: Vec<RelationReference>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        self.create_checked(record, references, false).await
+        self.create_checked(record, references, false, None).await
     }
+    /// `claims` of `None` writes the record without claiming slugs; `Some` claims the
+    /// draft values in the same transaction and fails with [`SlugConflict`] on a clash.
     async fn create_checked(
         &self,
         record: &CreateRecord,
         references: Vec<RelationReference>,
         singleton: bool,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>>;
     async fn update(
@@ -475,7 +526,7 @@ pub trait Repository: Send + Sync {
         references: Vec<RelationReference>,
         parent: Option<HierarchyParent>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        self.update_checked_revision(id, record, references, parent, None)
+        self.update_checked_revision(id, record, references, parent, None, None)
             .await
     }
     async fn update_checked_revision(
@@ -485,6 +536,7 @@ pub trait Repository: Send + Sync {
         references: Vec<RelationReference>,
         parent: Option<HierarchyParent>,
         expected_revision: Option<i64>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn check_vocabulary_hierarchy(
         &self,
@@ -516,6 +568,7 @@ pub trait Repository: Send + Sync {
         id: &str,
         references: Vec<RelationReference>,
         singleton: bool,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn read_trashed(
         &self,
@@ -584,14 +637,23 @@ pub trait Repository: Send + Sync {
         id: &str,
         expected: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        self.publish_checked(id, expected, Vec::new()).await
+        self.publish_checked(id, expected, Vec::new(), None).await
     }
     async fn publish_checked(
         &self,
         id: &str,
         expected: Option<i64>,
         references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Replaces the claims of one source for a record. Used by the startup backfill
+    /// that gives records written before claims existed their claims.
+    async fn replace_slug_claims(
+        &self,
+        record_id: &str,
+        source: ClaimSource,
+        claims: Vec<SlugClaim>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
     /// Replaces the draft with a new revision holding the published data.
     /// Returns `false` when the record is missing or not published.
     async fn discard_draft(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
@@ -1004,8 +1066,8 @@ async fn verify_singleton_creation(first: &dyn Repository, second: &dyn Reposito
         created_by: None,
     };
     let (a, b) = tokio::join!(
-        first.create_checked(&record, Vec::new(), true),
-        second.create_checked(&record, Vec::new(), true)
+        first.create_checked(&record, Vec::new(), true, None),
+        second.create_checked(&record, Vec::new(), true, None)
     );
     assert_ne!(a.is_ok(), b.is_ok());
     let error = if let Err(error) = a {
@@ -1743,4 +1805,69 @@ pub(crate) async fn verify_record_ids_mentioning(repo: &dyn Repository) {
         .await
         .unwrap()
         .is_empty());
+}
+
+/// Storage contract for slug claims (ADR 0089): a write holding a claim another
+/// record holds is refused, and trashing releases the claim.
+#[cfg(test)]
+pub(crate) async fn verify_slug_claims(repo: &dyn Repository) {
+    use serde_json::json;
+    fn claim(value: &str) -> Vec<SlugClaim> {
+        vec![SlugClaim {
+            field: "slug".into(),
+            locale: String::new(),
+            value: value.into(),
+            source: ClaimSource::Draft,
+        }]
+    }
+    fn draft(value: &str) -> CreateRecord {
+        CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": value, "slug": value}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        }
+    }
+    let first = repo
+        .create_checked(&draft("taken"), Vec::new(), false, Some(claim("taken")))
+        .await
+        .unwrap();
+    let clash = repo
+        .create_checked(&draft("taken"), Vec::new(), false, Some(claim("taken")))
+        .await
+        .expect_err("second record must not claim a held slug");
+    assert!(clash.downcast_ref::<SlugConflict>().is_some(), "{clash}");
+
+    assert!(repo.trash_checked(&first.id, None, None).await.unwrap());
+    let reused = repo
+        .create_checked(&draft("taken"), Vec::new(), false, Some(claim("taken")))
+        .await
+        .expect("trashing releases the slug");
+
+    let restore = repo
+        .restore_checked(&first.id, Vec::new(), false, Some(claim("taken")))
+        .await
+        .expect_err("restore must not revive a held slug");
+    assert!(
+        restore.downcast_ref::<SlugConflict>().is_some(),
+        "{restore}"
+    );
+
+    // Writes without claims never touch the table.
+    repo.update_checked_revision(
+        &reused.id,
+        &UpdateRecord {
+            data: json!({"title": "moved", "slug": "moved"}),
+        },
+        Vec::new(),
+        None,
+        None,
+        Some(claim("moved")),
+    )
+    .await
+    .unwrap();
+    repo.create_checked(&draft("taken"), Vec::new(), false, Some(claim("taken")))
+        .await
+        .expect("the old value is released by the update");
 }

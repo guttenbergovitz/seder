@@ -324,6 +324,16 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     if let Err(error) = service.reindex_search().await {
         eprintln!("Warning: search reindex at startup failed: {error}");
     }
+    // Records written before slug claims existed get them here (ADR 0089). A clash
+    // leaves the later record unclaimed; the message names it so an editor can fix it.
+    match service.backfill_slug_claims().await {
+        Ok(problems) => {
+            for problem in problems {
+                eprintln!("Warning: slug claim not recorded: {problem}");
+            }
+        }
+        Err(error) => eprintln!("Warning: slug claim backfill failed: {error}"),
+    }
     let graphql_schema = build_schema(registry.clone(), service.clone());
 
     let admin_credentials = match (env::var("ADMIN_USERNAME"), env::var("ADMIN_PASSWORD")) {
