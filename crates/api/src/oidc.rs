@@ -22,7 +22,7 @@ pub const LOGIN_TTL: Duration = Duration::from_secs(600);
 const MAX_PENDING: usize = 1_000;
 
 /// Validated `OIDC_*` settings. Built only when the required variables are present.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OidcConfig {
     pub issuer_url: String,
     pub client_id: String,
@@ -30,6 +30,20 @@ pub struct OidcConfig {
     pub redirect_url: String,
     pub auto_provision: bool,
     pub default_role: Option<Role>,
+}
+
+/// Debug output never shows the client secret.
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer_url", &self.issuer_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("redirect_url", &self.redirect_url)
+            .field("auto_provision", &self.auto_provision)
+            .field("default_role", &self.default_role)
+            .finish()
+    }
 }
 
 impl OidcConfig {
@@ -153,6 +167,14 @@ impl std::fmt::Display for OidcError {
 pub struct OidcService {
     config: OidcConfig,
     pending: Mutex<HashMap<String, PendingLogin>>,
+}
+
+impl std::fmt::Debug for OidcService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcService")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 fn http_agent() -> openidconnect::ureq::Agent {
@@ -594,5 +616,25 @@ mod tests {
         ));
         let identity = service.finish("code".into(), state).await.unwrap();
         assert_eq!(identity.email, None);
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn oidc_debug_output_never_shows_the_client_secret() {
+        let config = OidcConfig {
+            issuer_url: "https://issuer.example.test".into(),
+            client_id: "seder".into(),
+            client_secret: "oidc-client-secret-value".into(),
+            redirect_url: "https://cms.example.test/callback".into(),
+            auto_provision: false,
+            default_role: None,
+        };
+        let shown = format!("{config:?} {:?}", OidcService::new(config.clone()));
+        assert!(!shown.contains("oidc-client-secret-value"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 }

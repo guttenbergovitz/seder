@@ -40,6 +40,26 @@ pub struct CanonicalRecordFile {
     pub translations: BTreeMap<String, CanonicalTranslation>,
 }
 
+/// Every live record of a type, read in pages. An export must not stop at a fixed
+/// count: a type past that count would otherwise be exported partially.
+async fn all_of_type(
+    repo: &dyn storage::Repository,
+    record_type: &str,
+) -> Result<Vec<storage::Record>, Box<dyn Error + Send + Sync>> {
+    const PAGE: usize = 500;
+    let mut records = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = repo.list(record_type, PAGE, offset).await?;
+        let count = page.len();
+        records.extend(page);
+        if count < PAGE {
+            return Ok(records);
+        }
+        offset += count;
+    }
+}
+
 fn default_version() -> u32 {
     FILE_VERSION
 }
@@ -245,7 +265,7 @@ pub async fn export_dir(
     types.sort_unstable();
 
     for record_type in types {
-        let mut records = repo.list(record_type, 10_000, 0).await?;
+        let mut records = all_of_type(repo.as_ref(), record_type).await?;
         records.sort_by(|a, b| a.id.cmp(&b.id));
         for record in records {
             let public_view = service
@@ -385,7 +405,7 @@ pub async fn import_dir(
         paths.sort();
 
         for path in paths {
-            let raw = fs::read_to_string(&path)?;
+            let raw = schema::read_document(&path)?;
             let is_json = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -393,7 +413,7 @@ pub async fn import_dir(
             let item: CanonicalRecordFile = if is_json {
                 serde_json::from_str(&raw)?
             } else {
-                serde_yaml::from_str(&raw)?
+                schema::parse_yaml(&raw)?
             };
             if item.version != FILE_VERSION {
                 return Err(format!(
@@ -425,6 +445,26 @@ pub async fn import_dir(
     for item in &parsed_files {
         if !seen_ids.insert(item.id.clone()) {
             return Err(format!("import contains record id '{}' more than once", item.id).into());
+        }
+    }
+
+    // Every base record and translation is validated before anything is written, so one bad
+    // item cannot leave earlier items in the store.
+    for item in &parsed_files {
+        let exists = service.repository().read(&item.id).await?.is_some();
+        let exclude = exists.then_some(item.id.as_str());
+        service
+            .validate_draft_dry_run(&item.record_type, item.data.clone(), None, exclude)
+            .await?;
+        for (locale, translation) in &item.translations {
+            service
+                .validate_draft_dry_run(
+                    &item.record_type,
+                    translation.data.clone(),
+                    Some(locale.as_str()),
+                    exclude,
+                )
+                .await?;
         }
     }
 
@@ -470,7 +510,12 @@ pub async fn import_dir(
                 service.update_draft(&id, item.data).await?;
                 id
             }
-            None => service.create_draft(&item.record_type, item.data).await?.id,
+            None => {
+                service
+                    .create_draft_with_id(&item.id, &item.record_type, item.data)
+                    .await?
+                    .id
+            }
         };
         records_imported += 1;
 
@@ -653,6 +698,174 @@ mod tests {
     use super::*;
     use serde_json::json;
     use storage::{sqlite::SqliteRepository, Repository};
+
+    #[tokio::test]
+    async fn import_keeps_record_ids_from_the_export() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source);
+        let original = source_service
+            .create_draft("articles", json!({"title": "Kept"}))
+            .await
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("seder-import-ids-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        export_dir(
+            &source_service,
+            &registry,
+            &tmp,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let target_service = ContentService::new(registry.clone(), target.clone());
+        import_dir(&target_service, &registry, &tmp, false)
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        let restored = target.read(&original.id).await.unwrap();
+        assert!(
+            restored.is_some(),
+            "the exported id must survive the import"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_refuses_a_bad_translation_before_writing_any_item() {
+        let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true, max_length: 8}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let dir = std::env::temp_dir().join(format!("seder-import-tr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("articles")).unwrap();
+        for (name, body) in [
+            ("a.yaml", "id: aaa1\ntype: articles\ndata:\n  title: Good\n"),
+            (
+                "b.yaml",
+                "id: bbb2\ntype: articles\ndata:\n  title: Fine\ntranslations:\n  pl:\n    data:\n      title: Zbyt długi tytuł\n",
+            ),
+        ] {
+            fs::write(dir.join("articles").join(name), body).unwrap();
+        }
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        let result = import_dir(&service, &registry, &dir, false).await;
+        let _ = fs::remove_dir_all(&dir);
+        assert!(result.is_err(), "a bad translation must refuse the import");
+        assert!(
+            target.list("articles", 10, 0).await.unwrap().is_empty(),
+            "an earlier item was written before the bad translation was refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_refuses_ids_that_are_not_portable() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+            )
+            .unwrap(),
+        );
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry, target.clone());
+        for bad in ["../escape", "has space", ""] {
+            let result = service
+                .create_draft_with_id(bad, "articles", json!({"title": "x"}))
+                .await;
+            assert!(result.is_err(), "id {bad:?} must be refused");
+        }
+        assert!(target.list("articles", 10, 0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_refuses_a_bad_item_before_writing_any_item() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true, max_length: 8}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source);
+        source_service
+            .create_draft("articles", json!({"title": "Good"}))
+            .await
+            .unwrap();
+        source_service
+            .create_draft("articles", json!({"title": "Bad"}))
+            .await
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("seder-import-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        export_dir(
+            &source_service,
+            &registry,
+            &tmp,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        // Make one file hold a title the schema refuses.
+        for entry in fs::read_dir(tmp.join("articles")).unwrap() {
+            let path = entry.unwrap().path();
+            let text = fs::read_to_string(&path).unwrap();
+            if text.contains("Bad") {
+                fs::write(&path, text.replace("Bad", "Far too long for the schema")).unwrap();
+            }
+        }
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let target_service = ContentService::new(registry.clone(), target.clone());
+        let result = import_dir(&target_service, &registry, &tmp, false).await;
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(result.is_err(), "a bad item must refuse the import");
+        assert!(
+            target.list("articles", 10, 0).await.unwrap().is_empty(),
+            "the good item was written before the bad one was refused"
+        );
+    }
 
     #[tokio::test]
     async fn published_only_export_drops_hidden_fields_from_translations() {
@@ -838,5 +1051,26 @@ collections:
         assert_eq!(pl.record.data["title"], "Oszczędna chmura");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// An export reads every record of a type, not the first 10,000 of it.
+    #[tokio::test]
+    async fn export_reads_past_ten_thousand_records() {
+        let repo = storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap();
+        for n in 0..10_003 {
+            repo.create(&storage::CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": format!("Item {n}")}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        }
+        let all = all_of_type(&repo, "articles").await.unwrap();
+        assert_eq!(all.len(), 10_003);
     }
 }

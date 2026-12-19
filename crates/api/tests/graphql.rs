@@ -2473,3 +2473,454 @@ async fn unpublish_document_removes_the_published_snapshot() {
         serde_json::json!(true)
     );
 }
+
+/// Translation and schedule mutations apply the type policy and ownership rules, the same
+/// as record mutations. A custom role limited to its own records must not change another
+/// author's translations or schedule.
+#[tokio::test]
+async fn translation_and_schedule_mutations_enforce_own_only_policy() {
+    use storage::{AccessScope, Role, RoleDefinition, RolePermission};
+    let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    repository
+        .upsert_role(RoleDefinition {
+            slug: "contributor".into(),
+            name: "Contributor".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+    repository
+        .upsert_role_permission(RolePermission {
+            role_slug: "contributor".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::Own,
+            read_scope: AccessScope::All,
+            update_scope: AccessScope::Own,
+            delete_scope: AccessScope::Own,
+            publish_scope: AccessScope::Own,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: Default::default(),
+        })
+        .await
+        .unwrap();
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let record = service
+        .create_draft_by(
+            "articles",
+            serde_json::json!({"title": "Owned"}),
+            Some("u-owner".into()),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&record.id).await.unwrap());
+    service
+        .save_translation(&record.id, "pl", serde_json::json!({"title": "Własny"}))
+        .await
+        .unwrap();
+    service.publish_translation(&record.id, "pl").await.unwrap();
+
+    let schema_for = |user: &str| {
+        Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .data(graphql::AuthenticatedRole::for_user(
+                user.to_string(),
+                Role::Custom("contributor".into()),
+            ))
+            .finish()
+    };
+
+    // Another contributor is refused on every translation mutation.
+    let other = schema_for("u-other");
+    for mutation in [
+        format!(
+            r#"mutation {{ publishTranslation(id: "{}", locale: "pl") }}"#,
+            record.id
+        ),
+        format!(
+            r#"mutation {{ unpublishTranslation(id: "{}", locale: "pl") }}"#,
+            record.id
+        ),
+        format!(
+            r#"mutation {{ deleteTranslation(id: "{}", locale: "pl") }}"#,
+            record.id
+        ),
+        format!(
+            r#"mutation {{ saveTranslation(id: "{}", locale: "pl", data: {{title: "Obcy"}}) {{ id }} }}"#,
+            record.id
+        ),
+    ] {
+        let response = other.execute(Request::new(mutation.clone())).await;
+        assert!(!response.errors.is_empty(), "not refused: {mutation}");
+    }
+    let still = service
+        .preview_record_view_localized(&record.id, Some("pl"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still.record.data["title"], "Własny",
+        "translation changed by another author"
+    );
+
+    // The owner may still publish.
+    let owner = schema_for("u-owner");
+    let response = owner
+        .execute(Request::new(format!(
+            r#"mutation {{ publishTranslation(id: "{}", locale: "pl") }}"#,
+            record.id
+        )))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+}
+
+/// The public GraphQL queries never return a hidden value, in any locale or view.
+#[tokio::test]
+async fn public_graphql_queries_leave_out_hidden_values() {
+    const SECRET: &str = "graphql-matrix-secret";
+    let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+singletons:
+  site:
+    name: Site
+    singular_name: Site
+    permissions:
+      hidden_from_public: [margin_note]
+    fields:
+      site_name: {type: text}
+      margin_note: {type: text}
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    permissions:
+      hidden_from_public: [internal_notes]
+    fields:
+      title: {type: text, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+      internal_notes: {type: text, localized: true}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let site = service
+        .create_draft(
+            "site",
+            serde_json::json!({"site_name": "Seder", "margin_note": SECRET}),
+        )
+        .await
+        .unwrap();
+    service.publish(&site.id).await.unwrap();
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Hello", "slug": "hello", "internal_notes": SECRET}),
+        )
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    service
+        .save_translation(
+            &article.id,
+            "pl",
+            serde_json::json!({"title": "Cześć", "slug": "czesc", "internal_notes": SECRET}),
+        )
+        .await
+        .unwrap();
+    service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap();
+
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service)
+        .finish();
+    let queries = [
+        r#"{ getSingleton(type: "site") { data } }"#.to_string(),
+        format!(r#"{{ getDocument(id: "{}") {{ data }} }}"#, article.id),
+        format!(
+            r#"{{ getDocument(id: "{}", locale: "pl") {{ data }} }}"#,
+            article.id
+        ),
+        r#"{ getDocumentBySlug(type: "articles", slug: "hello") { data } }"#.to_string(),
+        r#"{ getDocumentBySlug(type: "articles", slug: "czesc", locale: "pl") { data } }"#
+            .to_string(),
+        r#"{ listDocuments(type: "articles") { data } }"#.to_string(),
+        format!(
+            r#"{{ getLocalizedDocument(baseId: "{}", locale: "pl") {{ data }} }}"#,
+            article.id
+        ),
+    ];
+    for query in queries {
+        let response = schema.execute(Request::new(query.clone())).await;
+        assert!(response.errors.is_empty(), "{query}: {:?}", response.errors);
+        let text = response.data.to_string();
+        assert!(!text.contains(SECRET), "{query} leaked: {text}");
+    }
+}
+
+/// The author of a review request cannot decide it, even through GraphQL.
+#[tokio::test]
+async fn review_author_cannot_approve_their_own_request_through_graphql() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    workflow: approval
+    fields:
+      title: {type: text}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let draft = service
+        .create_draft_by(
+            "articles",
+            serde_json::json!({"title": "Mine"}),
+            Some("u-author".into()),
+        )
+        .await
+        .unwrap();
+    service.request_review(&draft.id, "u-author").await.unwrap();
+
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service.clone())
+        .data(graphql::AuthenticatedRole::for_user(
+            "u-author".to_string(),
+            storage::Role::Admin,
+        ))
+        .finish();
+    let response = schema
+        .execute(Request::new(format!(
+            r#"mutation {{ decideReview(id: "{}", decision: APPROVE) }}"#,
+            draft.id
+        )))
+        .await;
+    assert!(!response.errors.is_empty(), "author approved own request");
+    let review = service.current_review(&draft).await.unwrap();
+    assert!(
+        review.is_none_or(|r| r.status != storage::ReviewStatus::Approved),
+        "review was approved"
+    );
+}
+
+/// A custom role with no grants must not change, publish or read a draft through GraphQL,
+/// and its responses must never carry the draft's title.
+#[tokio::test]
+async fn deny_all_role_is_refused_on_every_graphql_document_operation() {
+    use storage::Role;
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let record = service
+        .create_draft("articles", serde_json::json!({"title": "Secret Title"}))
+        .await
+        .unwrap();
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry.clone())
+        .data(service.clone())
+        .data(graphql::AuthenticatedRole::for_user(
+            "u-outsider".to_string(),
+            Role::Custom("outsider".into()),
+        ))
+        .finish();
+
+    let id = &record.id;
+    let queries = [
+        format!(r#"{{ getDocument(id: "{id}") {{ id title: data }} }}"#),
+        r#"{ getDocumentBySlug(type: "articles", slug: "secret-title") { id } }"#.to_string(),
+        r#"{ listDocuments(type: "articles") { id } }"#.to_string(),
+        format!(r#"{{ getLocalizedDocument(id: "{id}", locale: "pl") {{ id }} }}"#),
+    ];
+    let mutations = [
+        r#"mutation { createDocument(type: "articles", data: {title: "Injected"}) { id } }"#
+            .to_string(),
+        format!(
+            r#"mutation {{ updateDocument(id: "{id}", data: {{title: "Injected"}}) {{ id }} }}"#
+        ),
+        format!(r#"mutation {{ publishDocument(id: "{id}") }}"#),
+        format!(r#"mutation {{ unpublishDocument(id: "{id}") }}"#),
+        format!(r#"mutation {{ deleteDocument(id: "{id}") }}"#),
+        format!(r#"mutation {{ requestReview(id: "{id}") }}"#),
+        format!(r#"mutation {{ decideReview(id: "{id}", decision: APPROVE) }}"#),
+        format!(
+            r#"mutation {{ saveTranslation(id: "{id}", locale: "pl", data: {{title: "Injected"}}) {{ id }} }}"#
+        ),
+        format!(r#"mutation {{ publishTranslation(id: "{id}", locale: "pl") }}"#),
+        format!(r#"mutation {{ deleteTranslation(id: "{id}", locale: "pl") }}"#),
+    ];
+
+    let mut failures = Vec::new();
+    for query in queries.iter() {
+        let response = schema.execute(Request::new(query.clone())).await;
+        let data = response.data.to_string();
+        if data.contains("Secret Title") {
+            failures.push(format!("query leaked the title: {query}"));
+        }
+    }
+    for mutation in mutations.iter() {
+        let response = schema.execute(Request::new(mutation.clone())).await;
+        if response.errors.is_empty() {
+            failures.push(format!("mutation was accepted: {mutation}"));
+        }
+    }
+    let stored = service.preview(id).await.unwrap().unwrap();
+    assert_eq!(stored.data["title"], "Secret Title", "the draft changed");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An own-only role sees and changes only its own drafts through GraphQL: another user of the
+/// same role is refused on every document operation for them, and no response carries the title.
+#[tokio::test]
+async fn own_only_role_is_refused_on_other_users_documents_through_graphql() {
+    use storage::{AccessScope, Role, RoleDefinition, RolePermission};
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    repository
+        .upsert_role(RoleDefinition {
+            slug: "copywriter".into(),
+            name: "Copywriter".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+    repository
+        .upsert_role_permission(RolePermission {
+            role_slug: "copywriter".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::Own,
+            read_scope: AccessScope::Own,
+            update_scope: AccessScope::Own,
+            delete_scope: AccessScope::Own,
+            publish_scope: AccessScope::Own,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: Default::default(),
+        })
+        .await
+        .unwrap();
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let record = service
+        .create_draft_by(
+            "articles",
+            serde_json::json!({"title": "Secret Title"}),
+            Some("u-alice".into()),
+        )
+        .await
+        .unwrap();
+    let schema_for = |user: &str| {
+        Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .data(graphql::AuthenticatedRole::for_user(
+                user.to_string(),
+                Role::Custom("copywriter".into()),
+            ))
+            .finish()
+    };
+
+    // Alice, the owner, can read her draft: the role is not deny-all in disguise.
+    let alice = schema_for("u-alice");
+    let response = alice
+        .execute(Request::new(format!(
+            r#"{{ getDocument(id: "{}") {{ id }} }}"#,
+            record.id
+        )))
+        .await;
+    assert!(
+        response.errors.is_empty(),
+        "owner refused: {:?}",
+        response.errors
+    );
+
+    let bob = schema_for("u-bob");
+    let id = &record.id;
+    let queries = [
+        format!(r#"{{ getDocument(id: "{id}") {{ id title: data }} }}"#),
+        format!(r#"{{ getLocalizedDocument(id: "{id}", locale: "pl") {{ id }} }}"#),
+    ];
+    let mutations = [
+        format!(
+            r#"mutation {{ updateDocument(id: "{id}", data: {{title: "Injected"}}) {{ id }} }}"#
+        ),
+        format!(r#"mutation {{ publishDocument(id: "{id}") }}"#),
+        format!(r#"mutation {{ unpublishDocument(id: "{id}") }}"#),
+        format!(r#"mutation {{ deleteDocument(id: "{id}") }}"#),
+        format!(r#"mutation {{ requestReview(id: "{id}") }}"#),
+        format!(
+            r#"mutation {{ saveTranslation(id: "{id}", locale: "pl", data: {{title: "Injected"}}) {{ id }} }}"#
+        ),
+        format!(r#"mutation {{ deleteTranslation(id: "{id}", locale: "pl") }}"#),
+    ];
+    let mut failures = Vec::new();
+    for query in queries.iter() {
+        let response = bob.execute(Request::new(query.clone())).await;
+        if response.data.to_string().contains("Secret Title") {
+            failures.push(format!("query leaked the title: {query}"));
+        }
+    }
+    for mutation in mutations.iter() {
+        let response = bob.execute(Request::new(mutation.clone())).await;
+        if response.errors.is_empty() {
+            failures.push(format!(
+                "mutation reached another user's document: {mutation}"
+            ));
+        }
+    }
+    let stored = service.preview(id).await.unwrap().unwrap();
+    assert_eq!(stored.data["title"], "Secret Title", "the draft changed");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

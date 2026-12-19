@@ -141,38 +141,21 @@ pub(super) async fn submit_form(
         submitted_at: auth::now_timestamp(),
         ip_hash: Some(ip_hash),
     };
-    if let Err(error) = state.service.create_form_submission(&submission).await {
-        return map_app_error(error);
-    }
-
-    // The webhook is queued in the durable delivery table before the response, so a
-    // restart after the submission is stored does not lose it.
-    if let Some(webhook_url) = &form.webhook_url {
-        if let Err(error) = application::webhooks::enqueue_form_webhook(
-            state.service.repository().as_ref(),
-            webhook_url,
-            &form_key,
-            &submission,
-        )
-        .await
-        {
-            eprintln!("form webhook could not be queued for '{form_key}': {error}");
-        }
-    }
-
-    // Email is queued in the same durable table, so a restart does not lose it.
+    // The endpoint delivery and the notification email are stored with the submission,
+    // in one transaction: a restart after the response does not lose either.
     let mailer = application::mailer::Mailer::from_env();
-    if mailer.is_configured() {
-        if let Err(error) = application::webhooks::enqueue_form_email(
-            state.service.repository().as_ref(),
-            &form_key,
-            &form,
-            &submission,
-        )
+    let outbox = application::webhooks::form_submission_deliveries(
+        &form_key,
+        &form,
+        &submission,
+        mailer.is_configured(),
+    );
+    if let Err(error) = state
+        .service
+        .create_form_submission(&submission, outbox)
         .await
-        {
-            eprintln!("form email could not be queued for '{form_key}': {error}");
-        }
+    {
+        return map_app_error(error);
     }
 
     (

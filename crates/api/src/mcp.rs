@@ -1115,6 +1115,215 @@ collections:
         (app, repo, editor_token, viewer_token)
     }
 
+    /// A custom role with no grants must be refused by every MCP read and write tool and
+    /// resource, even with draft writes switched on, and never see the draft's title.
+    #[tokio::test]
+    async fn deny_all_role_is_refused_by_every_mcp_tool_and_resource() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#;
+        let (app, repo, _editor, _viewer) = test_app_with(yaml).await;
+        save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
+        let service = application::ContentService::new(
+            Arc::new(Registry::from_yaml(yaml).unwrap()),
+            repo.clone(),
+        );
+        let record = service
+            .create_draft("articles", json!({"title": "Secret Title"}))
+            .await
+            .unwrap();
+        repo.upsert_role(storage::RoleDefinition {
+            slug: "outsider".into(),
+            name: "Outsider".into(),
+            description: "No grants at all.".into(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        repo.create_user(&User {
+            email: None,
+            id: "u-outsider".into(),
+            username: "outsider".into(),
+            password_hash: "unused".into(),
+            role: Role::Custom("outsider".into()),
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-outsider", "agent")
+            .await
+            .unwrap();
+
+        let calls = [
+            json!({"name": "search_records", "arguments": {"type": "articles", "q": "Secret"}}),
+            json!({"name": "get_record", "arguments": {"id": record.id}}),
+            json!({"name": "preview_document", "arguments": {"id": record.id}}),
+            json!({"name": "create_draft", "arguments": {"type": "articles", "data": {"title": "Injected"}}}),
+            json!({"name": "update_draft", "arguments": {"id": record.id, "data": {"title": "Injected"}}}),
+        ];
+        let mut failures = Vec::new();
+        for (index, params) in calls.into_iter().enumerate() {
+            let (_, body) = mcp_call(
+                &app,
+                &token,
+                json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call", "params": params}),
+            )
+            .await;
+            let text = body.to_string();
+            let refused = body["result"]["isError"] == json!(true);
+            if !refused || text.contains("Secret Title") {
+                failures.push(format!("{} -> {text}", params["name"]));
+            }
+        }
+        let uri = format!("seder://content/articles/{}", record.id);
+        let (_, body) = mcp_call(
+            &app,
+            &token,
+            json!({"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": uri}}),
+        )
+        .await;
+        if body.to_string().contains("Secret Title") {
+            failures.push(format!("resources/read {uri} -> {body}"));
+        }
+        assert!(
+            failures.is_empty(),
+            "deny-all role reached:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// An own-only role reads and changes only its own drafts over MCP: another user of the
+    /// same role is refused on Alice's draft by every tool and by the record resource.
+    #[tokio::test]
+    async fn own_only_role_is_refused_on_other_users_drafts_over_mcp() {
+        use storage::{AccessScope, RolePermission};
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#;
+        let (app, repo, _editor, _viewer) = test_app_with(yaml).await;
+        save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
+        let service = application::ContentService::new(
+            Arc::new(Registry::from_yaml(yaml).unwrap()),
+            repo.clone(),
+        );
+        let record = service
+            .create_draft_by(
+                "articles",
+                json!({"title": "Secret Title"}),
+                Some("u-alice".into()),
+            )
+            .await
+            .unwrap();
+        repo.upsert_role(storage::RoleDefinition {
+            slug: "copywriter".into(),
+            name: "Copywriter".into(),
+            description: "Own drafts only.".into(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        repo.upsert_role_permission(RolePermission {
+            role_slug: "copywriter".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::Own,
+            read_scope: AccessScope::Own,
+            update_scope: AccessScope::Own,
+            delete_scope: AccessScope::Own,
+            publish_scope: AccessScope::Own,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: Default::default(),
+        })
+        .await
+        .unwrap();
+        repo.create_user(&User {
+            email: None,
+            id: "u-bob".into(),
+            username: "carol".into(),
+            password_hash: "unused".into(),
+            role: Role::Custom("copywriter".into()),
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-bob", "agent")
+            .await
+            .unwrap();
+
+        // Search filters other users' drafts out, so it answers an empty list, not an error.
+        let calls = [
+            (
+                "search_records",
+                json!({"name": "search_records", "arguments": {"type": "articles", "q": "Secret"}}),
+            ),
+            (
+                "get_record",
+                json!({"name": "get_record", "arguments": {"id": record.id}}),
+            ),
+            (
+                "preview_document",
+                json!({"name": "preview_document", "arguments": {"id": record.id}}),
+            ),
+            (
+                "update_draft",
+                json!({"name": "update_draft", "arguments": {"id": record.id, "data": {"title": "Injected"}}}),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (index, (name, params)) in calls.into_iter().enumerate() {
+            let (_, body) = mcp_call(
+                &app,
+                &token,
+                json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call", "params": params}),
+            )
+            .await;
+            let text = body.to_string();
+            let refused = body["result"]["isError"] == json!(true);
+            let filtered_empty = name == "search_records"
+                && body["result"]["structuredContent"]["items"] == json!([]);
+            if !(refused || filtered_empty) || text.contains("Secret Title") {
+                failures.push(format!("{name} -> {text}"));
+            }
+        }
+        let uri = format!("seder://content/articles/{}", record.id);
+        let (_, body) = mcp_call(
+            &app,
+            &token,
+            json!({"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": uri}}),
+        )
+        .await;
+        if body.to_string().contains("Secret Title") {
+            failures.push(format!("resources/read {uri} -> {body}"));
+        }
+        let stored = service.preview(&record.id).await.unwrap().unwrap();
+        assert_eq!(stored.data["title"], "Secret Title", "the draft changed");
+        assert!(
+            failures.is_empty(),
+            "own-only role reached Alice's draft:\n{}",
+            failures.join("\n")
+        );
+    }
+
     #[tokio::test]
     async fn schema_reads_never_expose_operator_settings_to_a_viewer() {
         let yaml = r#"
@@ -1421,36 +1630,74 @@ fn schema_for_clients(registry: &schema::Registry) -> Value {
     value
 }
 
+/// Keys of the registry an MCP client may read. Anything not listed is withheld, so a
+/// key added to the schema later stays private until it is reviewed and listed here.
+const REGISTRY_KEYS: &[&str] = &[
+    "locales",
+    "collections",
+    "singletons",
+    "taxonomies",
+    "components",
+    "forms",
+    "webhooks",
+];
+/// Keys of a content type an MCP client may read. Constants, permissions and preview
+/// URLs are withheld: they can carry hidden values, tokens or internal addresses.
+const CONTENT_TYPE_KEYS: &[&str] = &[
+    "name",
+    "singular_name",
+    "fields",
+    "taxonomies",
+    "versioning",
+    "hierarchical",
+    "seo",
+    "label",
+    "localisation",
+    "workflow",
+    "publish_on_approve",
+];
+/// Keys of a form an MCP client may read. Notification addresses, endpoint URLs and
+/// inbox roles are withheld.
+const FORM_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "submit_label",
+    "confirmation",
+    "honeypot",
+    "retention_days",
+    "fields",
+];
+/// Keys of a webhook an MCP client may read. Its URL and signing secret are withheld.
+const WEBHOOK_KEYS: &[&str] = &["name", "events", "types"];
+
+/// Keeps only the listed keys of a JSON object; other values are left as they are.
+fn keep_keys(value: &mut Value, keys: &[&str]) {
+    if let Some(map) = value.as_object_mut() {
+        map.retain(|key, _| keys.contains(&key.as_str()));
+    }
+}
+
 fn redact_registry(value: &mut Value) {
+    keep_keys(value, REGISTRY_KEYS);
     for section in ["collections", "singletons", "taxonomies", "components"] {
         if let Some(types) = value.get_mut(section).and_then(Value::as_object_mut) {
             types.values_mut().for_each(redact_record_type);
         }
     }
     if let Some(forms) = value.get_mut("forms").and_then(Value::as_object_mut) {
-        for form in forms.values_mut() {
-            if let Some(form) = form.as_object_mut() {
-                form.remove("notify");
-                form.remove("webhook_url");
-            }
-        }
+        forms
+            .values_mut()
+            .for_each(|form| keep_keys(form, FORM_KEYS));
     }
     if let Some(hooks) = value.get_mut("webhooks").and_then(Value::as_array_mut) {
-        for hook in hooks {
-            if let Some(hook) = hook.as_object_mut() {
-                hook.remove("url");
-                hook.remove("secret");
-            }
-        }
+        hooks
+            .iter_mut()
+            .for_each(|hook| keep_keys(hook, WEBHOOK_KEYS));
     }
 }
 
 fn redact_record_type(value: &mut Value) {
-    if let Some(record_type) = value.as_object_mut() {
-        record_type.remove("constants");
-        record_type.remove("permissions");
-        record_type.remove("preview_url");
-    }
+    keep_keys(value, CONTENT_TYPE_KEYS);
 }
 
 #[cfg(test)]
@@ -1518,6 +1765,112 @@ webhooks:
         assert_eq!(value["collections"]["articles"]["name"], "Articles");
     }
 
+    /// Every key name that the schema views may return. A key that appears in a view
+    /// without being listed here fails this test: a new operator setting has to be
+    /// decided (kept, redacted, or allowed here) before it can reach MCP clients.
+    const ALLOWED_VIEW_KEYS: &[&str] = &[
+        "locales",
+        "collections",
+        "singletons",
+        "taxonomies",
+        "components",
+        "forms",
+        "webhooks",
+        "name",
+        "singular_name",
+        "fields",
+        "label",
+        "localisation",
+        "versioning",
+        "admin",
+        "requires_review",
+        "workflow",
+        "hierarchy",
+        "description",
+        "seo",
+        "default",
+        "required",
+        "localized",
+        "searchable",
+        "max_length",
+        "min",
+        "max",
+        "uses",
+        "to",
+        "options",
+        "items",
+        "blocks",
+        "variants",
+        "limit",
+        "many",
+        "kind",
+        "type",
+        "default_locale",
+        "supported",
+        "fallback",
+        "public_fallback",
+        "mode",
+        "events",
+        "types",
+        "url",
+        "secret",
+        "submit_label",
+        "confirmation",
+        "honeypot",
+        "retention_days",
+        "subject",
+        "reply_to",
+        "to_list",
+        "key",
+    ];
+
+    #[test]
+    fn schema_views_expose_only_allowed_keys() {
+        // Names chosen by the operator (type keys, field names, form keys) are data, not
+        // structure, so they are not checked; the keys of the settings around them are.
+        const OPERATOR_NAMED: &[&str] = &[
+            "collections",
+            "singletons",
+            "taxonomies",
+            "components",
+            "forms",
+            "fields",
+            "variants",
+        ];
+        fn collect(
+            value: &Value,
+            parent: Option<&str>,
+            keys: &mut std::collections::BTreeSet<String>,
+        ) {
+            match value {
+                Value::Object(map) => {
+                    let named = parent.is_some_and(|p| OPERATOR_NAMED.contains(&p));
+                    for (key, child) in map {
+                        if !named {
+                            keys.insert(key.clone());
+                        }
+                        collect(child, Some(key), keys);
+                    }
+                }
+                Value::Array(items) => {
+                    items.iter().for_each(|item| collect(item, parent, keys));
+                }
+                _ => {}
+            }
+        }
+        let value = schema_for_clients(&registry());
+        let mut keys = std::collections::BTreeSet::new();
+        collect(&value, None, &mut keys);
+        let unexpected: Vec<&String> = keys
+            .iter()
+            .filter(|key| !ALLOWED_VIEW_KEYS.contains(&key.as_str()))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "undecided keys reach MCP: {unexpected:?}"
+        );
+    }
+
     #[test]
     fn single_type_view_matches_the_registry_view() {
         let registry = registry();
@@ -1526,5 +1879,24 @@ webhooks:
         let text = value.to_string();
         assert_no_leaks(&text);
         assert!(value["fields"]["title"].is_object());
+    }
+}
+
+#[cfg(test)]
+mod schema_allowlist_tests {
+    use super::*;
+
+    /// A key added to the schema later is withheld until it is listed, not shown by default.
+    #[test]
+    fn unlisted_content_type_keys_are_withheld() {
+        let mut value = json!({
+            "name": "Articles",
+            "fields": {"title": {"type": "text"}},
+            "future_internal_setting": "do-not-expose"
+        });
+        redact_record_type(&mut value);
+        assert!(value.get("future_internal_setting").is_none());
+        assert_eq!(value["name"], "Articles");
+        assert!(value.get("fields").is_some());
     }
 }

@@ -134,12 +134,16 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
 - **Integrity and visibility fixes (`v0.47.0`):** scheduled publish rechecks approval and slugs,
   SQLite enforces foreign keys, audit IDs are unique across processes, and hidden fields stay out
   of translations, derived values, webhook payloads, exports and MCP schema views.
+- **Transactional and complete (`v0.48.0`):** migrations commit per migration in one transaction,
+  webhook and form deliveries are stored with the change, PostgreSQL uses a connection pool, and
+  pickers, exports and translation slug checks read every record. Operator switches and overwrites
+  are checked, API tokens end with a password reset, and list responses report `has_next` (ADR 0090).
 
 ## Next horizons
 
 Open work is tracked in [Beads](guides/beads.md) as individual issues. Known gaps:
 PostgreSQL has no live test for password reset or TOTP; SSO sign-ins and API tokens bypass
-two-factor. Migrations are not one transaction. Locale-aware lists still scan a whole type. Slug claims
+two-factor. Migrations commit per migration, in one transaction each. Locale-aware lists still scan a whole type. Slug claims
 are enforced by the database (ADR 0089); the translation-key index that would speed up
 localised lookups is not done.
 

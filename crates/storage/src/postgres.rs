@@ -7,21 +7,79 @@ use crate::{
     Session, SingletonExists, SlugClaim, SlugConflict, SortOptions, TrashedRecord, UpdateRecord,
     User,
 };
-use crate::{TotpRecord, WebhookDelivery};
+use crate::{MigrationRewrite, TotpRecord, WebhookDelivery};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, IsolationLevel, NoTls, Transaction};
 
 pub struct PostgresRepository {
-    conn: Arc<Mutex<Client>>,
+    pool: Pool,
+}
+
+/// A fixed set of connections. A request takes the first free one, starting from a rotating
+/// index so load spreads across them; when all are busy it waits for the one it started on.
+struct Pool {
+    clients: Vec<Mutex<Client>>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl Pool {
+    async fn get(&self) -> tokio::sync::MutexGuard<'_, Client> {
+        let len = self.clients.len();
+        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % len;
+        for offset in 0..len {
+            if let Ok(guard) = self.clients[(start + offset) % len].try_lock() {
+                return guard;
+            }
+        }
+        self.clients[start].lock().await
+    }
+}
+
+/// Connections per repository, from `SEDER_POSTGRES_POOL_SIZE` (default 4, minimum 1).
+fn pool_size() -> usize {
+    std::env::var("SEDER_POSTGRES_POOL_SIZE")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|size| *size > 0)
+        .unwrap_or(4)
 }
 
 /// Replaces one source's slug claims for a record inside the caller's transaction.
 /// The table lock serialises claim writers so the existence check cannot race.
+/// Stores one webhook delivery inside the caller's transaction, so it commits or rolls
+/// back with the change that caused it.
+async fn insert_webhook_delivery(
+    transaction: &Transaction<'_>,
+    delivery: &WebhookDelivery,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    transaction
+        .execute(
+            "INSERT INTO webhook_deliveries
+                (webhook, url, event, body, signature, status, attempts, last_error,
+                 next_attempt_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            &[
+                &delivery.webhook,
+                &delivery.url,
+                &delivery.event,
+                &delivery.body,
+                &delivery.signature,
+                &delivery.status,
+                &delivery.attempts,
+                &delivery.last_error,
+                &delivery.next_attempt_at,
+                &delivery.created_at,
+                &delivery.updated_at,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
 async fn write_slug_claims(
     transaction: &Transaction<'_>,
     record_id: &str,
@@ -251,6 +309,16 @@ impl PostgresRepository {
                 eprintln!("PostgreSQL connection error: {}", e);
             }
         });
+        let mut extra = Vec::new();
+        for _ in 1..pool_size() {
+            let (more, more_connection) = tokio_postgres::connect(connection_string, NoTls).await?;
+            tokio::spawn(async move {
+                if let Err(e) = more_connection.await {
+                    eprintln!("PostgreSQL connection error: {}", e);
+                }
+            });
+            extra.push(Mutex::new(more));
+        }
 
         // Concurrent first opens race on the catalogue (`CREATE TABLE IF NOT
         // EXISTS` is not atomic), so one connection initialises at a time.
@@ -717,8 +785,13 @@ impl PostgresRepository {
             .execute("SELECT pg_advisory_unlock($1)", &[&INIT_LOCK])
             .await?;
 
+        let mut clients = vec![Mutex::new(client)];
+        clients.extend(extra);
         Ok(Self {
-            conn: Arc::new(Mutex::new(client)),
+            pool: Pool {
+                clients,
+                next: std::sync::atomic::AtomicUsize::new(0),
+            },
         })
     }
 
@@ -741,6 +814,113 @@ impl PostgresRepository {
     }
 }
 
+/// Writes a record snapshot inside an open transaction. `Ok(false)` when the record is no
+/// longer at `expected_revision`; nothing is written then.
+async fn rewrite_record_in(
+    transaction: &Transaction<'_>,
+    id: &str,
+    expected_revision: i64,
+    draft_json: &str,
+    published_json: Option<&str>,
+    now: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let row = transaction
+        .query_one(
+            "SELECT revision, published_revision FROM records WHERE id = $1 FOR UPDATE",
+            &[&id],
+        )
+        .await?;
+    let revision: i32 = row.get(0);
+    let published_revision: Option<i32> = row.get(1);
+    if i64::from(revision) != expected_revision {
+        // A newer edit landed after the migration read the record; leave it alone.
+        return Ok(false);
+    }
+    // A rewrite is a new revision: approvals, review requests and schedules made for the old
+    // content no longer match, so they must be made again.
+    let next = revision + 1;
+    transaction
+        .execute(
+            "UPDATE records SET data = $1, updated_at = $2, revision = $3 WHERE id = $4",
+            &[&draft_json, &now, &next, &id],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO record_revisions (record_id, revision, data, created_at)
+             VALUES ($1, $2, $3, $4)",
+            &[&id, &next, &draft_json, &now],
+        )
+        .await?;
+    // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
+    transaction
+        .execute("DELETE FROM slug_claims WHERE record_id = $1", &[&id])
+        .await?;
+    if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+        transaction
+            .execute(
+                "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
+                &[&pub_json, &id, &pub_rev],
+            )
+            .await?;
+    }
+    Ok(true)
+}
+
+/// Writes a translation snapshot inside an open transaction and bumps the record revision,
+/// since translation edits bump it too. `Ok(false)` when the translation is not at
+/// `expected_revision`; nothing is written then.
+async fn rewrite_translation_in(
+    transaction: &Transaction<'_>,
+    record_id: &str,
+    locale: &str,
+    expected_revision: i64,
+    draft_json: &str,
+    published_json: Option<&str>,
+    now: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let changed = transaction
+        .execute(
+            "UPDATE record_translations
+             SET data = $1, published_data = COALESCE($2, published_data), updated_at = $3
+             WHERE record_id = $4 AND locale = $5 AND revision = $6",
+            &[
+                &draft_json,
+                &published_json,
+                &now,
+                &record_id,
+                &locale,
+                &expected_revision,
+            ],
+        )
+        .await?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    // Approval covers the record's revision, which translation edits bump too.
+    transaction
+        .execute(
+            "INSERT INTO record_revisions (record_id, revision, data, created_at)
+             SELECT id, revision + 1, data, $2 FROM records WHERE id = $1",
+            &[&record_id, &now],
+        )
+        .await?;
+    transaction
+        .execute(
+            "UPDATE records SET revision = revision + 1 WHERE id = $1",
+            &[&record_id],
+        )
+        .await?;
+    // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
+    transaction
+        .execute(
+            "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
+            &[&record_id, &locale],
+        )
+        .await?;
+    Ok(true)
+}
+
 #[async_trait]
 impl Repository for PostgresRepository {
     async fn replace_slug_claims(
@@ -751,7 +931,7 @@ impl Repository for PostgresRepository {
         source: ClaimSource,
         claims: Vec<SlugClaim>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -775,7 +955,7 @@ impl Repository for PostgresRepository {
         record_type: &str,
         needle: &str,
     ) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let rows = conn
             .query(
                 "SELECT r.id FROM records r
@@ -801,12 +981,16 @@ impl Repository for PostgresRepository {
         references: Vec<RelationReference>,
         singleton: bool,
         claims: Option<Vec<SlugClaim>>,
+        fixed_id: Option<String>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        let id = Self::generate_id()?;
+        let id = match fixed_id {
+            Some(id) => id,
+            None => Self::generate_id()?,
+        };
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
 
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -857,7 +1041,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let rows = conn.query(
             "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE id = $1 AND deleted_at IS NULL",
             &[&id],
@@ -893,7 +1077,7 @@ impl Repository for PostgresRepository {
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
 
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -974,7 +1158,7 @@ impl Repository for PostgresRepository {
         vocabulary: &str,
         field: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let rows = conn
             .query(&format!("{}$1", hierarchy::ACTIVE_EDGES), &[&vocabulary])
             .await?;
@@ -987,7 +1171,7 @@ impl Repository for PostgresRepository {
         id: &str,
         inspector: Option<ReferenceInspector>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -1033,9 +1217,10 @@ impl Repository for PostgresRepository {
         id: &str,
         deleted_by: Option<&str>,
         inspector: Option<ReferenceInspector>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -1078,6 +1263,9 @@ impl Repository for PostgresRepository {
                     &[&id],
                 )
                 .await?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
         }
         transaction.commit().await?;
         Ok(changed > 0)
@@ -1090,7 +1278,7 @@ impl Repository for PostgresRepository {
         singleton: bool,
         claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -1140,7 +1328,7 @@ impl Repository for PostgresRepository {
         &self,
         id: &str,
     ) -> Result<Option<TrashedRecord>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let row = conn
             .query_opt(
                 &format!("{TRASH_SELECT} WHERE id = $1 AND deleted_at IS NOT NULL"),
@@ -1156,7 +1344,7 @@ impl Repository for PostgresRepository {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<TrashedRecord>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let rows = conn
             .query(
                 &format!(
@@ -1176,7 +1364,7 @@ impl Repository for PostgresRepository {
         &self,
         id: &str,
     ) -> Result<Option<ReviewState>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT record_id, revision, status, requested_by, decided_by, note, updated_at
@@ -1201,11 +1389,17 @@ impl Repository for PostgresRepository {
     async fn decide_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
         let revision = review.revision as i32;
         let status = review.status.as_str();
-        let changed = client
+        let changed = transaction
             .execute(
                 "UPDATE record_reviews
                     SET status = $1, decided_by = $2, note = $3, updated_at = $4
@@ -1220,17 +1414,29 @@ impl Repository for PostgresRepository {
                 ],
             )
             .await?;
+        if changed == 1 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
+        transaction.commit().await?;
         Ok(changed == 1)
     }
 
     async fn set_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
         let revision = review.revision as i32;
         let status = review.status.as_str();
-        client
+        transaction
             .execute(
                 "INSERT INTO record_reviews
                     (record_id, revision, status, requested_by, decided_by, note, updated_at)
@@ -1253,11 +1459,15 @@ impl Repository for PostgresRepository {
                 ],
             )
             .await?;
+        for delivery in &outbox {
+            insert_webhook_delivery(&transaction, delivery).await?;
+        }
+        transaction.commit().await?;
         Ok(())
     }
 
     async fn purge_trashed(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -1301,9 +1511,10 @@ impl Repository for PostgresRepository {
         expected: Option<i64>,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -1324,6 +1535,11 @@ impl Repository for PostgresRepository {
         if let (true, Some(claims)) = (changed > 0, &claims) {
             write_slug_claims(&transaction, id, "record", None, "published", claims).await?;
         }
+        if changed > 0 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -1335,7 +1551,7 @@ impl Repository for PostgresRepository {
         references: Vec<RelationReference>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -1385,7 +1601,7 @@ impl Repository for PostgresRepository {
         &self,
         ids: &[String],
     ) -> Result<HashMap<String, Publication>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let rows = conn
             .query(
                 "SELECT id, revision, published_revision, first_published_at, last_published_at,
@@ -1419,9 +1635,18 @@ impl Repository for PostgresRepository {
             .collect())
     }
 
-    async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
-        let changed = conn
+    async fn unpublish_with_outbox(
+        &self,
+        id: &str,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let changed = transaction
             .execute(
                 &format!(
                     "UPDATE records SET published_revision = NULL, {} WHERE id = $1 AND deleted_at IS NULL",
@@ -1430,6 +1655,12 @@ impl Repository for PostgresRepository {
                 &[&id],
             )
             .await?;
+        if changed > 0 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
+        transaction.commit().await?;
         Ok(changed > 0)
     }
 
@@ -1439,7 +1670,7 @@ impl Repository for PostgresRepository {
         change: ScheduleChange,
         references: Vec<RelationReference>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -1469,7 +1700,7 @@ impl Repository for PostgresRepository {
         now: i64,
         limit: i64,
     ) -> Result<Vec<DuePublication>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let rows = conn
             .query(&schedule::DUE.replace('?', "$"), &[&now, &limit])
             .await?;
@@ -1494,8 +1725,9 @@ impl Repository for PostgresRepository {
         now: i64,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let mut conn = self.conn.lock().await;
+        let mut conn = self.pool.get().await;
         let transaction = conn
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -1531,6 +1763,11 @@ impl Repository for PostgresRepository {
             }
             changed
         };
+        if changed > 0 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -1540,7 +1777,7 @@ impl Repository for PostgresRepository {
         due: &DuePublication,
         error: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         conn.execute(
             &schedule::FAIL.replace('?', "$"),
             &[&due.id, &due.version, &error],
@@ -1553,7 +1790,7 @@ impl Repository for PostgresRepository {
         &self,
         id: &str,
     ) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let row = conn
             .query_opt(
                 "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
@@ -1586,7 +1823,7 @@ impl Repository for PostgresRepository {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let rows = conn
             .query(
                 "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
@@ -1620,7 +1857,7 @@ impl Repository for PostgresRepository {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let rows = conn.query(
             "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 AND deleted_at IS NULL ORDER BY id LIMIT $2 OFFSET $3",
             &[&record_type, &(limit as i64), &(offset as i64)],
@@ -1649,7 +1886,7 @@ impl Repository for PostgresRepository {
         &self,
         key: &str,
     ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         let rows = conn
             .query("SELECT value FROM schema_metadata WHERE key = $1", &[&key])
             .await?;
@@ -1666,7 +1903,7 @@ impl Repository for PostgresRepository {
         hash: &str,
         definition: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         conn.execute(
             "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', $1), ('schema_definition', $2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -1680,7 +1917,7 @@ impl Repository for PostgresRepository {
         key: &str,
         value: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
         conn.execute(
             "INSERT INTO schema_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2",
             &[&key, &value],
@@ -1696,7 +1933,7 @@ impl Repository for PostgresRepository {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.lock().await;
+        let conn = self.pool.get().await;
 
         // Build WHERE clause from filter
         let (where_clause, filter_values): (String, Vec<String>) = if let Some(f) = filter {
@@ -1777,13 +2014,13 @@ impl Repository for PostgresRepository {
     }
 
     async fn count_users(&self) -> Result<i64, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client.query_one("SELECT COUNT(*) FROM users", &[]).await?;
         Ok(row.get(0))
     }
 
     async fn list_users(&self) -> Result<Vec<User>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = client
             .query(
                 "SELECT id, username, password_hash, role, active, created_at, updated_at, email
@@ -1795,7 +2032,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn get_user_by_id(&self, id: &str) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT id, username, password_hash, role, active, created_at, updated_at, email
@@ -1810,7 +2047,7 @@ impl Repository for PostgresRepository {
         &self,
         username: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT id, username, password_hash, role, active, created_at, updated_at, email
@@ -1825,7 +2062,7 @@ impl Repository for PostgresRepository {
         &self,
         email: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT id, username, password_hash, role, active, created_at, updated_at, email
@@ -1842,7 +2079,7 @@ impl Repository for PostgresRepository {
         email: Option<&str>,
         updated_at: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let result = client
             .execute(
                 "UPDATE users SET email = $1, updated_at = $2 WHERE id = $3",
@@ -1870,7 +2107,7 @@ impl Repository for PostgresRepository {
         issuer: &str,
         subject: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
@@ -1889,7 +2126,7 @@ impl Repository for PostgresRepository {
         user_id: &str,
         linked_at: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "INSERT INTO user_identities (issuer, subject, user_id, linked_at)
@@ -1901,7 +2138,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn bootstrap_admin(&self, user: &User) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let tx = client
             .build_transaction()
             .isolation_level(IsolationLevel::Serializable)
@@ -1938,7 +2175,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn create_user(&self, user: &User) -> Result<User, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let role = user.role.as_str();
         match client
             .execute(
@@ -1985,7 +2222,7 @@ impl Repository for PostgresRepository {
         active: bool,
         updated_at: &str,
     ) -> Result<User, Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let tx = client
             .build_transaction()
             .isolation_level(IsolationLevel::Serializable)
@@ -2027,6 +2264,13 @@ impl Repository for PostgresRepository {
         if !active {
             tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
                 .await?;
+            // Deactivation ends API tokens too, so reactivating the account does not
+            // bring them back.
+            tx.execute(
+                "UPDATE api_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+                &[&updated_at, &id],
+            )
+            .await?;
         }
         let updated = user_from_pg_row(
             tx.query_one(
@@ -2046,7 +2290,7 @@ impl Repository for PostgresRepository {
         password_hash: &str,
         updated_at: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let tx = client.transaction().await?;
         let changed = tx
             .execute(
@@ -2059,6 +2303,12 @@ impl Repository for PostgresRepository {
         }
         tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
             .await?;
+        // API tokens are credentials too: a reset ends them, not only the sessions.
+        tx.execute(
+            "UPDATE api_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+            &[&updated_at, &id],
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2070,7 +2320,7 @@ impl Repository for PostgresRepository {
         password_hash: &str,
         now: &str,
     ) -> Result<User, Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let tx = client.transaction().await?;
         tx.execute("LOCK TABLE users IN EXCLUSIVE MODE", &[])
             .await?;
@@ -2122,7 +2372,7 @@ impl Repository for PostgresRepository {
         &self,
         user_id: &str,
     ) -> Result<Option<TotpRecord>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT secret, confirmed, last_step FROM user_totp WHERE user_id = $1",
@@ -2143,7 +2393,7 @@ impl Repository for PostgresRepository {
         secret: &str,
         now: i64,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let changed = client
             .execute(
                 "INSERT INTO user_totp (user_id, secret, confirmed, last_step, created_at)
@@ -2163,7 +2413,7 @@ impl Repository for PostgresRepository {
         step: i64,
         recovery_hashes: &[String],
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let tx = client.transaction().await?;
         let changed = tx
             .execute(
@@ -2197,7 +2447,7 @@ impl Repository for PostgresRepository {
         user_id: &str,
         step: i64,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let changed = client
             .execute(
                 "UPDATE user_totp SET last_step = $2
@@ -2214,7 +2464,7 @@ impl Repository for PostgresRepository {
         code_hash: &str,
         now: i64,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let changed = client
             .execute(
                 "UPDATE totp_recovery_codes SET used_at = $3
@@ -2226,7 +2476,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn delete_totp(&self, user_id: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let tx = client.transaction().await?;
         tx.execute(
             "DELETE FROM totp_recovery_codes WHERE user_id = $1",
@@ -2245,7 +2495,7 @@ impl Repository for PostgresRepository {
         user_id: &str,
         expires_at: i64,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "INSERT INTO login_challenges (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
@@ -2259,7 +2509,7 @@ impl Repository for PostgresRepository {
         &self,
         delivery: &WebhookDelivery,
     ) -> Result<i64, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_one(
                 "INSERT INTO webhook_deliveries
@@ -2290,7 +2540,7 @@ impl Repository for PostgresRepository {
         now: i64,
         limit: i64,
     ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = client
             .query(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
@@ -2309,7 +2559,7 @@ impl Repository for PostgresRepository {
         &self,
         delivery: &WebhookDelivery,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "UPDATE webhook_deliveries
@@ -2335,7 +2585,7 @@ impl Repository for PostgresRepository {
         expected_next_attempt_at: i64,
         lease_until: i64,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let changed = client
             .execute(
                 "UPDATE webhook_deliveries SET next_attempt_at = $3
@@ -2350,7 +2600,7 @@ impl Repository for PostgresRepository {
         &self,
         limit: i64,
     ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = client
             .query(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
@@ -2367,7 +2617,7 @@ impl Repository for PostgresRepository {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT user_id FROM login_challenges WHERE token_hash = $1 AND expires_at > $2",
@@ -2381,7 +2631,7 @@ impl Repository for PostgresRepository {
         &self,
         token_hash: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "DELETE FROM login_challenges WHERE token_hash = $1",
@@ -2395,7 +2645,7 @@ impl Repository for PostgresRepository {
         &self,
         reset: &PasswordReset,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let tx = client.transaction().await?;
         tx.execute(
             "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
@@ -2424,7 +2674,7 @@ impl Repository for PostgresRepository {
         password_hash: &str,
         updated_at: &str,
     ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let tx = client.transaction().await?;
         let Some(row) = tx
             .query_opt(
@@ -2464,7 +2714,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn create_session(&self, session: &Session) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at)
@@ -2486,7 +2736,7 @@ impl Repository for PostgresRepository {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<(Session, User)>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT s.token_hash, s.user_id, s.csrf_token, s.expires_at, s.created_at,
@@ -2523,7 +2773,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn delete_session(&self, token_hash: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute("DELETE FROM sessions WHERE token_hash = $1", &[&token_hash])
             .await?;
@@ -2534,7 +2784,7 @@ impl Repository for PostgresRepository {
         &self,
         user_id: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute("DELETE FROM sessions WHERE user_id = $1", &[&user_id])
             .await?;
@@ -2542,7 +2792,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn create_api_token(&self, token: &ApiToken) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at, revoked_at)
@@ -2564,7 +2814,7 @@ impl Repository for PostgresRepository {
         &self,
         user_id: &str,
     ) -> Result<Vec<ApiToken>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = client
             .query(
                 "SELECT id, user_id, name, token_hash, created_at, revoked_at
@@ -2589,7 +2839,7 @@ impl Repository for PostgresRepository {
         &self,
         token_hash: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT u.id, u.username, u.password_hash, u.role, u.active, u.created_at, u.updated_at, u.email
@@ -2606,7 +2856,7 @@ impl Repository for PostgresRepository {
         id: &str,
         revoked_at: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let changed = client
             .execute(
                 "UPDATE api_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
@@ -2617,7 +2867,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn list_roles(&self) -> Result<Vec<RoleDefinition>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = client
             .query(
                 "SELECT slug, name, description, is_system, is_admin, created_at, updated_at
@@ -2644,7 +2894,7 @@ impl Repository for PostgresRepository {
         &self,
         slug: &str,
     ) -> Result<Option<RoleDefinition>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let slug = slug.trim().to_ascii_lowercase();
         let row = client
             .query_opt(
@@ -2671,7 +2921,7 @@ impl Repository for PostgresRepository {
         if !Role::is_valid_slug(&role.slug) {
             return Err(Box::new(AuthError::RoleSlugInvalid(role.slug)));
         }
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "INSERT INTO roles (slug, name, description, is_system, is_admin, created_at, updated_at)
@@ -2695,7 +2945,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn delete_role(&self, slug: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let slug = slug.trim().to_ascii_lowercase();
         let tx = client.transaction().await?;
         let Some(row) = tx
@@ -2731,7 +2981,7 @@ impl Repository for PostgresRepository {
         &self,
         role_slug: &str,
     ) -> Result<Vec<RolePermission>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let role_slug = role_slug.trim().to_ascii_lowercase();
         let rows = client
             .query(
@@ -2770,7 +3020,7 @@ impl Repository for PostgresRepository {
         role_slug: &str,
         record_type: &str,
     ) -> Result<Option<RolePermission>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let role_slug = role_slug.trim().to_ascii_lowercase();
         let row = client
             .query_opt(
@@ -2804,7 +3054,7 @@ impl Repository for PostgresRepository {
         &self,
         permission: RolePermission,
     ) -> Result<RolePermission, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rules_json = serde_json::to_string(&permission.field_rules)?;
         let create_s = permission.create_scope.as_str();
         let read_s = permission.read_scope.as_str();
@@ -2849,7 +3099,7 @@ impl Repository for PostgresRepository {
         role_slug: &str,
         record_type: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let role_slug = role_slug.trim().to_ascii_lowercase();
         let deleted = client
             .execute(
@@ -2864,7 +3114,7 @@ impl Repository for PostgresRepository {
         &self,
         record_id: &str,
     ) -> Result<Vec<RecordTranslation>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = client
             .query(
                 "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
@@ -2882,7 +3132,7 @@ impl Repository for PostgresRepository {
         record_id: &str,
         locale: &str,
     ) -> Result<Option<RecordTranslation>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
@@ -2904,7 +3154,7 @@ impl Repository for PostgresRepository {
     ) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>> {
         let data_json = serde_json::to_string(data)?;
         let now = Self::now()?;
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let transaction = client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -2953,7 +3203,7 @@ impl Repository for PostgresRepository {
         expected_revision: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let transaction = client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -2986,7 +3236,7 @@ impl Repository for PostgresRepository {
         locale: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let transaction = client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -3018,7 +3268,7 @@ impl Repository for PostgresRepository {
         record_id: &str,
         locale: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let transaction = client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
@@ -3044,7 +3294,7 @@ impl Repository for PostgresRepository {
         &self,
         record_id: &str,
     ) -> Result<Vec<RecordRevision>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = client
             .query(
                 "SELECT record_id, revision, data, created_at
@@ -3063,7 +3313,7 @@ impl Repository for PostgresRepository {
         revision: i64,
     ) -> Result<Option<RecordRevision>, Box<dyn Error + Send + Sync>> {
         let rev_i32 = i32::try_from(revision).map_err(|_| "revision out of range")?;
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_opt(
                 "SELECT record_id, revision, data, created_at
@@ -3080,7 +3330,7 @@ impl Repository for PostgresRepository {
         event: &AuditEvent,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let details_json = serde_json::to_string(&event.details)?;
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "INSERT INTO audit_events (id, timestamp, actor_id, actor_username, action, resource_type, resource_id, details)
@@ -3107,7 +3357,7 @@ impl Repository for PostgresRepository {
     ) -> Result<Vec<AuditEvent>, Box<dyn Error + Send + Sync>> {
         let limit = i64::try_from(limit).unwrap_or(100);
         let offset = i64::try_from(offset).unwrap_or(0);
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = client
             .query(
                 "SELECT id, timestamp, actor_id, actor_username, action, resource_type, resource_id, details
@@ -3145,7 +3395,7 @@ impl Repository for PostgresRepository {
         body: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let scope = scope.as_str();
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "INSERT INTO records_search (record_id, scope, locale, record_type, title, body, search_vector)
@@ -3167,7 +3417,7 @@ impl Repository for PostgresRepository {
         scope: Option<crate::SearchScope>,
         locale: Option<&str>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         match (scope, locale) {
             (Some(scope), Some(locale)) => {
                 let scope = scope.as_str();
@@ -3218,7 +3468,7 @@ impl Repository for PostgresRepository {
         };
         let scope = scope.as_str();
         let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let mut sql = String::from(
             "SELECT record_id, record_type, locale,
                     ts_rank(search_vector, to_tsquery('simple', $1))::double precision AS rank,
@@ -3258,10 +3508,16 @@ impl Repository for PostgresRepository {
     async fn create_form_submission(
         &self,
         submission: &crate::FormSubmission,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let data = serde_json::to_string(&submission.data)?;
-        let client = self.conn.lock().await;
-        client
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
             .execute(
                 "INSERT INTO form_submissions (id, form_key, data, status, submitted_at, ip_hash)
                  VALUES ($1, $2, $3, $4, $5, $6)",
@@ -3275,6 +3531,10 @@ impl Repository for PostgresRepository {
                 ],
             )
             .await?;
+        for delivery in &outbox {
+            insert_webhook_delivery(&transaction, delivery).await?;
+        }
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -3287,7 +3547,7 @@ impl Repository for PostgresRepository {
     ) -> Result<Vec<crate::FormSubmission>, Box<dyn Error + Send + Sync>> {
         let limit = i64::try_from(limit).unwrap_or(50);
         let offset = i64::try_from(offset).unwrap_or(0);
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = if let Some(status) = status {
             client
                 .query(
@@ -3331,7 +3591,7 @@ impl Repository for PostgresRepository {
         &self,
         form_key: &str,
     ) -> Result<(usize, usize), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let row = client
             .query_one(
                 "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'unread' THEN 1 ELSE 0 END), 0)
@@ -3353,7 +3613,7 @@ impl Repository for PostgresRepository {
         id: &str,
         status: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let updated = client
             .execute(
                 "UPDATE form_submissions SET status = $1 WHERE id = $2",
@@ -3364,7 +3624,7 @@ impl Repository for PostgresRepository {
     }
 
     async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let deleted = client
             .execute("DELETE FROM form_submissions WHERE id = $1", &[&id])
             .await?;
@@ -3374,7 +3634,7 @@ impl Repository for PostgresRepository {
     async fn list_applied_migrations(
         &self,
     ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         let rows = client
             .query(
                 "SELECT id, checksum, applied_at FROM schema_migrations ORDER BY id ASC",
@@ -3395,7 +3655,7 @@ impl Repository for PostgresRepository {
         &self,
         migration: &AppliedMigration,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
+        let client = self.pool.get().await;
         client
             .execute(
                 "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES ($1, $2, $3)",
@@ -3415,50 +3675,25 @@ impl Repository for PostgresRepository {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
-        let mut client = self.conn.lock().await;
+        let mut client = self.pool.get().await;
         let transaction = client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let row = transaction
-            .query_one(
-                "SELECT revision, published_revision FROM records WHERE id = $1 FOR UPDATE",
-                &[&id],
-            )
-            .await?;
-        let revision: i32 = row.get(0);
-        let published_revision: Option<i32> = row.get(1);
-        if i64::from(revision) != expected_revision {
-            // A newer edit landed after the migration read the record; leave it alone.
-            return Ok(false);
+        let written = rewrite_record_in(
+            &transaction,
+            id,
+            expected_revision,
+            &draft_json,
+            published_json.as_deref(),
+            &now,
+        )
+        .await?;
+        if written {
+            transaction.commit().await?;
         }
-        transaction
-            .execute(
-                "UPDATE records SET data = $1, updated_at = $2 WHERE id = $3",
-                &[&draft_json, &now, &id],
-            )
-            .await?;
-        transaction
-            .execute(
-                "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
-                &[&draft_json, &id, &revision],
-            )
-            .await?;
-        // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
-        transaction
-            .execute("DELETE FROM slug_claims WHERE record_id = $1", &[&id])
-            .await?;
-        if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
-            transaction
-                .execute(
-                    "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
-                    &[&pub_json, &id, &pub_rev],
-                )
-                .await?;
-        }
-        transaction.commit().await?;
-        Ok(true)
+        Ok(written)
     }
 
     async fn rewrite_translation_snapshots(
@@ -3472,32 +3707,98 @@ impl Repository for PostgresRepository {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
-        let client = self.conn.lock().await;
-        let changed = client
+        let mut client = self.pool.get().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let written = rewrite_translation_in(
+            &transaction,
+            record_id,
+            locale,
+            expected_revision,
+            &draft_json,
+            published_json.as_deref(),
+            &now,
+        )
+        .await?;
+        if written {
+            transaction.commit().await?;
+        }
+        Ok(written)
+    }
+
+    async fn apply_migration(
+        &self,
+        migration: &AppliedMigration,
+        rewrites: &[MigrationRewrite],
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let now = Self::now()?;
+        let mut client = self.pool.get().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        for rewrite in rewrites {
+            let written = match rewrite {
+                MigrationRewrite::Translation {
+                    record_id,
+                    locale,
+                    expected_revision,
+                    draft,
+                    published,
+                } => {
+                    rewrite_translation_in(
+                        &transaction,
+                        record_id,
+                        locale,
+                        *expected_revision,
+                        &serde_json::to_string(draft)?,
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref(),
+                        &now,
+                    )
+                    .await?
+                }
+                MigrationRewrite::Record {
+                    id,
+                    expected_revision,
+                    draft,
+                    published,
+                } => {
+                    rewrite_record_in(
+                        &transaction,
+                        id,
+                        *expected_revision,
+                        &serde_json::to_string(draft)?,
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref(),
+                        &now,
+                    )
+                    .await?
+                }
+            };
+            if !written {
+                // Dropping the transaction rolls back the rewrites already made.
+                return Ok(false);
+            }
+        }
+        transaction
             .execute(
-                "UPDATE record_translations
-                 SET data = $1, published_data = COALESCE($2, published_data), updated_at = $3
-                 WHERE record_id = $4 AND locale = $5 AND revision = $6",
-                &[
-                    &draft_json,
-                    &published_json,
-                    &now,
-                    &record_id,
-                    &locale,
-                    &expected_revision,
-                ],
+                "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES ($1, $2, $3)",
+                &[&migration.id, &migration.checksum, &migration.applied_at],
             )
             .await?;
-        if changed > 0 {
-            // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
-            client
-                .execute(
-                    "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
-                    &[&record_id, &locale],
-                )
-                .await?;
-        }
-        Ok(changed > 0)
+        transaction.commit().await?;
+        Ok(true)
     }
 }
 
@@ -3628,6 +3929,54 @@ mod tests {
         )
     }
 
+    /// Requests share the connection pool: many at once all complete, and none is lost to
+    /// another request holding a connection.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn concurrent_requests_share_the_connection_pool() {
+        let repo = std::sync::Arc::new(test_repo().await);
+        let mut handles = Vec::new();
+        for n in 0..16 {
+            let repo = repo.clone();
+            handles.push(tokio::spawn(async move {
+                repo.create(&CreateRecord {
+                    record_type: "articles".into(),
+                    data: json!({"title": format!("Pooled {n}")}),
+                    locale: None,
+                    base_id: None,
+                    created_by: None,
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(repo.list("articles", 100, 0).await.unwrap().len(), 16);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn api_tokens_end_with_reset_and_deactivation() {
+        let repo = test_repo().await;
+        crate::verify_api_tokens_end_with_reset_and_deactivation(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn a_change_stores_its_deliveries_with_it_or_not_at_all() {
+        let repo = test_repo().await;
+        crate::verify_outbox_commits_with_the_change(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn a_migration_commits_all_its_rewrites_or_none() {
+        let repo = test_repo().await;
+        crate::verify_migration_commits_all_or_none(&repo).await;
+    }
+
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn slug_claims_refuse_clashes_and_release_on_trash() {
@@ -3750,7 +4099,13 @@ mod tests {
             .await
             .unwrap();
         assert!(repository
-            .publish_checked(&source.id, Some(source.revision), references(), None)
+            .publish_checked(
+                &source.id,
+                Some(source.revision),
+                references(),
+                None,
+                Vec::new()
+            )
             .await
             .unwrap());
         repository
@@ -3763,7 +4118,13 @@ mod tests {
             .await
             .unwrap();
         let error = repository
-            .publish_checked(&source.id, Some(source.revision), references(), None)
+            .publish_checked(
+                &source.id,
+                Some(source.revision),
+                references(),
+                None,
+                Vec::new(),
+            )
             .await
             .unwrap_err();
         assert!(error.is::<InvalidReference>());

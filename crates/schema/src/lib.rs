@@ -130,10 +130,47 @@ pub struct FormDefinition {
     pub webhook_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
+    /// Role slugs that may read and export this form's submissions in the admin inbox.
+    /// Administrators always may. Absent means the built-in default: editors and
+    /// administrators. Viewers never see submissions unless listed here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_roles: Option<Vec<String>>,
     pub fields: FieldMap,
 }
 
 /// Key of the built-in media record type (ADR 0049).
+/// Largest YAML or JSON document an import or a schema load reads, in bytes.
+pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads a document whole, refusing one larger than [`MAX_DOCUMENT_BYTES`]. The read is
+/// bounded, so a file that grows during the read cannot exceed the limit either.
+pub fn read_document(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is larger than the {} MiB limit",
+                path.display(),
+                MAX_DOCUMENT_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(text)
+}
+
+/// Parses YAML into `T`, refusing a mapping that repeats a key at any depth. Typed maps
+/// such as collections and fields would otherwise keep only the last of two entries with
+/// the same name, silently.
+pub fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde_yaml::Error> {
+    let value: serde_yaml::Value = serde_yaml::from_str(text)?;
+    serde_yaml::from_value(value)
+}
+
 pub const MEDIA_TYPE: &str = "media";
 
 /// Parent relation of a hierarchical vocabulary.
@@ -199,7 +236,7 @@ impl Registry {
     /// Parses project YAML and adds the built-in media type, whose key is
     /// reserved.
     pub fn from_yaml(yaml: &str) -> Result<Self, serde_yaml::Error> {
-        let mut registry: Self = serde_yaml::from_str(yaml)?;
+        let mut registry: Self = parse_yaml(yaml)?;
         if registry.get_type(MEDIA_TYPE).is_some() {
             return Err(<serde_yaml::Error as serde::de::Error>::custom(format!(
                 "record type key '{MEDIA_TYPE}' is reserved for the built-in media library"
@@ -1103,5 +1140,40 @@ collections:
         ] {
             assert!(!is_valid_folder(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod duplicate_key_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_keys_are_refused_at_every_depth() {
+        let twice_collection = "collections:\n  articles:\n    name: One\n    singular_name: A\n    fields:\n      title: {type: text}\n  articles:\n    name: Two\n    singular_name: A\n    fields:\n      title: {type: text}\n";
+        let err = Registry::from_yaml(twice_collection)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate"), "{err}");
+        let twice_field = "collections:\n  articles:\n    name: One\n    singular_name: A\n    fields:\n      title: {type: text}\n      title: {type: number}\n";
+        assert!(Registry::from_yaml(twice_field).is_err());
+    }
+}
+
+#[cfg(test)]
+mod document_limit_tests {
+    use super::*;
+
+    #[test]
+    fn documents_over_the_limit_are_refused() {
+        let dir = std::env::temp_dir().join(format!("seder-doc-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.yaml");
+        std::fs::write(&small, "collections: {}\n").unwrap();
+        assert!(read_document(&small).is_ok());
+        let big = dir.join("big.yaml");
+        std::fs::write(&big, vec![b'#'; MAX_DOCUMENT_BYTES as usize + 1]).unwrap();
+        let err = read_document(&big).unwrap_err().to_string();
+        assert!(err.contains("limit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

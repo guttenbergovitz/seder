@@ -208,7 +208,8 @@ pub(super) async fn list_content(
                 locale: query.locale.as_deref(),
                 references_id: query.references_id.as_deref(),
                 sort,
-                limit,
+                // One extra row tells whether another page exists (`meta.has_next`).
+                limit: limit + 1,
                 offset,
             },
         )
@@ -218,7 +219,9 @@ pub(super) async fn list_content(
                 .map(|r| state.service.public_resolved_view(r))
                 .collect::<Vec<_>>()
         }) {
-        Ok(records) => {
+        Ok(mut records) => {
+            let has_next = records.len() > limit;
+            records.truncate(limit);
             let mut items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
             let expand_specs = parse_expand_param(query.expand.as_deref());
             if !expand_specs.is_empty() {
@@ -231,7 +234,12 @@ pub(super) async fn list_content(
                 StatusCode::OK,
                 Json(json!({
                     "items": items,
-                    "meta": { "limit": limit, "offset": offset, "count": count }
+                    "meta": {
+                        "limit": limit,
+                        "offset": offset,
+                        "count": count,
+                        "has_next": has_next
+                    }
                 })),
             )
                 .into_response();

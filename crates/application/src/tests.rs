@@ -1351,7 +1351,10 @@ async fn a_decision_is_refused_when_the_review_already_moved_on() {
     let mut late = waiting.clone();
     late.status = storage::ReviewStatus::Rejected;
     late.decided_by = Some("second-editor".to_string());
-    assert!(!repository.decide_review_state(&late).await.unwrap());
+    assert!(!repository
+        .decide_review_state(&late, Vec::new())
+        .await
+        .unwrap());
 
     let stored = repository.review_state(&draft.id).await.unwrap().unwrap();
     assert_eq!(stored.status, storage::ReviewStatus::Approved);
@@ -1506,6 +1509,55 @@ collections:
         .await
         .unwrap();
     assert!(hits.is_empty(), "published search");
+}
+
+#[tokio::test]
+async fn published_composition_strips_hidden_fields_without_the_caller() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    permissions:
+      hidden_from_public: [internal_notes]
+    fields:
+      title: {type: text}
+      internal_notes: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    // The caller passes the unstripped record, as a regression in a handler would.
+    let record = service
+        .create_draft(
+            "articles",
+            json!({"title": "Visible", "internal_notes": "render-secret"}),
+        )
+        .await
+        .unwrap();
+    let template = "{{ record.data.title }}|{{ record.data.internal_notes }}";
+    let published = service
+        .render_composition(template, &record, RenderMode::Published)
+        .await
+        .unwrap();
+    assert!(published.contains("Visible"), "{published}");
+    assert!(!published.contains("render-secret"), "{published}");
+    let draft = service
+        .render_composition(template, &record, RenderMode::Draft)
+        .await
+        .unwrap();
+    assert!(
+        draft.contains("render-secret"),
+        "editors preview keeps hidden fields: {draft}"
+    );
 }
 
 #[tokio::test]
@@ -1738,14 +1790,15 @@ async fn form_webhook_is_queued_durably_with_its_submission() {
         submitted_at: "1".into(),
         ip_hash: None,
     };
-    crate::webhooks::enqueue_form_webhook(
-        repository.as_ref(),
+    let outbox = vec![crate::webhooks::form_webhook_delivery(
         "https://hooks.example.org/form",
         "contact",
         &submission,
-    )
-    .await
-    .unwrap();
+    )];
+    repository
+        .create_form_submission(&submission, outbox)
+        .await
+        .unwrap();
     let due = repository
         .due_webhook_deliveries(crate::webhooks::unix_now(), 10)
         .await
@@ -1775,7 +1828,13 @@ async fn queued_form_email_round_trips_and_completes_without_smtp() {
         submitted_at: "1".into(),
         ip_hash: Some("hash".into()),
     };
-    crate::webhooks::enqueue_form_email(repository.as_ref(), "contact", &form, &submission)
+    let outbox = vec![crate::webhooks::form_email_delivery(
+        "contact",
+        &form,
+        &submission,
+    )];
+    repository
+        .create_form_submission(&submission, outbox)
         .await
         .unwrap();
     let due = repository
@@ -1822,6 +1881,139 @@ async fn every_publication_reaches_the_change_notifier() {
     assert_eq!(seen.load(Ordering::SeqCst), 1);
     service.unpublish(&record.id).await.unwrap();
     assert_eq!(seen.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn scheduled_publication_reaches_the_change_notifier() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    service.set_change_notifier(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let draft = service
+        .create_draft("articles", json!({"title": "Later"}))
+        .await
+        .unwrap();
+    let mut states = service
+        .publication(std::slice::from_ref(&draft.id))
+        .await
+        .unwrap();
+    let state = states.remove(&draft.id).unwrap();
+    service
+        .change_schedule(
+            &draft.id,
+            ScheduleChange {
+                version: state.schedule.version,
+                revision: state.draft_revision,
+                publish_at: Some(100),
+                unpublish_at: None,
+            },
+            50,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    service.apply_due_schedules(150).await.unwrap();
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "scheduled publish must reach the mirror"
+    );
+}
+
+#[tokio::test]
+async fn published_translation_index_never_holds_unpublished_shared_fields() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true, searchable: true}
+      shared_code: {type: text, searchable: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft(
+            "articles",
+            json!({"title": "Hello", "shared_code": "shared-one"}),
+        )
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    // The shared field is edited but not published; a translation is published after it.
+    service
+        .update_draft(
+            &article.id,
+            json!({"shared_code": "unpublished-shared-text"}),
+        )
+        .await
+        .unwrap();
+    service
+        .save_translation(&article.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap();
+
+    let published = service
+        .search(
+            "unpublished",
+            Some("articles"),
+            Some("pl"),
+            storage::SearchScope::Published,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(
+        published.is_empty(),
+        "published index holds unpublished shared text"
+    );
+    let drafts = service
+        .search(
+            "unpublished",
+            Some("articles"),
+            Some("pl"),
+            storage::SearchScope::Draft,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(drafts.len(), 1, "drafts still find the edit");
 }
 
 #[tokio::test]
@@ -1895,6 +2087,96 @@ collections:
     assert_eq!(visible.len(), 1);
     assert!(visible[0].record.data.get("internal_notes").is_none());
     assert!(visible[0].record.data.get("priority").is_none());
+}
+
+/// The public predicate and sort paths must not separate records by a hidden value: a
+/// predicate on the hidden value matches nothing, and sorting by it gives the same order
+/// as not sorting at all.
+#[tokio::test]
+async fn public_predicates_and_sorts_cannot_order_by_hidden_values() {
+    use crate::query::{Direction, Operator, Predicate, Sort};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      priority: {type: integer}
+    permissions:
+      hidden_from_public: [priority]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    for (title, priority) in [("First", 9), ("Second", 1), ("Third", 5)] {
+        let article = service
+            .create_draft("articles", json!({"title": title, "priority": priority}))
+            .await
+            .unwrap();
+        assert!(service.publish(&article.id).await.unwrap());
+    }
+
+    async fn published_ids(
+        service: &ContentService,
+        predicates: &[Predicate],
+        sort: Option<Sort<'_>>,
+    ) -> Vec<String> {
+        service
+            .query_published(
+                "articles",
+                crate::query::PublishedQuery {
+                    legacy_filter: None,
+                    predicates,
+                    locale: None,
+                    references_id: None,
+                    sort,
+                    limit: 10,
+                    offset: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record.id)
+            .collect()
+    }
+
+    let by_value = [Predicate {
+        field: "priority".into(),
+        operator: Operator::Equal,
+        value: json!(9),
+    }];
+    assert!(
+        published_ids(&service, &by_value, None).await.is_empty(),
+        "a predicate on a hidden value must match nothing"
+    );
+
+    let unsorted = published_ids(&service, &[], None).await;
+    assert_eq!(unsorted.len(), 3);
+    for direction in [Direction::Ascending, Direction::Descending] {
+        let sorted = published_ids(
+            &service,
+            &[],
+            Some(Sort {
+                field: "priority",
+                direction,
+            }),
+        )
+        .await;
+        assert_eq!(
+            sorted, unsorted,
+            "sorting on a hidden value must not reorder the public list"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2401,4 +2683,218 @@ async fn audit_event_ids_are_unique_within_one_second() {
     assert_eq!(events.len(), 50);
     let ids: std::collections::HashSet<_> = events.iter().map(|event| event.id.clone()).collect();
     assert_eq!(ids.len(), 50);
+}
+
+/// A translation slug already used by a record beyond the first 10,000 of its type is still
+/// refused: the uniqueness check reads every live record, not a capped page.
+#[tokio::test]
+async fn translation_slug_conflicts_are_found_beyond_ten_thousand_records() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+    fields:
+      title: {type: text, required: true, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    // Ids sort by value, and the record list is ordered by id: this one sorts last.
+    let taken = service
+        .create_draft_with_id(
+            "fffffffffffffffffffffffffffffffe",
+            "articles",
+            json!({"title": "Taken"}),
+        )
+        .await
+        .unwrap();
+    service
+        .save_translation(
+            &taken.id,
+            "pl",
+            json!({"title": "Zajety", "slug": "zajety-slug"}),
+        )
+        .await
+        .unwrap();
+    for n in 0..10_005 {
+        repository
+            .create(&storage::CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": format!("Filler {n}")}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+    }
+    let second = service
+        .create_draft("articles", json!({"title": "Second"}))
+        .await
+        .unwrap();
+    let result = service
+        .save_translation(
+            &second.id,
+            "pl",
+            json!({"title": "Drugi", "slug": "zajety-slug"}),
+        )
+        .await;
+    // The uniqueness scan names the locale; the slug claim table words it differently.
+    let message = match result {
+        Err(ApplicationError::Validation(errors)) => errors
+            .first()
+            .map(|e| e.message.clone())
+            .unwrap_or_default(),
+        other => panic!("a slug used beyond the first 10,000 records must conflict: {other:?}"),
+    };
+    assert!(
+        message.contains("in locale 'pl'"),
+        "the uniqueness scan must find the conflict itself, got: {message}"
+    );
+}
+
+/// A publish refused because the record changed since it was read stores no webhook:
+/// the delivery row is written with the publish, or not at all.
+#[tokio::test]
+async fn refused_publish_stores_no_webhook_delivery() {
+    let yaml = "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\nwebhooks:\n  - name: rebuild\n    url: http://127.0.0.1:9/hook\n    events: [record.published, record.unpublished]\n";
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let draft = service
+        .create_draft("articles", json!({"title": "First"}))
+        .await
+        .unwrap();
+    repository
+        .update(
+            &draft.id,
+            &storage::UpdateRecord {
+                data: json!({"title": "Second"}),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        service.publish_snapshot(&draft).await.is_err(),
+        "publishing the stale read must be refused"
+    );
+    assert!(
+        repository
+            .recent_webhook_deliveries(10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused publish must not queue a delivery"
+    );
+
+    let current = repository.read(&draft.id).await.unwrap().unwrap();
+    service.publish_snapshot(&current).await.unwrap();
+    assert_eq!(
+        repository
+            .recent_webhook_deliveries(10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    assert!(service.unpublish(&draft.id).await.unwrap());
+    let queued = repository.recent_webhook_deliveries(10).await.unwrap();
+    assert_eq!(queued.len(), 2, "unpublish queues its own delivery");
+    assert!(queued.iter().any(|d| d.event == "record.unpublished"));
+}
+
+/// A picker finds a record past the first 10,000 of its type: the scan keeps reading
+/// pages until the limit is met, instead of stopping at a fixed cap.
+#[tokio::test]
+async fn picker_options_reach_records_beyond_ten_thousand() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    for n in 0..10_005 {
+        repository
+            .create(&storage::CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": format!("Item {n}")}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+    }
+    let last = repository.list("articles", 1, 10_004).await.unwrap();
+    let last_id = last[0].id.clone();
+    let found = service
+        .filtered_record_options("articles", &last_id, 5, &serde_json::Map::new())
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "the last record of the type must be found");
+    assert_eq!(found[0].id, last_id);
+}
+
+/// A PNG whose header claims more pixels than the upload limit is refused before it is
+/// stored, so no later decode or crop ever sees it.
+#[tokio::test]
+async fn pixel_bomb_headers_are_refused_at_upload() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-pixel-bomb-{}", std::process::id()));
+    let service = ContentService::new(registry, repository.clone())
+        .with_media_store(MediaStore::new(&root, 1 << 20));
+    // 10,000 x 10,000 declared: 100 million pixels, above the 50 million limit.
+    let mut bomb = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    bomb.extend_from_slice(&10_000u32.to_be_bytes());
+    bomb.extend_from_slice(&10_000u32.to_be_bytes());
+    bomb.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let Err(ApplicationError::Validation(errors)) = service.upload_media("bomb.png", &bomb).await
+    else {
+        panic!("a pixel bomb header was accepted");
+    };
+    assert!(
+        errors[0].message.contains("too large"),
+        "{}",
+        errors[0].message
+    );
+    let stored = repository.list(MEDIA_TYPE, 10, 0).await.unwrap();
+    assert!(stored.is_empty(), "nothing is stored for a refused upload");
+    let _ = std::fs::remove_dir_all(&root);
 }

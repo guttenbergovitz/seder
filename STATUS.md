@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-19
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.47.0
+**Release:** 0.48.0
 
 ## Verified implementation
 
@@ -134,12 +134,16 @@ implemented. Check `bd ready` for any newly filed tasks or follow-up items.
 
 Known gaps after 0.47.0:
 
-- Locale-aware lists read every record of a type. Slug lookups use a storage prefilter, but
-  there is no translation-key index yet.
-- Migrations are not one transaction. The claims of rewritten records are rebuilt at the next
-  API start, not by `migrate` itself.
-- Migrations are not a single transaction. A failure part way leaves partial state, although
-  the pre-flight checks and revision checks now stop most bad runs first.
-- PostgreSQL has no connection pool; one client sits behind a mutex.
-- Webhook delivery is at least once, with no transactional outbox tied to the change.
+- Locale-aware lists and picker searches read a type page by page, so no record is missed,
+  but a search still reads every record of a type. Slug lookups and translation slug checks
+  use a storage prefilter; there is no translation-key or label index yet.
+- A migration commits in one transaction, and each migration is recorded only with its own
+  writes. The claims of rewritten records are rebuilt at the next API start, not by `migrate`
+  itself. A migration is not atomic across several migrations: the ones before a failure stay
+  applied, and the failed one is retried as a whole.
+- PostgreSQL uses a fixed pool of connections (`SEDER_POSTGRES_POOL_SIZE`, default 4), not a
+  sized, health-checked pool: a broken connection is not replaced until restart.
+- Webhook and form-notification deliveries are stored in the same transaction as the change
+  that caused them, so a refused change queues nothing. Delivery is at least once: every retry
+  carries the same `X-Seder-Delivery` header, so a receiver dedupes on that.
 - The admin editor's error paths, and audit event IDs across processes, need work.

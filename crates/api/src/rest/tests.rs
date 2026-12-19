@@ -3286,6 +3286,164 @@ collections:
 }
 
 #[tokio::test]
+async fn hidden_value_stays_out_of_public_expansions() {
+    const SECRET: &str = "expand-secret";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text, required: true}
+      private_note: {type: text}
+    permissions:
+      hidden_from_public: [private_note]
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      author: {type: relation, to: authors}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let author = service
+        .create_draft(
+            "authors",
+            serde_json::json!({"name": "Ada", "private_note": SECRET}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&author.id).await.unwrap());
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Expanded", "author": author.id}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/content/articles/{}?expand=author",
+                article.id
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["_expanded"]["author"]["data"]["name"], "Ada", "{body}");
+    assert!(
+        !body.to_string().contains(SECRET),
+        "expansion leaked: {body}"
+    );
+}
+
+#[tokio::test]
+async fn hidden_value_stays_out_of_public_html() {
+    const SECRET: &str = "html-secret";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    permissions:
+      hidden_from_public: [internal_notes]
+    fields:
+      title: {type: text}
+      internal_notes: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Page", "internal_notes": SECRET}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+    let template =
+        std::env::temp_dir().join(format!("seder-html-matrix-{}.html", std::process::id()));
+    std::fs::write(
+        &template,
+        "{{ record.data.title }}|{{ record.data.internal_notes }}",
+    )
+    .unwrap();
+
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        template.clone(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/articles/{}", article.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&template);
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("Page"), "{html}");
+    assert!(!html.contains(SECRET), "public HTML leaked: {html}");
+}
+
+#[tokio::test]
 async fn rest_update_keeps_fields_the_client_omits() {
     let (app, _repo, admin_token, _editor_token, _viewer_token) = setup().await;
     let (status, _, created) = send_json(
@@ -3408,4 +3566,540 @@ singletons:
         !response.to_string().contains("margin-secret"),
         "{response}"
     );
+}
+
+/// A custom role with no grants at all must be refused on every content route for a record
+/// that exists, and must never see the record's data in a refusal body.
+#[tokio::test]
+async fn deny_all_role_is_refused_on_every_rest_content_route() {
+    let (app, repo, admin_token, _editor, _viewer) = setup().await;
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"Secret Title"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    // Left as a draft: the outsider must not see it through any public or draft route.
+
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: "No grants at all.".to_string(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.create_user(&User {
+        email: None,
+        id: "u-outsider".to_string(),
+        username: "outsider".to_string(),
+        password_hash: "unused".to_string(),
+        role: Role::Custom("outsider".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let (_, raw) = auth::create_user_api_token(repo.as_ref(), "u-outsider", "rest")
+        .await
+        .unwrap();
+
+    let failures = refused_on_gated_routes(&app, &raw, &id, false, false).await;
+    assert!(
+        failures.is_empty(),
+        "deny-all role reached:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Every content route for one article, with a body that is valid where the route parses one.
+fn gated_content_routes(id: &str) -> Vec<(&'static str, String, Body)> {
+    let base = format!("/api/v1/content/articles/{id}");
+    let json_body = |data: &str| Body::from(format!(r#"{{"data":{data}}}"#));
+    vec![
+        (
+            "GET",
+            "/api/v1/content/articles?draft=true".into(),
+            Body::empty(),
+        ),
+        (
+            "POST",
+            "/api/v1/content/articles".into(),
+            json_body(r#"{"title":"Injected"}"#),
+        ),
+        (
+            "GET",
+            "/api/v1/content/articles/by-slug/secret-title".into(),
+            Body::empty(),
+        ),
+        ("GET", format!("{base}?draft=true"), Body::empty()),
+        ("PUT", base.clone(), json_body(r#"{"title":"Injected"}"#)),
+        ("DELETE", base.clone(), Body::empty()),
+        ("POST", format!("{base}/publish"), Body::empty()),
+        ("GET", format!("{base}/schedule"), Body::empty()),
+        (
+            "PUT",
+            format!("{base}/schedule"),
+            Body::from(r#"{"revision":1,"version":0,"publish_at":"2030-01-01T00:00:00Z"}"#),
+        ),
+        ("POST", format!("{base}/review/request"), Body::empty()),
+        ("POST", format!("{base}/review/approve"), Body::from("{}")),
+        ("POST", format!("{base}/review/reject"), Body::from("{}")),
+        ("POST", format!("{base}/unpublish"), Body::empty()),
+        (
+            "PUT",
+            format!("{base}/translations/fr"),
+            json_body(r#"{"title":"Injected"}"#),
+        ),
+        ("DELETE", format!("{base}/translations/fr"), Body::empty()),
+        (
+            "POST",
+            format!("{base}/translations/fr/publish"),
+            Body::empty(),
+        ),
+        (
+            "POST",
+            format!("{base}/translations/fr/unpublish"),
+            Body::empty(),
+        ),
+        ("GET", format!("{base}/revisions"), Body::empty()),
+        ("POST", format!("{base}/revisions/1/restore"), Body::empty()),
+        ("POST", format!("{base}/preview-token"), Body::from("{}")),
+    ]
+}
+
+/// Sends each gated route with `raw` and returns what the caller should not have seen: a
+/// status other than 403 on a gated route, or the draft's title in any response. The listing
+/// and slug lookup are public reads, so they may answer 200 or 404 with no title.
+///
+/// `published` says the record is public, so the public listing and slug lookup may show it.
+/// `own_create` says the role may create its own records, so the create route may succeed.
+async fn refused_on_gated_routes(
+    app: &Router,
+    raw: &str,
+    id: &str,
+    published: bool,
+    own_create: bool,
+) -> Vec<String> {
+    let public_reads = [
+        "GET /api/v1/content/articles?draft=true",
+        "GET /api/v1/content/articles/by-slug/secret-title",
+    ];
+    let mut failures = Vec::new();
+    for (method, uri, body) in gated_content_routes(id) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {raw}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let public_read = public_reads.contains(&format!("{method} {uri}").as_str());
+        let leaked =
+            String::from_utf8_lossy(&bytes).contains("Secret Title") && !(public_read && published);
+        let expected_ok = if public_read {
+            status.is_success() || status == StatusCode::NOT_FOUND
+        } else if own_create && method == "POST" && uri == "/api/v1/content/articles" {
+            status == StatusCode::CREATED
+        } else {
+            status == StatusCode::FORBIDDEN
+        };
+        if !expected_ok || leaked {
+            failures.push(format!("{method} {uri} -> {status} leaked={leaked}"));
+        }
+    }
+    failures
+}
+
+/// An own-only role may act on its own drafts, and every other user of the same role is
+/// refused on every gated route for them.
+#[tokio::test]
+async fn own_only_role_is_refused_on_other_users_records_on_every_rest_route() {
+    let (app, repo, _admin, _editor, _viewer) = setup().await;
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "copywriter".to_string(),
+        name: "Copywriter".to_string(),
+        description: "Own drafts only.".to_string(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "copywriter".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::Own,
+        read_scope: storage::AccessScope::Own,
+        update_scope: storage::AccessScope::Own,
+        delete_scope: storage::AccessScope::Own,
+        publish_scope: storage::AccessScope::Own,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: Default::default(),
+    })
+    .await
+    .unwrap();
+    let mut tokens = Vec::new();
+    for (id, username) in [("u-alice", "alice"), ("u-bob", "bob")] {
+        repo.create_user(&User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "unused".to_string(),
+            role: Role::Custom("copywriter".to_string()),
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, "rest")
+            .await
+            .unwrap();
+        tokens.push(raw);
+    }
+    let (alice, bob) = (&tokens[0], &tokens[1]);
+
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"Secret Title"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Alice is not blocked by her own role: she can read and publish her draft.
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{id}?draft=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/content/articles/{id}/publish"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Bob, same role, is refused on every gated route for Alice's record. Its title may show
+    // on the public listing and slug lookup because it is published; he may create his own.
+    let failures = refused_on_gated_routes(&app, bob, &id, true, true).await;
+    assert!(
+        failures.is_empty(),
+        "own-only role reached another user's record:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Every REST route must be declared here as covered by a role matrix or as outside the
+/// matrix on purpose. A new route without a line fails this test.
+#[test]
+fn every_rest_route_is_covered_by_a_matrix_or_excluded_on_purpose() {
+    // Covered by `deny_all_role_is_refused_on_every_rest_content_route`,
+    // `own_only_role_is_refused_on_other_users_records_on_every_rest_route`.
+    const MATRIX_COVERED: &[&str] = &[
+        "/content/{record_type}",
+        "/content/{record_type}/by-slug/{slug}",
+        "/content/{record_type}/{id}",
+        "/content/{record_type}/{id}/publish",
+        "/content/{record_type}/{id}/schedule",
+        "/content/{record_type}/{id}/review/request",
+        "/content/{record_type}/{id}/review/approve",
+        "/content/{record_type}/{id}/review/reject",
+        "/content/{record_type}/{id}/unpublish",
+        "/content/{record_type}/{id}/translations/{locale}",
+        "/content/{record_type}/{id}/translations/{locale}/publish",
+        "/content/{record_type}/{id}/translations/{locale}/unpublish",
+        "/content/{record_type}/{id}/revisions",
+        "/content/{record_type}/{id}/revisions/{revision}/restore",
+        "/content/{record_type}/{id}/preview-token",
+    ];
+    // Public or unauthenticated by design, or authorised by a different rule.
+    const EXCLUDED: &[&str] = &[
+        "/preview/{token}",
+        "/singletons/{record_type}",
+        "/search",
+        "/search/suggest",
+        "/openapi.json",
+        "/forms/{form_key}",
+        "/forms/{form_key}/submissions",
+        "/audit",
+    ];
+    let source = include_str!("../rest.rs");
+    let declared: std::collections::BTreeSet<String> = source
+        .split(".route(")
+        .skip(1)
+        .filter_map(|chunk| {
+            let start = chunk.find('"')? + 1;
+            let end = start + chunk[start..].find('"')?;
+            Some(chunk[start..end].to_string())
+        })
+        .collect();
+    let known: std::collections::BTreeSet<String> = MATRIX_COVERED
+        .iter()
+        .chain(EXCLUDED.iter())
+        .map(|route| route.to_string())
+        .collect();
+    let unlisted: Vec<&String> = declared.difference(&known).collect();
+    let stale: Vec<&String> = known.difference(&declared).collect();
+    assert!(
+        unlisted.is_empty(),
+        "routes with no matrix entry: {unlisted:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "matrix lists routes that no longer exist: {stale:?}"
+    );
+}
+
+/// Public queries cannot match, order or filter by a relation held in a hidden field, over
+/// REST or GraphQL. A visible relation to the same target still matches.
+#[tokio::test]
+async fn public_references_predicates_and_sorts_ignore_hidden_relations() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+taxonomies:
+  topics:
+    name: Topics
+    singular_name: Topic
+    fields:
+      name: {type: text, required: true}
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    permissions:
+      hidden_from_public: [topic]
+    fields:
+      title: {type: text, required: true}
+      topic: {type: relation, to: topics}
+      section: {type: relation, to: topics}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let mut topic_ids = Vec::new();
+    for name in ["Alpha", "Beta"] {
+        let topic = service
+            .create_draft("topics", json!({"name": name}))
+            .await
+            .unwrap();
+        assert!(service.publish(&topic.id).await.unwrap());
+        topic_ids.push(topic.id);
+    }
+    let (alpha, beta) = (topic_ids[0].clone(), topic_ids[1].clone());
+    // A: hidden topic Alpha, visible section Beta. B: hidden topic Beta, visible section Alpha.
+    for (title, topic, section) in [("First", &alpha, &beta), ("Second", &beta, &alpha)] {
+        let article = service
+            .create_draft(
+                "articles",
+                json!({"title": title, "topic": topic, "section": section}),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&article.id).await.unwrap());
+    }
+
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let gql_exec = gql.clone();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let titles = |body: &Value| -> Vec<String> {
+        let mut titles: Vec<String> = body["items"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .filter_map(|item| item["data"]["title"].as_str().map(str::to_string))
+            .collect();
+        titles.sort();
+        titles
+    };
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            let (status, _, body) = send_json(
+                &app,
+                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+            body
+        }
+    };
+    let enc = |raw: &str| -> String {
+        raw.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let gql_titles = |query: String| {
+        let gql_exec = gql_exec.clone();
+        async move {
+            let response = gql_exec.execute(async_graphql::Request::new(query)).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            let data = response.data.into_json().unwrap();
+            let mut titles: Vec<String> = data["listDocuments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["data"]["title"].as_str().map(str::to_string))
+                .collect();
+            titles.sort();
+            titles
+        }
+    };
+
+    // The visible section matches; the hidden topic must not.
+    let by_section = get(format!("/api/v1/content/articles?references_id={beta}")).await;
+    assert_eq!(titles(&by_section), vec!["First".to_string()]);
+    let by_hidden = get(format!("/api/v1/content/articles?references_id={alpha}")).await;
+    assert_eq!(titles(&by_hidden), vec!["Second".to_string()]);
+
+    // A predicate on the hidden relation matches nothing.
+    let predicate = enc(&format!(
+        r#"[{{"field":"topic","operator":"eq","value":"{alpha}"}}]"#
+    ));
+    let by_predicate = get(format!("/api/v1/content/articles?predicates={predicate}")).await;
+    assert!(titles(&by_predicate).is_empty(), "{by_predicate}");
+
+    // Sorting on the hidden relation gives the unsorted order.
+    let unsorted = get("/api/v1/content/articles?limit=10".to_string()).await;
+    let sorted = get("/api/v1/content/articles?limit=10&sort=topic".to_string()).await;
+    let ids = |body: &Value| -> Vec<String> {
+        body["items"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .filter_map(|item| item["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(
+        ids(&sorted),
+        ids(&unsorted),
+        "sorting on a hidden relation reordered the list"
+    );
+
+    // GraphQL applies the same rule to references.
+    let by_section = gql_titles(format!(
+        r#"{{ listDocuments(type: "articles", options: {{referencesId: "{beta}"}}) {{ data }} }}"#
+    ))
+    .await;
+    assert_eq!(by_section, vec!["First".to_string()]);
+    let by_hidden = gql_titles(format!(
+        r#"{{ listDocuments(type: "articles", options: {{referencesId: "{alpha}"}}) {{ data }} }}"#
+    ))
+    .await;
+    assert_eq!(by_hidden, vec!["Second".to_string()]);
+}
+
+/// `meta.has_next` tells a client whether another page exists, without a count query.
+#[tokio::test]
+async fn list_pages_report_has_next_at_the_last_page() {
+    let yaml = "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n";
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        registry.clone(),
+        repo.clone(),
+    ));
+    for title in ["One", "Two", "Three"] {
+        let draft = service
+            .create_draft("articles", json!({"title": title}))
+            .await
+            .unwrap();
+        service.publish_snapshot(&draft).await.unwrap();
+    }
+    let graphql = crate::build_schema(registry.clone(), service.clone());
+    let state = crate::admin::AppState::new(
+        service,
+        registry,
+        graphql,
+        None,
+        None,
+        std::path::PathBuf::from("themes/default/templates/record.html"),
+        false,
+    );
+    let runtime = Arc::new(crate::admin::settings::Runtime::new(state.clone(), None));
+    let app = crate::admin::router(state, runtime, false);
+
+    let (status, _, first) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=2&offset=0")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    assert_eq!(first["meta"]["has_next"], true);
+
+    let (_, _, last) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=2&offset=2")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert_eq!(last["meta"]["has_next"], false);
 }

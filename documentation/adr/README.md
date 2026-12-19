@@ -113,3 +113,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0087 | [Password reset by e-mail, and TOTP sign-in](0087-password-reset-and-totp.md) | Accepted |
 | 0088 | [Explicit publish contract, partial updates and field visibility](0088-explicit-publish-partial-update-and-field-visibility.md) | Accepted |
 | 0089 | [Slug claims enforced by storage](0089-slug-claims.md) | Accepted |
+| 0090 | [List paging reports `has_next`](0090-list-paging-has-next.md) | Accepted |

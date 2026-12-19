@@ -8,26 +8,20 @@ impl ContentService {
     ///
     /// Webhook receivers are treated as public consumers: the payload leaves out the
     /// fields the type hides from anonymous readers (`hidden_from_public`).
-    pub(crate) async fn emit_webhooks(
+    /// The webhook rows for `event` on `record`, built from the public view of the
+    /// record. The caller stores them in the same transaction as the change, so a
+    /// change that is refused queues nothing and a stored change is never unannounced.
+    pub(crate) fn outbox(
         &self,
         event: schema::WebhookEvent,
         record: &storage::Record,
-    ) {
-        let payload_record = self.public_record_view(record.clone());
-        if let Err(error) = crate::webhooks::enqueue(
-            self.repository.as_ref(),
-            &self.registry.webhooks,
-            event,
-            &payload_record,
-        )
-        .await
-        {
-            eprintln!(
-                "could not queue webhook {} for record {}: {error}",
-                event.as_str(),
-                record.id
-            );
+    ) -> Result<Vec<storage::WebhookDelivery>, ApplicationError> {
+        if self.registry.webhooks.is_empty() {
+            return Ok(Vec::new());
         }
+        let payload_record = self.public_record_view(record.clone());
+        crate::webhooks::deliveries(&self.registry.webhooks, event, &payload_record)
+            .map_err(ApplicationError::Storage)
     }
 
     /// Starts the background worker that delivers queued webhooks and retries failed

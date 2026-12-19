@@ -62,13 +62,13 @@ fn visit(
     if files.iter().any(|(item, _)| item == path) {
         return Err(format!("Schema file imported more than once: {}", path.display()).into());
     }
-    let disk = fs::read_to_string(path)
+    let disk = schema::read_document(path)
         .map_err(|error| format!("Cannot read schema {}: {error}", path.display()))?;
     let text = replacement
         .filter(|(selected, _)| *selected == path)
         .map_or(disk.as_str(), |(_, yaml)| yaml);
     let mut document: Mapping =
-        serde_yaml::from_str(text).map_err(|error| format!("{}: {error}", path.display()))?;
+        schema::parse_yaml(text).map_err(|error| format!("{}: {error}", path.display()))?;
     let imports = document.remove(Value::String("imports".to_owned()));
     let imports: Vec<String> = match imports {
         Some(value) => serde_yaml::from_value(value)

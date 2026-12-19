@@ -6,7 +6,9 @@ use crate::{
     Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
     SortOptions, TrashedRecord, UpdateRecord, User,
 };
-use crate::{ClaimScope, ClaimSource, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery};
+use crate::{
+    ClaimScope, ClaimSource, MigrationRewrite, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery,
+};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -93,6 +95,19 @@ fn write_verified_snapshot(
     source: &std::path::Path,
     partial: &std::path::Path,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // The file is created owner-only before SQLite writes into it: a backup holds
+    // credentials and sessions, so it is never readable by others, even briefly.
+    // VACUUM INTO accepts an existing empty file.
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(partial)?;
+    }
     {
         let conn = Connection::open(source)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -211,6 +226,34 @@ fn copy_translation_claims(
 
 /// Replaces one source's slug claims for a record. Runs inside the caller's write
 /// transaction, so a clash rolls the whole write back.
+/// Stores one webhook delivery inside the caller's transaction, so it commits or rolls
+/// back with the change that caused it.
+fn insert_webhook_delivery(
+    transaction: &rusqlite::Transaction<'_>,
+    delivery: &WebhookDelivery,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    transaction.execute(
+        "INSERT INTO webhook_deliveries
+            (webhook, url, event, body, signature, status, attempts, last_error,
+             next_attempt_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            delivery.webhook,
+            delivery.url,
+            delivery.event,
+            delivery.body,
+            delivery.signature,
+            delivery.status,
+            delivery.attempts,
+            delivery.last_error,
+            delivery.next_attempt_at,
+            delivery.created_at,
+            delivery.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
 fn write_slug_claims(
     conn: &Connection,
     record_id: &str,
@@ -676,6 +719,95 @@ impl SqliteRepository {
     }
 }
 
+/// Writes a record snapshot inside an open transaction. `Ok(false)` when the record is no
+/// longer at `expected_revision`; nothing is written then.
+fn rewrite_record_in(
+    conn: &Connection,
+    id: &str,
+    expected_revision: i64,
+    draft_json: &str,
+    published_json: Option<&str>,
+    now: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let (revision, published_revision): (i64, Option<i64>) = conn.query_row(
+        "SELECT revision, published_revision FROM records WHERE id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if revision != expected_revision {
+        // A newer edit landed after the migration read the record; writing now would
+        // overwrite it, so nothing is changed.
+        return Ok(false);
+    }
+    // A rewrite is a new revision: approvals, review requests and schedules made for the old
+    // content no longer match, so they must be made again.
+    let next = revision + 1;
+    conn.execute(
+        "UPDATE records SET data = ?1, updated_at = ?2, revision = ?3 WHERE id = ?4",
+        params![draft_json, now, next, id],
+    )?;
+    conn.execute(
+        "INSERT INTO record_revisions (record_id, revision, data, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![id, next, draft_json, now],
+    )?;
+    // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
+    conn.execute("DELETE FROM slug_claims WHERE record_id = ?1", params![id])?;
+    if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+        conn.execute(
+            "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
+            params![pub_json, id, pub_rev],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Writes a translation snapshot inside an open transaction and bumps the record revision,
+/// since translation edits bump it too. `Ok(false)` when the translation is not at
+/// `expected_revision`; nothing is written then.
+fn rewrite_translation_in(
+    conn: &Connection,
+    record_id: &str,
+    locale: &str,
+    expected_revision: i64,
+    draft_json: &str,
+    published_json: Option<&str>,
+    now: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let changed = conn.execute(
+        "UPDATE record_translations
+         SET data = ?1, published_data = COALESCE(?2, published_data), updated_at = ?3
+         WHERE record_id = ?4 AND locale = ?5 AND revision = ?6",
+        params![
+            draft_json,
+            published_json,
+            now,
+            record_id,
+            locale,
+            expected_revision
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    // Approval covers the record's revision, which translation edits bump too.
+    conn.execute(
+        "INSERT INTO record_revisions (record_id, revision, data, created_at)
+         SELECT id, revision + 1, data, ?2 FROM records WHERE id = ?1",
+        params![record_id, now],
+    )?;
+    conn.execute(
+        "UPDATE records SET revision = revision + 1 WHERE id = ?1",
+        params![record_id],
+    )?;
+    // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
+    conn.execute(
+        "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
+        params![record_id, locale],
+    )?;
+    Ok(true)
+}
+
 #[async_trait]
 impl Repository for SqliteRepository {
     async fn replace_slug_claims(
@@ -747,8 +879,12 @@ impl Repository for SqliteRepository {
         references: Vec<RelationReference>,
         singleton: bool,
         claims: Option<Vec<SlugClaim>>,
+        fixed_id: Option<String>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        let id = Self::generate_id()?;
+        let id = match fixed_id {
+            Some(id) => id,
+            None => Self::generate_id()?,
+        };
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
         let record_type = record.record_type.clone();
@@ -968,6 +1104,7 @@ impl Repository for SqliteRepository {
         id: &str,
         deleted_by: Option<&str>,
         inspector: Option<ReferenceInspector>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let deleted_by = deleted_by.map(str::to_owned);
@@ -1002,6 +1139,9 @@ impl Repository for SqliteRepository {
                     "DELETE FROM slug_claims WHERE record_id = ?1 AND (scope = 'record' OR source = 'published')",
                     params![&id],
                 )?;
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
@@ -1147,14 +1287,16 @@ impl Repository for SqliteRepository {
     async fn decide_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.clone();
         let review = review.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let changed = conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
                 "UPDATE record_reviews
                     SET status = ?1, decided_by = ?2, note = ?3, updated_at = ?4
                   WHERE record_id = ?5 AND revision = ?6 AND status = 'in_review'",
@@ -1167,6 +1309,12 @@ impl Repository for SqliteRepository {
                     review.revision,
                 ],
             )?;
+            if changed == 1 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
+            }
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed == 1)
         })
         .await
@@ -1176,14 +1324,16 @@ impl Repository for SqliteRepository {
     async fn set_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let conn = self.conn.clone();
         let review = review.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
                 "INSERT INTO record_reviews
                     (record_id, revision, status, requested_by, decided_by, note, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1204,6 +1354,10 @@ impl Repository for SqliteRepository {
                     review.updated_at,
                 ],
             )?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery)?;
+            }
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await
@@ -1252,6 +1406,7 @@ impl Repository for SqliteRepository {
         expected: Option<i64>,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let now = Self::now()?;
@@ -1273,6 +1428,11 @@ impl Repository for SqliteRepository {
             )?;
             if let (true, Some(claims)) = (changed > 0, &claims) {
                 write_slug_claims(&transaction, &id, "record", None, "published", claims)?;
+            }
+            if changed > 0 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
@@ -1376,20 +1536,31 @@ impl Repository for SqliteRepository {
         .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn unpublish_with_outbox(
+        &self,
+        id: &str,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let changed = conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
                 &format!(
                     "UPDATE records SET published_revision = NULL, {} WHERE id = ?1 AND deleted_at IS NULL",
                     schedule::CLEAR
                 ),
                 params![id],
             )?;
+            if changed > 0 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
+            }
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
         .await
@@ -1463,6 +1634,7 @@ impl Repository for SqliteRepository {
         now: i64,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let (id, version, expires) = (due.id.clone(), due.version, due.expires);
         let conn = self.conn.clone();
@@ -1489,6 +1661,11 @@ impl Repository for SqliteRepository {
                 }
                 changed
             };
+            if changed > 0 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
+            }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
@@ -2026,6 +2203,12 @@ impl Repository for SqliteRepository {
             )?;
             if !active {
                 tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
+                // Deactivation ends API tokens too, so reactivating the account does not
+                // bring them back.
+                tx.execute(
+                    "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                    params![updated_at, id],
+                )?;
             }
             let updated = tx.query_row(
                 "SELECT id, username, password_hash, role, active, created_at, updated_at, email
@@ -2061,6 +2244,11 @@ impl Repository for SqliteRepository {
                 return Err(Box::new(AuthError::NotFound(id)) as Box<dyn Error + Send + Sync>);
             }
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
+            // API tokens are credentials too: a reset ends them, not only the sessions.
+            tx.execute(
+                "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![updated_at, id],
+            )?;
             tx.commit()?;
             Ok(())
         })
@@ -3514,15 +3702,17 @@ impl Repository for SqliteRepository {
     async fn create_form_submission(
         &self,
         submission: &crate::FormSubmission,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let submission = submission.clone();
         let data = serde_json::to_string(&submission.data)?;
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
                 "INSERT INTO form_submissions (id, form_key, data, status, submitted_at, ip_hash)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -3534,6 +3724,10 @@ impl Repository for SqliteRepository {
                     &submission.ip_hash,
                 ],
             )?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery)?;
+            }
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await
@@ -3732,34 +3926,18 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (revision, published_revision): (i64, Option<i64>) = transaction.query_row(
-                "SELECT revision, published_revision FROM records WHERE id = ?1",
-                params![&id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+            let written = rewrite_record_in(
+                &transaction,
+                &id,
+                expected_revision,
+                &draft_json,
+                published_json.as_deref(),
+                &now,
             )?;
-            if revision != expected_revision {
-                // A newer edit landed after the migration read the record; writing now
-                // would overwrite it, so nothing is changed.
-                return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+            if written {
+                transaction.commit()?;
             }
-            transaction.execute(
-                "UPDATE records SET data = ?1, updated_at = ?2 WHERE id = ?3",
-                params![&draft_json, &now, &id],
-            )?;
-            transaction.execute(
-                "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
-                params![&draft_json, &id, revision],
-            )?;
-            // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
-            transaction.execute("DELETE FROM slug_claims WHERE record_id = ?1", params![&id])?;
-            if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
-                transaction.execute(
-                    "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
-                    params![&pub_json, &id, pub_rev],
-                )?;
-            }
-            transaction.commit()?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(true)
+            Ok::<_, Box<dyn Error + Send + Sync>>(written)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -3780,30 +3958,92 @@ impl Repository for SqliteRepository {
         let now = Self::now()?;
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let changed = conn.execute(
-                "UPDATE record_translations
-                 SET data = ?1, published_data = COALESCE(?2, published_data), updated_at = ?3
-                 WHERE record_id = ?4 AND locale = ?5 AND revision = ?6",
-                params![
-                    &draft_json,
-                    &published_json,
-                    &now,
-                    &record_id,
-                    &locale,
-                    expected_revision
-                ],
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let written = rewrite_translation_in(
+                &transaction,
+                &record_id,
+                &locale,
+                expected_revision,
+                &draft_json,
+                published_json.as_deref(),
+                &now,
             )?;
-            if changed > 0 {
-                // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
-                conn.execute(
-                    "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
-                    params![&record_id, &locale],
-                )?;
+            if written {
+                transaction.commit()?;
             }
-            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+            Ok::<_, Box<dyn Error + Send + Sync>>(written)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn apply_migration(
+        &self,
+        migration: &AppliedMigration,
+        rewrites: &[MigrationRewrite],
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let migration = migration.clone();
+        let rewrites = rewrites.to_vec();
+        let now = Self::now()?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for rewrite in &rewrites {
+                let written = match rewrite {
+                    MigrationRewrite::Translation {
+                        record_id,
+                        locale,
+                        expected_revision,
+                        draft,
+                        published,
+                    } => rewrite_translation_in(
+                        &transaction,
+                        record_id,
+                        locale,
+                        *expected_revision,
+                        &serde_json::to_string(draft)?,
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref(),
+                        &now,
+                    )?,
+                    MigrationRewrite::Record {
+                        id,
+                        expected_revision,
+                        draft,
+                        published,
+                    } => rewrite_record_in(
+                        &transaction,
+                        id,
+                        *expected_revision,
+                        &serde_json::to_string(draft)?,
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref(),
+                        &now,
+                    )?,
+                };
+                if !written {
+                    // Dropping the transaction rolls back the rewrites already made.
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                }
+            }
+            transaction.execute(
+                "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES (?1, ?2, ?3)",
+                params![&migration.id, &migration.checksum, &migration.applied_at],
+            )?;
+            transaction.commit()?;
+            Ok(true)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -4529,6 +4769,54 @@ mod migration_rewrite_tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn api_tokens_end_with_reset_and_deactivation() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_api_tokens_end_with_reset_and_deactivation(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn a_change_stores_its_deliveries_with_it_or_not_at_all() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_outbox_commits_with_the_change(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn a_migration_commits_all_its_rewrites_or_none() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_migration_commits_all_or_none(&repo).await;
+    }
+
+    /// A migration rewrite is a new revision, so anything that was approved or scheduled for
+    /// the old content stops matching it.
+    #[tokio::test]
+    async fn rewriting_a_record_moves_it_to_a_new_revision() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let created = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Before"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        let before = created.revision;
+        assert!(repo
+            .rewrite_record_snapshots(&created.id, before, &json!({"title": "After"}), None)
+            .await
+            .unwrap());
+        let after = repo.read(&created.id).await.unwrap().unwrap();
+        assert_eq!(after.revision, before + 1, "rewrite must bump the revision");
+        assert_eq!(after.data["title"], "After");
+        // A second rewrite that still names the old revision is refused.
+        assert!(!repo
+            .rewrite_record_snapshots(&created.id, before, &json!({"title": "Stale"}), None)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
     async fn migration_rewrite_refuses_to_overwrite_a_newer_revision() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         let created = repo
@@ -4614,7 +4902,10 @@ mod trash_translation_tests {
             .publish_translation(&created.id, "pl", Vec::new(), Some(1))
             .await
             .unwrap());
-        assert!(repo.trash_checked(&created.id, None, None).await.unwrap());
+        assert!(repo
+            .trash_checked(&created.id, None, None, Vec::new())
+            .await
+            .unwrap());
         // Trashed records are not published, even by a direct call.
         assert!(!repo
             .publish_translation(&created.id, "pl", Vec::new(), None)
@@ -4732,5 +5023,31 @@ mod foreign_key_tests {
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(left, 0, "deleting the user removes its sessions");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod backup_permission_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn backup_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!("seder-backup-perm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("live.db");
+        let repo = SqliteRepository::connect(source.to_str().unwrap())
+            .await
+            .unwrap();
+        drop(repo);
+        let destination = dir.join("backup.db");
+        backup_database(source.to_str().unwrap(), &destination, false).unwrap();
+        let mode = std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "backup must not be readable by others");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -382,7 +382,8 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                                                     "properties": {
                                                         "limit": { "type": "integer" },
                                                         "offset": { "type": "integer" },
-                                                        "count": { "type": "integer" }
+                                                        "count": { "type": "integer" },
+                                                        "has_next": { "type": "boolean" }
                                                     },
                                                     "required": ["limit", "offset", "count"]
                                                 }
@@ -716,7 +717,7 @@ pub fn generate_typescript(registry: &Registry) -> String {
          }\n\n\
          export interface SederListResponse<TRecord> {\n\
          \x20\x20readonly items: readonly TRecord[];\n\
-         \x20\x20readonly meta: { readonly limit: number; readonly offset: number; readonly count: number };\n\
+         \x20\x20readonly meta: { readonly limit: number; readonly offset: number; readonly count: number; readonly has_next?: boolean };\n\
          }\n\n",
     );
 
@@ -765,13 +766,14 @@ pub fn generate_typescript(registry: &Registry) -> String {
     out
 }
 
-/// Runs `seder codegen ts|openapi [--out <path>] [--schema <path>]`.
+/// Runs `seder codegen ts|openapi [--out <path>] [--schema <path>] [--force]`.
 pub fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let target = args
         .get(2)
         .map(String::as_str)
-        .ok_or("usage: seder codegen ts|openapi [--out <path>] [--schema <path>]")?;
+        .ok_or("usage: seder codegen ts|openapi [--out <path>] [--schema <path>] [--force]")?;
     let mut out_path: Option<std::path::PathBuf> = None;
+    let mut force = false;
     let mut schema_path =
         std::env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
     let mut idx = 3;
@@ -787,6 +789,7 @@ pub fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
                 let path = args.get(idx).ok_or("--schema requires a file path")?;
                 schema_path = path.clone();
             }
+            "--force" => force = true,
             other => return Err(format!("unknown codegen option '{other}'").into()),
         }
         idx += 1;
@@ -803,6 +806,13 @@ pub fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
         }
     };
     if let Some(path) = out_path {
+        if path.exists() && !force {
+            return Err(format!(
+                "'{}' already exists; pass --force to overwrite",
+                path.display()
+            )
+            .into());
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -889,4 +899,39 @@ forms:
         assert!(ts.contains("export interface ContactFormSubmission"));
         assert!(!ts.contains(": any"));
     }
+}
+
+/// `--out` refuses to overwrite an existing file unless `--force` is given. The check
+/// is in the command, so a mistyped path does not replace a file the operator keeps.
+#[test]
+fn codegen_out_refuses_to_overwrite_without_force() {
+    let dir = std::env::temp_dir().join(format!("seder-codegen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("keep.ts");
+    std::fs::write(&target, "operator file").unwrap();
+    let schema = dir.join("contenttypes.yaml");
+    std::fs::write(
+        &schema,
+        "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+    )
+    .unwrap();
+    let args = |extra: &[&str]| {
+        let mut v = vec![
+            "seder".to_string(),
+            "codegen".to_string(),
+            "ts".to_string(),
+            "--out".to_string(),
+            target.display().to_string(),
+            "--schema".to_string(),
+            schema.display().to_string(),
+        ];
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v
+    };
+    let refused = run_cli(&args(&[])).unwrap_err().to_string();
+    assert!(refused.contains("--force"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "operator file");
+    run_cli(&args(&["--force"])).unwrap();
+    assert_ne!(std::fs::read_to_string(&target).unwrap(), "operator file");
+    let _ = std::fs::remove_dir_all(&dir);
 }

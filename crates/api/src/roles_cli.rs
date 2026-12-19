@@ -144,7 +144,7 @@ pub async fn run_cli(
             }
             let path = input_path
                 .ok_or("usage: seder roles import <file.yaml|file.json> [--dry-run]")?;
-            let raw = fs::read_to_string(&path)?;
+            let raw = schema::read_document(&path)?;
             let bundle = parse_bundle(&raw, &path)?;
             let summary = import_roles(repo, &bundle, dry_run).await?;
             if dry_run {
@@ -253,7 +253,7 @@ pub fn parse_bundle(raw: &str, path: &Path) -> Result<RolesBundle, Box<dyn Error
     let bundle: RolesBundle = if is_json {
         serde_json::from_str(raw)?
     } else {
-        serde_yaml::from_str(raw)?
+        schema::parse_yaml(raw)?
     };
     if bundle.version != BUNDLE_VERSION {
         return Err(format!(

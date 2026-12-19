@@ -48,6 +48,7 @@ impl ContentService {
             Some(&record.id),
         )
         .await?;
+        let outbox = self.outbox(schema::WebhookEvent::RecordPublished, record)?;
         if self
             .repository
             .publish_checked(
@@ -61,14 +62,13 @@ impl ContentService {
                     storage::ClaimSource::Published,
                     record.locale.as_deref(),
                 )),
+                outbox,
             )
             .await
             .map_err(record_write_error)?
         {
             self.index_record(record, SearchScope::Published).await;
             self.index_record(record, SearchScope::Draft).await;
-            self.emit_webhooks(schema::WebhookEvent::RecordPublished, record)
-                .await;
             self.notify_change(format!(
                 "content({}): publish {}",
                 record.record_type, record.id
@@ -83,13 +83,17 @@ impl ContentService {
     // ponytail: published hosts that embed an unpublished component omit it;
     // a guard like ADR 0040's deletion check is the upgrade if that matters.
     pub async fn unpublish(&self, id: &str) -> Result<bool, ApplicationError> {
+        let record_snapshot = self.repository.read(id).await.ok().flatten();
+        let outbox = match &record_snapshot {
+            Some(record) => self.outbox(schema::WebhookEvent::RecordUnpublished, record)?,
+            None => Vec::new(),
+        };
         let unpublished = self
             .repository
-            .unpublish(id)
+            .unpublish_with_outbox(id, outbox)
             .await
             .map_err(ApplicationError::Storage)?;
         if unpublished {
-            let record_snapshot = self.repository.read(id).await.ok().flatten();
             let base_locale = record_snapshot
                 .as_ref()
                 .map(|rec| self.base_search_locale(rec).to_string());
@@ -98,8 +102,6 @@ impl ContentService {
                 .delete_search_document(id, Some(SearchScope::Published), base_locale.as_deref())
                 .await;
             if let Some(record) = record_snapshot {
-                self.emit_webhooks(schema::WebhookEvent::RecordUnpublished, &record)
-                    .await;
                 self.notify_change(format!("content({}): unpublish {}", record.record_type, id));
             }
         }
@@ -272,26 +274,39 @@ impl ContentService {
                 } else {
                     self.prepare_scheduled_publish(&action).await
                 };
-                let result = match prepared {
-                    Ok((references, claims)) => self
+                // The deliveries are stored with the change, so they are built first: a
+                // failure to build them fails this action instead of losing the event.
+                let outbox = if self.registry.webhooks.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    let event = if action.expires {
+                        schema::WebhookEvent::RecordUnpublished
+                    } else {
+                        schema::WebhookEvent::RecordPublished
+                    };
+                    match self.repository.read(&action.id).await.ok().flatten() {
+                        Some(before) => self.outbox(event, &before),
+                        None => Ok(Vec::new()),
+                    }
+                };
+                let result = match (prepared, outbox) {
+                    (Ok((references, claims)), Ok(outbox)) => self
                         .repository
-                        .apply_due_publication(&action, now, references, claims)
+                        .apply_due_publication(&action, now, references, claims, outbox)
                         .await
                         .map_err(record_write_error)
                         .map(|_| ()),
-                    Err(error) => Err(error),
+                    (Err(error), _) | (_, Err(error)) => Err(error),
                 };
                 let message = match result {
                     Ok(()) => {
-                        if !self.registry.webhooks.is_empty() {
-                            if let Ok(Some(record)) = self.repository.read(&action.id).await {
-                                let event = if action.expires {
-                                    schema::WebhookEvent::RecordUnpublished
-                                } else {
-                                    schema::WebhookEvent::RecordPublished
-                                };
-                                self.emit_webhooks(event, &record).await;
-                            }
+                        // The mirror and webhooks follow scheduled changes like any other.
+                        if let Ok(Some(record)) = self.repository.read(&action.id).await {
+                            let verb = if action.expires { "expire" } else { "publish" };
+                            self.notify_change(format!(
+                                "content({}): scheduled {verb} {}",
+                                record.record_type, record.id
+                            ));
                         }
                         continue;
                     }

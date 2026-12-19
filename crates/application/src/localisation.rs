@@ -954,19 +954,25 @@ impl ContentService {
             return Ok(());
         }
 
-        let records = self
-            .repository
-            .list(record_type, 10_000, 0)
-            .await
-            .map_err(ApplicationError::Storage)?;
+        // Candidates come from the storage prefilter, which looks at every live record, so a
+        // conflict is found however large the type is. Each candidate is then checked exactly.
+        let mut candidate_ids = std::collections::BTreeSet::new();
+        for (_, candidate) in &slug_values {
+            candidate_ids.extend(
+                self.repository
+                    .record_ids_mentioning(record_type, candidate)
+                    .await
+                    .map_err(ApplicationError::Storage)?,
+            );
+        }
         let mut errors = Vec::new();
-        for other in records {
-            if exclude_id == Some(other.id.as_str()) {
+        for other_id in candidate_ids {
+            if exclude_id == Some(other_id.as_str()) {
                 continue;
             }
             if let Some(translation) = self
                 .repository
-                .get_translation(&other.id, locale)
+                .get_translation(&other_id, locale)
                 .await
                 .map_err(ApplicationError::Storage)?
             {
