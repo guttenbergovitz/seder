@@ -274,11 +274,27 @@ pub async fn export_dir(
                 } else {
                     &tr.data
                 };
+                // A published-only export is public output: drop the fields the type keeps
+                // from anonymous readers, as the public API does.
+                let mut tr_data = tr_data.clone();
+                if published_only {
+                    let hidden = registry
+                        .get_type(&record.record_type)
+                        .and_then(|definition| definition.permissions.as_ref())
+                        .map_or(&[][..], |permissions| {
+                            permissions.hidden_from_public.as_slice()
+                        });
+                    if let Value::Object(map) = &mut tr_data {
+                        for field in hidden {
+                            map.remove(field);
+                        }
+                    }
+                }
                 translations.insert(
                     tr.locale,
                     CanonicalTranslation {
                         published: tr_published,
-                        data: canonicalize_json(tr_data),
+                        data: canonicalize_json(&tr_data),
                     },
                 );
             }
@@ -637,6 +653,63 @@ mod tests {
     use super::*;
     use serde_json::json;
     use storage::{sqlite::SqliteRepository, Repository};
+
+    #[tokio::test]
+    async fn published_only_export_drops_hidden_fields_from_translations() {
+        let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    permissions:
+      hidden_from_public: [internal_notes]
+    fields:
+      title: {type: text, required: true, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+      internal_notes: {type: text, localized: true}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), repo);
+        let created = service
+            .create_draft(
+                "articles",
+                json!({"title": "Public", "slug": "public", "internal_notes": "base-secret"}),
+            )
+            .await
+            .unwrap();
+        service.publish(&created.id).await.unwrap();
+        service
+            .save_translation(
+                &created.id,
+                "pl",
+                json!({"title": "Publiczny", "slug": "publiczny", "internal_notes": "pl-secret"}),
+            )
+            .await
+            .unwrap();
+        service
+            .publish_translation(&created.id, "pl")
+            .await
+            .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("seder-export-hidden-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        export_dir(&service, &registry, &tmp, ExportFormat::Yaml, true, true)
+            .await
+            .unwrap();
+        let text = fs::read_to_string(tmp.join("articles").join("public.yaml")).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(!text.contains("pl-secret"), "{text}");
+        assert!(!text.contains("base-secret"), "{text}");
+        assert!(text.contains("Publiczny"), "{text}");
+    }
 
     #[tokio::test]
     async fn canonical_export_is_deterministic_and_boots_ephemeral_sqlite_with_search() {
