@@ -24,8 +24,9 @@ for (const [theme, width] of [['light', 1440], ['dark', 390]]) {
     await panel.getByRole('button', { name: 'Request review' }).click();
     await expect(page.locator('[data-editor-notice]')).toContainText('Sent for review.');
     await expect(page.locator('.publish-review')).toContainText('In review');
-    await expect(page.locator('.publish-review').getByRole('button', { name: 'Approve' })).toBeVisible();
-    await expect(page.locator('.publish-review').getByRole('button', { name: 'Reject' })).toBeVisible();
+    // The author of a review request cannot decide it, so neither decision is offered.
+    await expect(page.locator('.publish-review').getByRole('button', { name: 'Approve' })).toHaveCount(0);
+    await expect(page.locator('.publish-review').getByRole('button', { name: 'Reject' })).toHaveCount(0);
     await page.locator('.publish-review').screenshot({ path: `test-results/review-${theme}-in-review.png` });
   });
 }
