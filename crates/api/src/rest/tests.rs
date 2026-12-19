@@ -3827,3 +3827,64 @@ async fn own_only_role_is_refused_on_other_users_records_on_every_rest_route() {
         failures.join("\n")
     );
 }
+
+/// Every REST route must be declared here as covered by a role matrix or as outside the
+/// matrix on purpose. A new route without a line fails this test.
+#[test]
+fn every_rest_route_is_covered_by_a_matrix_or_excluded_on_purpose() {
+    // Covered by `deny_all_role_is_refused_on_every_rest_content_route`,
+    // `own_only_role_is_refused_on_other_users_records_on_every_rest_route`.
+    const MATRIX_COVERED: &[&str] = &[
+        "/content/{record_type}",
+        "/content/{record_type}/by-slug/{slug}",
+        "/content/{record_type}/{id}",
+        "/content/{record_type}/{id}/publish",
+        "/content/{record_type}/{id}/schedule",
+        "/content/{record_type}/{id}/review/request",
+        "/content/{record_type}/{id}/review/approve",
+        "/content/{record_type}/{id}/review/reject",
+        "/content/{record_type}/{id}/unpublish",
+        "/content/{record_type}/{id}/translations/{locale}",
+        "/content/{record_type}/{id}/translations/{locale}/publish",
+        "/content/{record_type}/{id}/translations/{locale}/unpublish",
+        "/content/{record_type}/{id}/revisions",
+        "/content/{record_type}/{id}/revisions/{revision}/restore",
+        "/content/{record_type}/{id}/preview-token",
+    ];
+    // Public or unauthenticated by design, or authorised by a different rule.
+    const EXCLUDED: &[&str] = &[
+        "/preview/{token}",
+        "/singletons/{record_type}",
+        "/search",
+        "/search/suggest",
+        "/openapi.json",
+        "/forms/{form_key}",
+        "/forms/{form_key}/submissions",
+        "/audit",
+    ];
+    let source = include_str!("../rest.rs");
+    let declared: std::collections::BTreeSet<String> = source
+        .split(".route(")
+        .skip(1)
+        .filter_map(|chunk| {
+            let start = chunk.find('"')? + 1;
+            let end = start + chunk[start..].find('"')?;
+            Some(chunk[start..end].to_string())
+        })
+        .collect();
+    let known: std::collections::BTreeSet<String> = MATRIX_COVERED
+        .iter()
+        .chain(EXCLUDED.iter())
+        .map(|route| route.to_string())
+        .collect();
+    let unlisted: Vec<&String> = declared.difference(&known).collect();
+    let stale: Vec<&String> = known.difference(&declared).collect();
+    assert!(
+        unlisted.is_empty(),
+        "routes with no matrix entry: {unlisted:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "matrix lists routes that no longer exist: {stale:?}"
+    );
+}
