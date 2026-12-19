@@ -90,6 +90,24 @@ seder migrate --dir ./migrations
 The `toggle_localized` operation depends on localisation, which is currently blocked by
 the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
 
+## Upgrading to 0.47.0
+
+Read these before you upgrade a deployment that has clients or scripts.
+
+- **Scheduled publish checks approval.** A scheduled revision of a type with an approval workflow
+  goes live only while it is still approved. Re-approve the revision or reschedule it.
+- **SQLite enforces foreign keys.** Writes that point at a missing user or role are refused.
+  Existing orphan rows are not removed. Check for them before upgrading if you rely on them.
+- **Webhook payloads leave out hidden fields.** Receivers that read `hidden_from_public` fields
+  from payloads must read them from the API instead.
+- **Schema copy without secrets.** The stored schema no longer keeps webhook signing secrets,
+  webhook URLs, form notification targets or preview URL templates. Copies written before the
+  upgrade keep them until the next schema checkpoint is written. Rotate any secret that may have
+  been exposed.
+- **MCP schema views are smaller.** Constants, permissions, preview URL templates, webhook URLs and
+  form notification targets are no longer returned to MCP clients. Read them from the server
+  configuration.
+
 ## Upgrading to 0.46.0
 
 Read these before you upgrade a deployment that has clients or scripts.
