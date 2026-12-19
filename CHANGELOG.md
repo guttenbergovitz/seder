@@ -6,6 +6,15 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- Administrators can see recent webhook and form-notification deliveries at Settings → Webhook
+  deliveries: status, attempts and the last error. Payloads, signatures and target URLs are not
+  shown (ADR 0091).
+- `seder reindex-search` rebuilds the search index from stored data without republishing anything
+  or sending webhooks. Search index write failures are now reported by the rebuild, which lists
+  every failed row.
+
 ### Fixed
 
 - The MCP schema view keeps only listed keys at every field depth, including nested fields,

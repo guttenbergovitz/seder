@@ -17,9 +17,21 @@ impl ContentService {
         }
     }
 
+    /// Writes a record's search row. A failure is logged and does not undo the write that
+    /// caused it: the index is derived and `reindex_search` repairs it.
     pub(crate) async fn index_record(&self, record: &Record, scope: SearchScope) {
+        if let Err(error) = self.index_record_checked(record, scope).await {
+            eprintln!("search index update failed for {}: {error}", record.id);
+        }
+    }
+
+    pub(crate) async fn index_record_checked(
+        &self,
+        record: &Record,
+        scope: SearchScope,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let Some(definition) = self.registry.get_type(&record.record_type) else {
-            return;
+            return Ok(());
         };
         let locale = self.base_search_locale(record);
         let data = if scope == SearchScope::Published {
@@ -28,8 +40,7 @@ impl ContentService {
             record.data.clone()
         };
         let (title, body) = schema::search::extract_searchable_document(definition, &data);
-        if let Err(error) = self
-            .repository
+        self.repository
             .upsert_search_document(
                 &record.id,
                 &record.record_type,
@@ -39,9 +50,6 @@ impl ContentService {
                 &body,
             )
             .await
-        {
-            eprintln!("search index update failed for {}: {error}", record.id);
-        }
     }
 
     pub(crate) async fn index_translation(
@@ -51,6 +59,24 @@ impl ContentService {
         translation_data: &Value,
         scope: SearchScope,
     ) {
+        if let Err(error) = self
+            .index_translation_checked(base_record, locale, translation_data, scope)
+            .await
+        {
+            eprintln!(
+                "search index update failed for {} ({locale}): {error}",
+                base_record.id
+            );
+        }
+    }
+
+    pub(crate) async fn index_translation_checked(
+        &self,
+        base_record: &Record,
+        locale: &str,
+        translation_data: &Value,
+        scope: SearchScope,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         // The published index merges the published base snapshot, never the draft:
         // shared fields of a Fields-mode overlay would otherwise leak unpublished text.
         let published_base;
@@ -61,13 +87,13 @@ impl ContentService {
                     &published_base
                 }
                 // No published base means no published translation to index.
-                _ => return,
+                _ => return Ok(()),
             }
         } else {
             base_record
         };
         let Some(definition) = self.registry.get_type(&base_record.record_type) else {
-            return;
+            return Ok(());
         };
         let effective = if definition.localisation_policy().mode
             == schema::localisation::LocalisationMode::Fields
@@ -92,8 +118,7 @@ impl ContentService {
             effective
         };
         let (title, body) = schema::search::extract_searchable_document(definition, &effective);
-        if let Err(error) = self
-            .repository
+        self.repository
             .upsert_search_document(
                 &base_record.id,
                 &base_record.record_type,
@@ -103,53 +128,81 @@ impl ContentService {
                 &body,
             )
             .await
-        {
-            eprintln!(
-                "search index update failed for {} ({locale}): {error}",
-                base_record.id
-            );
-        }
     }
 
     /// Rebuilds the full-text search index for all existing drafts, published snapshots,
     /// and persisted locale translations (`record_translations`).
     pub async fn reindex_search(&self) -> Result<usize, ApplicationError> {
+        // Best effort: every row is attempted, and failures are reported together at the end.
         let mut count = 0usize;
+        let mut failures: Vec<String> = Vec::new();
         for (key, _) in self.registry.all_types() {
             let drafts = self.all_records(key, false).await?;
             for record in &drafts {
-                self.index_record(record, SearchScope::Draft).await;
+                if let Err(error) = self.index_record_checked(record, SearchScope::Draft).await {
+                    failures.push(format!("{}: {error}", record.id));
+                }
                 count += 1;
                 if let Ok(translations) = self.repository.list_translations(&record.id).await {
                     for translation in &translations {
-                        self.index_translation(
-                            record,
-                            &translation.locale,
-                            &translation.data,
-                            SearchScope::Draft,
-                        )
-                        .await;
-                        count += 1;
-                        if let Some(published_data) = &translation.published_data {
-                            self.index_translation(
+                        if let Err(error) = self
+                            .index_translation_checked(
                                 record,
                                 &translation.locale,
-                                published_data,
-                                SearchScope::Published,
+                                &translation.data,
+                                SearchScope::Draft,
                             )
-                            .await;
+                            .await
+                        {
+                            failures
+                                .push(format!("{} ({}): {error}", record.id, translation.locale));
+                        }
+                        count += 1;
+                        if let Some(published_data) = &translation.published_data {
+                            if let Err(error) = self
+                                .index_translation_checked(
+                                    record,
+                                    &translation.locale,
+                                    published_data,
+                                    SearchScope::Published,
+                                )
+                                .await
+                            {
+                                failures.push(format!(
+                                    "{} ({}): {error}",
+                                    record.id, translation.locale
+                                ));
+                            }
                             count += 1;
                         }
                     }
+                } else {
+                    failures.push(format!("{}: translations could not be read", record.id));
                 }
             }
             let published = self.all_records(key, true).await?;
             for record in &published {
-                self.index_record(record, SearchScope::Published).await;
+                if let Err(error) = self
+                    .index_record_checked(record, SearchScope::Published)
+                    .await
+                {
+                    failures.push(format!("{}: {error}", record.id));
+                }
                 count += 1;
             }
         }
-        Ok(count)
+        if failures.is_empty() {
+            Ok(count)
+        } else {
+            Err(ApplicationError::Storage(
+                format!(
+                    "{} of {count} search rows failed; first: {}",
+                    failures.len(),
+                    failures[0]
+                )
+                .into(),
+            ))
+        }
     }
 
     /// Executes full-text search (or prefix autocomplete when `prefix` is true),

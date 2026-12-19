@@ -142,6 +142,17 @@ seder roles import ./roles.yaml --dry-run
 
 Roles are exported in the format described in [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
 
+## `seder reindex-search`
+
+```sh
+seder reindex-search
+```
+
+Rebuilds the full-text search index from stored drafts, published snapshots and translations.
+Nothing is republished and no webhook is sent. Use it when the log reports a search index write
+failure. The command prints how many rows it wrote, and exits with an error that lists every row
+it could not write.
+
 ## `seder reset-admin`
 
 ```sh

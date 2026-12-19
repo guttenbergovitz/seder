@@ -3211,6 +3211,7 @@ fn every_admin_route_is_declared_with_a_policy_decision() {
         "GET /records/{id}/edit",
         "GET /forms/{form_key}",
         "GET /forms/{form_key}/export.csv",
+        "GET /settings/webhooks",
         "POST /forms/{form_key}/submissions/{id}/status",
         "POST /forms/{form_key}/submissions/{id}/delete",
     ];
@@ -3597,4 +3598,115 @@ forms:
 
     let admin = page(&Role::Admin);
     assert!(admin.contains("/admin/forms/contact") && admin.contains("/admin/forms/support"));
+}
+
+/// The delivery history shows status and errors to administrators only. Payloads, signatures
+/// and target addresses never reach the page, even when a stored error echoes an address.
+#[tokio::test]
+async fn delivery_history_is_for_administrators_and_hides_payloads_and_urls() {
+    let registry = Arc::new(Registry::from_yaml("collections: {}").unwrap());
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        ("u-editor", "editor-user", Role::Editor),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    repo.enqueue_webhook_delivery(&storage::WebhookDelivery {
+        id: 0,
+        webhook: "deploy".to_string(),
+        url: "https://hooks.example/?token=planted-token".to_string(),
+        event: "record.published".to_string(),
+        body: r#"{"data":{"title":"planted-body"}}"#.to_string(),
+        signature: Some("planted-signature".to_string()),
+        status: "failed".to_string(),
+        attempts: 3,
+        last_error: Some(
+            "connect failed for https://hooks.example/?token=planted-token".to_string(),
+        ),
+        next_attempt_at: 0,
+        created_at: 1_800_000_000,
+        updated_at: 1_800_000_000,
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let get_page = |cookie: String| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/admin/settings/webhooks")
+                        .header(header::COOKIE, format!("seder_session={cookie}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // Control: an editor is refused, so the page is not open to every signed-in role.
+    let (editor_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-editor")
+        .await
+        .unwrap();
+    assert_eq!(
+        get_page(editor_cookie).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let (admin_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let response = get_page(admin_cookie).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let page = String::from_utf8_lossy(&bytes);
+    assert!(page.contains("deploy"), "webhook name missing");
+    assert!(
+        page.contains("connect failed for [url]"),
+        "error text missing"
+    );
+    for planted in [
+        "planted-token",
+        "planted-body",
+        "planted-signature",
+        "hooks.example",
+    ] {
+        assert!(
+            !page.contains(planted),
+            "{planted} reached the history page"
+        );
+    }
 }
