@@ -31,18 +31,27 @@ pub(super) struct CsrfForm {
     csrf_token: String,
 }
 
+/// Whether `role` may read the submissions of `form`. Submissions hold personal data sent
+/// by people outside the team, so the default excludes viewers.
+fn may_read_inbox(form: &schema::FormDefinition, role: &storage::Role) -> bool {
+    match &form.inbox_roles {
+        None => matches!(role, storage::Role::Admin | storage::Role::Editor),
+        Some(slugs) => role.is_admin() || slugs.iter().any(|slug| slug == role.as_str()),
+    }
+}
+
 pub(super) async fn inbox_page(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Path(form_key): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if !session.role.can(Action::Read) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let Some(form) = state.registry.forms.get(&form_key) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !may_read_inbox(form, &session.role) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let status_filter = query
         .get("status")
         .map(|s| s.trim())
@@ -280,12 +289,12 @@ pub(super) async fn export_csv(
     Extension(session): Extension<AuthenticatedSession>,
     Path(form_key): Path<String>,
 ) -> Response {
-    if !session.role.can(Action::Read) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let Some(form) = state.registry.forms.get(&form_key) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !may_read_inbox(form, &session.role) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let submissions = match state
         .service
         .list_form_submissions(&form_key, None, 10_000, 0)

@@ -1432,6 +1432,7 @@ fn redact_registry(value: &mut Value) {
             if let Some(form) = form.as_object_mut() {
                 form.remove("notify");
                 form.remove("webhook_url");
+                form.remove("inbox_roles");
             }
         }
     }

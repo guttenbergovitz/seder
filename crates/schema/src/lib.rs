@@ -130,6 +130,11 @@ pub struct FormDefinition {
     pub webhook_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
+    /// Role slugs that may read and export this form's submissions in the admin inbox.
+    /// Administrators always may. Absent means the built-in default: editors and
+    /// administrators. Viewers never see submissions unless listed here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_roles: Option<Vec<String>>,
     pub fields: FieldMap,
 }
 
