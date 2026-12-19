@@ -1590,14 +1590,14 @@ forms:
     );
 
     service
-        .set_form_submission_status(id, "read")
+        .set_form_submission_status("contact", id, "read")
         .await
         .unwrap();
     assert_eq!(
         service.count_form_submissions("contact").await.unwrap(),
         (1, 0)
     );
-    service.delete_form_submission(id).await.unwrap();
+    service.delete_form_submission("contact", id).await.unwrap();
     assert_eq!(
         service.count_form_submissions("contact").await.unwrap(),
         (0, 0)

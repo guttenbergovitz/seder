@@ -3610,23 +3610,31 @@ impl Repository for PostgresRepository {
 
     async fn set_form_submission_status(
         &self,
+        form_key: &str,
         id: &str,
         status: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let client = self.pool.get().await;
         let updated = client
             .execute(
-                "UPDATE form_submissions SET status = $1 WHERE id = $2",
-                &[&status, &id],
+                "UPDATE form_submissions SET status = $1 WHERE id = $2 AND form_key = $3",
+                &[&status, &id, &form_key],
             )
             .await?;
         Ok(updated > 0)
     }
 
-    async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn delete_form_submission(
+        &self,
+        form_key: &str,
+        id: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let client = self.pool.get().await;
         let deleted = client
-            .execute("DELETE FROM form_submissions WHERE id = $1", &[&id])
+            .execute(
+                "DELETE FROM form_submissions WHERE id = $1 AND form_key = $2",
+                &[&id, &form_key],
+            )
             .await?;
         Ok(deleted > 0)
     }

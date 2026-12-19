@@ -3185,3 +3185,231 @@ collections:
     let stored = service.preview(&article.id).await.unwrap().unwrap();
     assert_eq!(stored.data["title"], "Alice secret", "the draft changed");
 }
+
+/// Changing or deleting a submission needs the inbox read rights of its form, and the
+/// submission must belong to the form named in the URL.
+#[tokio::test]
+async fn inbox_actions_follow_inbox_roles_and_stay_on_their_form() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+forms:
+  contact:
+    name: Contact
+    fields:
+      email: {type: text}
+  support:
+    name: Support
+    inbox_roles: [reviewer]
+    fields:
+      email: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        ("u-editor", "editor-user", Role::Editor),
+        (
+            "u-reviewer",
+            "reviewer-user",
+            Role::Custom("reviewer".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reviewer".to_string(),
+        name: "Reviewer".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    for (id, form_key) in [("sub-contact", "contact"), ("sub-support", "support")] {
+        repo.create_form_submission(
+            &storage::FormSubmission {
+                id: id.to_string(),
+                form_key: form_key.to_string(),
+                data: serde_json::json!({"email": "person@example.test"}),
+                status: "unread".to_string(),
+                submitted_at: "1".to_string(),
+                ip_hash: None,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+
+    let status_of = |form: &'static str, id: &'static str| {
+        let repo = Arc::clone(&repo);
+        async move {
+            repo.list_form_submissions(form, None, 10, 0)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == id)
+                .map(|s| s.status)
+        }
+    };
+    let post = |cookie: &str, uri: String, body: String| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::COOKIE, format!("seder_session={cookie}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let mut sessions = std::collections::HashMap::new();
+    for user in ["u-admin", "u-editor", "u-reviewer"] {
+        sessions.insert(
+            user,
+            auth::create_browser_session(repo.as_ref(), user)
+                .await
+                .unwrap(),
+        );
+    }
+    let (admin_cookie, admin_csrf) = sessions["u-admin"].clone();
+    let (editor_cookie, editor_csrf) = sessions["u-editor"].clone();
+    let (reviewer_cookie, reviewer_csrf) = sessions["u-reviewer"].clone();
+
+    // Control: the editor reads and changes a submission of the default-access form.
+    let response = router
+        .clone()
+        .oneshot(post(
+            &editor_cookie,
+            "/admin/forms/contact/submissions/sub-contact/status".into(),
+            format!("status=read&csrf_token={editor_csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        status_of("contact", "sub-contact").await.as_deref(),
+        Some("read")
+    );
+
+    // The editor cannot read the restricted form, so cannot change or delete there.
+    let response = router
+        .clone()
+        .oneshot(post(
+            &editor_cookie,
+            "/admin/forms/support/submissions/sub-support/status".into(),
+            format!("status=read&csrf_token={editor_csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = router
+        .clone()
+        .oneshot(post(
+            &editor_cookie,
+            "/admin/forms/support/submissions/sub-support/delete".into(),
+            format!("csrf_token={editor_csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        status_of("support", "sub-support").await.as_deref(),
+        Some("unread")
+    );
+
+    // A role listed in inbox_roles can read the form but has no update right here, so it
+    // cannot change the status either.
+    let response = router
+        .clone()
+        .oneshot(post(
+            &reviewer_cookie,
+            "/admin/forms/support/submissions/sub-support/status".into(),
+            format!("status=read&csrf_token={reviewer_csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        status_of("support", "sub-support").await.as_deref(),
+        Some("unread")
+    );
+
+    // A submission of another form is not changed through this form's URL, even by a role
+    // that may act on this form.
+    let response = router
+        .clone()
+        .oneshot(post(
+            &admin_cookie,
+            "/admin/forms/contact/submissions/sub-support/status".into(),
+            format!("status=read&csrf_token={admin_csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        status_of("support", "sub-support").await.as_deref(),
+        Some("unread")
+    );
+
+    // The administrator, who may act on the form, changes and deletes its submission.
+    let response = router
+        .clone()
+        .oneshot(post(
+            &admin_cookie,
+            "/admin/forms/support/submissions/sub-support/status".into(),
+            format!("status=read&csrf_token={admin_csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        status_of("support", "sub-support").await.as_deref(),
+        Some("read")
+    );
+    let response = router
+        .clone()
+        .oneshot(post(
+            &admin_cookie,
+            "/admin/forms/support/submissions/sub-support/delete".into(),
+            format!("csrf_token={admin_csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(status_of("support", "sub-support").await, None);
+}

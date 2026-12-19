@@ -6,6 +6,12 @@ to the product contract.
 
 ## [Unreleased]
 
+### Fixed
+
+- Changing the status of, or deleting, a form submission needs the inbox read rights of its form.
+  Before, any role that could update content could do it by ID. A submission is changed only
+  through the form it belongs to.
+
 ## [0.48.0] - 2026-12-19
 
 ### Added
