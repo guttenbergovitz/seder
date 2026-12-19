@@ -952,7 +952,8 @@ async fn dispatch_tool(
                     true,
                 );
             }
-            let merged_data = policy.preserve_unwritable_fields(&data, Some(&existing.data));
+            let incoming = application::policy::merge_record_data(&existing.data, &data);
+            let merged_data = policy.preserve_unwritable_fields(&incoming, Some(&existing.data));
             match state
                 .service
                 .update_draft_checked(id, merged_data, expected_revision)

@@ -3148,3 +3148,51 @@ collections:
         .unwrap();
     assert_eq!(drafts.len(), 1, "editors still find their own notes");
 }
+
+#[tokio::test]
+async fn rest_update_keeps_fields_the_client_omits() {
+    let (app, _repo, admin_token, _editor_token, _viewer_token) = setup().await;
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"First","priority":5}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let (status, _, updated) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/content/articles/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"Second"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    assert_eq!(updated["data"]["title"], "Second");
+    assert_eq!(updated["data"]["priority"], 5, "{updated}");
+
+    let (status, _, cleared) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/content/articles/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"priority":null}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {cleared}");
+    assert!(cleared["data"]["priority"].is_null(), "{cleared}");
+    assert_eq!(cleared["data"]["title"], "Second", "{cleared}");
+}
