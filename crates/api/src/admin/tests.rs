@@ -2468,3 +2468,106 @@ collections:
     assert_eq!(published.status(), StatusCode::SEE_OTHER);
     assert!(service.public_record(&draft.id).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn custom_role_without_grants_is_refused_on_draft_views_and_pickers() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-reader".to_string(),
+        username: "reader".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("reader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Unpublished secret"}),
+        )
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=reader&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("reader signs in")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    for uri in [
+        format!("/admin/records/{}/preview", article.id),
+        format!("/admin/records/{}/drawer/edit", article.id),
+        "/admin/articles/options?q=Unpublished".to_string(),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(&uri)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+    }
+}

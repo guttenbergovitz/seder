@@ -149,12 +149,26 @@ pub(super) async fn dashboard(
         if key == MEDIA_TYPE {
             continue;
         }
+        let policy = state.service.resolve_policy(key, &session.role).await;
+        if !policy.scope_for(Action::Read).allows_any() {
+            continue;
+        }
         // ponytail: scans up to 200 drafts per collection for dashboard metrics; an aggregate repository query is the upgrade.
-        let records = state
+        let records: Vec<_> = state
             .service
             .draft_records(key, 200, 0)
             .await
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|record| {
+                policy.allows_record(
+                    Action::Read,
+                    Some(&session.user_id),
+                    record.created_by.as_deref(),
+                )
+            })
+            .map(|record| policy.filter_read_record(record))
+            .collect();
         let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
         let pub_map = state.service.publication(&ids).await.unwrap_or_default();
         let mut col_published = 0usize;
