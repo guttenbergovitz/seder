@@ -605,6 +605,37 @@ async fn dispatch_tool(
             };
             let locale = args.get("locale").and_then(Value::as_str);
             let exclude_id = args.get("exclude_id").and_then(Value::as_str);
+            // Uniqueness and relation errors name other records, so validation is a
+            // write-side tool: it needs a write grant on the type, and an exclude_id
+            // must be a record the caller could update.
+            let policy = state.service.resolve_policy(record_type, &user.role).await;
+            if !policy.scope_for(Action::Create).allows_any()
+                && !policy.scope_for(Action::Update).allows_any()
+            {
+                return tool_result(
+                    json!({ "error": "Your role does not permit validating this content type." }),
+                    true,
+                );
+            }
+            if let Some(id) = exclude_id {
+                match state.service.preview(id).await {
+                    Ok(Some(existing)) if existing.record_type == record_type => {
+                        if !policy.allows_record(
+                            Action::Update,
+                            Some(&user.id),
+                            existing.created_by.as_deref(),
+                        ) {
+                            return tool_result(
+                                json!({ "error": "Your role may not validate against this record." }),
+                                true,
+                            );
+                        }
+                    }
+                    _ => {
+                        return tool_result(json!({ "error": "Record not found." }), true);
+                    }
+                }
+            }
             match state
                 .service
                 .validate_draft_dry_run(record_type, data, locale, exclude_id)
@@ -1094,6 +1125,30 @@ collections:
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, json)
+    }
+
+    #[tokio::test]
+    async fn validate_document_needs_a_write_grant_so_it_is_no_slug_oracle() {
+        let (app, _repo, _editor_token, viewer_token) = test_app().await;
+        let (_, reply) = mcp_call(
+            &app,
+            &viewer_token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "validate_document",
+                    "arguments": { "type": "articles", "data": { "title": "x" } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(
+            reply.to_string().contains("does not permit validating"),
+            "{reply}"
+        );
     }
 
     #[tokio::test]
