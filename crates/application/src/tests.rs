@@ -1874,6 +1874,57 @@ async fn every_publication_reaches_the_change_notifier() {
 }
 
 #[tokio::test]
+async fn scheduled_publication_reaches_the_change_notifier() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    service.set_change_notifier(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let draft = service
+        .create_draft("articles", json!({"title": "Later"}))
+        .await
+        .unwrap();
+    let mut states = service
+        .publication(std::slice::from_ref(&draft.id))
+        .await
+        .unwrap();
+    let state = states.remove(&draft.id).unwrap();
+    service
+        .change_schedule(
+            &draft.id,
+            ScheduleChange {
+                version: state.schedule.version,
+                revision: state.draft_revision,
+                publish_at: Some(100),
+                unpublish_at: None,
+            },
+            50,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    service.apply_due_schedules(150).await.unwrap();
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "scheduled publish must reach the mirror"
+    );
+}
+
+#[tokio::test]
 async fn public_queries_cannot_filter_or_sort_on_hidden_from_public_fields() {
     let registry = Arc::new(
         Registry::from_yaml(
