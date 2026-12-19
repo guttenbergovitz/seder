@@ -102,7 +102,7 @@ pub fn load_migrations(dir: &Path) -> Result<Vec<LoadedMigration>, Box<dyn Error
             .to_owned();
         let raw = fs::read_to_string(&path)?;
         let checksum = hex_sha256(raw.as_bytes());
-        let spec: MigrationFile = serde_yaml::from_str(&raw)
+        let spec: MigrationFile = schema::parse_yaml(&raw)
             .map_err(|error| format!("failed to parse migration '{id}': {error}"))?;
         loaded.push(LoadedMigration { id, checksum, spec });
     }

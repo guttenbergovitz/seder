@@ -139,6 +139,14 @@ pub struct FormDefinition {
 }
 
 /// Key of the built-in media record type (ADR 0049).
+/// Parses YAML into `T`, refusing a mapping that repeats a key at any depth. Typed maps
+/// such as collections and fields would otherwise keep only the last of two entries with
+/// the same name, silently.
+pub fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde_yaml::Error> {
+    let value: serde_yaml::Value = serde_yaml::from_str(text)?;
+    serde_yaml::from_value(value)
+}
+
 pub const MEDIA_TYPE: &str = "media";
 
 /// Parent relation of a hierarchical vocabulary.
@@ -204,7 +212,7 @@ impl Registry {
     /// Parses project YAML and adds the built-in media type, whose key is
     /// reserved.
     pub fn from_yaml(yaml: &str) -> Result<Self, serde_yaml::Error> {
-        let mut registry: Self = serde_yaml::from_str(yaml)?;
+        let mut registry: Self = parse_yaml(yaml)?;
         if registry.get_type(MEDIA_TYPE).is_some() {
             return Err(<serde_yaml::Error as serde::de::Error>::custom(format!(
                 "record type key '{MEDIA_TYPE}' is reserved for the built-in media library"
@@ -1108,5 +1116,21 @@ collections:
         ] {
             assert!(!is_valid_folder(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod duplicate_key_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_keys_are_refused_at_every_depth() {
+        let twice_collection = "collections:\n  articles:\n    name: One\n    singular_name: A\n    fields:\n      title: {type: text}\n  articles:\n    name: Two\n    singular_name: A\n    fields:\n      title: {type: text}\n";
+        let err = Registry::from_yaml(twice_collection)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate"), "{err}");
+        let twice_field = "collections:\n  articles:\n    name: One\n    singular_name: A\n    fields:\n      title: {type: text}\n      title: {type: number}\n";
+        assert!(Registry::from_yaml(twice_field).is_err());
     }
 }

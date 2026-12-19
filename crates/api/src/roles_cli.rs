@@ -253,7 +253,7 @@ pub fn parse_bundle(raw: &str, path: &Path) -> Result<RolesBundle, Box<dyn Error
     let bundle: RolesBundle = if is_json {
         serde_json::from_str(raw)?
     } else {
-        serde_yaml::from_str(raw)?
+        schema::parse_yaml(raw)?
     };
     if bundle.version != BUNDLE_VERSION {
         return Err(format!(
