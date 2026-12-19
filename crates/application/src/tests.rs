@@ -1925,6 +1925,88 @@ async fn scheduled_publication_reaches_the_change_notifier() {
 }
 
 #[tokio::test]
+async fn published_translation_index_never_holds_unpublished_shared_fields() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true, searchable: true}
+      shared_code: {type: text, searchable: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft(
+            "articles",
+            json!({"title": "Hello", "shared_code": "shared-one"}),
+        )
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    // The shared field is edited but not published; a translation is published after it.
+    service
+        .update_draft(
+            &article.id,
+            json!({"shared_code": "unpublished-shared-text"}),
+        )
+        .await
+        .unwrap();
+    service
+        .save_translation(&article.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap();
+
+    let published = service
+        .search(
+            "unpublished",
+            Some("articles"),
+            Some("pl"),
+            storage::SearchScope::Published,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(
+        published.is_empty(),
+        "published index holds unpublished shared text"
+    );
+    let drafts = service
+        .search(
+            "unpublished",
+            Some("articles"),
+            Some("pl"),
+            storage::SearchScope::Draft,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(drafts.len(), 1, "drafts still find the edit");
+}
+
+#[tokio::test]
 async fn public_queries_cannot_filter_or_sort_on_hidden_from_public_fields() {
     let registry = Arc::new(
         Registry::from_yaml(
