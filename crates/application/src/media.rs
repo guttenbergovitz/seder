@@ -646,7 +646,11 @@ impl MediaStore {
         let path = self.path(id, kind).ok_or_else(invalid_id)?;
         let directory = path.parent().unwrap_or(Path::new("."));
         tokio::fs::create_dir_all(directory).await?;
-        let temporary = directory.join(format!(".{id}.{}.partial", kind.extension));
+        let temporary = directory.join(format!(
+            ".{id}.{}.{}.partial",
+            kind.extension,
+            unique_suffix()
+        ));
         tokio::fs::write(&temporary, bytes).await?;
         if let Err(error) = tokio::fs::rename(&temporary, &path).await {
             let _ = tokio::fs::remove_file(&temporary).await;
@@ -687,11 +691,17 @@ impl MediaStore {
                 return false;
             }
         }
-        let tmp = path.with_extension("hydrate.partial");
+        // A unique temporary name per call: concurrent requests for the same original
+        // must not write into each other's file.
+        let tmp = path.with_extension(format!("{}.hydrate.partial", unique_suffix()));
         if tokio::fs::write(&tmp, &bytes).await.is_err() {
             return false;
         }
-        tokio::fs::rename(&tmp, &path).await.is_ok()
+        if tokio::fs::rename(&tmp, &path).await.is_ok() {
+            return true;
+        }
+        let _ = tokio::fs::remove_file(&tmp).await;
+        false
     }
 
     pub async fn read(&self, id: &str, kind: MediaKind) -> io::Result<Vec<u8>> {
@@ -723,6 +733,16 @@ impl MediaStore {
 
 fn invalid_id() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid media record ID")
+}
+
+/// A process-unique suffix for temporary files: pid, a counter and the clock.
+fn unique_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{sequence}-{nanos}", std::process::id())
 }
 
 #[cfg(test)]
@@ -870,5 +890,37 @@ mod tests {
         store.remove("ab12", kind).await.unwrap();
         assert!(store.read("ab12", kind).await.is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_writes_of_one_original_do_not_share_a_temp_file() {
+        let root = std::env::temp_dir().join(format!("seder-media-{}", unique_suffix()));
+        let store = std::sync::Arc::new(MediaStore::new(&root, 1024 * 1024));
+        let kind = MediaKind {
+            mime: "image/png",
+            extension: "png",
+        };
+        let id = "abcdef0123";
+        let mut handles = Vec::new();
+        for n in 0..8u8 {
+            let store = store.clone();
+            handles.push(tokio::spawn(async move {
+                store.write(id, kind, &[n; 64]).await
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+        let bytes = store.read(id, kind).await.unwrap();
+        assert_eq!(bytes.len(), 64);
+        assert!(bytes.iter().all(|b| *b == bytes[0]));
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("originals"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".partial"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
