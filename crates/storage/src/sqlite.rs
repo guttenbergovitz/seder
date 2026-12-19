@@ -213,6 +213,34 @@ fn copy_translation_claims(
 
 /// Replaces one source's slug claims for a record. Runs inside the caller's write
 /// transaction, so a clash rolls the whole write back.
+/// Stores one webhook delivery inside the caller's transaction, so it commits or rolls
+/// back with the change that caused it.
+fn insert_webhook_delivery(
+    transaction: &rusqlite::Transaction<'_>,
+    delivery: &WebhookDelivery,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    transaction.execute(
+        "INSERT INTO webhook_deliveries
+            (webhook, url, event, body, signature, status, attempts, last_error,
+             next_attempt_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            delivery.webhook,
+            delivery.url,
+            delivery.event,
+            delivery.body,
+            delivery.signature,
+            delivery.status,
+            delivery.attempts,
+            delivery.last_error,
+            delivery.next_attempt_at,
+            delivery.created_at,
+            delivery.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
 fn write_slug_claims(
     conn: &Connection,
     record_id: &str,
@@ -1063,6 +1091,7 @@ impl Repository for SqliteRepository {
         id: &str,
         deleted_by: Option<&str>,
         inspector: Option<ReferenceInspector>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let deleted_by = deleted_by.map(str::to_owned);
@@ -1097,6 +1126,9 @@ impl Repository for SqliteRepository {
                     "DELETE FROM slug_claims WHERE record_id = ?1 AND (scope = 'record' OR source = 'published')",
                     params![&id],
                 )?;
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
@@ -1242,14 +1274,16 @@ impl Repository for SqliteRepository {
     async fn decide_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.clone();
         let review = review.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let changed = conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
                 "UPDATE record_reviews
                     SET status = ?1, decided_by = ?2, note = ?3, updated_at = ?4
                   WHERE record_id = ?5 AND revision = ?6 AND status = 'in_review'",
@@ -1262,6 +1296,12 @@ impl Repository for SqliteRepository {
                     review.revision,
                 ],
             )?;
+            if changed == 1 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
+            }
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed == 1)
         })
         .await
@@ -1271,14 +1311,16 @@ impl Repository for SqliteRepository {
     async fn set_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let conn = self.conn.clone();
         let review = review.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
                 "INSERT INTO record_reviews
                     (record_id, revision, status, requested_by, decided_by, note, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1299,6 +1341,10 @@ impl Repository for SqliteRepository {
                     review.updated_at,
                 ],
             )?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery)?;
+            }
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await
@@ -1347,6 +1393,7 @@ impl Repository for SqliteRepository {
         expected: Option<i64>,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let now = Self::now()?;
@@ -1368,6 +1415,11 @@ impl Repository for SqliteRepository {
             )?;
             if let (true, Some(claims)) = (changed > 0, &claims) {
                 write_slug_claims(&transaction, &id, "record", None, "published", claims)?;
+            }
+            if changed > 0 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
@@ -1471,20 +1523,31 @@ impl Repository for SqliteRepository {
         .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn unpublish_with_outbox(
+        &self,
+        id: &str,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let changed = conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
                 &format!(
                     "UPDATE records SET published_revision = NULL, {} WHERE id = ?1 AND deleted_at IS NULL",
                     schedule::CLEAR
                 ),
                 params![id],
             )?;
+            if changed > 0 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
+            }
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
         .await
@@ -1558,6 +1621,7 @@ impl Repository for SqliteRepository {
         now: i64,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let (id, version, expires) = (due.id.clone(), due.version, due.expires);
         let conn = self.conn.clone();
@@ -1584,6 +1648,11 @@ impl Repository for SqliteRepository {
                 }
                 changed
             };
+            if changed > 0 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
+            }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
@@ -3609,15 +3678,17 @@ impl Repository for SqliteRepository {
     async fn create_form_submission(
         &self,
         submission: &crate::FormSubmission,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let submission = submission.clone();
         let data = serde_json::to_string(&submission.data)?;
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            conn.execute(
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
                 "INSERT INTO form_submissions (id, form_key, data, status, submitted_at, ip_hash)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -3629,6 +3700,10 @@ impl Repository for SqliteRepository {
                     &submission.ip_hash,
                 ],
             )?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery)?;
+            }
+            transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await
@@ -4670,6 +4745,12 @@ mod migration_rewrite_tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn a_change_stores_its_deliveries_with_it_or_not_at_all() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_outbox_commits_with_the_change(&repo).await;
+    }
+
+    #[tokio::test]
     async fn a_migration_commits_all_its_rewrites_or_none() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_migration_commits_all_or_none(&repo).await;
@@ -4791,7 +4872,10 @@ mod trash_translation_tests {
             .publish_translation(&created.id, "pl", Vec::new(), Some(1))
             .await
             .unwrap());
-        assert!(repo.trash_checked(&created.id, None, None).await.unwrap());
+        assert!(repo
+            .trash_checked(&created.id, None, None, Vec::new())
+            .await
+            .unwrap());
         // Trashed records are not published, even by a direct call.
         assert!(!repo
             .publish_translation(&created.id, "pl", Vec::new(), None)

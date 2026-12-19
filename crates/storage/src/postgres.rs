@@ -50,6 +50,36 @@ fn pool_size() -> usize {
 
 /// Replaces one source's slug claims for a record inside the caller's transaction.
 /// The table lock serialises claim writers so the existence check cannot race.
+/// Stores one webhook delivery inside the caller's transaction, so it commits or rolls
+/// back with the change that caused it.
+async fn insert_webhook_delivery(
+    transaction: &Transaction<'_>,
+    delivery: &WebhookDelivery,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    transaction
+        .execute(
+            "INSERT INTO webhook_deliveries
+                (webhook, url, event, body, signature, status, attempts, last_error,
+                 next_attempt_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            &[
+                &delivery.webhook,
+                &delivery.url,
+                &delivery.event,
+                &delivery.body,
+                &delivery.signature,
+                &delivery.status,
+                &delivery.attempts,
+                &delivery.last_error,
+                &delivery.next_attempt_at,
+                &delivery.created_at,
+                &delivery.updated_at,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
 async fn write_slug_claims(
     transaction: &Transaction<'_>,
     record_id: &str,
@@ -1187,6 +1217,7 @@ impl Repository for PostgresRepository {
         id: &str,
         deleted_by: Option<&str>,
         inspector: Option<ReferenceInspector>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut conn = self.pool.get().await;
@@ -1232,6 +1263,9 @@ impl Repository for PostgresRepository {
                     &[&id],
                 )
                 .await?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
         }
         transaction.commit().await?;
         Ok(changed > 0)
@@ -1355,11 +1389,17 @@ impl Repository for PostgresRepository {
     async fn decide_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.pool.get().await;
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
         let revision = review.revision as i32;
         let status = review.status.as_str();
-        let changed = client
+        let changed = transaction
             .execute(
                 "UPDATE record_reviews
                     SET status = $1, decided_by = $2, note = $3, updated_at = $4
@@ -1374,17 +1414,29 @@ impl Repository for PostgresRepository {
                 ],
             )
             .await?;
+        if changed == 1 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
+        transaction.commit().await?;
         Ok(changed == 1)
     }
 
     async fn set_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let client = self.pool.get().await;
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
         let revision = review.revision as i32;
         let status = review.status.as_str();
-        client
+        transaction
             .execute(
                 "INSERT INTO record_reviews
                     (record_id, revision, status, requested_by, decided_by, note, updated_at)
@@ -1407,6 +1459,10 @@ impl Repository for PostgresRepository {
                 ],
             )
             .await?;
+        for delivery in &outbox {
+            insert_webhook_delivery(&transaction, delivery).await?;
+        }
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -1455,6 +1511,7 @@ impl Repository for PostgresRepository {
         expected: Option<i64>,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut conn = self.pool.get().await;
@@ -1477,6 +1534,11 @@ impl Repository for PostgresRepository {
             .await?;
         if let (true, Some(claims)) = (changed > 0, &claims) {
             write_slug_claims(&transaction, id, "record", None, "published", claims).await?;
+        }
+        if changed > 0 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
         }
         transaction.commit().await?;
         Ok(changed > 0)
@@ -1573,9 +1635,18 @@ impl Repository for PostgresRepository {
             .collect())
     }
 
-    async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.pool.get().await;
-        let changed = conn
+    async fn unpublish_with_outbox(
+        &self,
+        id: &str,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let changed = transaction
             .execute(
                 &format!(
                     "UPDATE records SET published_revision = NULL, {} WHERE id = $1 AND deleted_at IS NULL",
@@ -1584,6 +1655,12 @@ impl Repository for PostgresRepository {
                 &[&id],
             )
             .await?;
+        if changed > 0 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
+        transaction.commit().await?;
         Ok(changed > 0)
     }
 
@@ -1648,6 +1725,7 @@ impl Repository for PostgresRepository {
         now: i64,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let mut conn = self.pool.get().await;
         let transaction = conn
@@ -1685,6 +1763,11 @@ impl Repository for PostgresRepository {
             }
             changed
         };
+        if changed > 0 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -3412,10 +3495,16 @@ impl Repository for PostgresRepository {
     async fn create_form_submission(
         &self,
         submission: &crate::FormSubmission,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let data = serde_json::to_string(&submission.data)?;
-        let client = self.pool.get().await;
-        client
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
             .execute(
                 "INSERT INTO form_submissions (id, form_key, data, status, submitted_at, ip_hash)
                  VALUES ($1, $2, $3, $4, $5, $6)",
@@ -3429,6 +3518,10 @@ impl Repository for PostgresRepository {
                 ],
             )
             .await?;
+        for delivery in &outbox {
+            insert_webhook_delivery(&transaction, delivery).await?;
+        }
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -3852,6 +3945,13 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn a_change_stores_its_deliveries_with_it_or_not_at_all() {
+        let repo = test_repo().await;
+        crate::verify_outbox_commits_with_the_change(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn a_migration_commits_all_its_rewrites_or_none() {
         let repo = test_repo().await;
         crate::verify_migration_commits_all_or_none(&repo).await;
@@ -3979,7 +4079,13 @@ mod tests {
             .await
             .unwrap();
         assert!(repository
-            .publish_checked(&source.id, Some(source.revision), references(), None)
+            .publish_checked(
+                &source.id,
+                Some(source.revision),
+                references(),
+                None,
+                Vec::new()
+            )
             .await
             .unwrap());
         repository
@@ -3992,7 +4098,13 @@ mod tests {
             .await
             .unwrap();
         let error = repository
-            .publish_checked(&source.id, Some(source.revision), references(), None)
+            .publish_checked(
+                &source.id,
+                Some(source.revision),
+                references(),
+                None,
+                Vec::new(),
+            )
             .await
             .unwrap_err();
         assert!(error.is::<InvalidReference>());

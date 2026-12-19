@@ -142,5 +142,7 @@ Known gaps after 0.47.0:
   applied, and the failed one is retried as a whole.
 - PostgreSQL uses a fixed pool of connections (`SEDER_POSTGRES_POOL_SIZE`, default 4), not a
   sized, health-checked pool: a broken connection is not replaced until restart.
-- Webhook delivery is at least once, with no transactional outbox tied to the change.
+- Webhook and form-notification deliveries are stored in the same transaction as the change
+  that caused them, so a refused change queues nothing. Delivery is at least once: the payload
+  carries no delivery ID, so a receiver must dedupe on `event`, `type`, `id` and `timestamp`.
 - The admin editor's error paths, and audit event IDs across processes, need work.

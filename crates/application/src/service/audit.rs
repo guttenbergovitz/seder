@@ -49,12 +49,15 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// Stores a submission and the deliveries it queues (endpoint, notification email)
+    /// in one transaction.
     pub async fn create_form_submission(
         &self,
         submission: &FormSubmission,
+        outbox: Vec<storage::WebhookDelivery>,
     ) -> Result<(), ApplicationError> {
         self.repository
-            .create_form_submission(submission)
+            .create_form_submission(submission, outbox)
             .await
             .map_err(ApplicationError::Storage)
     }
