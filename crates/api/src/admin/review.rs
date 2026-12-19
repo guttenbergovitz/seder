@@ -166,7 +166,14 @@ async fn decide(
         .service
         .resolve_policy(&record.record_type, &session.role)
         .await;
-    if !policy.scope_for(Action::Approve).allows_any() {
+    let author = record.created_by.as_deref();
+    if !policy.allows_record(Action::Approve, Some(&session.user_id), author) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if decision == ReviewDecision::Approve
+        && state.service.publishes_on_approve(&record.record_type)
+        && !policy.allows_record(Action::Publish, Some(&session.user_id), author)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     let note = Some(form.note).filter(|note| !note.trim().is_empty());

@@ -265,8 +265,21 @@ pub async fn enqueue(
     let body = serde_json::to_string(&build_payload(event, record))?;
     let now = unix_now();
     for webhook in &matching {
-        let signature = resolve_secret(webhook.secret.as_deref())
-            .map(|secret| sign_payload(&secret, body.as_bytes()));
+        // A configured secret that does not resolve (unset `${VAR}`) must not turn
+        // into an unsigned delivery: skip this endpoint and report it.
+        let signature = match (
+            webhook.secret.as_deref(),
+            resolve_secret(webhook.secret.as_deref()),
+        ) {
+            (Some(raw), None) if !raw.trim().is_empty() => {
+                eprintln!(
+                    "Webhook '{}' not delivered: its secret '{}' does not resolve to a value.",
+                    webhook.name, raw
+                );
+                continue;
+            }
+            (_, resolved) => resolved.map(|secret| sign_payload(&secret, body.as_bytes())),
+        };
         repository
             .enqueue_webhook_delivery(&storage::WebhookDelivery {
                 id: 0,

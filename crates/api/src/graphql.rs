@@ -346,6 +346,12 @@ impl QueryRoot {
 
 pub struct MutationRoot;
 
+#[derive(Clone, Copy, PartialEq, Eq, Enum)]
+pub enum ReviewDecisionInput {
+    Approve,
+    Reject,
+}
+
 #[derive(Clone, Copy)]
 pub struct MutationAccess(pub bool);
 
@@ -545,6 +551,80 @@ impl MutationRoot {
             resolved.record = policy.filter_read_record(resolved.record);
         }
         Ok(resolved.into())
+    }
+
+    /// Sends the current draft to editorial review (ADR 0085). Needs a request-review
+    /// grant on the record; the review is bound to the draft's current revision.
+    async fn request_review(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let existing = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Record '{id}' not found"))?;
+        let (actor_id, policy) = resolve_graphql_policy(
+            ctx,
+            service,
+            &existing.record_type,
+            Action::RequestReview,
+        )
+        .await?;
+        if let Some(ref policy) = policy {
+            if !policy.allows_record(
+                Action::RequestReview,
+                actor_id.as_deref(),
+                existing.created_by.as_deref(),
+            ) {
+                return Err("Your role may only request review for its own records".into());
+            }
+        }
+        let requester = actor_id.ok_or("Requesting review needs a signed-in user")?;
+        service
+            .request_review(&id, &requester)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// Approves or rejects the pending review of a draft. Reviewers cannot decide on
+    /// their own request, and approving a publish-on-approve type also needs Publish.
+    async fn decide_review(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        decision: ReviewDecisionInput,
+        note: Option<String>,
+    ) -> Result<bool> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let existing = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Record '{id}' not found"))?;
+        let (actor_id, policy) =
+            resolve_graphql_policy(ctx, service, &existing.record_type, Action::Approve).await?;
+        let author = existing.created_by.as_deref();
+        if let Some(ref policy) = policy {
+            if !policy.allows_record(Action::Approve, actor_id.as_deref(), author) {
+                return Err("Your role may only decide reviews on its own records".into());
+            }
+            if decision == ReviewDecisionInput::Approve
+                && service.publishes_on_approve(&existing.record_type)
+                && !policy.allows_record(Action::Publish, actor_id.as_deref(), author)
+            {
+                return Err("Your role does not permit publishing on approval".into());
+            }
+        }
+        let decided_by = actor_id.ok_or("Deciding a review needs a signed-in user")?;
+        let decision = match decision {
+            ReviewDecisionInput::Approve => application::ReviewDecision::Approve,
+            ReviewDecisionInput::Reject => application::ReviewDecision::Reject,
+        };
+        service
+            .decide_review(&id, decision, &decided_by, note)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     async fn delete_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
