@@ -1553,3 +1553,35 @@ singletons:
     assert!(service.restore_record(&first.id).await.is_err());
     assert!(service.read_trashed(&first.id).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn form_webhook_is_queued_durably_with_its_submission() {
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let submission = crate::FormSubmission {
+        id: "sub-1".into(),
+        form_key: "contact".into(),
+        data: json!({"email": "a@example.org"}),
+        status: "unread".into(),
+        submitted_at: "1".into(),
+        ip_hash: None,
+    };
+    crate::webhooks::enqueue_form_webhook(
+        repository.as_ref(),
+        "https://hooks.example.org/form",
+        "contact",
+        &submission,
+    )
+    .await
+    .unwrap();
+    let due = repository
+        .due_webhook_deliveries(crate::webhooks::unix_now(), 10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].event, "form.submitted");
+    assert!(due[0].body.contains("sub-1"), "{}", due[0].body);
+}

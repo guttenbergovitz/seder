@@ -145,7 +145,22 @@ pub(super) async fn submit_form(
         return map_app_error(error);
     }
 
-    // Non-blocking notifications: SMTP email + optional webhook.
+    // The webhook is queued in the durable delivery table before the response, so a
+    // restart after the submission is stored does not lose it.
+    if let Some(webhook_url) = &form.webhook_url {
+        if let Err(error) = application::webhooks::enqueue_form_webhook(
+            state.service.repository().as_ref(),
+            webhook_url,
+            &form_key,
+            &submission,
+        )
+        .await
+        {
+            eprintln!("form webhook could not be queued for '{form_key}': {error}");
+        }
+    }
+
+    // Email stays a best-effort detached task.
     let form_clone = form.clone();
     let form_key_clone = form_key.clone();
     let submission_clone = submission.clone();
@@ -156,17 +171,6 @@ pub(super) async fn submit_form(
             .await
         {
             eprintln!("form email notification failed for '{form_key_clone}': {error}");
-        }
-        if let Some(webhook_url) = &form_clone.webhook_url {
-            if let Err(error) = application::mailer::send_form_webhook(
-                webhook_url,
-                &form_key_clone,
-                &submission_clone,
-            )
-            .await
-            {
-                eprintln!("form webhook failed for '{form_key_clone}': {error}");
-            }
         }
     });
 

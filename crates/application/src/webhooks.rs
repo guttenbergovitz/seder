@@ -108,6 +108,42 @@ const BACKOFF_SECS: [i64; 5] = [1, 5, 25, 125, 625];
 const MAX_ATTEMPTS: i64 = BACKOFF_SECS.len() as i64 + 1;
 
 /// Current time as Unix seconds, the clock used by stored deliveries.
+/// Queues a form-submission webhook in the durable delivery table, so it is retried
+/// across restarts instead of living only in a detached task.
+pub async fn enqueue_form_webhook(
+    repository: &dyn storage::Repository,
+    url: &str,
+    form_key: &str,
+    submission: &crate::FormSubmission,
+) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
+    let body = serde_json::json!({
+        "event": "form.submitted",
+        "form": form_key,
+        "submission": {
+            "id": submission.id,
+            "submitted_at": submission.submitted_at,
+            "data": submission.data,
+        }
+    });
+    let now = unix_now();
+    repository
+        .enqueue_webhook_delivery(&storage::WebhookDelivery {
+            id: 0,
+            webhook: format!("form:{form_key}"),
+            url: url.to_string(),
+            event: "form.submitted".to_string(),
+            body: body.to_string(),
+            signature: None,
+            status: "pending".to_string(),
+            attempts: 0,
+            last_error: None,
+            next_attempt_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+}
+
 pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
