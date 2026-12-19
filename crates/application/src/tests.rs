@@ -2674,3 +2674,85 @@ async fn audit_event_ids_are_unique_within_one_second() {
     let ids: std::collections::HashSet<_> = events.iter().map(|event| event.id.clone()).collect();
     assert_eq!(ids.len(), 50);
 }
+
+/// A translation slug already used by a record beyond the first 10,000 of its type is still
+/// refused: the uniqueness check reads every live record, not a capped page.
+#[tokio::test]
+async fn translation_slug_conflicts_are_found_beyond_ten_thousand_records() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+    fields:
+      title: {type: text, required: true, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    // Ids sort by value, and the record list is ordered by id: this one sorts last.
+    let taken = service
+        .create_draft_with_id(
+            "fffffffffffffffffffffffffffffffe",
+            "articles",
+            json!({"title": "Taken"}),
+        )
+        .await
+        .unwrap();
+    service
+        .save_translation(
+            &taken.id,
+            "pl",
+            json!({"title": "Zajety", "slug": "zajety-slug"}),
+        )
+        .await
+        .unwrap();
+    for n in 0..10_005 {
+        repository
+            .create(&storage::CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": format!("Filler {n}")}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+    }
+    let second = service
+        .create_draft("articles", json!({"title": "Second"}))
+        .await
+        .unwrap();
+    let result = service
+        .save_translation(
+            &second.id,
+            "pl",
+            json!({"title": "Drugi", "slug": "zajety-slug"}),
+        )
+        .await;
+    // The uniqueness scan names the locale; the slug claim table words it differently.
+    let message = match result {
+        Err(ApplicationError::Validation(errors)) => {
+            errors.first().map(|e| e.message.clone()).unwrap_or_default()
+        }
+        other => panic!("a slug used beyond the first 10,000 records must conflict: {other:?}"),
+    };
+    assert!(
+        message.contains("in locale 'pl'"),
+        "the uniqueness scan must find the conflict itself, got: {message}"
+    );
+}
