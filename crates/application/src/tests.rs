@@ -2861,3 +2861,40 @@ async fn picker_options_reach_records_beyond_ten_thousand() {
     assert_eq!(found.len(), 1, "the last record of the type must be found");
     assert_eq!(found[0].id, last_id);
 }
+
+/// A PNG whose header claims more pixels than the upload limit is refused before it is
+/// stored, so no later decode or crop ever sees it.
+#[tokio::test]
+async fn pixel_bomb_headers_are_refused_at_upload() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-pixel-bomb-{}", std::process::id()));
+    let service = ContentService::new(registry, repository.clone())
+        .with_media_store(MediaStore::new(&root, 1 << 20));
+    // 10,000 x 10,000 declared: 100 million pixels, above the 50 million limit.
+    let mut bomb = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    bomb.extend_from_slice(&10_000u32.to_be_bytes());
+    bomb.extend_from_slice(&10_000u32.to_be_bytes());
+    bomb.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let Err(ApplicationError::Validation(errors)) = service.upload_media("bomb.png", &bomb).await
+    else {
+        panic!("a pixel bomb header was accepted");
+    };
+    assert!(
+        errors[0].message.contains("too large"),
+        "{}",
+        errors[0].message
+    );
+    let stored = repository.list(MEDIA_TYPE, 10, 0).await.unwrap();
+    assert!(stored.is_empty(), "nothing is stored for a refused upload");
+    let _ = std::fs::remove_dir_all(&root);
+}
