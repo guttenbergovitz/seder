@@ -1,8 +1,8 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-16
+**Last assessed:** 2026-12-19
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.44.0
+**Release:** 0.45.0
 
 ## Verified implementation
 
@@ -107,14 +107,15 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.39.0`)
+## Verification baseline (`v0.45.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (45 `api` unit/integration tests, 39
-  GraphQL tests, 26 `application` tests, 61 `schema` unit/validation tests, 14
-  SQLite `storage` tests), `cargo check --workspace --all-targets --locked`,
-  `cargo doc`, and `task docs:build` (Zola handbook).
+  `cargo test --workspace --locked` (316 passing tests across the workspace, 15 ignored
+  live-database tests), `cargo check --workspace --all-targets --locked`,
+  `cargo doc`, and `task docs:build` (Zola handbook). The 0.45.0 baseline was run locally on
+  macOS with PostgreSQL 17, which also passes `TEST_POSTGRES=1 cargo test -p storage -- --ignored`.
+  The Playwright suite was not run for this release.
 - **Browser regression suite (`npm --prefix crates/api/frontend run test:browser`):**
   38 Playwright tests in Chromium covering editorial workflows, rich text,
   media & inline drawers, localisation, navigation & icon rail, root welcome
@@ -130,3 +131,16 @@ component catalogue (`/design-system`).
 
 All planned slices under **ADR 0081** (`seder-aze.62`–`seder-aze.65`) are now
 implemented. Check `bd ready` for any newly filed tasks or follow-up items.
+
+Known gaps after 0.45.0:
+
+- GraphQL `createDocument` and `updateDocument` publish on save when `publish` is omitted.
+  The default changes in 0.46.0 (ADR 0088).
+- Locale-aware slug lookups and lists read every record of a type. The silent 10,000 cap is
+  gone, but each lookup still scans the type. A translation-key query in storage is not done.
+- Slug uniqueness is checked before the write. A claims table with a unique constraint is not done.
+- Migrations are not a single transaction. A failure part way leaves partial state, although
+  the pre-flight checks and revision checks now stop most bad runs first.
+- SQLite does not enforce foreign keys, and PostgreSQL has no connection pool.
+- Webhook delivery is at least once, with no transactional outbox tied to the change.
+- The admin editor's error paths, and audit event IDs across processes, need work.

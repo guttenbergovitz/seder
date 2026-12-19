@@ -106,6 +106,13 @@ If the mailer is off, submissions are still validated, stored and visible in
 
 Flags accept `1`, `true` or `yes`. Any other value counts as off.
 
+The mirror exports the whole store once at startup. After that, each publication (including
+a scheduled one), unpublish and translation publish is exported too, whichever interface
+made it. Only the
+mirror directory is committed, so a project directory that holds other files is safe. A
+failed push is retried up to four times with backoff. The commit stays local until a push
+succeeds.
+
 ## AI assistant (optional)
 
 Leave these unset to keep Seder from making any outbound AI request. The
