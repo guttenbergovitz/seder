@@ -88,7 +88,7 @@ impl ContentService {
                 .await
                 .map_err(ApplicationError::Storage)?;
             let count = records.len();
-            for record in records {
+            for record in records.into_iter().map(|r| self.public_record_view(r)) {
                 if record.locale.as_deref() == locale
                     && record.data.get(slug_field).and_then(Value::as_str) == Some(slug)
                 {
@@ -562,11 +562,15 @@ impl ContentService {
             }
             resolved_list
         } else {
-            let mut raw = self
+            let raw = self
                 .repository
                 .list_published(record_type, 10_000, 0)
                 .await
                 .map_err(ApplicationError::Storage)?;
+            let mut raw: Vec<Record> = raw
+                .into_iter()
+                .map(|record| self.public_record_view(record))
+                .collect();
             if let Some(locale) = query.locale {
                 raw.retain(|record| record.locale.as_deref() == Some(locale));
             }

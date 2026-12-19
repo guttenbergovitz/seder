@@ -74,7 +74,9 @@ impl ContentService {
         id: &str,
         requested_locale: Option<&str>,
     ) -> Result<Option<ResolvedRecord>, ApplicationError> {
-        let Some(base_draft) = self.preview(id).await? else {
+        // Hidden fields are stripped from every stored record before resolution, so
+        // derived values (fallbacks, SEO, alternates) cannot copy them.
+        let Some(base_draft) = self.preview(id).await?.map(|r| self.public_record_view(r)) else {
             return Ok(None);
         };
         let Some(definition) = self.registry.get_type(&base_draft.record_type) else {
@@ -85,6 +87,7 @@ impl ContentService {
             let Some(published) = self.public_record(id).await? else {
                 return Ok(None);
             };
+            let published = self.public_record_view(published);
             return self
                 .resolve_record_for_locale(published, requested_locale, RenderMode::Published)
                 .await;
@@ -92,7 +95,10 @@ impl ContentService {
 
         // In `document` mode, a non-default edition may be published even if the default
         // edition is unpublished; in `fields` mode, the base record must be published.
-        let published_base = self.public_record(id).await?;
+        let published_base = self
+            .public_record(id)
+            .await?
+            .map(|record| self.public_record_view(record));
         match policy.mode {
             LocalisationMode::Fields => {
                 let Some(published) = published_base else {
