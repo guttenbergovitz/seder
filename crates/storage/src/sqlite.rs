@@ -591,6 +591,38 @@ impl SqliteRepository {
 
 #[async_trait]
 impl Repository for SqliteRepository {
+    async fn record_ids_mentioning(
+        &self,
+        record_type: &str,
+        needle: &str,
+    ) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+        let record_type = record_type.to_string();
+        let needle = needle.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+        let conn = conn
+            .lock()
+            .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+        let mut stmt = conn.prepare(
+            "SELECT r.id FROM records r
+             WHERE r.type = ?1 AND r.deleted_at IS NULL AND (
+                 instr(r.data, ?2) > 0
+                 OR EXISTS (SELECT 1 FROM record_revisions v
+                            WHERE v.record_id = r.id AND v.revision = r.published_revision
+                              AND instr(v.data, ?2) > 0)
+                 OR EXISTS (SELECT 1 FROM record_translations t
+                            WHERE t.record_id = r.id
+                              AND (instr(t.data, ?2) > 0 OR instr(COALESCE(t.published_data, ''), ?2) > 0))
+             ) ORDER BY r.id",
+        )?;
+        let ids = stmt
+            .query_map(rusqlite::params![record_type, needle], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(ids)
+        })
+        .await?
+    }
+
     async fn create_checked(
         &self,
         record: &CreateRecord,
@@ -4429,5 +4461,16 @@ mod webhook_claim_tests {
         assert!(repo.claim_webhook_delivery(id, 100, 160).await.unwrap());
         // The second worker still sees the old due time and must not send again.
         assert!(!repo.claim_webhook_delivery(id, 100, 160).await.unwrap());
+    }
+}
+
+#[cfg(test)]
+mod record_ids_mentioning_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slug_prefilter_finds_drafts_published_revisions_and_translations() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_record_ids_mentioning(&repo).await;
     }
 }
