@@ -2153,3 +2153,42 @@ collections:
         "backfilled translation claim blocks a new holder"
     );
 }
+
+#[tokio::test]
+async fn scheduled_publish_is_refused_when_its_approval_no_longer_stands() {
+    let service = review_service("    workflow: approval").await;
+    let draft = service
+        .create_draft("articles", json!({"title": "Approved"}))
+        .await
+        .unwrap();
+    service.request_review(&draft.id, "author").await.unwrap();
+    service
+        .decide_review(&draft.id, ReviewDecision::Approve, "editor", None)
+        .await
+        .unwrap();
+    let mut states = service.publication(std::slice::from_ref(&draft.id)).await.unwrap();
+    let state = states.remove(&draft.id).unwrap();
+    service
+        .change_schedule(
+            &draft.id,
+            ScheduleChange {
+                version: state.schedule.version,
+                revision: state.draft_revision,
+                publish_at: Some(100),
+                unpublish_at: None,
+            },
+            50,
+        )
+        .await
+        .unwrap();
+
+    // A newer draft goes to review. The scheduled revision's approval no longer applies,
+    // so the publish that comes due must not put it live.
+    service
+        .update_draft(&draft.id, json!({"title": "Newer"}))
+        .await
+        .unwrap();
+    service.request_review(&draft.id, "author").await.unwrap();
+    service.apply_due_schedules(150).await.unwrap();
+    assert!(service.public_record(&draft.id).await.unwrap().is_none());
+}

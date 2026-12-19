@@ -1445,6 +1445,7 @@ impl Repository for SqliteRepository {
                     record_type: row.get(2)?,
                     data: raw.as_deref().map(serde_json::from_str).transpose()?,
                     expires: row.get(4)?,
+                    revision: row.get(5)?,
                 });
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(due)
@@ -1457,6 +1458,7 @@ impl Repository for SqliteRepository {
         due: &DuePublication,
         now: i64,
         references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let (id, version, expires) = (due.id.clone(), due.version, due.expires);
         let conn = self.conn.clone();
@@ -1466,10 +1468,22 @@ impl Repository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changed = if expires {
-                transaction.execute(schedule::EXPIRE, params![id, version])?
+                let changed = transaction.execute(schedule::EXPIRE, params![id, version])?;
+                if changed > 0 {
+                    transaction.execute(
+                        "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'record' AND source = 'published'",
+                        params![&id],
+                    )?;
+                }
+                changed
             } else {
                 check_relation_targets(&transaction, references)?;
-                transaction.execute(schedule::PUBLISH, params![id, version, now.to_string()])?
+                let changed =
+                    transaction.execute(schedule::PUBLISH, params![id, version, now.to_string()])?;
+                if let (true, Some(claims)) = (changed > 0, &claims) {
+                    write_slug_claims(&transaction, &id, "record", None, "published", claims)?;
+                }
+                changed
             };
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)

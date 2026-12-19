@@ -4,6 +4,15 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
+## [Unreleased]
+
+### Fixed
+
+- A scheduled publish checks its revision when it comes due. If the type has an approval workflow,
+  the revision must still be approved, and its slugs must still be free. Before, a revision whose
+  approval had lapsed could go live from the schedule.
+- A scheduled publish or expiry keeps the published slug claims in step with the record.
+
 ## [0.46.0] - 2026-12-19
 
 ### Upgrade notes
