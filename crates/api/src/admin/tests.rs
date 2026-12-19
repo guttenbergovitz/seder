@@ -2554,6 +2554,8 @@ collections:
 
     for uri in [
         format!("/admin/records/{}/preview", article.id),
+        format!("/admin/records/{}/consumer-preview", article.id),
+        format!("/admin/records/{}/edit", article.id),
         format!("/admin/records/{}/drawer/edit", article.id),
         "/admin/articles/options?q=Unpublished".to_string(),
     ] {
