@@ -2594,3 +2594,95 @@ collections:
         .await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
 }
+
+/// The public GraphQL queries never return a hidden value, in any locale or view.
+#[tokio::test]
+async fn public_graphql_queries_leave_out_hidden_values() {
+    const SECRET: &str = "graphql-matrix-secret";
+    let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+singletons:
+  site:
+    name: Site
+    singular_name: Site
+    permissions:
+      hidden_from_public: [margin_note]
+    fields:
+      site_name: {type: text}
+      margin_note: {type: text}
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    permissions:
+      hidden_from_public: [internal_notes]
+    fields:
+      title: {type: text, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+      internal_notes: {type: text, localized: true}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let site = service
+        .create_draft(
+            "site",
+            serde_json::json!({"site_name": "Seder", "margin_note": SECRET}),
+        )
+        .await
+        .unwrap();
+    service.publish(&site.id).await.unwrap();
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Hello", "slug": "hello", "internal_notes": SECRET}),
+        )
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    service
+        .save_translation(
+            &article.id,
+            "pl",
+            serde_json::json!({"title": "Cześć", "slug": "czesc", "internal_notes": SECRET}),
+        )
+        .await
+        .unwrap();
+    service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap();
+
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service)
+        .finish();
+    let queries = [
+        r#"{ getSingleton(type: "site") { data } }"#.to_string(),
+        format!(r#"{{ getDocument(id: "{}") {{ data }} }}"#, article.id),
+        format!(
+            r#"{{ getDocument(id: "{}", locale: "pl") {{ data }} }}"#,
+            article.id
+        ),
+        r#"{ getDocumentBySlug(type: "articles", slug: "hello") { data } }"#.to_string(),
+        r#"{ getDocumentBySlug(type: "articles", slug: "czesc", locale: "pl") { data } }"#
+            .to_string(),
+        r#"{ listDocuments(type: "articles") { data } }"#.to_string(),
+        format!(
+            r#"{{ getLocalizedDocument(baseId: "{}", locale: "pl") {{ data }} }}"#,
+            article.id
+        ),
+    ];
+    for query in queries {
+        let response = schema.execute(Request::new(query.clone())).await;
+        assert!(response.errors.is_empty(), "{query}: {:?}", response.errors);
+        let text = response.data.to_string();
+        assert!(!text.contains(SECRET), "{query} leaked: {text}");
+    }
+}
