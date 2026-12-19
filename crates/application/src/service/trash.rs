@@ -15,18 +15,17 @@ impl ContentService {
         id: &str,
         deleted_by: Option<&str>,
     ) -> Result<bool, ApplicationError> {
-        let pre_delete = if self.registry.webhooks.is_empty() {
-            None
+        let outbox = if self.registry.webhooks.is_empty() {
+            Vec::new()
         } else {
-            self.preview(id).await?
+            match self.preview(id).await? {
+                Some(record) => self.outbox(schema::WebhookEvent::RecordDeleted, &record)?,
+                None => Vec::new(),
+            }
         };
-        let trashed = self.trash_record(id, deleted_by).await?;
+        let trashed = self.trash_record(id, deleted_by, outbox).await?;
         if trashed {
             let _ = self.repository.delete_search_document(id, None, None).await;
-            if let Some(record) = pre_delete {
-                self.emit_webhooks(schema::WebhookEvent::RecordDeleted, &record)
-                    .await;
-            }
         }
         Ok(trashed)
     }
@@ -169,6 +168,7 @@ impl ContentService {
         &self,
         id: &str,
         deleted_by: Option<&str>,
+        outbox: Vec<storage::WebhookDelivery>,
     ) -> Result<bool, ApplicationError> {
         let target_id = id.to_string();
         let registry = Arc::clone(&self.registry);
@@ -184,6 +184,7 @@ impl ContentService {
                         })
                         .map(|reference| reference.path)
                 })),
+                outbox,
             )
             .await
             .map_err(record_write_error)

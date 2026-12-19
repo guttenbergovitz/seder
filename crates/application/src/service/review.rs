@@ -90,12 +90,11 @@ impl ContentService {
             note: None,
             updated_at: now_seconds(),
         };
+        let outbox = self.outbox(WebhookEvent::ReviewRequested, &record)?;
         self.repository
-            .set_review_state(&review)
+            .set_review_state(&review, outbox)
             .await
             .map_err(ApplicationError::Storage)?;
-        self.emit_webhooks(WebhookEvent::ReviewRequested, &record)
-            .await;
         Ok(review)
     }
 
@@ -132,9 +131,10 @@ impl ContentService {
         review.updated_at = now_seconds();
         // The write is conditional: if a second reviewer or a new request got in
         // between the read above and this write, the decision is refused, not stacked.
+        let outbox = self.outbox(WebhookEvent::ReviewDecided, &record)?;
         let decided = self
             .repository
-            .decide_review_state(&review)
+            .decide_review_state(&review, outbox)
             .await
             .map_err(ApplicationError::Storage)?;
         if !decided {
@@ -142,8 +142,6 @@ impl ContentService {
                 "This review was decided or replaced while you were acting on it. Reload and check its state.",
             ));
         }
-        self.emit_webhooks(WebhookEvent::ReviewDecided, &record)
-            .await;
         let publish_on_approve = self.publishes_on_approve(&record.record_type);
         // The approval is recorded before publishing. If publication fails, the
         // approval stands and the error is returned, so the record shows as approved

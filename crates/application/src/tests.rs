@@ -1351,7 +1351,10 @@ async fn a_decision_is_refused_when_the_review_already_moved_on() {
     let mut late = waiting.clone();
     late.status = storage::ReviewStatus::Rejected;
     late.decided_by = Some("second-editor".to_string());
-    assert!(!repository.decide_review_state(&late).await.unwrap());
+    assert!(!repository
+        .decide_review_state(&late, Vec::new())
+        .await
+        .unwrap());
 
     let stored = repository.review_state(&draft.id).await.unwrap().unwrap();
     assert_eq!(stored.status, storage::ReviewStatus::Approved);
@@ -1787,14 +1790,15 @@ async fn form_webhook_is_queued_durably_with_its_submission() {
         submitted_at: "1".into(),
         ip_hash: None,
     };
-    crate::webhooks::enqueue_form_webhook(
-        repository.as_ref(),
+    let outbox = vec![crate::webhooks::form_webhook_delivery(
         "https://hooks.example.org/form",
         "contact",
         &submission,
-    )
-    .await
-    .unwrap();
+    )];
+    repository
+        .create_form_submission(&submission, outbox)
+        .await
+        .unwrap();
     let due = repository
         .due_webhook_deliveries(crate::webhooks::unix_now(), 10)
         .await
@@ -1824,7 +1828,13 @@ async fn queued_form_email_round_trips_and_completes_without_smtp() {
         submitted_at: "1".into(),
         ip_hash: Some("hash".into()),
     };
-    crate::webhooks::enqueue_form_email(repository.as_ref(), "contact", &form, &submission)
+    let outbox = vec![crate::webhooks::form_email_delivery(
+        "contact",
+        &form,
+        &submission,
+    )];
+    repository
+        .create_form_submission(&submission, outbox)
         .await
         .unwrap();
     let due = repository
@@ -2746,13 +2756,70 @@ collections:
         .await;
     // The uniqueness scan names the locale; the slug claim table words it differently.
     let message = match result {
-        Err(ApplicationError::Validation(errors)) => {
-            errors.first().map(|e| e.message.clone()).unwrap_or_default()
-        }
+        Err(ApplicationError::Validation(errors)) => errors
+            .first()
+            .map(|e| e.message.clone())
+            .unwrap_or_default(),
         other => panic!("a slug used beyond the first 10,000 records must conflict: {other:?}"),
     };
     assert!(
         message.contains("in locale 'pl'"),
         "the uniqueness scan must find the conflict itself, got: {message}"
     );
+}
+
+/// A publish refused because the record changed since it was read stores no webhook:
+/// the delivery row is written with the publish, or not at all.
+#[tokio::test]
+async fn refused_publish_stores_no_webhook_delivery() {
+    let yaml = "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\nwebhooks:\n  - name: rebuild\n    url: http://127.0.0.1:9/hook\n    events: [record.published, record.unpublished]\n";
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let draft = service
+        .create_draft("articles", json!({"title": "First"}))
+        .await
+        .unwrap();
+    repository
+        .update(
+            &draft.id,
+            &storage::UpdateRecord {
+                data: json!({"title": "Second"}),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        service.publish_snapshot(&draft).await.is_err(),
+        "publishing the stale read must be refused"
+    );
+    assert!(
+        repository
+            .recent_webhook_deliveries(10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused publish must not queue a delivery"
+    );
+
+    let current = repository.read(&draft.id).await.unwrap().unwrap();
+    service.publish_snapshot(&current).await.unwrap();
+    assert_eq!(
+        repository
+            .recent_webhook_deliveries(10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    assert!(service.unpublish(&draft.id).await.unwrap());
+    let queued = repository.recent_webhook_deliveries(10).await.unwrap();
+    assert_eq!(queued.len(), 2, "unpublish queues its own delivery");
+    assert!(queued.iter().any(|d| d.event == "record.unpublished"));
 }

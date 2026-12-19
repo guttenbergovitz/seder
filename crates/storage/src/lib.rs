@@ -599,6 +599,7 @@ pub trait Repository: Send + Sync {
         id: &str,
         deleted_by: Option<&str>,
         inspector: Option<ReferenceInspector>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Returns a trashed record to the active set as an unpublished draft after
     /// confirming its relation targets still exist. A singleton type refuses the
@@ -659,12 +660,14 @@ pub trait Repository: Send + Sync {
     async fn set_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
     /// Writes a decision only while the stored review is still waiting at the same
     /// revision. Returns `false` when another decision or a new request got there first.
     async fn decide_review_state(
         &self,
         review: &ReviewState,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Permanently removes a trashed record with its revisions and translations.
     /// Active records are never purged.
@@ -677,14 +680,18 @@ pub trait Repository: Send + Sync {
         id: &str,
         expected: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        self.publish_checked(id, expected, Vec::new(), None).await
+        self.publish_checked(id, expected, Vec::new(), None, Vec::new())
+            .await
     }
+    /// Publishes the revision `expected` names, and stores `outbox` in the same
+    /// transaction. Nothing is stored when the publish is refused.
     async fn publish_checked(
         &self,
         id: &str,
         expected: Option<i64>,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Replaces one unit of claims: a record's (`locale` of `None`) or a translation's
     /// for `locale`, in one source. Used by the startup backfill.
@@ -712,7 +719,15 @@ pub trait Repository: Send + Sync {
         &self,
         ids: &[String],
     ) -> Result<HashMap<String, Publication>, Box<dyn Error + Send + Sync>>;
-    async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    async fn unpublish(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        self.unpublish_with_outbox(id, Vec::new()).await
+    }
+    /// Unpublishes a record and stores `outbox` in the same transaction.
+    async fn unpublish_with_outbox(
+        &self,
+        id: &str,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn change_schedule(
         &self,
         id: &str,
@@ -724,12 +739,15 @@ pub trait Repository: Send + Sync {
         now: i64,
         limit: i64,
     ) -> Result<Vec<DuePublication>, Box<dyn Error + Send + Sync>>;
+    /// Applies one due publish or expiry, and stores `outbox` in the same transaction
+    /// when the change applies.
     async fn apply_due_publication(
         &self,
         due: &DuePublication,
         now: i64,
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn fail_due_publication(
         &self,
@@ -1042,6 +1060,7 @@ pub trait Repository: Send + Sync {
     async fn create_form_submission(
         &self,
         submission: &FormSubmission,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn list_form_submissions(
         &self,
@@ -1533,12 +1552,12 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     assert!(!due[0].expires);
     assert_eq!(due[0].data, Some(json!({"title": "Pinned"})));
     assert!(repo
-        .apply_due_publication(&due[0], 100, Vec::new(), None)
+        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new())
         .await
         .unwrap());
     // Applying the same action twice does nothing.
     assert!(!repo
-        .apply_due_publication(&due[0], 100, Vec::new(), None)
+        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new())
         .await
         .unwrap());
     let published = repo.read_published(id).await.unwrap().unwrap();
@@ -1552,7 +1571,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     let due = repo.due_publications(200, 10).await.unwrap();
     assert!(due[0].expires);
     assert!(repo
-        .apply_due_publication(&due[0], 200, Vec::new(), None)
+        .apply_due_publication(&due[0], 200, Vec::new(), None, Vec::new())
         .await
         .unwrap());
     assert!(repo.read_published(id).await.unwrap().is_none());
@@ -1567,7 +1586,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     let due = repo.due_publications(500, 10).await.unwrap();
     assert_eq!(due.len(), 1);
     assert!(due[0].expires);
-    repo.apply_due_publication(&due[0], 500, Vec::new(), None)
+    repo.apply_due_publication(&due[0], 500, Vec::new(), None, Vec::new())
         .await
         .unwrap();
     let after = state(repo, &late.id).await;
@@ -1789,15 +1808,15 @@ pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
         note: None,
         updated_at: "1".into(),
     };
-    repo.set_review_state(&waiting).await.unwrap();
+    repo.set_review_state(&waiting, Vec::new()).await.unwrap();
     let mut first = waiting.clone();
     first.status = ReviewStatus::Approved;
     first.decided_by = Some("editor".into());
-    assert!(repo.decide_review_state(&first).await.unwrap());
+    assert!(repo.decide_review_state(&first, Vec::new()).await.unwrap());
     let mut late = waiting.clone();
     late.status = ReviewStatus::Rejected;
     late.decided_by = Some("second".into());
-    assert!(!repo.decide_review_state(&late).await.unwrap());
+    assert!(!repo.decide_review_state(&late, Vec::new()).await.unwrap());
     let stored = repo.review_state("rec-review").await.unwrap().unwrap();
     assert_eq!(stored.status, ReviewStatus::Approved);
     assert_eq!(stored.decided_by.as_deref(), Some("editor"));
@@ -1865,6 +1884,68 @@ pub(crate) async fn verify_record_ids_mentioning(repo: &dyn Repository) {
 /// Storage contract for schema migrations: a migration is one transaction. If any rewrite
 /// is stale none is written and the migration is not recorded; when all are current, all are
 /// written and the migration is recorded. Runs against every backend.
+/// Stores the deliveries of a change with the change: a refused change stores none, an
+/// applied one stores exactly its own rows. Shared by every backend's test module.
+#[cfg(test)]
+pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository) {
+    use crate::WebhookDelivery;
+    use serde_json::json;
+    let created = repo
+        .create(&CreateRecord {
+            record_type: "articles".into(),
+            data: json!({"title": "Outbox"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let row = |webhook: &str| WebhookDelivery {
+        id: 0,
+        webhook: webhook.into(),
+        url: "http://127.0.0.1:9/hook".into(),
+        event: "record.published".into(),
+        body: "{}".into(),
+        signature: None,
+        status: "pending".into(),
+        attempts: 0,
+        last_error: None,
+        next_attempt_at: 0,
+        created_at: 0,
+        updated_at: 0,
+    };
+    // A stale expected revision is refused, and its delivery is not stored.
+    assert!(!repo
+        .publish_checked(
+            &created.id,
+            Some(created.revision + 1),
+            Vec::new(),
+            None,
+            vec![row("stale")]
+        )
+        .await
+        .unwrap());
+    assert!(repo
+        .due_webhook_deliveries(i64::MAX, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    // An applied publish stores its delivery with it.
+    assert!(repo
+        .publish_checked(
+            &created.id,
+            Some(created.revision),
+            Vec::new(),
+            None,
+            vec![row("applied")]
+        )
+        .await
+        .unwrap());
+    let due = repo.due_webhook_deliveries(i64::MAX, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].webhook, "applied");
+}
+
 #[cfg(test)]
 pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) {
     use crate::{AppliedMigration, MigrationRewrite};
@@ -1982,7 +2063,10 @@ pub(crate) async fn verify_slug_claims(repo: &dyn Repository) {
         .expect_err("second record must not claim a held slug");
     assert!(clash.downcast_ref::<SlugConflict>().is_some(), "{clash}");
 
-    assert!(repo.trash_checked(&first.id, None, None).await.unwrap());
+    assert!(repo
+        .trash_checked(&first.id, None, None, Vec::new())
+        .await
+        .unwrap());
     let reused = repo
         .create_checked(
             &draft("taken"),
@@ -2114,7 +2198,10 @@ pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
     .expect("old slug released");
 
     // Trashing keeps the translation draft, so its slug stays held.
-    assert!(repo.trash_checked(&a.id, None, None).await.unwrap());
+    assert!(repo
+        .trash_checked(&a.id, None, None, Vec::new())
+        .await
+        .unwrap());
     let c = page(repo).await;
     let held = repo
         .upsert_translation(
