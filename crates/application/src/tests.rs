@@ -2069,3 +2069,87 @@ collections:
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn slug_backfill_claims_translations_in_locale() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  pages:
+    name: Pages
+    singular_name: Page
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    fields:
+      title: {type: text, required: true, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let mut ids = Vec::new();
+    for slug in ["base-a", "base-b"] {
+        let record = repository
+            .create(&storage::CreateRecord {
+                record_type: "pages".into(),
+                data: json!({"title": slug, "slug": slug}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        ids.push(record.id);
+    }
+    // Two translations with the same Polish slug, written without claims.
+    for id in &ids {
+        repository
+            .upsert_translation(id, "pl", &json!({"slug": "czesc"}), Vec::new(), None)
+            .await
+            .unwrap();
+    }
+    let service = ContentService::new(registry, repository.clone());
+    let problems = service.backfill_slug_claims().await.unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    // The first record in id order holds the Polish slug, so a third record cannot take it.
+    let third = repository
+        .create(&storage::CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "c", "slug": "base-c"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let refused = repository
+        .upsert_translation(
+            &third.id,
+            "pl",
+            &json!({"slug": "czesc"}),
+            Vec::new(),
+            Some(vec![storage::SlugClaim {
+                scope: storage::ClaimScope::Translation,
+                field: "slug".into(),
+                locale: "pl".into(),
+                value: "czesc".into(),
+                source: storage::ClaimSource::Draft,
+            }]),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "backfilled translation claim blocks a new holder"
+    );
+}

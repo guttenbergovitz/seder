@@ -359,10 +359,28 @@ fn inspect_active_references(
 /// hold the same (type, locale, field, value) in any source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlugClaim {
+    pub scope: ClaimScope,
     pub field: String,
     pub locale: String,
     pub value: String,
     pub source: ClaimSource,
+}
+
+/// Whose slug a claim is: the record's own fields, or one of its translations.
+/// The two never conflict with each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimScope {
+    Record,
+    Translation,
+}
+
+impl ClaimScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Translation => "translation",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,11 +664,13 @@ pub trait Repository: Send + Sync {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
-    /// Replaces the claims of one source for a record. Used by the startup backfill
-    /// that gives records written before claims existed their claims.
+    /// Replaces one unit of claims: a record's (`locale` of `None`) or a translation's
+    /// for `locale`, in one source. Used by the startup backfill.
     async fn replace_slug_claims(
         &self,
         record_id: &str,
+        scope: ClaimScope,
+        locale: Option<&str>,
         source: ClaimSource,
         claims: Vec<SlugClaim>,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
@@ -924,12 +944,15 @@ pub trait Repository: Send + Sync {
         record_id: &str,
         locale: &str,
     ) -> Result<Option<RecordTranslation>, Box<dyn Error + Send + Sync>>;
+    /// Replaces the translation's draft. `claims` of `Some` replaces its draft slug
+    /// claims in the same transaction; `None` leaves them as they are.
     async fn upsert_translation(
         &self,
         record_id: &str,
         locale: &str,
         data: &Value,
         references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>>;
     /// Publishes the stored translation draft. With `expected_revision`, publication
     /// is refused (`false`) unless the draft still has that revision. Trashed records
@@ -1779,6 +1802,7 @@ pub(crate) async fn verify_record_ids_mentioning(repo: &dyn Repository) {
         "pl",
         &json!({"slug": "needle-pl"}),
         Vec::new(),
+        None,
     )
     .await
     .unwrap();
@@ -1814,6 +1838,7 @@ pub(crate) async fn verify_slug_claims(repo: &dyn Repository) {
     use serde_json::json;
     fn claim(value: &str) -> Vec<SlugClaim> {
         vec![SlugClaim {
+            scope: ClaimScope::Record,
             field: "slug".into(),
             locale: String::new(),
             value: value.into(),
@@ -1870,4 +1895,118 @@ pub(crate) async fn verify_slug_claims(repo: &dyn Repository) {
     repo.create_checked(&draft("taken"), Vec::new(), false, Some(claim("taken")))
         .await
         .expect("the old value is released by the update");
+}
+
+/// Storage contract for translation slug claims (ADR 0089): a translation draft holds
+/// its slug against other records in the same locale, publish and unpublish move the
+/// published source, and trash keeps the draft claim.
+#[cfg(test)]
+pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
+    use serde_json::json;
+    fn claim(value: &str) -> Vec<SlugClaim> {
+        vec![SlugClaim {
+            scope: ClaimScope::Translation,
+            field: "slug".into(),
+            locale: "pl".into(),
+            value: value.into(),
+            source: ClaimSource::Draft,
+        }]
+    }
+    async fn page(repo: &dyn Repository) -> Record {
+        repo.create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Base"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap()
+    }
+    let a = page(repo).await;
+    let b = page(repo).await;
+    repo.upsert_translation(
+        &a.id,
+        "pl",
+        &json!({"slug": "x"}),
+        Vec::new(),
+        Some(claim("x")),
+    )
+    .await
+    .unwrap();
+    let clash = repo
+        .upsert_translation(
+            &b.id,
+            "pl",
+            &json!({"slug": "x"}),
+            Vec::new(),
+            Some(claim("x")),
+        )
+        .await
+        .expect_err("same locale slug is held");
+    assert!(clash.downcast_ref::<SlugConflict>().is_some(), "{clash}");
+
+    // Publishing and unpublishing leave the draft claim in place.
+    assert!(repo
+        .publish_translation(&a.id, "pl", Vec::new(), None)
+        .await
+        .unwrap());
+    assert!(repo.unpublish_translation(&a.id, "pl").await.unwrap());
+    assert!(repo
+        .upsert_translation(
+            &b.id,
+            "pl",
+            &json!({"slug": "x"}),
+            Vec::new(),
+            Some(claim("x"))
+        )
+        .await
+        .is_err());
+
+    // Moving the draft to another slug releases the old one.
+    repo.upsert_translation(
+        &a.id,
+        "pl",
+        &json!({"slug": "y"}),
+        Vec::new(),
+        Some(claim("y")),
+    )
+    .await
+    .unwrap();
+    repo.upsert_translation(
+        &b.id,
+        "pl",
+        &json!({"slug": "x"}),
+        Vec::new(),
+        Some(claim("x")),
+    )
+    .await
+    .expect("old slug released");
+
+    // Trashing keeps the translation draft, so its slug stays held.
+    assert!(repo.trash_checked(&a.id, None, None).await.unwrap());
+    let c = page(repo).await;
+    let held = repo
+        .upsert_translation(
+            &c.id,
+            "pl",
+            &json!({"slug": "y"}),
+            Vec::new(),
+            Some(claim("y")),
+        )
+        .await
+        .expect_err("trashed record keeps its translation slug");
+    assert!(held.downcast_ref::<SlugConflict>().is_some(), "{held}");
+
+    // Deleting the translation releases it.
+    assert!(repo.delete_translation(&a.id, "pl").await.unwrap());
+    repo.upsert_translation(
+        &c.id,
+        "pl",
+        &json!({"slug": "y"}),
+        Vec::new(),
+        Some(claim("y")),
+    )
+    .await
+    .expect("deleted translation releases its slug");
 }
