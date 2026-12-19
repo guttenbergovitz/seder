@@ -91,8 +91,8 @@ offset and limit apply afterwards. See [REST API: sorting and filtering](@/devel
 
 | Field | Arguments | Returns | Effect |
 | --- | --- | --- | --- |
-| `createDocument` | `type: String!`, `data: JSON!`, `locale: String`, `baseId: String`, `publish: Boolean` | `Document!` | Creates a record. Omitting `publish` publishes for now; see the note on publish defaults below. |
-| `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. Fields you omit keep their values; `null` clears a field. With `expectedRevision`, the update is refused if the draft has moved on. Omitting `publish` publishes for now. |
+| `createDocument` | `type: String!`, `data: JSON!`, `locale: String`, `baseId: String`, `publish: Boolean` | `Document!` | Creates a record. Omitting `publish` saves a draft only. |
+| `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. Fields you omit keep their values; `null` clears a field. With `expectedRevision`, the update is refused if the draft has moved on. Omitting `publish` saves a draft only. |
 | `deleteDocument` | `id: String!` | `Boolean!` | Moves the record to the Trash. |
 | `publishDocument` | `id: String!`, `expectedRevision: Int` | `Boolean!` | Publishes the current draft. With `expectedRevision`, the publish is refused unless the draft is still at that revision. |
 | `unpublishDocument` | `id: String!` | `Boolean!` | Unpublishes the record. Needs the Publish grant on the record, as REST does. |
@@ -108,10 +108,8 @@ offset and limit apply afterwards. See [REST API: sorting and filtering](@/devel
 the same call. Publishing checks the same rules as the REST API, including required
 fields.
 
-**Publish defaults.** REST and MCP never publish unless asked. `createDocument` and
-`updateDocument` publish when `publish` is omitted. This is kept for one compatibility
-window: responses carry a `Warning` header while the default applies. Pass `publish`
-explicitly. The default changes to "do not publish" in the next minor release.
+**Publish defaults.** No interface publishes unless asked. `createDocument` and
+`updateDocument` save a draft when `publish` is omitted, as REST and MCP do (ADR 0088).
 
 **Save, then publish.** A save is kept even when the publish after it fails. The error
 names the saved revision. Retry with `publishDocument(id, expectedRevision: <that revision>)`.

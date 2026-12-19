@@ -90,6 +90,20 @@ seder migrate --dir ./migrations
 The `toggle_localized` operation depends on localisation, which is currently blocked by
 the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
 
+## Upgrading to 0.46.0
+
+Read these before you upgrade a deployment that has clients or scripts.
+
+- **GraphQL no longer publishes by default.** `createDocument` and `updateDocument` save a
+  draft unless you send `publish: true`. Clients that relied on publish-on-save must add it.
+  The `Warning` header that announced the change in 0.45.0 is gone.
+- **Slug claims at startup.** The API gives every existing record and translation its slug
+  claims when it starts. A duplicate slug left by an earlier race is logged as
+  `Warning: slug claim not recorded: <id> (<scope>): ...`. The later record keeps its slug
+  but cannot be claimed until it is renamed. Fix these before relying on slug lookups.
+- **Migrations and claims.** A migration that rewrites data clears the claims of the records it
+  rewrites. They come back on the next API start, so run the new server soon after `migrate`.
+
 ## Upgrading to 0.45.0
 
 Read these before you upgrade a deployment that has clients or scripts.

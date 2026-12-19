@@ -4,13 +4,31 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
-## [Unreleased]
+## [0.46.0] - 2026-12-19
+
+### Upgrade notes
+
+- GraphQL `createDocument` and `updateDocument` no longer publish when `publish` is omitted,
+  as the 0.45.0 notice announced. Pass `publish: true` to publish on save. The `Warning` header
+  is gone with the old default.
+- Slug uniqueness is enforced by the database. At startup, existing records and translations
+  are claimed. Duplicates left by earlier races are logged as `Warning: slug claim not recorded`
+  and stay unclaimed until one of them is renamed. Check the startup log after upgrading.
+- Run `migrate` before starting the new server if you rewrite data. The next startup then
+  re-claims slugs for the rewritten records.
 
 ### Changed
 
-- Slug uniqueness for records and translations is enforced by storage in the same transaction as the write (ADR 0089). Two concurrent writes can no longer store the same slug. Existing records are claimed at startup; duplicates left by earlier races are logged as warnings.
+- GraphQL publish defaults are explicit: `createDocument` and `updateDocument` publish only
+  when `publish: true` is sent. See ADR 0088.
+- Slug uniqueness for records and translations is enforced by storage in the same transaction as
+  the write (ADR 0089). Two concurrent writes can no longer store the same slug. The application
+  check stays in front of each write for a clear message.
 
-## [Unreleased]
+### Performance
+
+- Localised slug lookups ask storage for the candidate records before reading translations, instead
+  of reading every record of the type.
 
 ## [0.45.0] - 2026-12-19
 
@@ -1328,6 +1346,7 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.46.0]: https://github.com/guttenbergovitz/seder/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/guttenbergovitz/seder/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/guttenbergovitz/seder/compare/v0.43.1...v0.44.0
 [0.14.1]: https://github.com/guttenbergovitz/seder/compare/v0.14.0...v0.14.1
