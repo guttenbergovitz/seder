@@ -4,6 +4,40 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
+## [Unreleased]
+
+## [0.47.0] - 2026-12-19
+
+### Changed
+
+- A scheduled publish goes live only if its revision is still approved, where the type has an
+  approval workflow. Schedules whose approval has lapsed are refused.
+- SQLite enforces foreign keys. Writes that point at a missing user or role are refused.
+- Public webhook payloads leave out fields marked `hidden_from_public`.
+- MCP schema views no longer return constants, permissions, preview URL templates, webhook URLs
+  or form notification targets.
+- The stored schema copy no longer holds webhook signing secrets, webhook URLs, form notification
+  targets or preview URL templates.
+
+### Fixed
+
+- Published-only exports and the git mirror no longer write fields marked `hidden_from_public` inside translations.
+- Hidden fields no longer reach public output through translations: derived fallbacks and SEO
+  are computed from translation data with hidden fields removed, and the GraphQL localised
+  document query applies the public view after resolution.
+- Public webhook payloads leave out fields marked `hidden_from_public`.
+- The stored schema copy no longer holds webhook signing secrets, webhook URLs, form notification targets or preview URL templates. Copies written by earlier versions keep them until the next schema checkpoint is written; rotate any secret that may have been exposed.
+- MCP schema views (`seder://schema`, `seder://schema/{type}`, `describe_content_type`) no longer expose form notification recipients, webhook URLs, constants, permissions or preview URL templates to any token.
+- SQLite enforces foreign keys, as PostgreSQL already did. A session or role link to a missing
+  user or role is refused, and deleting a user removes its sessions. SQLite also waits up to five
+  seconds for a locked database instead of failing at once.
+- A scheduled publish checks its revision when it comes due. If the type has an approval workflow,
+  the revision must still be approved, and its slugs must still be free. Before, a revision whose
+  approval had lapsed could go live from the schedule.
+- A scheduled publish or expiry keeps the published slug claims in step with the record.
+- Audit event IDs carry a random suffix, so two processes or a restart cannot reuse one. A failed
+  audit write is logged instead of dropped silently.
+
 ## [0.46.0] - 2026-12-19
 
 ### Upgrade notes
@@ -1346,6 +1380,8 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.47.0...HEAD
+[0.47.0]: https://github.com/guttenbergovitz/seder/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/guttenbergovitz/seder/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/guttenbergovitz/seder/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/guttenbergovitz/seder/compare/v0.43.1...v0.44.0

@@ -246,13 +246,15 @@ impl QueryRoot {
             })
             .or(base);
         match record {
-            Some(record) => Ok(Some(
-                service
+            Some(record) => {
+                // Resolution can fill a hidden field from a visible fallback, so the
+                // public view is applied again after it.
+                let resolved = service
                     .resolve_record(record)
                     .await
-                    .map_err(|error| error.to_string())?
-                    .into(),
-            )),
+                    .map_err(|error| error.to_string())?;
+                Ok(Some(service.public_resolved_view(resolved).into()))
+            }
             None => Ok(None),
         }
     }

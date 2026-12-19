@@ -1412,6 +1412,130 @@ async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers
     );
 }
 
+/// One hidden value, read through every public service path that returns or matches record
+/// data. Each assertion names the surface it guards.
+#[tokio::test]
+async fn hidden_value_stays_out_of_every_public_service_path() {
+    const SECRET: &str = "matrix-secret-value";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, searchable: true}
+      slug: {type: slug, uses: title}
+      internal_notes: {type: text, searchable: true}
+    permissions:
+      hidden_from_public: [internal_notes]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft(
+            "articles",
+            json!({"title": "Visible title", "slug": "visible-title", "internal_notes": SECRET}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+
+    // Record by id, as REST and GraphQL read it.
+    let by_id = service.public_record(&article.id).await.unwrap().unwrap();
+    let by_id = service.public_record_view(by_id);
+    assert!(
+        !by_id.data.to_string().contains(SECRET),
+        "by id: {}",
+        by_id.data
+    );
+
+    // Record by slug.
+    let by_slug = service
+        .public_record_by_slug("articles", "visible-title", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!by_slug.record.data.to_string().contains(SECRET), "by slug");
+
+    // Listing.
+    let listed = service.public_records("articles").await.unwrap();
+    for record in listed {
+        let record = service.public_record_view(record);
+        assert!(!record.data.to_string().contains(SECRET), "list");
+    }
+
+    // Filter, predicate and reference-free query: a hit on the hidden value must be empty.
+    let by_filter = serde_json::Map::from_iter([("internal_notes".to_string(), json!(SECRET))]);
+    let filtered = service
+        .query_published(
+            "articles",
+            crate::query::PublishedQuery {
+                legacy_filter: Some(&Value::Object(by_filter)),
+                predicates: &[],
+                locale: None,
+                references_id: None,
+                sort: None,
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(filtered.is_empty(), "filter oracle");
+
+    // Published search, including the index built at startup.
+    service.reindex_search().await.unwrap();
+    let hits = service
+        .search(
+            SECRET,
+            Some("articles"),
+            None,
+            storage::SearchScope::Published,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(hits.is_empty(), "published search");
+}
+
+#[tokio::test]
+async fn webhook_payloads_leave_out_fields_hidden_from_the_public() {
+    let yaml = "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    permissions:\n      hidden_from_public: [internal_notes]\n    fields:\n      title: {type: text}\n      internal_notes: {type: text}\nwebhooks:\n  - name: rebuild\n    url: http://127.0.0.1:9/hook\n    events: [record.published]\n";
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let draft = service
+        .create_draft(
+            "articles",
+            json!({"title": "Hello", "internal_notes": "webhook-secret"}),
+        )
+        .await
+        .unwrap();
+    service.publish_snapshot(&draft).await.unwrap();
+    let queued = repository.recent_webhook_deliveries(10).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(
+        !queued[0].body.contains("webhook-secret"),
+        "{}",
+        queued[0].body
+    );
+    assert!(queued[0].body.contains("Hello"), "{}", queued[0].body);
+}
+
 #[tokio::test]
 async fn an_unreachable_receiver_is_retried_with_backoff_and_survives_restart() {
     // Bind and drop to obtain a port that nothing listens on.
@@ -1771,6 +1895,68 @@ collections:
     assert_eq!(visible.len(), 1);
     assert!(visible[0].record.data.get("internal_notes").is_none());
     assert!(visible[0].record.data.get("priority").is_none());
+}
+
+#[tokio::test]
+async fn hidden_translation_values_do_not_leak_through_derived_fields() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    permissions:
+      hidden_from_public: [internal_notes]
+    fields:
+      title: {type: text, required: true, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+      internal_notes: {type: text, localized: true}
+      teaser: {type: text, localized: true, fallback: internal_notes}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let record = service
+        .create_draft(
+            "articles",
+            json!({"title": "Hello", "slug": "hello", "internal_notes": "en-secret"}),
+        )
+        .await
+        .unwrap();
+    service.publish(&record.id).await.unwrap();
+    service
+        .save_translation(
+            &record.id,
+            "pl",
+            json!({"title": "Cześć", "slug": "czesc", "internal_notes": "pl-secret"}),
+        )
+        .await
+        .unwrap();
+    service.publish_translation(&record.id, "pl").await.unwrap();
+
+    let view = service
+        .public_record_view_localized(&record.id, Some("pl"))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = serde_json::to_string(&view.record.data).unwrap();
+    assert!(!text.contains("pl-secret"), "{text}");
+    assert!(!text.contains("en-secret"), "{text}");
+    assert!(!text.contains("internal_notes"), "{text}");
 }
 
 #[tokio::test]
@@ -2152,4 +2338,67 @@ collections:
         refused.is_err(),
         "backfilled translation claim blocks a new holder"
     );
+}
+
+#[tokio::test]
+async fn scheduled_publish_is_refused_when_its_approval_no_longer_stands() {
+    let service = review_service("    workflow: approval").await;
+    let draft = service
+        .create_draft("articles", json!({"title": "Approved"}))
+        .await
+        .unwrap();
+    service.request_review(&draft.id, "author").await.unwrap();
+    service
+        .decide_review(&draft.id, ReviewDecision::Approve, "editor", None)
+        .await
+        .unwrap();
+    let mut states = service
+        .publication(std::slice::from_ref(&draft.id))
+        .await
+        .unwrap();
+    let state = states.remove(&draft.id).unwrap();
+    service
+        .change_schedule(
+            &draft.id,
+            ScheduleChange {
+                version: state.schedule.version,
+                revision: state.draft_revision,
+                publish_at: Some(100),
+                unpublish_at: None,
+            },
+            50,
+        )
+        .await
+        .unwrap();
+
+    // A newer draft goes to review. The scheduled revision's approval no longer applies,
+    // so the publish that comes due must not put it live.
+    service
+        .update_draft(&draft.id, json!({"title": "Newer"}))
+        .await
+        .unwrap();
+    service.request_review(&draft.id, "author").await.unwrap();
+    service.apply_due_schedules(150).await.unwrap();
+    assert!(service.public_record(&draft.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn audit_event_ids_are_unique_within_one_second() {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    for _ in 0..50 {
+        service
+            .record_audit(None, "tester", "test.action", "articles", "x", json!({}))
+            .await;
+    }
+    let events = service.list_audit_events(100, 0).await.unwrap();
+    assert_eq!(events.len(), 50);
+    let ids: std::collections::HashSet<_> = events.iter().map(|event| event.id.clone()).collect();
+    assert_eq!(ids.len(), 50);
 }

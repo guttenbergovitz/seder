@@ -356,6 +356,10 @@ impl SqliteRepository {
         let path = path.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&path)?;
+            // SQLite checks foreign keys only when this is on, and it is per connection.
+            // PostgreSQL enforces the same references, so the backends stay in step.
+            conn.pragma_update(None, "foreign_keys", true)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
             conn.execute(
                 r#"
                 CREATE TABLE IF NOT EXISTS records (
@@ -1445,6 +1449,7 @@ impl Repository for SqliteRepository {
                     record_type: row.get(2)?,
                     data: raw.as_deref().map(serde_json::from_str).transpose()?,
                     expires: row.get(4)?,
+                    revision: row.get(5)?,
                 });
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(due)
@@ -1457,6 +1462,7 @@ impl Repository for SqliteRepository {
         due: &DuePublication,
         now: i64,
         references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let (id, version, expires) = (due.id.clone(), due.version, due.expires);
         let conn = self.conn.clone();
@@ -1466,10 +1472,22 @@ impl Repository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changed = if expires {
-                transaction.execute(schedule::EXPIRE, params![id, version])?
+                let changed = transaction.execute(schedule::EXPIRE, params![id, version])?;
+                if changed > 0 {
+                    transaction.execute(
+                        "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'record' AND source = 'published'",
+                        params![&id],
+                    )?;
+                }
+                changed
             } else {
                 check_relation_targets(&transaction, references)?;
-                transaction.execute(schedule::PUBLISH, params![id, version, now.to_string()])?
+                let changed =
+                    transaction.execute(schedule::PUBLISH, params![id, version, now.to_string()])?;
+                if let (true, Some(claims)) = (changed > 0, &claims) {
+                    write_slug_claims(&transaction, &id, "record", None, "published", claims)?;
+                }
+                changed
             };
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
@@ -4672,5 +4690,47 @@ mod slug_claims_tests {
     async fn translation_slug_claims_follow_draft_published_and_trash() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_translation_slug_claims(&repo).await;
+    }
+}
+
+#[cfg(test)]
+mod foreign_key_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn foreign_keys_are_enforced_and_cascade_on_user_delete() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let conn = repo.conn.lock().unwrap();
+        let enabled: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(enabled, 1);
+        let orphan = conn.execute(
+            "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at)
+             VALUES ('h', 'missing-user', 'c', 1, 1)",
+            [],
+        );
+        assert!(
+            orphan.is_err(),
+            "session for a missing user must be refused"
+        );
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at)
+             VALUES ('u1', 'u', 'p', 'admin', 1, '1', '1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at)
+             VALUES ('h', 'u1', 'c', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM users WHERE id = 'u1'", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "deleting the user removes its sessions");
     }
 }

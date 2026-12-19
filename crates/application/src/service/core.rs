@@ -5,16 +5,20 @@ use crate::*;
 impl ContentService {
     /// Queues the webhook deliveries for a lifecycle event. A failure to queue is
     /// logged, not returned: the change it reports has already been committed.
+    ///
+    /// Webhook receivers are treated as public consumers: the payload leaves out the
+    /// fields the type hides from anonymous readers (`hidden_from_public`).
     pub(crate) async fn emit_webhooks(
         &self,
         event: schema::WebhookEvent,
         record: &storage::Record,
     ) {
+        let payload_record = self.public_record_view(record.clone());
         if let Err(error) = crate::webhooks::enqueue(
             self.repository.as_ref(),
             &self.registry.webhooks,
             event,
-            record,
+            &payload_record,
         )
         .await
         {

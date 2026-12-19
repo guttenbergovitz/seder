@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+getrandom = { version = "0.3.4", features = ["std"] }
 axum = { version = "0.8", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 imagesize = "0.15"

@@ -29,6 +29,8 @@ pub struct DuePublication {
     pub record_type: String,
     pub data: Option<Value>,
     pub expires: bool,
+    /// The revision the schedule will publish, for the approval check.
+    pub revision: Option<i64>,
 }
 
 pub(crate) const COLUMNS: [(&str, &str); 5] = [
@@ -53,7 +55,7 @@ pub(crate) const CHANGE: &str =
        AND (CAST(?4 AS BIGINT) IS NOT NULL OR CAST(?5 AS BIGINT) IS NULL OR published_revision IS NOT NULL)";
 
 pub(crate) const DUE: &str = "SELECT r.id, r.schedule_version, r.type, v.data,
-       CASE WHEN r.unpublish_at <= ?1 THEN TRUE ELSE FALSE END
+       CASE WHEN r.unpublish_at <= ?1 THEN TRUE ELSE FALSE END, r.scheduled_revision
      FROM records r LEFT JOIN record_revisions v
        ON v.record_id = r.id AND v.revision = r.scheduled_revision
      WHERE r.deleted_at IS NULL AND r.schedule_error IS NULL AND (r.publish_at <= ?1 OR r.unpublish_at <= ?1)

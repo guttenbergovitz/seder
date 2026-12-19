@@ -49,8 +49,9 @@ data or publish text they had not reviewed:
 - Clients that relied on omitted fields being cleared must send `null`. This is called out in
   the 0.45.0 upgrade notes.
 - GraphQL clients should pass `publish` explicitly before the default changes.
-- Each public surface needs a test for hidden fields. A matrix test covers the common paths; new
-  surfaces must join it.
+- Each public surface needs a test for hidden fields. The application-level matrix test covers
+  the record, slug, list, filter and search paths. Webhooks, exports, mirror, translations and
+  derived fallbacks have their own tests. New surfaces must join the matrix.
 - The default-publish window is a deliberate exception to the rule that every interface behaves the
   same. It ends in 0.46.0.
 

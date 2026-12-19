@@ -3149,6 +3149,142 @@ collections:
     assert_eq!(drafts.len(), 1, "editors still find their own notes");
 }
 
+/// One hidden value, read through every anonymous HTTP and GraphQL surface. Each block names
+/// the surface; a new public surface needs its own block here.
+#[tokio::test]
+async fn hidden_value_stays_out_of_every_anonymous_http_and_graphql_surface() {
+    const SECRET: &str = "api-matrix-secret";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+      internal_notes: {type: text, searchable: true}
+    permissions:
+      hidden_from_public: [internal_notes]
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({
+                "title": "Matrix Title",
+                "slug": "matrix-title",
+                "internal_notes": SECRET
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql.clone(),
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+
+    let mut bodies = Vec::new();
+    // REST: by id, by slug, list, and the Markdown view of the slug.
+    for uri in [
+        format!("/api/v1/content/articles/{}", article.id),
+        "/api/v1/content/articles/by-slug/matrix-title".to_string(),
+        "/api/v1/content/articles".to_string(),
+    ] {
+        let (status, _, body) = send_json(
+            &app,
+            Request::builder().uri(&uri).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        bodies.push((uri, body.to_string()));
+    }
+    let markdown = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/content/articles/by-slug/matrix-title")
+                .header(header::ACCEPT, "text/markdown")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let markdown = String::from_utf8(
+        axum::body::to_bytes(markdown.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    bodies.push(("markdown by slug".into(), markdown));
+
+    // llms.txt and llms-full.txt.
+    for uri in ["/llms.txt", "/llms-full.txt"] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let text = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        bodies.push((uri.into(), text));
+    }
+
+    // GraphQL list.
+    let response = gql
+        .execute("{ listDocuments(type: \"articles\") { id data } }")
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    bodies.push(("graphql list".into(), response.data.to_string()));
+
+    for (surface, text) in &bodies {
+        assert!(
+            !text.contains(SECRET),
+            "{surface} leaked the hidden value: {text}"
+        );
+    }
+
+    // Search over published content must not match the hidden value; drafts still do.
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/search?q={SECRET}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The response echoes the query, so check the results only.
+    assert_eq!(body["results"].as_array().map(Vec::len), Some(0), "{body}");
+}
+
 #[tokio::test]
 async fn rest_update_keeps_fields_the_client_omits() {
     let (app, _repo, admin_token, _editor_token, _viewer_token) = setup().await;

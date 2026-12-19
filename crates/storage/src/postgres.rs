@@ -1482,6 +1482,7 @@ impl Repository for PostgresRepository {
                     record_type: row.get(2),
                     data: raw.as_deref().map(serde_json::from_str).transpose()?,
                     expires: row.get(4),
+                    revision: row.get::<_, Option<i32>>(5).map(i64::from),
                 })
             })
             .collect()
@@ -1492,6 +1493,7 @@ impl Repository for PostgresRepository {
         due: &DuePublication,
         now: i64,
         references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let mut conn = self.conn.lock().await;
         let transaction = conn
@@ -1500,20 +1502,34 @@ impl Repository for PostgresRepository {
             .start()
             .await?;
         let changed = if due.expires {
-            transaction
+            let changed = transaction
                 .execute(
                     &schedule::EXPIRE.replace('?', "$"),
                     &[&due.id, &due.version],
                 )
-                .await?
+                .await?;
+            if changed > 0 {
+                transaction
+                    .execute(
+                        "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'record' AND source = 'published'",
+                        &[&due.id],
+                    )
+                    .await?;
+            }
+            changed
         } else {
             check_relation_targets(&transaction, references).await?;
-            transaction
+            let changed = transaction
                 .execute(
                     &schedule::PUBLISH.replace('?', "$"),
                     &[&due.id, &due.version, &now.to_string()],
                 )
-                .await?
+                .await?;
+            if let (true, Some(claims)) = (changed > 0, &claims) {
+                write_slug_claims(&transaction, &due.id, "record", None, "published", claims)
+                    .await?;
+            }
+            changed
         };
         transaction.commit().await?;
         Ok(changed > 0)

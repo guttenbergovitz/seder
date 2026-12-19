@@ -116,7 +116,7 @@ pub fn tool_catalogue(include_writes: bool) -> Vec<Value> {
         }),
         json!({
             "name": "describe_content_type",
-            "description": "Return the full field schema, block variants, required constraints, constants, and localisation policy for one content type.",
+            "description": "Return the field schema, block variants, required constraints and localisation policy for one content type. Constants, permissions and preview URL templates are not included.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -495,7 +495,7 @@ async fn handle_mcp(
                 match state.registry.get_type(type_key) {
                     Some(def) => {
                         let mut value = serde_json::to_value(def).unwrap_or(Value::Null);
-                        strip_secrets(&mut value);
+                        redact_record_type(&mut value);
                         value
                     }
                     None => {
@@ -591,7 +591,8 @@ async fn dispatch_tool(
                     true,
                 );
             };
-            let serialized = serde_json::to_value(def).unwrap_or(Value::Null);
+            let mut serialized = serde_json::to_value(def).unwrap_or(Value::Null);
+            redact_record_type(&mut serialized);
             tool_result(
                 json!({
                     "type": record_type,
@@ -1046,9 +1047,8 @@ mod tests {
     use tower::ServiceExt;
 
     async fn test_app() -> (Router, Arc<SqliteRepository>, String, String) {
-        let registry = Arc::new(
-            Registry::from_yaml(
-                r#"
+        test_app_with(
+            r#"
 collections:
   articles:
     name: Articles
@@ -1058,9 +1058,12 @@ collections:
       slug: {type: slug, uses: title}
       views: {type: integer, min: 0}
 "#,
-            )
-            .unwrap(),
-        );
+        )
+        .await
+    }
+
+    async fn test_app_with(yaml: &str) -> (Router, Arc<SqliteRepository>, String, String) {
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
         let repo = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
         let service = Arc::new(ContentService::new(registry.clone(), repo.clone()));
         let now = auth::now_timestamp();
@@ -1110,6 +1113,112 @@ collections:
         );
         let app = router().layer(Extension(state));
         (app, repo, editor_token, viewer_token)
+    }
+
+    #[tokio::test]
+    async fn schema_reads_never_expose_operator_settings_to_a_viewer() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    constants: {footer_note: "visible constant"}
+    permissions:
+      hidden_from_public: [internal_notes]
+    preview_url: "https://site.example.test/preview?token=preview-secret"
+    fields:
+      title: {type: text, required: true}
+      internal_notes: {type: text}
+forms:
+  contact:
+    name: Contact
+    notify: {to: ["ops@example.test"]}
+    webhook_url: "https://hooks.example/?token=abc"
+    fields:
+      email: {type: text}
+webhooks:
+  - name: deploy
+    url: "https://hooks.example/deploy"
+    events: [record.published]
+    secret: "hmac-secret-value"
+"#;
+        let (app, _repo, _editor, viewer) = test_app_with(yaml).await;
+        let mut texts = Vec::new();
+        for uri in ["seder://schema", "seder://schema/articles"] {
+            let (status, body) = mcp_call(
+                &app,
+                &viewer,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": uri}}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            texts.push(body.to_string());
+        }
+        let (status, body) = mcp_call(
+            &app,
+            &viewer,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "describe_content_type", "arguments": {"type": "articles"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        texts.push(body.to_string());
+        for text in &texts {
+            for leaked in [
+                "hmac-secret-value",
+                "hooks.example",
+                "ops@example.test",
+                "preview-secret",
+                "visible constant",
+                "hidden_from_public",
+            ] {
+                assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+            }
+            assert!(
+                text.contains("internal_notes"),
+                "field schema must stay: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_published_reads_leave_out_hidden_fields() {
+        const SECRET: &str = "mcp-matrix-secret";
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+      internal_notes: {type: text, searchable: true}
+    permissions:
+      hidden_from_public: [internal_notes]
+"#;
+        let (app, repo, _editor, viewer) = test_app_with(yaml).await;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let service = ContentService::new(registry, repo.clone());
+        let article = service
+            .create_draft(
+                "articles",
+                json!({"title": "MCP Title", "slug": "mcp-title", "internal_notes": SECRET}),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&article.id).await.unwrap());
+
+        let (status, body) = mcp_call(
+            &app,
+            &viewer,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read",
+                   "params": {"uri": format!("seder://content/articles/{}", article.id)}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = body.to_string();
+        assert!(text.contains("MCP Title"), "{text}");
+        assert!(!text.contains(SECRET), "MCP published read leaked: {text}");
     }
 
     async fn mcp_call(app: &Router, token: &str, body: Value) -> (StatusCode, Value) {
@@ -1302,41 +1411,120 @@ collections:
 /// The registry as MCP clients may read it: the full schema without secret
 /// material. Webhook signing secrets and form notification targets are
 /// configuration, not schema, and never leave the server.
+/// The schema as MCP clients may read it. Every bearer gets this view, whatever its role:
+/// webhook secrets and target URLs, form notification targets and webhook URLs, constants,
+/// permissions and preview URL templates are removed. The removal is by location, not by key
+/// name, so a field called `secret` in a type's own fields is still described.
 fn schema_for_clients(registry: &schema::Registry) -> Value {
     let mut value = serde_json::to_value(registry).unwrap_or(Value::Null);
-    strip_secrets(&mut value);
+    redact_registry(&mut value);
     value
 }
 
-fn strip_secrets(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.remove("secret");
-            map.remove("webhook_url");
-            for child in map.values_mut() {
-                strip_secrets(child);
+fn redact_registry(value: &mut Value) {
+    for section in ["collections", "singletons", "taxonomies", "components"] {
+        if let Some(types) = value.get_mut(section).and_then(Value::as_object_mut) {
+            types.values_mut().for_each(redact_record_type);
+        }
+    }
+    if let Some(forms) = value.get_mut("forms").and_then(Value::as_object_mut) {
+        for form in forms.values_mut() {
+            if let Some(form) = form.as_object_mut() {
+                form.remove("notify");
+                form.remove("webhook_url");
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(strip_secrets),
-        _ => {}
+    }
+    if let Some(hooks) = value.get_mut("webhooks").and_then(Value::as_array_mut) {
+        for hook in hooks {
+            if let Some(hook) = hook.as_object_mut() {
+                hook.remove("url");
+                hook.remove("secret");
+            }
+        }
+    }
+}
+
+fn redact_record_type(value: &mut Value) {
+    if let Some(record_type) = value.as_object_mut() {
+        record_type.remove("constants");
+        record_type.remove("permissions");
+        record_type.remove("preview_url");
     }
 }
 
 #[cfg(test)]
-mod secret_tests {
-    use super::strip_secrets;
-    use serde_json::json;
+mod schema_redaction_tests {
+    use super::*;
+
+    const SECRET: &str = "hmac-secret-value";
+    const NOTIFY: &str = "ops@example.test";
+    const HOOK: &str = "https://hooks.example/?token=abc";
+
+    fn registry() -> schema::Registry {
+        schema::Registry::from_yaml(&format!(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    constants: {{ footer_note: "visible constant" }}
+    permissions:
+      hidden_from_public: [internal_notes]
+    preview_url: "https://site.example.test/preview?token=preview-secret"
+    fields:
+      title: {{type: text, required: true}}
+      internal_notes: {{type: text}}
+      secret: {{type: text}}
+forms:
+  contact:
+    name: Contact
+    notify:
+      to: ["{NOTIFY}"]
+    webhook_url: "{HOOK}"
+    fields:
+      email: {{type: text}}
+webhooks:
+  - name: deploy
+    url: "{HOOK}"
+    events: [record.published]
+    secret: "{SECRET}"
+"#
+        ))
+        .unwrap()
+    }
+
+    fn assert_no_leaks(text: &str) {
+        for leaked in [
+            SECRET,
+            NOTIFY,
+            HOOK,
+            "preview-secret",
+            "visible constant",
+            "hidden_from_public",
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+        }
+    }
 
     #[test]
-    fn schema_for_clients_drops_webhook_secrets_and_notify_targets() {
-        let mut value = json!({
-            "webhooks": [{"name": "deploy", "secret": "hmac-secret-value"}],
-            "forms": {"contact": {"notify": {"webhook_url": "https://hooks.example/?token=abc"}}}
-        });
-        strip_secrets(&mut value);
+    fn schema_resource_drops_operator_settings_but_keeps_field_schema() {
+        let value = schema_for_clients(&registry());
         let text = value.to_string();
-        assert!(!text.contains("hmac-secret-value"), "{text}");
-        assert!(!text.contains("token=abc"), "{text}");
+        assert_no_leaks(&text);
         assert_eq!(value["webhooks"][0]["name"], "deploy");
+        // A field named `secret` is part of the type schema, not a redacted setting.
+        assert!(value["collections"]["articles"]["fields"]["secret"].is_object());
+        assert_eq!(value["collections"]["articles"]["name"], "Articles");
+    }
+
+    #[test]
+    fn single_type_view_matches_the_registry_view() {
+        let registry = registry();
+        let mut value = serde_json::to_value(registry.get_type("articles").unwrap()).unwrap();
+        redact_record_type(&mut value);
+        let text = value.to_string();
+        assert_no_leaks(&text);
+        assert!(value["fields"]["title"].is_object());
     }
 }
