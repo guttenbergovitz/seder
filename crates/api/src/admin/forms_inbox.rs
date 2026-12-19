@@ -295,14 +295,26 @@ pub(super) async fn export_csv(
     if !may_read_inbox(form, &session.role) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let submissions = match state
-        .service
-        .list_form_submissions(&form_key, None, 10_000, 0)
-        .await
-    {
-        Ok(items) => items,
-        Err(error) => return internal_error(error),
-    };
+    // Read in pages: an export of a form with many submissions must not stop at a
+    // fixed count.
+    let mut submissions = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = match state
+            .service
+            .list_form_submissions(&form_key, None, 500, offset)
+            .await
+        {
+            Ok(items) => items,
+            Err(error) => return internal_error(error),
+        };
+        let count = page.len();
+        submissions.extend(page);
+        if count < 500 {
+            break;
+        }
+        offset += count;
+    }
     let field_keys: Vec<&String> = form.fields.keys().collect();
     let mut csv = String::from("id,status,submitted_at");
     for key in &field_keys {

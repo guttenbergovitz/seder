@@ -134,8 +134,9 @@ implemented. Check `bd ready` for any newly filed tasks or follow-up items.
 
 Known gaps after 0.47.0:
 
-- Locale-aware lists read every record of a type. Slug lookups use a storage prefilter, but
-  there is no translation-key index yet.
+- Locale-aware lists and picker searches read a type page by page, so no record is missed,
+  but a search still reads every record of a type. Slug lookups and translation slug checks
+  use a storage prefilter; there is no translation-key or label index yet.
 - A migration commits in one transaction, and each migration is recorded only with its own
   writes. The claims of rewritten records are rebuilt at the next API start, not by `migrate`
   itself. A migration is not atomic across several migrations: the ones before a failure stay

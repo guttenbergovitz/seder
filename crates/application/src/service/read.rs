@@ -460,18 +460,42 @@ impl ContentService {
                 "unknown record type '{record_type}'"
             )));
         }
-        // ponytail: scans at most 10,000 drafts in memory, like GraphQL lists;
-        // a storage-level label search replaces this for larger types.
         let query = query.trim().to_lowercase();
-        let scan = if query.is_empty() && filter.is_empty() {
-            limit
-        } else {
-            MAX_OPTION_SCAN
-        };
-        let records = self.draft_records(record_type, scan, 0).await?;
-        Ok(option_list(&records, &query, limit, filter, |r| {
-            self.record_label(r)
-        }))
+        self.scan_options(record_type, &query, limit, filter, Some)
+            .await
+    }
+
+    /// Reads pages of `record_type` until `limit` options are found or the type ends,
+    /// so no record is skipped however large the type is. `keep` drops records the
+    /// caller may not see, and strips their hidden fields, before labels and filters
+    /// are evaluated.
+    async fn scan_options(
+        &self,
+        record_type: &str,
+        query: &str,
+        limit: usize,
+        filter: &Map<String, Value>,
+        keep: impl Fn(Record) -> Option<Record>,
+    ) -> Result<Vec<RecordOption>, ApplicationError> {
+        let mut options = Vec::new();
+        let mut offset = 0;
+        while options.len() < limit {
+            let page = self.draft_records(record_type, PAGE_SIZE, offset).await?;
+            let count = page.len();
+            let kept: Vec<Record> = page.into_iter().filter_map(&keep).collect();
+            options.extend(option_list(
+                &kept,
+                query,
+                limit - options.len(),
+                filter,
+                |r| self.record_label(r),
+            ));
+            if count < PAGE_SIZE {
+                break;
+            }
+            offset += count;
+        }
+        Ok(options)
     }
 
     /// Picker options for `role`: only records the role may read, with hidden
@@ -493,25 +517,12 @@ impl ContentService {
         }
         let policy = self.resolve_policy(record_type, role).await;
         let query = query.trim().to_lowercase();
-        // ponytail: ownership is filtered after the scan, so a page can hold fewer
-        // options than `limit`; a storage-level owner filter is the upgrade.
-        let scan = if query.is_empty() && filter.is_empty() {
-            limit
-        } else {
-            MAX_OPTION_SCAN
-        };
-        let records: Vec<Record> = self
-            .draft_records(record_type, scan, 0)
-            .await?
-            .into_iter()
-            .filter(|record| {
-                policy.allows_record(Action::Read, actor_id, record.created_by.as_deref())
-            })
-            .map(|record| policy.filter_read_record(record))
-            .collect();
-        Ok(option_list(&records, &query, limit, filter, |r| {
-            self.record_label(r)
-        }))
+        self.scan_options(record_type, &query, limit, filter, |record| {
+            policy
+                .allows_record(Action::Read, actor_id, record.created_by.as_deref())
+                .then(|| policy.filter_read_record(record))
+        })
+        .await
     }
 
     /// Media referenced anywhere in `data`, described by
