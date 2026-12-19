@@ -122,8 +122,8 @@ curl -X POST http://127.0.0.1:3000/api/v1/content/articles \
 ```
 
 - Writes are partial: a field you leave out keeps its value, and `null` clears it. Publishing
-  is explicit in REST and MCP. GraphQL `createDocument` and `updateDocument` still publish
-  when `publish` is omitted, until 0.46.0. Pass `publish` explicitly.
+  is explicit on every interface: `publish: true` publishes on save, and omitting it saves a
+  draft.
 - **REST** (`/api/v1`) serves published content, slug lookups, drafts,
   revisions, translations, signed previews and form submissions.
 - **GraphQL** (`/graphql`) offers typed queries, filtering, search and
