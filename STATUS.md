@@ -136,10 +136,10 @@ Known gaps after 0.47.0:
 
 - Locale-aware lists read every record of a type. Slug lookups use a storage prefilter, but
   there is no translation-key index yet.
-- Migrations are not one transaction. The claims of rewritten records are rebuilt at the next
-  API start, not by `migrate` itself.
-- Migrations are not a single transaction. A failure part way leaves partial state, although
-  the pre-flight checks and revision checks now stop most bad runs first.
+- A migration commits in one transaction, and each migration is recorded only with its own
+  writes. The claims of rewritten records are rebuilt at the next API start, not by `migrate`
+  itself. A migration is not atomic across several migrations: the ones before a failure stay
+  applied, and the failed one is retried as a whole.
 - PostgreSQL has no connection pool; one client sits behind a mutex.
 - Webhook delivery is at least once, with no transactional outbox tied to the change.
 - The admin editor's error paths, and audit event IDs across processes, need work.

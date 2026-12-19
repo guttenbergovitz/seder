@@ -139,7 +139,7 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
 
 Open work is tracked in [Beads](guides/beads.md) as individual issues. Known gaps:
 PostgreSQL has no live test for password reset or TOTP; SSO sign-ins and API tokens bypass
-two-factor. Migrations are not one transaction. Locale-aware lists still scan a whole type. Slug claims
+two-factor. Migrations commit per migration, in one transaction each. Locale-aware lists still scan a whole type. Slug claims
 are enforced by the database (ADR 0089); the translation-key index that would speed up
 localised lookups is not done.
 

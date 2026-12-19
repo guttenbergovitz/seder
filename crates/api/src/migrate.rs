@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     error::Error,
     fs,
     path::{Path, PathBuf},
 };
-use storage::{AppliedMigration, Repository};
+use storage::{AppliedMigration, MigrationRewrite, Repository};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -164,20 +164,32 @@ pub async fn run_migrations(
     }
 
     for migration in pending {
+        // Every operation of one migration works on the same staged state, and the whole
+        // migration is committed at once: it is applied in full or not at all.
+        let types: BTreeSet<&str> = migration
+            .spec
+            .operations
+            .iter()
+            .map(MigrationOp::record_type)
+            .collect();
+        let mut staged = Staged::load(repository, &types).await?;
         for op in &migration.spec.operations {
-            let (rec_count, trans_count) = apply_operation(repository, op, dry_run).await?;
+            let (rec_count, trans_count) = apply_operation(&mut staged, op, dry_run)?;
             summary.records_updated += rec_count;
             summary.translations_updated += trans_count;
         }
         if !dry_run {
-            let now = publication_clock()?.to_string();
-            repository
-                .record_migration(&AppliedMigration {
-                    id: migration.id.clone(),
-                    checksum: migration.checksum.clone(),
-                    applied_at: now,
-                })
-                .await?;
+            let applied = AppliedMigration {
+                id: migration.id.clone(),
+                checksum: migration.checksum.clone(),
+                applied_at: publication_clock()?.to_string(),
+            };
+            if !repository
+                .apply_migration(&applied, &staged.rewrites())
+                .await?
+            {
+                return Err(changed_during_migration(&migration.id).into());
+            }
         }
         summary.applied_ids.push(migration.id.clone());
     }
@@ -190,31 +202,23 @@ pub async fn run_migrations(
     Ok(summary)
 }
 
-async fn apply_operation(
-    repository: &dyn Repository,
+fn apply_operation(
+    staged: &mut Staged,
     op: &MigrationOp,
     dry_run: bool,
 ) -> Result<(usize, usize), Box<dyn Error + Send + Sync>> {
-    let record_type = match op {
-        MigrationOp::RenameField { record_type, .. }
-        | MigrationOp::ConvertField { record_type, .. }
-        | MigrationOp::ToggleLocalized { record_type, .. } => record_type.as_str(),
-    };
+    let record_type = op.record_type();
 
     let mut records_updated = 0usize;
     let mut translations_updated = 0usize;
-    let records = repository.list(record_type, 100_000, 0).await?;
 
-    for record in records {
-        let mut draft = record.data.clone();
-        let published_record = repository.read_published(&record.id).await?;
-        let mut published = published_record.map(|r| r.data);
-        let translations = repository.list_translations(&record.id).await?;
+    for ri in staged.record_indices(record_type) {
+        let record_id = staged.records[ri].id.clone();
+        let mut draft = staged.records[ri].draft.clone();
+        let mut published = staged.records[ri].published.clone();
+        let translations = staged.translations_of(&record_id);
 
         let mut record_changed = false;
-        // Each translation rewrite bumps the record revision (see storage), so the record
-        // rewrite below must expect the revision those rewrites left behind.
-        let mut translation_bumps: i64 = 0;
         match op {
             MigrationOp::RenameField { from, to, .. } => {
                 if rename_in_object(&mut draft, from, to)? {
@@ -237,19 +241,7 @@ async fn apply_operation(
                     if t_changed {
                         translations_updated += 1;
                         if !dry_run {
-                            let written = repository
-                                .rewrite_translation_snapshots(
-                                    &record.id,
-                                    &translation.locale,
-                                    translation.revision,
-                                    &t_draft,
-                                    t_pub.as_ref(),
-                                )
-                                .await?;
-                            if !written {
-                                return Err(changed_during_migration(&record.id).into());
-                            }
-                            translation_bumps += 1;
+                            staged.set_translation(translation.idx, t_draft, t_pub);
                         }
                     }
                 }
@@ -275,19 +267,7 @@ async fn apply_operation(
                     if t_changed {
                         translations_updated += 1;
                         if !dry_run {
-                            let written = repository
-                                .rewrite_translation_snapshots(
-                                    &record.id,
-                                    &translation.locale,
-                                    translation.revision,
-                                    &t_draft,
-                                    t_pub.as_ref(),
-                                )
-                                .await?;
-                            if !written {
-                                return Err(changed_during_migration(&record.id).into());
-                            }
-                            translation_bumps += 1;
+                            staged.set_translation(translation.idx, t_draft, t_pub);
                         }
                     }
                 }
@@ -342,19 +322,7 @@ async fn apply_operation(
                         if t_changed {
                             translations_updated += 1;
                             if !dry_run {
-                                let written = repository
-                                    .rewrite_translation_snapshots(
-                                        &record.id,
-                                        &translation.locale,
-                                        translation.revision,
-                                        &t_draft,
-                                        t_pub.as_ref(),
-                                    )
-                                    .await?;
-                                if !written {
-                                    return Err(changed_during_migration(&record.id).into());
-                                }
-                                translation_bumps += 1;
+                                staged.set_translation(translation.idx, t_draft, t_pub);
                             }
                         }
                     }
@@ -367,17 +335,7 @@ async fn apply_operation(
         if record_changed {
             records_updated += 1;
             if !dry_run {
-                let written = repository
-                    .rewrite_record_snapshots(
-                        &record.id,
-                        record.revision + translation_bumps,
-                        &draft,
-                        published.as_ref(),
-                    )
-                    .await?;
-                if !written {
-                    return Err(changed_during_migration(&record.id).into());
-                }
+                staged.set_record(ri, draft, published);
             }
         }
     }
@@ -385,8 +343,164 @@ async fn apply_operation(
     Ok((records_updated, translations_updated))
 }
 
-fn changed_during_migration(id: &str) -> String {
-    format!("record '{id}' changed while the migration ran; nothing was written for it, rerun the migration")
+fn changed_during_migration(migration_id: &str) -> String {
+    format!(
+        "migration '{migration_id}' stopped because a record changed while it ran; nothing was written, rerun the migration"
+    )
+}
+
+/// The records and translations of the types a migration touches, held in memory while the
+/// migration runs. Operations read and change this state; `rewrites` lists what changed.
+struct Staged {
+    records: Vec<StagedRecord>,
+    translations: Vec<StagedTranslation>,
+    translations_by_record: HashMap<String, Vec<usize>>,
+}
+
+struct StagedRecord {
+    id: String,
+    record_type: String,
+    /// Revision as read when the migration started.
+    revision: i64,
+    draft: Value,
+    published: Option<Value>,
+    changed: bool,
+}
+
+struct StagedTranslation {
+    record_id: String,
+    locale: String,
+    /// Revision as read when the migration started; translation rewrites keep it.
+    revision: i64,
+    data: Value,
+    published_data: Option<Value>,
+    changed: bool,
+}
+
+/// A translation as an operation sees it, with its position in `Staged`.
+struct TranslationView {
+    idx: usize,
+    locale: String,
+    data: Value,
+    published_data: Option<Value>,
+}
+
+impl MigrationOp {
+    fn record_type(&self) -> &str {
+        match self {
+            MigrationOp::RenameField { record_type, .. }
+            | MigrationOp::ConvertField { record_type, .. }
+            | MigrationOp::ToggleLocalized { record_type, .. } => record_type.as_str(),
+        }
+    }
+}
+
+impl Staged {
+    async fn load(
+        repository: &dyn Repository,
+        types: &BTreeSet<&str>,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let mut staged = Staged {
+            records: Vec::new(),
+            translations: Vec::new(),
+            translations_by_record: HashMap::new(),
+        };
+        for record_type in types {
+            for record in repository.list(record_type, 100_000, 0).await? {
+                let published = repository.read_published(&record.id).await?.map(|r| r.data);
+                let translations = repository.list_translations(&record.id).await?;
+                staged.records.push(StagedRecord {
+                    id: record.id.clone(),
+                    record_type: record.record_type.clone(),
+                    revision: record.revision,
+                    draft: record.data,
+                    published,
+                    changed: false,
+                });
+                for translation in translations {
+                    let idx = staged.translations.len();
+                    staged
+                        .translations_by_record
+                        .entry(record.id.clone())
+                        .or_default()
+                        .push(idx);
+                    staged.translations.push(StagedTranslation {
+                        record_id: translation.record_id,
+                        locale: translation.locale,
+                        revision: translation.revision,
+                        data: translation.data,
+                        published_data: translation.published_data,
+                        changed: false,
+                    });
+                }
+            }
+        }
+        Ok(staged)
+    }
+
+    fn record_indices(&self, record_type: &str) -> Vec<usize> {
+        self.records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.record_type == record_type)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn translations_of(&self, record_id: &str) -> Vec<TranslationView> {
+        self.translations_by_record
+            .get(record_id)
+            .into_iter()
+            .flatten()
+            .map(|&idx| TranslationView {
+                idx,
+                locale: self.translations[idx].locale.clone(),
+                data: self.translations[idx].data.clone(),
+                published_data: self.translations[idx].published_data.clone(),
+            })
+            .collect()
+    }
+
+    fn set_translation(&mut self, idx: usize, data: Value, published_data: Option<Value>) {
+        let translation = &mut self.translations[idx];
+        translation.data = data;
+        translation.published_data = published_data;
+        translation.changed = true;
+    }
+
+    fn set_record(&mut self, idx: usize, draft: Value, published: Option<Value>) {
+        let record = &mut self.records[idx];
+        record.draft = draft;
+        record.published = published;
+        record.changed = true;
+    }
+
+    /// The writes that make the staged state real. Each translation rewrite bumps its record's
+    /// revision, so a record rewrite expects the revision its translations leave behind.
+    fn rewrites(&self) -> Vec<MigrationRewrite> {
+        let mut rewrites = Vec::new();
+        let mut bumps: HashMap<&str, i64> = HashMap::new();
+        for translation in self.translations.iter().filter(|t| t.changed) {
+            *bumps.entry(translation.record_id.as_str()).or_default() += 1;
+            rewrites.push(MigrationRewrite::Translation {
+                record_id: translation.record_id.clone(),
+                locale: translation.locale.clone(),
+                expected_revision: translation.revision,
+                draft: translation.data.clone(),
+                published: translation.published_data.clone(),
+            });
+        }
+        for record in self.records.iter().filter(|r| r.changed) {
+            rewrites.push(MigrationRewrite::Record {
+                id: record.id.clone(),
+                expected_revision: record.revision
+                    + bumps.get(record.id.as_str()).copied().unwrap_or(0),
+                draft: record.draft.clone(),
+                published: record.published.clone(),
+            });
+        }
+        rewrites
+    }
 }
 
 /// Rejects an operation that contradicts the schema it runs against. Disabling
@@ -542,6 +656,114 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use storage::sqlite::SqliteRepository;
+
+    /// Two operations in one migration: the second renames the field the first produced. Both
+    /// run against one staged state and commit together, and a rerun skips the migration.
+    #[tokio::test]
+    async fn chained_operations_in_one_migration_see_each_other_and_commit_together() {
+        let v1_yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+    fields:
+      title: {type: text, required: true, localized: true}
+      summary: {type: text, localized: true}
+"#;
+        let v2_yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+    fields:
+      title: {type: text, required: true, localized: true}
+      excerpt: {type: text, localized: true}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
+            .await
+            .unwrap();
+        let service = ContentService::new(reg_v1, repo.clone());
+        let record = service
+            .create_draft(
+                "articles",
+                json!({"title": "Hello", "summary": "Old summary"}),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&record.id).await.unwrap());
+        service
+            .save_translation(
+                &record.id,
+                "pl",
+                json!({"title": "Cześć", "summary": "Stary"}),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish_translation(&record.id, "pl").await.unwrap());
+
+        let dir = std::env::temp_dir().join(format!("seder-migrate-chain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("0001_chain.yaml"),
+            r#"
+description: summary -> blurb -> excerpt in one migration
+operations:
+  - op: rename_field
+    record_type: articles
+    from: summary
+    to: blurb
+  - op: rename_field
+    record_type: articles
+    from: blurb
+    to: excerpt
+"#,
+        )
+        .unwrap();
+        let reg_v2 = Registry::from_yaml(v2_yaml).unwrap();
+        let loaded = load_migrations(&dir).unwrap();
+        let first = run_migrations(repo.as_ref(), &loaded, &reg_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        let second = run_migrations(repo.as_ref(), &loaded, &reg_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(first.applied_ids, vec!["0001_chain.yaml".to_string()]);
+        assert!(
+            second.applied_ids.is_empty(),
+            "a rerun must skip the applied migration"
+        );
+
+        let stored = repo.read(&record.id).await.unwrap().unwrap();
+        assert_eq!(stored.data["excerpt"], "Old summary");
+        assert!(stored.data.get("summary").is_none());
+        assert!(stored.data.get("blurb").is_none());
+        let published = repo.read_published(&record.id).await.unwrap().unwrap();
+        assert_eq!(published.data["excerpt"], "Old summary");
+        let translation = repo
+            .list_translations(&record.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.locale == "pl")
+            .unwrap();
+        assert_eq!(translation.data["excerpt"], "Stary");
+        assert!(translation.data.get("summary").is_none());
+    }
 
     #[tokio::test]
     async fn migrations_rename_convert_toggle_localized_and_pass_startup_check() {

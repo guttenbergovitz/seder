@@ -250,6 +250,26 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
+/// One snapshot write of a schema data migration, committed with the rest of that migration.
+#[derive(Debug, Clone)]
+pub enum MigrationRewrite {
+    /// A translation's draft and, when present, published data. The record's revision moves.
+    Translation {
+        record_id: String,
+        locale: String,
+        expected_revision: i64,
+        draft: Value,
+        published: Option<Value>,
+    },
+    /// A record's draft and, when present, published snapshot.
+    Record {
+        id: String,
+        expected_revision: i64,
+        draft: Value,
+        published: Option<Value>,
+    },
+}
+
 /// An append-only editorial or administrative audit event (ADR 0072).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -1047,6 +1067,14 @@ pub trait Repository: Send + Sync {
         &self,
         migration: &AppliedMigration,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Writes every rewrite in order and records the migration, in one transaction. Returns
+    /// `Ok(false)` and writes nothing when any rewrite finds its record or translation at a
+    /// different revision, so a migration is either applied whole or not at all.
+    async fn apply_migration(
+        &self,
+        migration: &AppliedMigration,
+        rewrites: &[MigrationRewrite],
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Rewrites a record's draft data and (when present) its published revision snapshot
     /// in place during an explicit schema data migration (ADR 0016). Returns `false`
     /// without writing when the record is no longer at `expected_revision`.
@@ -1832,6 +1860,81 @@ pub(crate) async fn verify_record_ids_mentioning(repo: &dyn Repository) {
         .await
         .unwrap()
         .is_empty());
+}
+
+/// Storage contract for schema migrations: a migration is one transaction. If any rewrite
+/// is stale none is written and the migration is not recorded; when all are current, all are
+/// written and the migration is recorded. Runs against every backend.
+#[cfg(test)]
+pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) {
+    use crate::{AppliedMigration, MigrationRewrite};
+    use serde_json::json;
+    let mut ids = Vec::new();
+    for title in ["First", "Second"] {
+        let created = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": title}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        ids.push((created.id, created.revision));
+    }
+    let applied = AppliedMigration {
+        id: "0001_retitle".into(),
+        checksum: "abc".into(),
+        applied_at: "1".into(),
+    };
+    let stale = vec![
+        MigrationRewrite::Record {
+            id: ids[0].0.clone(),
+            expected_revision: ids[0].1,
+            draft: json!({"title": "Renamed"}),
+            published: None,
+        },
+        MigrationRewrite::Record {
+            id: ids[1].0.clone(),
+            expected_revision: ids[1].1 + 7,
+            draft: json!({"title": "Stale"}),
+            published: None,
+        },
+    ];
+    assert!(!repo.apply_migration(&applied, &stale).await.unwrap());
+    assert_eq!(
+        repo.read(&ids[0].0).await.unwrap().unwrap().data["title"],
+        "First"
+    );
+    assert!(repo.list_applied_migrations().await.unwrap().is_empty());
+
+    let current = vec![
+        MigrationRewrite::Record {
+            id: ids[0].0.clone(),
+            expected_revision: ids[0].1,
+            draft: json!({"title": "Renamed"}),
+            published: None,
+        },
+        MigrationRewrite::Record {
+            id: ids[1].0.clone(),
+            expected_revision: ids[1].1,
+            draft: json!({"title": "Also renamed"}),
+            published: None,
+        },
+    ];
+    assert!(repo.apply_migration(&applied, &current).await.unwrap());
+    assert_eq!(
+        repo.read(&ids[0].0).await.unwrap().unwrap().data["title"],
+        "Renamed"
+    );
+    assert_eq!(
+        repo.read(&ids[1].0).await.unwrap().unwrap().data["title"],
+        "Also renamed"
+    );
+    let recorded = repo.list_applied_migrations().await.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].id, "0001_retitle");
 }
 
 /// Storage contract for slug claims (ADR 0089): a write holding a claim another

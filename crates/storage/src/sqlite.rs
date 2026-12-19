@@ -6,7 +6,9 @@ use crate::{
     Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
     SortOptions, TrashedRecord, UpdateRecord, User,
 };
-use crate::{ClaimScope, ClaimSource, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery};
+use crate::{
+    ClaimScope, ClaimSource, MigrationRewrite, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery,
+};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -674,6 +676,95 @@ impl SqliteRepository {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs().to_string())
     }
+}
+
+/// Writes a record snapshot inside an open transaction. `Ok(false)` when the record is no
+/// longer at `expected_revision`; nothing is written then.
+fn rewrite_record_in(
+    conn: &Connection,
+    id: &str,
+    expected_revision: i64,
+    draft_json: &str,
+    published_json: Option<&str>,
+    now: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let (revision, published_revision): (i64, Option<i64>) = conn.query_row(
+        "SELECT revision, published_revision FROM records WHERE id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if revision != expected_revision {
+        // A newer edit landed after the migration read the record; writing now would
+        // overwrite it, so nothing is changed.
+        return Ok(false);
+    }
+    // A rewrite is a new revision: approvals, review requests and schedules made for the old
+    // content no longer match, so they must be made again.
+    let next = revision + 1;
+    conn.execute(
+        "UPDATE records SET data = ?1, updated_at = ?2, revision = ?3 WHERE id = ?4",
+        params![draft_json, now, next, id],
+    )?;
+    conn.execute(
+        "INSERT INTO record_revisions (record_id, revision, data, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![id, next, draft_json, now],
+    )?;
+    // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
+    conn.execute("DELETE FROM slug_claims WHERE record_id = ?1", params![id])?;
+    if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+        conn.execute(
+            "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
+            params![pub_json, id, pub_rev],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Writes a translation snapshot inside an open transaction and bumps the record revision,
+/// since translation edits bump it too. `Ok(false)` when the translation is not at
+/// `expected_revision`; nothing is written then.
+fn rewrite_translation_in(
+    conn: &Connection,
+    record_id: &str,
+    locale: &str,
+    expected_revision: i64,
+    draft_json: &str,
+    published_json: Option<&str>,
+    now: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let changed = conn.execute(
+        "UPDATE record_translations
+         SET data = ?1, published_data = COALESCE(?2, published_data), updated_at = ?3
+         WHERE record_id = ?4 AND locale = ?5 AND revision = ?6",
+        params![
+            draft_json,
+            published_json,
+            now,
+            record_id,
+            locale,
+            expected_revision
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    // Approval covers the record's revision, which translation edits bump too.
+    conn.execute(
+        "INSERT INTO record_revisions (record_id, revision, data, created_at)
+         SELECT id, revision + 1, data, ?2 FROM records WHERE id = ?1",
+        params![record_id, now],
+    )?;
+    conn.execute(
+        "UPDATE records SET revision = revision + 1 WHERE id = ?1",
+        params![record_id],
+    )?;
+    // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
+    conn.execute(
+        "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
+        params![record_id, locale],
+    )?;
+    Ok(true)
 }
 
 #[async_trait]
@@ -3736,38 +3827,18 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (revision, published_revision): (i64, Option<i64>) = transaction.query_row(
-                "SELECT revision, published_revision FROM records WHERE id = ?1",
-                params![&id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+            let written = rewrite_record_in(
+                &transaction,
+                &id,
+                expected_revision,
+                &draft_json,
+                published_json.as_deref(),
+                &now,
             )?;
-            if revision != expected_revision {
-                // A newer edit landed after the migration read the record; writing now
-                // would overwrite it, so nothing is changed.
-                return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+            if written {
+                transaction.commit()?;
             }
-            // A rewrite is a new revision: approvals, review requests and schedules made
-            // for the old content no longer match, so they must be made again.
-            let next = revision + 1;
-            transaction.execute(
-                "UPDATE records SET data = ?1, updated_at = ?2, revision = ?3 WHERE id = ?4",
-                params![&draft_json, &now, next, &id],
-            )?;
-            transaction.execute(
-                "INSERT INTO record_revisions (record_id, revision, data, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![&id, next, &draft_json, &now],
-            )?;
-            // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
-            transaction.execute("DELETE FROM slug_claims WHERE record_id = ?1", params![&id])?;
-            if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
-                transaction.execute(
-                    "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
-                    params![&pub_json, &id, pub_rev],
-                )?;
-            }
-            transaction.commit()?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(true)
+            Ok::<_, Box<dyn Error + Send + Sync>>(written)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -3788,40 +3859,92 @@ impl Repository for SqliteRepository {
         let now = Self::now()?;
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let changed = conn.execute(
-                "UPDATE record_translations
-                 SET data = ?1, published_data = COALESCE(?2, published_data), updated_at = ?3
-                 WHERE record_id = ?4 AND locale = ?5 AND revision = ?6",
-                params![
-                    &draft_json,
-                    &published_json,
-                    &now,
-                    &record_id,
-                    &locale,
-                    expected_revision
-                ],
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let written = rewrite_translation_in(
+                &transaction,
+                &record_id,
+                &locale,
+                expected_revision,
+                &draft_json,
+                published_json.as_deref(),
+                &now,
             )?;
-            if changed > 0 {
-                // Approval covers the record's revision, which translation edits bump too.
-                conn.execute(
-                    "INSERT INTO record_revisions (record_id, revision, data, created_at)
-                     SELECT id, revision + 1, data, ?2 FROM records WHERE id = ?1",
-                    params![&record_id, &now],
-                )?;
-                conn.execute(
-                    "UPDATE records SET revision = revision + 1 WHERE id = ?1",
-                    params![&record_id],
-                )?;
-                // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
-                conn.execute(
-                    "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
-                    params![&record_id, &locale],
-                )?;
+            if written {
+                transaction.commit()?;
             }
-            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+            Ok::<_, Box<dyn Error + Send + Sync>>(written)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn apply_migration(
+        &self,
+        migration: &AppliedMigration,
+        rewrites: &[MigrationRewrite],
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let migration = migration.clone();
+        let rewrites = rewrites.to_vec();
+        let now = Self::now()?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for rewrite in &rewrites {
+                let written = match rewrite {
+                    MigrationRewrite::Translation {
+                        record_id,
+                        locale,
+                        expected_revision,
+                        draft,
+                        published,
+                    } => rewrite_translation_in(
+                        &transaction,
+                        record_id,
+                        locale,
+                        *expected_revision,
+                        &serde_json::to_string(draft)?,
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref(),
+                        &now,
+                    )?,
+                    MigrationRewrite::Record {
+                        id,
+                        expected_revision,
+                        draft,
+                        published,
+                    } => rewrite_record_in(
+                        &transaction,
+                        id,
+                        *expected_revision,
+                        &serde_json::to_string(draft)?,
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref(),
+                        &now,
+                    )?,
+                };
+                if !written {
+                    // Dropping the transaction rolls back the rewrites already made.
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                }
+            }
+            transaction.execute(
+                "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES (?1, ?2, ?3)",
+                params![&migration.id, &migration.checksum, &migration.applied_at],
+            )?;
+            transaction.commit()?;
+            Ok(true)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -4545,6 +4668,12 @@ fn webhook_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeli
 mod migration_rewrite_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_migration_commits_all_its_rewrites_or_none() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_migration_commits_all_or_none(&repo).await;
+    }
 
     /// A migration rewrite is a new revision, so anything that was approved or scheduled for
     /// the old content stops matching it.

@@ -7,7 +7,7 @@ use crate::{
     Session, SingletonExists, SlugClaim, SlugConflict, SortOptions, TrashedRecord, UpdateRecord,
     User,
 };
-use crate::{TotpRecord, WebhookDelivery};
+use crate::{MigrationRewrite, TotpRecord, WebhookDelivery};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -739,6 +739,113 @@ impl PostgresRepository {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs().to_string())
     }
+}
+
+/// Writes a record snapshot inside an open transaction. `Ok(false)` when the record is no
+/// longer at `expected_revision`; nothing is written then.
+async fn rewrite_record_in(
+    transaction: &Transaction<'_>,
+    id: &str,
+    expected_revision: i64,
+    draft_json: &str,
+    published_json: Option<&str>,
+    now: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let row = transaction
+        .query_one(
+            "SELECT revision, published_revision FROM records WHERE id = $1 FOR UPDATE",
+            &[&id],
+        )
+        .await?;
+    let revision: i32 = row.get(0);
+    let published_revision: Option<i32> = row.get(1);
+    if i64::from(revision) != expected_revision {
+        // A newer edit landed after the migration read the record; leave it alone.
+        return Ok(false);
+    }
+    // A rewrite is a new revision: approvals, review requests and schedules made for the old
+    // content no longer match, so they must be made again.
+    let next = revision + 1;
+    transaction
+        .execute(
+            "UPDATE records SET data = $1, updated_at = $2, revision = $3 WHERE id = $4",
+            &[&draft_json, &now, &next, &id],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO record_revisions (record_id, revision, data, created_at)
+             VALUES ($1, $2, $3, $4)",
+            &[&id, &next, &draft_json, &now],
+        )
+        .await?;
+    // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
+    transaction
+        .execute("DELETE FROM slug_claims WHERE record_id = $1", &[&id])
+        .await?;
+    if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+        transaction
+            .execute(
+                "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
+                &[&pub_json, &id, &pub_rev],
+            )
+            .await?;
+    }
+    Ok(true)
+}
+
+/// Writes a translation snapshot inside an open transaction and bumps the record revision,
+/// since translation edits bump it too. `Ok(false)` when the translation is not at
+/// `expected_revision`; nothing is written then.
+async fn rewrite_translation_in(
+    transaction: &Transaction<'_>,
+    record_id: &str,
+    locale: &str,
+    expected_revision: i64,
+    draft_json: &str,
+    published_json: Option<&str>,
+    now: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let changed = transaction
+        .execute(
+            "UPDATE record_translations
+             SET data = $1, published_data = COALESCE($2, published_data), updated_at = $3
+             WHERE record_id = $4 AND locale = $5 AND revision = $6",
+            &[
+                &draft_json,
+                &published_json,
+                &now,
+                &record_id,
+                &locale,
+                &expected_revision,
+            ],
+        )
+        .await?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    // Approval covers the record's revision, which translation edits bump too.
+    transaction
+        .execute(
+            "INSERT INTO record_revisions (record_id, revision, data, created_at)
+             SELECT id, revision + 1, data, $2 FROM records WHERE id = $1",
+            &[&record_id, &now],
+        )
+        .await?;
+    transaction
+        .execute(
+            "UPDATE records SET revision = revision + 1 WHERE id = $1",
+            &[&record_id],
+        )
+        .await?;
+    // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
+    transaction
+        .execute(
+            "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
+            &[&record_id, &locale],
+        )
+        .await?;
+    Ok(true)
 }
 
 #[async_trait]
@@ -3425,48 +3532,19 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let row = transaction
-            .query_one(
-                "SELECT revision, published_revision FROM records WHERE id = $1 FOR UPDATE",
-                &[&id],
-            )
-            .await?;
-        let revision: i32 = row.get(0);
-        let published_revision: Option<i32> = row.get(1);
-        if i64::from(revision) != expected_revision {
-            // A newer edit landed after the migration read the record; leave it alone.
-            return Ok(false);
+        let written = rewrite_record_in(
+            &transaction,
+            id,
+            expected_revision,
+            &draft_json,
+            published_json.as_deref(),
+            &now,
+        )
+        .await?;
+        if written {
+            transaction.commit().await?;
         }
-        // A rewrite is a new revision: approvals, review requests and schedules made for
-        // the old content no longer match, so they must be made again.
-        let next = revision + 1;
-        transaction
-            .execute(
-                "UPDATE records SET data = $1, updated_at = $2, revision = $3 WHERE id = $4",
-                &[&draft_json, &now, &next, &id],
-            )
-            .await?;
-        transaction
-            .execute(
-                "INSERT INTO record_revisions (record_id, revision, data, created_at)
-                 VALUES ($1, $2, $3, $4)",
-                &[&id, &next, &draft_json, &now],
-            )
-            .await?;
-        // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
-        transaction
-            .execute("DELETE FROM slug_claims WHERE record_id = $1", &[&id])
-            .await?;
-        if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
-            transaction
-                .execute(
-                    "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
-                    &[&pub_json, &id, &pub_rev],
-                )
-                .await?;
-        }
-        transaction.commit().await?;
-        Ok(true)
+        Ok(written)
     }
 
     async fn rewrite_translation_snapshots(
@@ -3480,46 +3558,98 @@ impl Repository for PostgresRepository {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
-        let client = self.conn.lock().await;
-        let changed = client
+        let mut client = self.conn.lock().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let written = rewrite_translation_in(
+            &transaction,
+            record_id,
+            locale,
+            expected_revision,
+            &draft_json,
+            published_json.as_deref(),
+            &now,
+        )
+        .await?;
+        if written {
+            transaction.commit().await?;
+        }
+        Ok(written)
+    }
+
+    async fn apply_migration(
+        &self,
+        migration: &AppliedMigration,
+        rewrites: &[MigrationRewrite],
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let now = Self::now()?;
+        let mut client = self.conn.lock().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        for rewrite in rewrites {
+            let written = match rewrite {
+                MigrationRewrite::Translation {
+                    record_id,
+                    locale,
+                    expected_revision,
+                    draft,
+                    published,
+                } => {
+                    rewrite_translation_in(
+                        &transaction,
+                        record_id,
+                        locale,
+                        *expected_revision,
+                        &serde_json::to_string(draft)?,
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref(),
+                        &now,
+                    )
+                    .await?
+                }
+                MigrationRewrite::Record {
+                    id,
+                    expected_revision,
+                    draft,
+                    published,
+                } => {
+                    rewrite_record_in(
+                        &transaction,
+                        id,
+                        *expected_revision,
+                        &serde_json::to_string(draft)?,
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref(),
+                        &now,
+                    )
+                    .await?
+                }
+            };
+            if !written {
+                // Dropping the transaction rolls back the rewrites already made.
+                return Ok(false);
+            }
+        }
+        transaction
             .execute(
-                "UPDATE record_translations
-                 SET data = $1, published_data = COALESCE($2, published_data), updated_at = $3
-                 WHERE record_id = $4 AND locale = $5 AND revision = $6",
-                &[
-                    &draft_json,
-                    &published_json,
-                    &now,
-                    &record_id,
-                    &locale,
-                    &expected_revision,
-                ],
+                "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES ($1, $2, $3)",
+                &[&migration.id, &migration.checksum, &migration.applied_at],
             )
             .await?;
-        if changed > 0 {
-            // Approval covers the record's revision, which translation edits bump too.
-            client
-                .execute(
-                    "INSERT INTO record_revisions (record_id, revision, data, created_at)
-                     SELECT id, revision + 1, data, $2 FROM records WHERE id = $1",
-                    &[&record_id, &now],
-                )
-                .await?;
-            client
-                .execute(
-                    "UPDATE records SET revision = revision + 1 WHERE id = $1",
-                    &[&record_id],
-                )
-                .await?;
-            // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
-            client
-                .execute(
-                    "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
-                    &[&record_id, &locale],
-                )
-                .await?;
-        }
-        Ok(changed > 0)
+        transaction.commit().await?;
+        Ok(true)
     }
 }
 
@@ -3648,6 +3778,13 @@ mod tests {
             open_in_schema(&conn_str, &schema).await,
             open_in_schema(&conn_str, &schema).await,
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn a_migration_commits_all_its_rewrites_or_none() {
+        let repo = test_repo().await;
+        crate::verify_migration_commits_all_or_none(&repo).await;
     }
 
     #[tokio::test]
