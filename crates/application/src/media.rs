@@ -682,6 +682,11 @@ impl MediaStore {
         let Some(bytes) = fetched else {
             return false;
         };
+        // Cache only what is the original we stored: same content type, size limit
+        // respected. A mismatched or oversized object is never written locally.
+        if MediaKind::sniff(&bytes) != Some(kind) || bytes.len() > self.max_bytes {
+            return false;
+        }
         if let Some(parent) = path.parent() {
             if tokio::fs::create_dir_all(parent).await.is_err() {
                 return false;
