@@ -2887,3 +2887,301 @@ forms:
         assert_eq!(actual, expected, "{username} on {path}");
     }
 }
+
+/// Every admin record POST route for one record id.
+fn admin_record_post_uris(id: &str) -> Vec<String> {
+    vec![
+        format!("/admin/records/{id}/publish"),
+        format!("/admin/records/{id}/unpublish"),
+        format!("/admin/records/{id}/review/request"),
+        format!("/admin/records/{id}/duplicate"),
+        format!("/admin/records/{id}/schedule"),
+        format!("/admin/records/{id}/discard"),
+        format!("/admin/records/{id}/revisions/1/restore"),
+        format!("/admin/records/{id}/drawer"),
+        format!("/admin/records/{id}/edit"),
+    ]
+}
+
+/// Every admin record POST route is refused for a custom role without grants, with a valid
+/// CSRF token, so the refusal comes from the role rather than the CSRF check. An editor
+/// holding the same token and record is accepted by the first route, which shows the token
+/// itself is good.
+#[tokio::test]
+async fn custom_role_without_grants_is_refused_on_every_admin_record_post() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    for (id, username, role) in [
+        ("u-reader", "reader", Role::Custom("reader".to_string())),
+        ("u-editor", "editor", Role::Editor),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: password_hash.clone(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Unpublished secret"}),
+        )
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+
+    let (reader_cookie, reader_csrf) = auth::create_browser_session(repo.as_ref(), "u-reader")
+        .await
+        .unwrap();
+    let (editor_cookie, editor_csrf) = auth::create_browser_session(repo.as_ref(), "u-editor")
+        .await
+        .unwrap();
+    let post = |cookie: &str, uri: String, body: String| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::COOKIE, format!("seder_session={cookie}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // Control: the editor's token is accepted on a record of its own, so the token is valid
+    // and the reader's refusals below come from the role.
+    let control_article = service
+        .create_draft("articles", serde_json::json!({"title": "Control"}))
+        .await
+        .unwrap();
+    let control = router
+        .clone()
+        .oneshot(post(
+            &editor_cookie,
+            format!("/admin/records/{}/publish", control_article.id),
+            format!("csrf_token={editor_csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        !control.status().is_client_error(),
+        "control editor publish refused: {}",
+        control.status()
+    );
+
+    let gated = admin_record_post_uris;
+    let mut failures = Vec::new();
+    for uri in gated(&article.id) {
+        let response = router
+            .clone()
+            .oneshot(post(
+                &reader_cookie,
+                uri.clone(),
+                format!(
+                    "csrf_token={reader_csrf}&revision=1&version=0&publish_at=&unpublish_at=&intent=publish&title=Injected"
+                ),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        if status != StatusCode::FORBIDDEN {
+            failures.push(format!("{uri} -> {status}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "custom role without grants reached admin POST routes:\n{}",
+        failures.join("\n")
+    );
+    let stored = service.preview(&article.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.data["title"], "Unpublished secret",
+        "the draft changed"
+    );
+}
+
+/// An own-only role in the admin: its owner can publish their record, another user of the same
+/// role is refused on every admin record POST route for it, and the title does not change.
+#[tokio::test]
+async fn own_only_role_is_refused_on_other_users_records_in_the_admin() {
+    use storage::{AccessScope, RoleDefinition, RolePermission};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.upsert_role(RoleDefinition {
+        slug: "copywriter".to_string(),
+        name: "Copywriter".to_string(),
+        description: "Own drafts only.".to_string(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(RolePermission {
+        role_slug: "copywriter".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: AccessScope::Own,
+        read_scope: AccessScope::Own,
+        update_scope: AccessScope::Own,
+        delete_scope: AccessScope::Own,
+        publish_scope: AccessScope::Own,
+        approve_scope: AccessScope::None,
+        request_review_scope: AccessScope::Own,
+        field_rules: Default::default(),
+    })
+    .await
+    .unwrap();
+    for (id, username) in [("u-alice", "alice"), ("u-bob", "bob")] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: password_hash.clone(),
+            role: Role::Custom("copywriter".to_string()),
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let article = service
+        .create_draft_by(
+            "articles",
+            serde_json::json!({"title": "Alice secret"}),
+            Some("u-alice".to_string()),
+        )
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let (alice_cookie, alice_csrf) = auth::create_browser_session(repo.as_ref(), "u-alice")
+        .await
+        .unwrap();
+    let (bob_cookie, bob_csrf) = auth::create_browser_session(repo.as_ref(), "u-bob")
+        .await
+        .unwrap();
+    let post = |cookie: &str, uri: String, body: String| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::COOKIE, format!("seder_session={cookie}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let form = |csrf: &str| {
+        format!("csrf_token={csrf}&revision=1&version=0&publish_at=&unpublish_at=&intent=publish&title=Injected")
+    };
+
+    // The owner is not blocked by her own role.
+    let owner = router
+        .clone()
+        .oneshot(post(
+            &alice_cookie,
+            format!("/admin/records/{}/publish", article.id),
+            form(&alice_csrf),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        !owner.status().is_client_error(),
+        "owner refused on her own record: {}",
+        owner.status()
+    );
+
+    let mut failures = Vec::new();
+    for uri in admin_record_post_uris(&article.id) {
+        let response = router
+            .clone()
+            .oneshot(post(&bob_cookie, uri.clone(), form(&bob_csrf)))
+            .await
+            .unwrap();
+        let status = response.status();
+        if status != StatusCode::FORBIDDEN {
+            failures.push(format!("{uri} -> {status}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "own-only role reached another user's record in the admin:\n{}",
+        failures.join("\n")
+    );
+    let stored = service.preview(&article.id).await.unwrap().unwrap();
+    assert_eq!(stored.data["title"], "Alice secret", "the draft changed");
+}
