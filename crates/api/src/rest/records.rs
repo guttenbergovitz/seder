@@ -529,7 +529,7 @@ pub(super) async fn create_content(
         .await;
     if payload.publish {
         if let Err(error) = state.service.publish_snapshot(&record).await {
-            return map_app_error(error);
+            return super::publish_after_save_error(record.revision, &record.id, error);
         }
         state
             .service
@@ -640,7 +640,7 @@ pub(super) async fn update_content(
         .await;
     if payload.publish {
         if let Err(error) = state.service.publish_snapshot(&record).await {
-            return map_app_error(error);
+            return super::publish_after_save_error(record.revision, &record.id, error);
         }
         state
             .service
@@ -666,7 +666,7 @@ pub(super) async fn update_content(
 /// Reads `If-Match` for an optimistic-concurrency check. `*` asks for no revision check.
 /// Anything else must be a quoted or bare revision number, so a malformed precondition
 /// is refused rather than silently dropped.
-fn parse_if_match(headers: &HeaderMap) -> Result<Option<i64>, Box<Response>> {
+pub(super) fn parse_if_match(headers: &HeaderMap) -> Result<Option<i64>, Box<Response>> {
     let Some(value) = headers.get(header::IF_MATCH) else {
         return Ok(None);
     };

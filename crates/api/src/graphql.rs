@@ -447,6 +447,7 @@ impl MutationRoot {
         publish: Option<bool>,
     ) -> Result<Document> {
         let service = ctx.data::<Arc<ContentService>>()?;
+        warn_implicit_publish(ctx, publish);
         let (actor_id, policy) =
             resolve_graphql_policy(ctx, service, &record_type, Action::Create).await?;
         if publish.unwrap_or(true) {
@@ -470,10 +471,7 @@ impl MutationRoot {
             .await
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {
-            service
-                .publish_snapshot(&record)
-                .await
-                .map_err(|error| error.to_string())?;
+            publish_after_save(service, &record).await?;
         }
         let mut resolved = service
             .resolve_record(record)
@@ -496,6 +494,7 @@ impl MutationRoot {
         expected_revision: Option<i64>,
     ) -> Result<Document> {
         let service = ctx.data::<Arc<ContentService>>()?;
+        warn_implicit_publish(ctx, publish);
         let existing = service
             .preview(&id)
             .await
@@ -536,10 +535,7 @@ impl MutationRoot {
             .await
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {
-            service
-                .publish_snapshot(&record)
-                .await
-                .map_err(|error| error.to_string())?;
+            publish_after_save(service, &record).await?;
         }
         let mut resolved = service
             .resolve_record(record)
@@ -578,7 +574,14 @@ impl MutationRoot {
             .map_err(|error| error.to_string().into())
     }
 
-    async fn publish_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
+    /// Publishes the current draft. Pass `expectedRevision` (the revision the client
+    /// read or got back from a save) to refuse publishing if the draft has moved on.
+    async fn publish_document(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        expected_revision: Option<i64>,
+    ) -> Result<bool> {
         let service = ctx.data::<Arc<ContentService>>()?;
         if let Some(existing) = service
             .preview(&id)
@@ -600,10 +603,11 @@ impl MutationRoot {
         } else {
             require_action(ctx, Action::Publish)?;
         }
-        service
-            .publish(&id)
-            .await
-            .map_err(|error| error.to_string().into())
+        let outcome = match expected_revision {
+            Some(revision) => service.publish_expected(&id, revision).await,
+            None => service.publish(&id).await,
+        };
+        outcome.map_err(|error| error.to_string().into())
     }
 
     /// Sets or clears the publication schedule of a draft (ADR 0085 approval rules apply).
@@ -795,6 +799,8 @@ pub struct DocumentAlternate {
 #[graphql(complex)]
 pub struct Document {
     pub id: String,
+    /// Draft revision. Pass it back as `expectedRevision` to refuse a stale write or publish.
+    pub revision: i64,
     #[graphql(name = "type")]
     pub record_type: String,
     pub data: Value,
@@ -889,6 +895,7 @@ impl From<ResolvedRecord> for Document {
         );
         let constants = Value::Object(constants.into_iter().collect());
         Self {
+            revision: record.revision,
             id: record.id,
             record_type: record.record_type,
             data: record.data,
@@ -925,4 +932,31 @@ pub struct ValidationResult {
 pub struct FieldError {
     pub path: String,
     pub message: String,
+}
+
+/// Publishes a draft that was just saved. The save already happened, so a failure
+/// reports the saved revision and the way to retry, instead of a bare error.
+async fn publish_after_save(service: &ContentService, record: &storage::Record) -> Result<()> {
+    service.publish_snapshot(record).await.map_err(|error| {
+        format!(
+            "Draft saved as revision {rev}, but publishing failed: {error}. Retry with \
+         publishDocument(id: \"{id}\", expectedRevision: {rev}).",
+            rev = record.revision,
+            id = record.id,
+        )
+        .into()
+    })
+}
+
+/// Compatibility window: `createDocument` and `updateDocument` publish when `publish`
+/// is omitted, unlike REST and MCP. The default flips to "do not publish" in the next
+/// minor release. Until then the response says so, so clients can pass `publish`.
+fn warn_implicit_publish(ctx: &Context<'_>, publish: Option<bool>) {
+    if publish.is_none() {
+        ctx.append_http_header(
+            "Warning",
+            "299 seder \"publish omitted: createDocument/updateDocument publish by default; \
+         pass publish explicitly. The default changes in the next minor release\"",
+        );
+    }
 }
