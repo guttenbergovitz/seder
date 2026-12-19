@@ -28,6 +28,21 @@ use graphql::{AuthenticatedRole, MutationAccess, MutationRoot, QueryRoot};
 
 pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
+/// Every subcommand `main` handles before starting the server. A word not listed here is
+/// refused, so a mistyped command never starts the server. A test checks this list against
+/// the handlers, so a new subcommand cannot be left out.
+const SUBCOMMANDS: &[&str] = &[
+    "init",
+    "migrate",
+    "schema-plan",
+    "content",
+    "codegen",
+    "backup",
+    "roles",
+    "reset-admin",
+    "reset-totp",
+];
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
@@ -92,7 +107,11 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
 
     // Only a bare `seder` starts the server; a mistyped command must not.
     if let Some(unknown) = args.get(1) {
-        return Err(format!("unknown command '{unknown}'; run `seder --help` for usage").into());
+        if !SUBCOMMANDS.contains(&unknown.as_str()) {
+            return Err(
+                format!("unknown command '{unknown}'; run `seder --help` for usage").into(),
+            );
+        }
     }
     let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
@@ -550,5 +569,31 @@ mod switch_tests {
             assert!(parse_switch("X", on).unwrap(), "{on} must enable");
         }
         assert!(parse_switch("ENABLE_PUBLIC_HTML", "of").is_err());
+    }
+}
+
+#[cfg(test)]
+mod subcommand_tests {
+    use super::SUBCOMMANDS;
+
+    /// Every command word `main` handles is in SUBCOMMANDS, so none is refused as unknown.
+    #[test]
+    fn every_handled_subcommand_is_accepted() {
+        let source = include_str!("main.rs");
+        let handled: std::collections::BTreeSet<&str> = source
+            .split("Some(\"")
+            .skip(1)
+            .chain(source.split("== Some(\"").skip(1))
+            .filter_map(|chunk| chunk.split('"').next())
+            // Flags such as --help and --version are handled before the list applies.
+            .filter(|word| {
+                !word.starts_with('-') && word.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            })
+            .collect();
+        let missing: Vec<&&str> = handled
+            .iter()
+            .filter(|word| !SUBCOMMANDS.contains(word))
+            .collect();
+        assert!(missing.is_empty(), "handled but not accepted: {missing:?}");
     }
 }
