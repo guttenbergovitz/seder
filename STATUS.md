@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-19
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.47.0
+**Release:** 0.48.0
 
 ## Verified implementation
 
@@ -144,6 +144,6 @@ Known gaps after 0.47.0:
 - PostgreSQL uses a fixed pool of connections (`SEDER_POSTGRES_POOL_SIZE`, default 4), not a
   sized, health-checked pool: a broken connection is not replaced until restart.
 - Webhook and form-notification deliveries are stored in the same transaction as the change
-  that caused them, so a refused change queues nothing. Delivery is at least once: the payload
-  carries no delivery ID, so a receiver must dedupe on `event`, `type`, `id` and `timestamp`.
+  that caused them, so a refused change queues nothing. Delivery is at least once: every retry
+  carries the same `X-Seder-Delivery` header, so a receiver dedupes on that.
 - The admin editor's error paths, and audit event IDs across processes, need work.

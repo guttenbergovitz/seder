@@ -6,6 +6,52 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-19
+
+### Added
+
+- Content and audit list responses report `meta.has_next`, so a client can tell whether another
+  page exists without a count query. ADR 0090 records why `total` is not included yet.
+- `SEDER_POSTGRES_POOL_SIZE` sets the number of PostgreSQL connections kept open (default 4).
+- Each form has `inbox_roles`, a list of roles that may read its inbox. Administrators always may;
+  editors may by default; viewers may only when listed.
+
+### Changed
+
+- Each migration commits as one transaction, in SQLite and PostgreSQL. A failed migration rolls
+  itself back; migrations before it stay applied. Operations inside one migration see each other.
+- Imports validate every base record and translation before any write. Records keep the ID they
+  had in the export; repeated or non-portable IDs are refused.
+- Webhook and form-notification deliveries are stored in the transaction of the change that
+  causes them. A refused change queues nothing.
+- Form submissions are readable by administrators and editors by default. Viewers need `inbox_roles`.
+- `ENABLE_PUBLIC_HTML` and `COOKIE_SECURE` accept `0`, `false`, `no`, `off` (and `1`, `true`,
+  `yes`, `on`). Any other value stops startup.
+- `seder init` refuses to overwrite an existing README, `.env.example` or schema without `--force`.
+  `seder codegen --out` refuses an existing file without `--force`.
+- Repeated YAML keys are refused at every depth. Before, the last of two entries with the same key
+  silently won.
+- `MEDIA_S3_ENDPOINT` must use `https://` (`http://` only for `localhost`) and carry no
+  credentials, query or fragment.
+- The MCP schema view keeps only listed keys. A key added to the schema later is withheld until it
+  is listed.
+- Imports, schema loads and migrations refuse documents larger than 16 MiB.
+
+### Fixed
+
+- Picker options, the content export and the forms CSV read every record. They stopped at 10,000,
+  so a larger type gave partial options or a partial export without an error.
+- Translation slug uniqueness reads every live record, not the first 10,000 of a type.
+- Password reset and deactivation revoke API tokens. Reactivating the account does not restore them.
+- Changing the AI provider no longer carries the stored API key to the new provider.
+- Signed S3 requests are never followed to another host.
+- SMTP passwords and OIDC client secrets no longer appear in `Debug` output.
+- Backups are created owner-only (mode `0600`) before any data is written to them.
+- Migrations rewrite records to a new revision, and a translation rewrite bumps its record's
+  revision, so stale reads are refused.
+- Media crop temporary files use unique names, so concurrent crops cannot corrupt each other.
+- The git mirror is notified after scheduled publications.
+
 ## [0.47.0] - 2026-12-19
 
 ### Changed

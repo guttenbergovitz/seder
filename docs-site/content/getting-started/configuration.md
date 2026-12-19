@@ -25,11 +25,12 @@ switched on. Everything else has a sensible default.
 | `HOST` | `0.0.0.0` | Address to bind. Use `127.0.0.1` to accept local connections only. |
 | `PORT` | `3000` | Listen port. |
 | `DATABASE_URL` | `./data/seder.db` | A `postgres://` or `postgresql://` URL selects PostgreSQL. Any other value is a SQLite file path. `:memory:` gives an ephemeral database. |
+| `SEDER_POSTGRES_POOL_SIZE` | `4` | Connections the PostgreSQL pool keeps open. Requests share them; a value below 1 is ignored. |
 | `SCHEMA_PATH` | `./contenttypes.yaml` | Root schema file. It may `imports:` other files. |
-| `COOKIE_SECURE` | `1` | Adds `Secure` to the session cookie. Set `0` only for plain HTTP on a local machine. |
+| `COOKIE_SECURE` | `1` | Adds `Secure` to the session cookie. Set `0` only for plain HTTP on a local machine. `0`, `false`, `no` and `off` turn it off; any other value stops startup. |
 | `CORS_ALLOWED_ORIGINS` | unset | Comma-separated origins allowed to call `/api/v1`, `/graphql`, `/llms*.txt` and `/media` from a browser. `*` allows any origin. CORS never applies to `/admin`. |
 | `PUBLIC_CACHE_MAX_AGE` | `60` | `max-age` in seconds for public REST responses. `stale-while-revalidate` is five times this value. Set `0` for `no-cache`. A content type can override it with `constants.cache_seconds`. |
-| `ENABLE_PUBLIC_HTML` | `1` | Set `0` to turn off the deprecated server-rendered routes. Use this when your frontend serves every public URL. |
+| `ENABLE_PUBLIC_HTML` | `1` | Set `0` or `off` to turn off the deprecated server-rendered routes. Any other value stops startup. Use this when your frontend serves every public URL. |
 | `TEMPLATE_PATH` | `./themes/default/templates/record.html` | Template for the deprecated HTML routes. Read only when `ENABLE_PUBLIC_HTML` is on. |
 | `ENABLE_COMPONENT_CATALOGUE` | `0` | Set `1` to serve the component catalogue at `/design-system`. |
 | `ENABLE_SCHEMA_EDITOR` | `0` | Set `1` to enable the development-only YAML editor under **Settings**. Do not enable it in production. |
@@ -65,7 +66,7 @@ The complete variable reference is in
 | `MEDIA_PUBLIC_URL` | unset | Origin, such as `https://files.example.org`, from which published documents are linked. Images stay on this server's origin. The same instance must answer on that origin. |
 | `MEDIA_PRESETS` | unset | TOML file of `[presets.<name>]` tables. Replaces the built-in `thumb`, `card`, `large` and `lqip` presets. |
 | `MEDIA_S3_BUCKET` | unset | Turns on S3-compatible storage for originals. The other `MEDIA_S3_*` variables apply once it is set. |
-| `MEDIA_S3_ENDPOINT` | **required** with a bucket | API endpoint, for example `https://<account>.r2.cloudflarestorage.com`. |
+| `MEDIA_S3_ENDPOINT` | **required** with a bucket | API endpoint, for example `https://<account>.r2.cloudflarestorage.com`. Must use `https://`; `http://` is accepted for `localhost` only. No credentials, query or fragment. Signed requests are never redirected. |
 | `MEDIA_S3_ACCESS_KEY_ID`, `MEDIA_S3_SECRET_ACCESS_KEY` | **required** with a bucket | Credentials for the bucket. |
 | `MEDIA_S3_REGION` | `auto` | Signing region. `auto` suits Cloudflare R2. |
 | `MEDIA_S3_PREFIX` | empty | Key prefix inside the bucket, for example `prod`. |

@@ -134,6 +134,10 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
 - **Integrity and visibility fixes (`v0.47.0`):** scheduled publish rechecks approval and slugs,
   SQLite enforces foreign keys, audit IDs are unique across processes, and hidden fields stay out
   of translations, derived values, webhook payloads, exports and MCP schema views.
+- **Transactional and complete (`v0.48.0`):** migrations commit per migration in one transaction,
+  webhook and form deliveries are stored with the change, PostgreSQL uses a connection pool, and
+  pickers, exports and translation slug checks read every record. Operator switches and overwrites
+  are checked, API tokens end with a password reset, and list responses report `has_next` (ADR 0090).
 
 ## Next horizons
 

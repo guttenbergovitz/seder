@@ -90,7 +90,9 @@ seder content import --dir ./content --dry-run
 | `import --dry-run` | Validate and report without writing. |
 
 Export writes one canonical file per record, which is the form used for version control.
-Import validates each file against the current schema before it writes.
+Import validates every file against the current schema before it writes anything. Each record
+keeps the ID it had in the export; a repeated or non-portable ID is refused. A file larger than
+16 MiB is refused.
 
 ## `seder codegen`
 
@@ -104,8 +106,8 @@ seder codegen openapi --out ./openapi.json
 | `ts` | TypeScript declarations for each record type. |
 | `openapi` | An OpenAPI 3.1 document. See [REST API: OpenAPI](@/developer-guide/rest-api.md#openapi) for its coverage. |
 
-Both accept `--out <path>` and `--schema <path>`. Without `--schema`, `SCHEMA_PATH` is
-used.
+Both accept `--out <path>`, `--schema <path>` and `--force`. `--out` refuses an existing file
+unless `--force` is given. Without `--schema`, `SCHEMA_PATH` is used.
 
 ## `seder backup`
 
@@ -117,7 +119,8 @@ seder backup ./backups/seder.db --force
 Creates a consistent SQLite copy while the server runs, using `VACUUM INTO`. It refuses
 to overwrite an existing file unless `--force` is given. It also refuses the live database,
 its `-wal` and `-shm` files, and a missing or empty source. The copy is written to a
-temporary file and renamed into place once it passes an integrity check. Backups are supported for
+temporary file and renamed into place once it passes an integrity check. The file is readable
+by its owner only (mode `0600`). Backups are supported for
 SQLite only. For PostgreSQL, use the database's own tools. See
 [Deployment: backups](@/developer-guide/deployment.md#backups).
 
@@ -153,7 +156,7 @@ read a password from the command line, so it does not appear in shell history. S
 
 ## `seder --version`
 
-Prints `seder` followed by the version, for example `seder 0.47.0`.
+Prints `seder` followed by the version, for example `seder 0.48.0`.
 
 ## Exit status
 
