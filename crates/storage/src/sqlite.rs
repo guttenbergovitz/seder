@@ -3453,9 +3453,10 @@ impl Repository for SqliteRepository {
     async fn rewrite_record_snapshots(
         &self,
         id: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
@@ -3471,6 +3472,11 @@ impl Repository for SqliteRepository {
                 params![&id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            if revision != expected_revision {
+                // A newer edit landed after the migration read the record; writing now
+                // would overwrite it, so nothing is changed.
+                return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+            }
             transaction.execute(
                 "UPDATE records SET data = ?1, updated_at = ?2 WHERE id = ?3",
                 params![&draft_json, &now, &id],
@@ -3486,7 +3492,7 @@ impl Repository for SqliteRepository {
                 )?;
             }
             transaction.commit()?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
+            Ok::<_, Box<dyn Error + Send + Sync>>(true)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -3496,9 +3502,10 @@ impl Repository for SqliteRepository {
         &self,
         record_id: &str,
         locale: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
         let draft_json = serde_json::to_string(draft)?;
@@ -3509,13 +3516,20 @@ impl Repository for SqliteRepository {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE record_translations
                  SET data = ?1, published_data = COALESCE(?2, published_data), updated_at = ?3
-                 WHERE record_id = ?4 AND locale = ?5",
-                params![&draft_json, &published_json, &now, &record_id, &locale],
+                 WHERE record_id = ?4 AND locale = ?5 AND revision = ?6",
+                params![
+                    &draft_json,
+                    &published_json,
+                    &now,
+                    &record_id,
+                    &locale,
+                    expected_revision
+                ],
             )?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -4205,4 +4219,58 @@ fn webhook_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeli
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
     })
+}
+
+#[cfg(test)]
+mod migration_rewrite_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn migration_rewrite_refuses_to_overwrite_a_newer_revision() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let created = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "First"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        // The record moves on to a newer revision after the migration read it.
+        let newer = repo
+            .update_checked_revision(
+                &created.id,
+                &UpdateRecord {
+                    data: json!({"title": "Newer edit"}),
+                },
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!repo
+            .rewrite_record_snapshots(
+                &created.id,
+                created.revision,
+                &json!({"title": "Migrated"}),
+                None
+            )
+            .await
+            .unwrap());
+        let current = repo.read(&created.id).await.unwrap().unwrap();
+        assert_eq!(current.data, json!({"title": "Newer edit"}));
+        assert!(repo
+            .rewrite_record_snapshots(
+                &created.id,
+                newer.revision,
+                &json!({"title": "Migrated"}),
+                None
+            )
+            .await
+            .unwrap());
+    }
 }

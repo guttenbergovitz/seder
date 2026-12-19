@@ -234,14 +234,18 @@ async fn apply_operation(
                     if t_changed {
                         translations_updated += 1;
                         if !dry_run {
-                            repository
+                            let written = repository
                                 .rewrite_translation_snapshots(
                                     &record.id,
                                     &translation.locale,
+                                    translation.revision,
                                     &t_draft,
                                     t_pub.as_ref(),
                                 )
                                 .await?;
+                            if !written {
+                                return Err(changed_during_migration(&record.id).into());
+                            }
                         }
                     }
                 }
@@ -267,14 +271,18 @@ async fn apply_operation(
                     if t_changed {
                         translations_updated += 1;
                         if !dry_run {
-                            repository
+                            let written = repository
                                 .rewrite_translation_snapshots(
                                     &record.id,
                                     &translation.locale,
+                                    translation.revision,
                                     &t_draft,
                                     t_pub.as_ref(),
                                 )
                                 .await?;
+                            if !written {
+                                return Err(changed_during_migration(&record.id).into());
+                            }
                         }
                     }
                 }
@@ -329,14 +337,18 @@ async fn apply_operation(
                         if t_changed {
                             translations_updated += 1;
                             if !dry_run {
-                                repository
+                                let written = repository
                                     .rewrite_translation_snapshots(
                                         &record.id,
                                         &translation.locale,
+                                        translation.revision,
                                         &t_draft,
                                         t_pub.as_ref(),
                                     )
                                     .await?;
+                                if !written {
+                                    return Err(changed_during_migration(&record.id).into());
+                                }
                             }
                         }
                     }
@@ -349,14 +361,26 @@ async fn apply_operation(
         if record_changed {
             records_updated += 1;
             if !dry_run {
-                repository
-                    .rewrite_record_snapshots(&record.id, &draft, published.as_ref())
+                let written = repository
+                    .rewrite_record_snapshots(
+                        &record.id,
+                        record.revision,
+                        &draft,
+                        published.as_ref(),
+                    )
                     .await?;
+                if !written {
+                    return Err(changed_during_migration(&record.id).into());
+                }
             }
         }
     }
 
     Ok((records_updated, translations_updated))
+}
+
+fn changed_during_migration(id: &str) -> String {
+    format!("record '{id}' changed while the migration ran; nothing was written for it, rerun the migration")
 }
 
 /// Rejects an operation that contradicts the schema it runs against. Disabling

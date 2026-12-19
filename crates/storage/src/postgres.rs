@@ -3124,9 +3124,10 @@ impl Repository for PostgresRepository {
     async fn rewrite_record_snapshots(
         &self,
         id: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
@@ -3144,6 +3145,10 @@ impl Repository for PostgresRepository {
             .await?;
         let revision: i32 = row.get(0);
         let published_revision: Option<i32> = row.get(1);
+        if i64::from(revision) != expected_revision {
+            // A newer edit landed after the migration read the record; leave it alone.
+            return Ok(false);
+        }
         transaction
             .execute(
                 "UPDATE records SET data = $1, updated_at = $2 WHERE id = $3",
@@ -3165,29 +3170,37 @@ impl Repository for PostgresRepository {
                 .await?;
         }
         transaction.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn rewrite_translation_snapshots(
         &self,
         record_id: &str,
         locale: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
         let client = self.conn.lock().await;
-        client
+        let changed = client
             .execute(
                 "UPDATE record_translations
                  SET data = $1, published_data = COALESCE($2, published_data), updated_at = $3
-                 WHERE record_id = $4 AND locale = $5",
-                &[&draft_json, &published_json, &now, &record_id, &locale],
+                 WHERE record_id = $4 AND locale = $5 AND revision = $6",
+                &[
+                    &draft_json,
+                    &published_json,
+                    &now,
+                    &record_id,
+                    &locale,
+                    &expected_revision,
+                ],
             )
             .await?;
-        Ok(())
+        Ok(changed > 0)
     }
 }
 

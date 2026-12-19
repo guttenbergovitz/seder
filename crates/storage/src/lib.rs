@@ -939,22 +939,25 @@ pub trait Repository: Send + Sync {
         migration: &AppliedMigration,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
     /// Rewrites a record's draft data and (when present) its published revision snapshot
-    /// in place during an explicit schema data migration (ADR 0016).
+    /// in place during an explicit schema data migration (ADR 0016). Returns `false`
+    /// without writing when the record is no longer at `expected_revision`.
     async fn rewrite_record_snapshots(
         &self,
         id: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Rewrites a translation row's draft and published overlay snapshots in place
     /// during an explicit schema data migration (ADR 0016).
     async fn rewrite_translation_snapshots(
         &self,
         record_id: &str,
         locale: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(
