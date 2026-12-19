@@ -24,8 +24,26 @@ pub struct Change {
 
 /// The stored, comparable form of a registry. Comments and formatting in
 /// the YAML do not affect it; declaration order does.
+///
+/// Operator settings stay out of it: webhook signing secrets and target URLs, form
+/// notification targets, and preview URL templates can hold credentials. Schema changes
+/// concern types and fields, which this form keeps. Both sides of a comparison go through
+/// the same function, so older stored definitions compare as they did.
 pub fn normalised(registry: &Registry) -> Result<String, serde_json::Error> {
-    serde_json::to_string(registry)
+    let mut stored = registry.clone();
+    stored.webhooks.clear();
+    stored.forms.clear();
+    for types in [
+        &mut stored.collections,
+        &mut stored.singletons,
+        &mut stored.taxonomies,
+        &mut stored.components,
+    ] {
+        for record_type in types.values_mut() {
+            record_type.preview_url = None;
+        }
+    }
+    serde_json::to_string(&stored)
 }
 
 /// Lists the differences between `old` and `new`, by record type and field.
@@ -266,5 +284,45 @@ mod tests {
                 ("posts".to_string(), ChangeKind::Safe)
             ]
         );
+    }
+
+    #[test]
+    fn normalised_form_leaves_out_operator_secrets_and_matches_older_stored_definitions() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    preview_url: "https://site.example.test/preview?token=preview-secret"
+    fields:
+      title: {type: text}
+forms:
+  contact:
+    name: Contact
+    notify: {to: ["ops@example.test"]}
+    webhook_url: "https://hooks.example/?token=form-secret"
+    fields:
+      email: {type: text}
+webhooks:
+  - name: deploy
+    url: "https://hooks.example/deploy"
+    events: [record.published]
+    secret: "hmac-secret-value"
+"#;
+        let registry = Registry::from_yaml(yaml).unwrap();
+        let stored = normalised(&registry).unwrap();
+        for leaked in [
+            "hmac-secret-value",
+            "form-secret",
+            "ops@example.test",
+            "preview-secret",
+        ] {
+            assert!(!stored.contains(leaked), "stored form leaks {leaked}");
+        }
+        // A definition stored by an earlier version still contains the secrets; it must
+        // compare equal to the same schema, so upgrading does not look like a change.
+        let older: Registry =
+            serde_json::from_str(&serde_json::to_string(&registry).unwrap()).unwrap();
+        assert_eq!(normalised(&older).unwrap(), stored);
     }
 }

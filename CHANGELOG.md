@@ -13,6 +13,7 @@ to the product contract.
   are computed from translation data with hidden fields removed, and the GraphQL localised
   document query applies the public view after resolution.
 - Public webhook payloads leave out fields marked `hidden_from_public`.
+- The stored schema copy no longer holds webhook signing secrets, webhook URLs, form notification targets or preview URL templates. Copies written by earlier versions keep them until the next schema checkpoint is written; rotate any secret that may have been exposed.
 - MCP schema views (`seder://schema`, `seder://schema/{type}`, `describe_content_type`) no longer expose form notification recipients, webhook URLs, constants, permissions or preview URL templates to any token.
 - SQLite enforces foreign keys, as PostgreSQL already did. A session or role link to a missing
   user or role is refused, and deleting a user removes its sessions. SQLite also waits up to five
