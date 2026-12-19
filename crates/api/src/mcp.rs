@@ -1181,6 +1181,46 @@ webhooks:
         }
     }
 
+    #[tokio::test]
+    async fn mcp_published_reads_leave_out_hidden_fields() {
+        const SECRET: &str = "mcp-matrix-secret";
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+      internal_notes: {type: text, searchable: true}
+    permissions:
+      hidden_from_public: [internal_notes]
+"#;
+        let (app, repo, _editor, viewer) = test_app_with(yaml).await;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let service = ContentService::new(registry, repo.clone());
+        let article = service
+            .create_draft(
+                "articles",
+                json!({"title": "MCP Title", "slug": "mcp-title", "internal_notes": SECRET}),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&article.id).await.unwrap());
+
+        let (status, body) = mcp_call(
+            &app,
+            &viewer,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read",
+                   "params": {"uri": format!("seder://content/articles/{}", article.id)}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = body.to_string();
+        assert!(text.contains("MCP Title"), "{text}");
+        assert!(!text.contains(SECRET), "MCP published read leaked: {text}");
+    }
+
     async fn mcp_call(app: &Router, token: &str, body: Value) -> (StatusCode, Value) {
         let response = app
             .clone()
