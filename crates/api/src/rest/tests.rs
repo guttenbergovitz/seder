@@ -3888,3 +3888,164 @@ fn every_rest_route_is_covered_by_a_matrix_or_excluded_on_purpose() {
         "matrix lists routes that no longer exist: {stale:?}"
     );
 }
+
+/// Public queries cannot match, order or filter by a relation held in a hidden field, over
+/// REST or GraphQL. A visible relation to the same target still matches.
+#[tokio::test]
+async fn public_references_predicates_and_sorts_ignore_hidden_relations() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+taxonomies:
+  topics:
+    name: Topics
+    singular_name: Topic
+    fields:
+      name: {type: text, required: true}
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    permissions:
+      hidden_from_public: [topic]
+    fields:
+      title: {type: text, required: true}
+      topic: {type: relation, to: topics}
+      section: {type: relation, to: topics}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let mut topic_ids = Vec::new();
+    for name in ["Alpha", "Beta"] {
+        let topic = service
+            .create_draft("topics", json!({"name": name}))
+            .await
+            .unwrap();
+        assert!(service.publish(&topic.id).await.unwrap());
+        topic_ids.push(topic.id);
+    }
+    let (alpha, beta) = (topic_ids[0].clone(), topic_ids[1].clone());
+    // A: hidden topic Alpha, visible section Beta. B: hidden topic Beta, visible section Alpha.
+    for (title, topic, section) in [("First", &alpha, &beta), ("Second", &beta, &alpha)] {
+        let article = service
+            .create_draft(
+                "articles",
+                json!({"title": title, "topic": topic, "section": section}),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&article.id).await.unwrap());
+    }
+
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let gql_exec = gql.clone();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let titles = |body: &Value| -> Vec<String> {
+        let mut titles: Vec<String> = body["items"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .filter_map(|item| item["data"]["title"].as_str().map(str::to_string))
+            .collect();
+        titles.sort();
+        titles
+    };
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            let (status, _, body) = send_json(
+                &app,
+                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+            body
+        }
+    };
+    let enc = |raw: &str| -> String {
+        raw.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let gql_titles = |query: String| {
+        let gql_exec = gql_exec.clone();
+        async move {
+            let response = gql_exec.execute(async_graphql::Request::new(query)).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            let data = response.data.into_json().unwrap();
+            let mut titles: Vec<String> = data["listDocuments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["data"]["title"].as_str().map(str::to_string))
+                .collect();
+            titles.sort();
+            titles
+        }
+    };
+
+    // The visible section matches; the hidden topic must not.
+    let by_section = get(format!("/api/v1/content/articles?references_id={beta}")).await;
+    assert_eq!(titles(&by_section), vec!["First".to_string()]);
+    let by_hidden = get(format!("/api/v1/content/articles?references_id={alpha}")).await;
+    assert_eq!(titles(&by_hidden), vec!["Second".to_string()]);
+
+    // A predicate on the hidden relation matches nothing.
+    let predicate = enc(&format!(
+        r#"[{{"field":"topic","operator":"eq","value":"{alpha}"}}]"#
+    ));
+    let by_predicate = get(format!("/api/v1/content/articles?predicates={predicate}")).await;
+    assert!(titles(&by_predicate).is_empty(), "{by_predicate}");
+
+    // Sorting on the hidden relation gives the unsorted order.
+    let unsorted = get("/api/v1/content/articles?limit=10".to_string()).await;
+    let sorted = get("/api/v1/content/articles?limit=10&sort=topic".to_string()).await;
+    let ids = |body: &Value| -> Vec<String> {
+        body["items"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .filter_map(|item| item["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(
+        ids(&sorted),
+        ids(&unsorted),
+        "sorting on a hidden relation reordered the list"
+    );
+
+    // GraphQL applies the same rule to references.
+    let by_section = gql_titles(format!(
+        r#"{{ listDocuments(type: "articles", options: {{referencesId: "{beta}"}}) {{ data }} }}"#
+    ))
+    .await;
+    assert_eq!(by_section, vec!["First".to_string()]);
+    let by_hidden = gql_titles(format!(
+        r#"{{ listDocuments(type: "articles", options: {{referencesId: "{alpha}"}}) {{ data }} }}"#
+    ))
+    .await;
+    assert_eq!(by_hidden, vec!["Second".to_string()]);
+}
