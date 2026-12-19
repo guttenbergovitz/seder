@@ -3825,6 +3825,75 @@ async fn non_administrator_roles_are_refused_on_every_settings_page() {
         "non-administrator reached a settings page:\n{}",
         failures.join("\n")
     );
+    // Settings changes need the same administrative right as the pages. Each POST carries a
+    // complete form, so the refusal comes from the role and not from form parsing.
+    let posts: [(&str, &str); 5] = [
+        (
+            "/admin/settings/users/create",
+            "username=probe-user&password=probe-pass-123&role=viewer",
+        ),
+        ("/admin/settings/roles/create", "name=Probe&slug=probe"),
+        ("/admin/settings/mcp", "mode=read_only"),
+        ("/admin/settings/ai", "provider=none"),
+        (
+            "/admin/settings/schema",
+            "version=1&yaml=collections%3A+%7B%7D&intent=save",
+        ),
+    ];
+    // Control: the administrator's role body reaches the handler and is accepted.
+    let (admin_cookie, admin_csrf) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let control = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/settings/roles/create")
+                .header(header::COOKIE, format!("seder_session={admin_cookie}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf_token={admin_csrf}&name=Control&slug=control"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        control.status(),
+        StatusCode::FORBIDDEN,
+        "administrator control refused"
+    );
+
+    let mut post_failures = Vec::new();
+    for user in ["u-editor", "u-viewer", "u-custom"] {
+        let (cookie, csrf) = auth::create_browser_session(repo.as_ref(), user)
+            .await
+            .unwrap();
+        for (uri, fields) in posts {
+            let response = router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::COOKIE, format!("seder_session={cookie}"))
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("csrf_token={csrf}&{fields}")))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if response.status() != StatusCode::FORBIDDEN {
+                post_failures.push(format!("{user} POST {uri} -> {}", response.status()));
+            }
+        }
+    }
+    assert!(
+        post_failures.is_empty(),
+        "non-administrator changed a setting:\n{}",
+        post_failures.join("\n")
+    );
 }
 
 /// A role that may read every article but has no right to a hidden field gets no value of
@@ -3980,4 +4049,156 @@ collections:
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Creating, bulk-changing and drawer-creating records need create or publish rights on the
+/// type. A custom role without grants is refused on each, and the administrator control
+/// creates a record through the same form, so the refusal comes from the role.
+#[tokio::test]
+async fn custom_role_without_grants_is_refused_on_admin_record_creation_routes() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        (
+            "u-outsider",
+            "outsider-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let (admin_cookie, admin_csrf) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let (outsider_cookie, outsider_csrf) =
+        auth::create_browser_session(repo.as_ref(), "u-outsider")
+            .await
+            .unwrap();
+    let post = |cookie: &str, uri: &str, body: String| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::COOKIE, format!("seder_session={cookie}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // Control: the administrator creates a record through the same create route.
+    let response = router
+        .clone()
+        .oneshot(post(
+            &admin_cookie,
+            "/admin/articles",
+            format!("csrf_token={admin_csrf}&title=Control"),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        !response.status().is_client_error(),
+        "administrator control refused: {}",
+        response.status()
+    );
+
+    // An administrator's draft: the outsider may not publish it, so it must stay unpublished.
+    let bulk_target = service
+        .create_draft("articles", serde_json::json!({"title": "Held back"}))
+        .await
+        .unwrap()
+        .id;
+    let before = repo.list("articles", 100, 0).await.unwrap().len();
+    let routes = [
+        (
+            "/admin/articles".to_string(),
+            format!("csrf_token={outsider_csrf}&title=Injected"),
+        ),
+        (
+            "/admin/articles/drawer".to_string(),
+            format!("csrf_token={outsider_csrf}&title=Injected"),
+        ),
+        (
+            "/admin/articles/bulk".to_string(),
+            format!("csrf_token={outsider_csrf}&action=publish&ids={bulk_target}"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (uri, body) in routes {
+        let response = router
+            .clone()
+            .oneshot(post(&outsider_cookie, &uri, body))
+            .await
+            .unwrap();
+        // Create routes refuse the whole request. Bulk answers per record, so it redirects,
+        // and the record check below is what shows it changed nothing.
+        let expected = if uri.ends_with("/bulk") {
+            StatusCode::SEE_OTHER
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        if response.status() != expected {
+            failures.push(format!("{uri} -> {}", response.status()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let after = repo.list("articles", 100, 0).await.unwrap().len();
+    assert_eq!(before, after, "a refused request created a record");
+    assert!(
+        repo.read_published(&bulk_target).await.unwrap().is_none(),
+        "a refused bulk publish published the record"
+    );
 }
