@@ -582,10 +582,7 @@ impl MediaStore {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             }
             // Unique per call, so concurrent crops of one image never share a temp file.
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let tmp = dst.with_extension(format!("{}-{nonce}.partial.png", std::process::id()));
+            let tmp = dst.with_extension(format!("{}.partial.png", unique_suffix()));
             sub.save_with_format(&tmp, image::ImageFormat::Png)
                 .map_err(|error| error.to_string())?;
             std::fs::rename(&tmp, &dst).map_err(|error| error.to_string())?;
