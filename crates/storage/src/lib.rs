@@ -641,6 +641,14 @@ pub trait Repository: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
+    /// IDs of the live records of a type whose draft, published revision or any
+    /// translation text contains `needle` as a plain substring. A superset filter for
+    /// slug lookups: callers still check the resolved value.
+    async fn record_ids_mentioning(
+        &self,
+        record_type: &str,
+        needle: &str,
+    ) -> Result<Vec<String>, Box<dyn Error + Send + Sync>>;
     async fn list(
         &self,
         record_type: &str,
@@ -1677,4 +1685,62 @@ pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
     let stored = repo.review_state("rec-review").await.unwrap().unwrap();
     assert_eq!(stored.status, ReviewStatus::Approved);
     assert_eq!(stored.decided_by.as_deref(), Some("editor"));
+}
+
+/// Storage contract for slug prefiltering: the live records whose text contains a value,
+/// in any draft, published revision or translation, and nothing else.
+#[cfg(test)]
+pub(crate) async fn verify_record_ids_mentioning(repo: &dyn Repository) {
+    use serde_json::json;
+    let draft_only = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "A", "slug": "needle-draft"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let translated = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "B", "slug": "other"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    repo.upsert_translation(
+        &translated.id,
+        "pl",
+        &json!({"slug": "needle-pl"}),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert!(repo
+        .publish_translation(&translated.id, "pl", Vec::new(), None)
+        .await
+        .unwrap());
+    let unrelated = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "C", "slug": "elsewhere"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let ids = repo.record_ids_mentioning("pages", "needle").await.unwrap();
+    assert!(ids.contains(&draft_only.id), "{ids:?}");
+    assert!(ids.contains(&translated.id), "{ids:?}");
+    assert!(!ids.contains(&unrelated.id), "{ids:?}");
+    assert!(repo
+        .record_ids_mentioning("articles", "needle")
+        .await
+        .unwrap()
+        .is_empty());
 }

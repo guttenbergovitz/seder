@@ -100,12 +100,22 @@ impl ContentService {
             && definition.localisation_policy().mode
                 != schema::localisation::LocalisationMode::Shared;
         if uses_policy_localisation {
-            let records = self.all_records(record_type, false).await?;
-            for record in records {
-                if let Some(resolved) = self
-                    .public_record_view_localized(&record.id, locale)
+            // A slug with no JSON escaping appears verbatim in the stored text, so the
+            // storage prefilter cannot miss it. Other slugs fall back to a full read.
+            let ids = if slug_needs_no_escaping(slug) {
+                self.repository
+                    .record_ids_mentioning(record_type, slug)
+                    .await
+                    .map_err(ApplicationError::Storage)?
+            } else {
+                self.all_records(record_type, false)
                     .await?
-                {
+                    .into_iter()
+                    .map(|record| record.id)
+                    .collect()
+            };
+            for id in ids {
+                if let Some(resolved) = self.public_record_view_localized(&id, locale).await? {
                     if resolved.record.data.get(slug_field).and_then(Value::as_str) == Some(slug) {
                         return Ok(Some(resolved));
                     }
@@ -690,6 +700,15 @@ fn option_list(
         })
         .take(limit)
         .collect()
+}
+
+/// True when `value` is stored in JSON exactly as written, so a substring search of the
+/// stored text finds it. Quotes, backslashes and control characters are escaped in JSON.
+fn slug_needs_no_escaping(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c != '"' && c != '\\' && !c.is_control())
 }
 
 /// Rows fetched per storage call when a whole type is read.

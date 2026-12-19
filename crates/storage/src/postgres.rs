@@ -639,6 +639,31 @@ impl PostgresRepository {
 
 #[async_trait]
 impl Repository for PostgresRepository {
+    async fn record_ids_mentioning(
+        &self,
+        record_type: &str,
+        needle: &str,
+    ) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn
+            .query(
+                "SELECT r.id FROM records r
+                 WHERE r.type = $1 AND r.deleted_at IS NULL AND (
+                     strpos(r.data, $2) > 0
+                     OR EXISTS (SELECT 1 FROM record_revisions v
+                                WHERE v.record_id = r.id AND v.revision = r.published_revision
+                                  AND strpos(v.data, $2) > 0)
+                     OR EXISTS (SELECT 1 FROM record_translations t
+                                WHERE t.record_id = r.id
+                                  AND (strpos(t.data, $2) > 0
+                                       OR strpos(COALESCE(t.published_data, ''), $2) > 0))
+                 ) ORDER BY r.id",
+                &[&record_type, &needle],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    }
+
     async fn create_checked(
         &self,
         record: &CreateRecord,
@@ -3360,6 +3385,13 @@ mod tests {
             open_in_schema(&conn_str, &schema).await,
             open_in_schema(&conn_str, &schema).await,
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn slug_prefilter_finds_drafts_published_revisions_and_translations() {
+        let repo = test_repo().await;
+        crate::verify_record_ids_mentioning(&repo).await;
     }
 
     #[tokio::test]

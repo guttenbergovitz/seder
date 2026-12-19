@@ -1958,3 +1958,66 @@ collections:
         Err(ApplicationError::ReviewRequired)
     ));
 }
+
+#[tokio::test]
+async fn localised_slug_lookup_finds_a_translated_slug_and_refuses_other_locales() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    fields:
+      title: {type: text, required: true, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let record = service
+        .create_draft("articles", json!({"title": "Hello", "slug": "hello"}))
+        .await
+        .unwrap();
+    service.publish(&record.id).await.unwrap();
+    service
+        .save_translation(
+            &record.id,
+            "pl",
+            json!({"title": "Cześć", "slug": "czesc-dalej"}),
+        )
+        .await
+        .unwrap();
+    service.publish_translation(&record.id, "pl").await.unwrap();
+
+    let found = service
+        .public_record_by_slug("articles", "czesc-dalej", Some("pl"))
+        .await
+        .unwrap()
+        .expect("translated slug resolves in its locale");
+    assert_eq!(found.record.id, record.id);
+    // The English slug is not a Polish slug, so the Polish lookup must not match it.
+    assert!(service
+        .public_record_by_slug("articles", "hello", Some("pl"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(service
+        .public_record_by_slug("articles", "nieistniejacy", Some("pl"))
+        .await
+        .unwrap()
+        .is_none());
+}
