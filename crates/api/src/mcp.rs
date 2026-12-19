@@ -1202,6 +1202,128 @@ collections:
         );
     }
 
+    /// An own-only role reads and changes only its own drafts over MCP: another user of the
+    /// same role is refused on Alice's draft by every tool and by the record resource.
+    #[tokio::test]
+    async fn own_only_role_is_refused_on_other_users_drafts_over_mcp() {
+        use storage::{AccessScope, RolePermission};
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#;
+        let (app, repo, _editor, _viewer) = test_app_with(yaml).await;
+        save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
+        let service = application::ContentService::new(
+            Arc::new(Registry::from_yaml(yaml).unwrap()),
+            repo.clone(),
+        );
+        let record = service
+            .create_draft_by(
+                "articles",
+                json!({"title": "Secret Title"}),
+                Some("u-alice".into()),
+            )
+            .await
+            .unwrap();
+        repo.upsert_role(storage::RoleDefinition {
+            slug: "copywriter".into(),
+            name: "Copywriter".into(),
+            description: "Own drafts only.".into(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        repo.upsert_role_permission(RolePermission {
+            role_slug: "copywriter".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::Own,
+            read_scope: AccessScope::Own,
+            update_scope: AccessScope::Own,
+            delete_scope: AccessScope::Own,
+            publish_scope: AccessScope::Own,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: Default::default(),
+        })
+        .await
+        .unwrap();
+        repo.create_user(&User {
+            email: None,
+            id: "u-bob".into(),
+            username: "carol".into(),
+            password_hash: "unused".into(),
+            role: Role::Custom("copywriter".into()),
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-bob", "agent")
+            .await
+            .unwrap();
+
+        // Search filters other users' drafts out, so it answers an empty list, not an error.
+        let calls = [
+            (
+                "search_records",
+                json!({"name": "search_records", "arguments": {"type": "articles", "q": "Secret"}}),
+            ),
+            (
+                "get_record",
+                json!({"name": "get_record", "arguments": {"id": record.id}}),
+            ),
+            (
+                "preview_document",
+                json!({"name": "preview_document", "arguments": {"id": record.id}}),
+            ),
+            (
+                "update_draft",
+                json!({"name": "update_draft", "arguments": {"id": record.id, "data": {"title": "Injected"}}}),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (index, (name, params)) in calls.into_iter().enumerate() {
+            let (_, body) = mcp_call(
+                &app,
+                &token,
+                json!({"jsonrpc": "2.0", "id": index + 1, "method": "tools/call", "params": params}),
+            )
+            .await;
+            let text = body.to_string();
+            let refused = body["result"]["isError"] == json!(true);
+            let filtered_empty = name == "search_records"
+                && body["result"]["structuredContent"]["items"] == json!([]);
+            if !(refused || filtered_empty) || text.contains("Secret Title") {
+                failures.push(format!("{name} -> {text}"));
+            }
+        }
+        let uri = format!("seder://content/articles/{}", record.id);
+        let (_, body) = mcp_call(
+            &app,
+            &token,
+            json!({"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {"uri": uri}}),
+        )
+        .await;
+        if body.to_string().contains("Secret Title") {
+            failures.push(format!("resources/read {uri} -> {body}"));
+        }
+        let stored = service.preview(&record.id).await.unwrap().unwrap();
+        assert_eq!(stored.data["title"], "Secret Title", "the draft changed");
+        assert!(
+            failures.is_empty(),
+            "own-only role reached Alice's draft:\n{}",
+            failures.join("\n")
+        );
+    }
+
     #[tokio::test]
     async fn schema_reads_never_expose_operator_settings_to_a_viewer() {
         let yaml = r#"

@@ -3615,9 +3615,19 @@ async fn deny_all_role_is_refused_on_every_rest_content_route() {
         .await
         .unwrap();
 
+    let failures = refused_on_gated_routes(&app, &raw, &id, false, false).await;
+    assert!(
+        failures.is_empty(),
+        "deny-all role reached:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Every content route for one article, with a body that is valid where the route parses one.
+fn gated_content_routes(id: &str) -> Vec<(&'static str, String, Body)> {
     let base = format!("/api/v1/content/articles/{id}");
     let json_body = |data: &str| Body::from(format!(r#"{{"data":{data}}}"#));
-    let routes: Vec<(&str, String, Body)> = vec![
+    vec![
         (
             "GET",
             "/api/v1/content/articles?draft=true".into(),
@@ -3666,16 +3676,28 @@ async fn deny_all_role_is_refused_on_every_rest_content_route() {
         ("GET", format!("{base}/revisions"), Body::empty()),
         ("POST", format!("{base}/revisions/1/restore"), Body::empty()),
         ("POST", format!("{base}/preview-token"), Body::from("{}")),
-    ];
+    ]
+}
 
-    // Listings and slug lookups are public reads: they answer with what the public may see
-    // (here nothing, the record is a draft), never with the record itself.
+/// Sends each gated route with `raw` and returns what the caller should not have seen: a
+/// status other than 403 on a gated route, or the draft's title in any response. The listing
+/// and slug lookup are public reads, so they may answer 200 or 404 with no title.
+///
+/// `published` says the record is public, so the public listing and slug lookup may show it.
+/// `own_create` says the role may create its own records, so the create route may succeed.
+async fn refused_on_gated_routes(
+    app: &Router,
+    raw: &str,
+    id: &str,
+    published: bool,
+    own_create: bool,
+) -> Vec<String> {
     let public_reads = [
         "GET /api/v1/content/articles?draft=true",
         "GET /api/v1/content/articles/by-slug/secret-title",
     ];
     let mut failures = Vec::new();
-    for (method, uri, body) in routes {
+    for (method, uri, body) in gated_content_routes(id) {
         let response = app
             .clone()
             .oneshot(
@@ -3691,10 +3713,13 @@ async fn deny_all_role_is_refused_on_every_rest_content_route() {
             .unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let leaked = String::from_utf8_lossy(&bytes).contains("Secret Title");
         let public_read = public_reads.contains(&format!("{method} {uri}").as_str());
+        let leaked =
+            String::from_utf8_lossy(&bytes).contains("Secret Title") && !(public_read && published);
         let expected_ok = if public_read {
             status.is_success() || status == StatusCode::NOT_FOUND
+        } else if own_create && method == "POST" && uri == "/api/v1/content/articles" {
+            status == StatusCode::CREATED
         } else {
             status == StatusCode::FORBIDDEN
         };
@@ -3702,9 +3727,103 @@ async fn deny_all_role_is_refused_on_every_rest_content_route() {
             failures.push(format!("{method} {uri} -> {status} leaked={leaked}"));
         }
     }
+    failures
+}
+
+/// An own-only role may act on its own drafts, and every other user of the same role is
+/// refused on every gated route for them.
+#[tokio::test]
+async fn own_only_role_is_refused_on_other_users_records_on_every_rest_route() {
+    let (app, repo, _admin, _editor, _viewer) = setup().await;
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "copywriter".to_string(),
+        name: "Copywriter".to_string(),
+        description: "Own drafts only.".to_string(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "copywriter".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::Own,
+        read_scope: storage::AccessScope::Own,
+        update_scope: storage::AccessScope::Own,
+        delete_scope: storage::AccessScope::Own,
+        publish_scope: storage::AccessScope::Own,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: Default::default(),
+    })
+    .await
+    .unwrap();
+    let mut tokens = Vec::new();
+    for (id, username) in [("u-alice", "alice"), ("u-bob", "bob")] {
+        repo.create_user(&User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "unused".to_string(),
+            role: Role::Custom("copywriter".to_string()),
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+        let (_, raw) = auth::create_user_api_token(repo.as_ref(), id, "rest")
+            .await
+            .unwrap();
+        tokens.push(raw);
+    }
+    let (alice, bob) = (&tokens[0], &tokens[1]);
+
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"Secret Title"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Alice is not blocked by her own role: she can read and publish her draft.
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{id}?draft=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/content/articles/{id}/publish"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Bob, same role, is refused on every gated route for Alice's record. Its title may show
+    // on the public listing and slug lookup because it is published; he may create his own.
+    let failures = refused_on_gated_routes(&app, bob, &id, true, true).await;
     assert!(
         failures.is_empty(),
-        "deny-all role reached:\n{}",
+        "own-only role reached another user's record:\n{}",
         failures.join("\n")
     );
 }
