@@ -1626,3 +1626,59 @@ collections:
     assert!(visible[0].record.data.get("internal_notes").is_none());
     assert!(visible[0].record.data.get("priority").is_none());
 }
+
+#[tokio::test]
+async fn hidden_slug_field_removes_locale_alternates_from_public_views() {
+    let yaml = |hidden: &str| {
+        format!(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    permissions:
+      hidden_from_public: [{hidden}]
+    fields:
+      title: {{type: text, required: true, localized: true}}
+      slug: {{type: slug, uses: title, localized: true}}
+"#
+        )
+    };
+    for (hidden, expect_alternates) in [("", true), ("slug", false)] {
+        let registry = Arc::new(Registry::from_yaml(&yaml(hidden)).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = ContentService::new(registry, repository);
+        let record = service
+            .create_draft("articles", json!({"title": "Hello", "slug": "hello"}))
+            .await
+            .unwrap();
+        service.publish(&record.id).await.unwrap();
+        service
+            .save_translation(&record.id, "pl", json!({"title": "Cześć", "slug": "czesc"}))
+            .await
+            .unwrap();
+        service.publish_translation(&record.id, "pl").await.unwrap();
+
+        let view = service
+            .public_record_view_localized(&record.id, Some("pl"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            !view.alternates.is_empty(),
+            expect_alternates,
+            "hidden={hidden:?}"
+        );
+    }
+}

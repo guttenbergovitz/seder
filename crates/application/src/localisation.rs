@@ -69,7 +69,20 @@ impl ContentService {
     }
 
     /// Resolves a published record view for `requested_locale` under its type policy.
+    /// Hidden fields are removed at this boundary, so every public surface gets the
+    /// same stripped result.
     pub async fn public_record_view_localized(
+        &self,
+        id: &str,
+        requested_locale: Option<&str>,
+    ) -> Result<Option<ResolvedRecord>, ApplicationError> {
+        Ok(self
+            .unfiltered_public_record_view_localized(id, requested_locale)
+            .await?
+            .map(|resolved| self.public_resolved_view(resolved)))
+    }
+
+    async fn unfiltered_public_record_view_localized(
         &self,
         id: &str,
         requested_locale: Option<&str>,
