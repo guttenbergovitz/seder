@@ -517,6 +517,10 @@ impl GitMirror {
         registry: Arc<Registry>,
     ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        // Initial sync: export the whole store once at startup, so content that was
+        // never published through a notifying path (imported, or before the mirror
+        // was enabled) reaches the mirror too.
+        let _ = tx.send("content: initial sync".to_string());
         tokio::spawn(async move {
             while let Some(reason) = rx.recv().await {
                 // Coalesce bursty events into one clean snapshot commit.
