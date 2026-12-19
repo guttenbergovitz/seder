@@ -140,6 +140,7 @@ Known gaps after 0.47.0:
   writes. The claims of rewritten records are rebuilt at the next API start, not by `migrate`
   itself. A migration is not atomic across several migrations: the ones before a failure stay
   applied, and the failed one is retried as a whole.
-- PostgreSQL has no connection pool; one client sits behind a mutex.
+- PostgreSQL uses a fixed pool of connections (`SEDER_POSTGRES_POOL_SIZE`, default 4), not a
+  sized, health-checked pool: a broken connection is not replaced until restart.
 - Webhook delivery is at least once, with no transactional outbox tied to the change.
 - The admin editor's error paths, and audit event IDs across processes, need work.
