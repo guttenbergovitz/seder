@@ -26,6 +26,23 @@ impl ContentService {
 
     /// [`Self::public_record_view`] for a resolved record.
     pub fn public_resolved_view(&self, mut resolved: ResolvedRecord) -> ResolvedRecord {
+        // Alternates carry each locale's slug. When the slug field is hidden from the
+        // public, those values are hidden too, so the list is dropped.
+        let slug_hidden = self
+            .registry
+            .get_type(&resolved.record.record_type)
+            .and_then(|definition| {
+                crate::localisation::primary_slug_field(definition).map(|slug| (definition, slug))
+            })
+            .is_some_and(|(definition, slug)| {
+                definition
+                    .permissions
+                    .as_ref()
+                    .is_some_and(|p| p.hidden_from_public.iter().any(|f| f == slug))
+            });
+        if slug_hidden {
+            resolved.alternates.clear();
+        }
         resolved.record = self.public_record_view(resolved.record);
         resolved
     }
@@ -88,7 +105,7 @@ impl ContentService {
                 .await
                 .map_err(ApplicationError::Storage)?;
             let count = records.len();
-            for record in records {
+            for record in records.into_iter().map(|r| self.public_record_view(r)) {
                 if record.locale.as_deref() == locale
                     && record.data.get(slug_field).and_then(Value::as_str) == Some(slug)
                 {
@@ -562,11 +579,15 @@ impl ContentService {
             }
             resolved_list
         } else {
-            let mut raw = self
+            let raw = self
                 .repository
                 .list_published(record_type, 10_000, 0)
                 .await
                 .map_err(ApplicationError::Storage)?;
+            let mut raw: Vec<Record> = raw
+                .into_iter()
+                .map(|record| self.public_record_view(record))
+                .collect();
             if let Some(locale) = query.locale {
                 raw.retain(|record| record.locale.as_deref() == Some(locale));
             }

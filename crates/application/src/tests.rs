@@ -1699,3 +1699,132 @@ async fn every_publication_reaches_the_change_notifier() {
     service.unpublish(&record.id).await.unwrap();
     assert_eq!(seen.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn public_queries_cannot_filter_or_sort_on_hidden_from_public_fields() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      priority: {type: integer}
+      internal_notes: {type: text}
+    permissions:
+      hidden_from_public: [internal_notes, priority]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft(
+            "articles",
+            json!({"title": "One", "priority": 7, "internal_notes": "secret-note"}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+
+    let by_hidden_value =
+        serde_json::Map::from_iter([("internal_notes".to_string(), json!("secret-note"))]);
+    let found = service
+        .query_published(
+            "articles",
+            crate::query::PublishedQuery {
+                legacy_filter: Some(&Value::Object(by_hidden_value)),
+                predicates: &[],
+                locale: None,
+                references_id: None,
+                sort: None,
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(found.is_empty(), "filter on a hidden value must not match");
+
+    let visible = service
+        .query_published(
+            "articles",
+            crate::query::PublishedQuery {
+                legacy_filter: None,
+                predicates: &[],
+                locale: None,
+                references_id: None,
+                sort: None,
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0].record.data.get("internal_notes").is_none());
+    assert!(visible[0].record.data.get("priority").is_none());
+}
+
+#[tokio::test]
+async fn hidden_slug_field_removes_locale_alternates_from_public_views() {
+    let yaml = |hidden: &str| {
+        format!(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    permissions:
+      hidden_from_public: [{hidden}]
+    fields:
+      title: {{type: text, required: true, localized: true}}
+      slug: {{type: slug, uses: title, localized: true}}
+"#
+        )
+    };
+    for (hidden, expect_alternates) in [("", true), ("slug", false)] {
+        let registry = Arc::new(Registry::from_yaml(&yaml(hidden)).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = ContentService::new(registry, repository);
+        let record = service
+            .create_draft("articles", json!({"title": "Hello", "slug": "hello"}))
+            .await
+            .unwrap();
+        service.publish(&record.id).await.unwrap();
+        service
+            .save_translation(&record.id, "pl", json!({"title": "Cześć", "slug": "czesc"}))
+            .await
+            .unwrap();
+        service.publish_translation(&record.id, "pl").await.unwrap();
+
+        let view = service
+            .public_record_view_localized(&record.id, Some("pl"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            !view.alternates.is_empty(),
+            expect_alternates,
+            "hidden={hidden:?}"
+        );
+    }
+}

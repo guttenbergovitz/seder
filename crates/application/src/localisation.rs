@@ -69,12 +69,27 @@ impl ContentService {
     }
 
     /// Resolves a published record view for `requested_locale` under its type policy.
+    /// Hidden fields are removed at this boundary, so every public surface gets the
+    /// same stripped result.
     pub async fn public_record_view_localized(
         &self,
         id: &str,
         requested_locale: Option<&str>,
     ) -> Result<Option<ResolvedRecord>, ApplicationError> {
-        let Some(base_draft) = self.preview(id).await? else {
+        Ok(self
+            .unfiltered_public_record_view_localized(id, requested_locale)
+            .await?
+            .map(|resolved| self.public_resolved_view(resolved)))
+    }
+
+    async fn unfiltered_public_record_view_localized(
+        &self,
+        id: &str,
+        requested_locale: Option<&str>,
+    ) -> Result<Option<ResolvedRecord>, ApplicationError> {
+        // Hidden fields are stripped from every stored record before resolution, so
+        // derived values (fallbacks, SEO, alternates) cannot copy them.
+        let Some(base_draft) = self.preview(id).await?.map(|r| self.public_record_view(r)) else {
             return Ok(None);
         };
         let Some(definition) = self.registry.get_type(&base_draft.record_type) else {
@@ -85,6 +100,7 @@ impl ContentService {
             let Some(published) = self.public_record(id).await? else {
                 return Ok(None);
             };
+            let published = self.public_record_view(published);
             return self
                 .resolve_record_for_locale(published, requested_locale, RenderMode::Published)
                 .await;
@@ -92,7 +108,10 @@ impl ContentService {
 
         // In `document` mode, a non-default edition may be published even if the default
         // edition is unpublished; in `fields` mode, the base record must be published.
-        let published_base = self.public_record(id).await?;
+        let published_base = self
+            .public_record(id)
+            .await?
+            .map(|record| self.public_record_view(record));
         match policy.mode {
             LocalisationMode::Fields => {
                 let Some(published) = published_base else {

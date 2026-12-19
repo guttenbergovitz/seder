@@ -154,6 +154,7 @@ pub(super) async fn change(
         &record.record_type,
         Some(&record.data),
         Some(&id),
+        &session.role,
         &session.csrf_token,
         &messages,
         feedback,
