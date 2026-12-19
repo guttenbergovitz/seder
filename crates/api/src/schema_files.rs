@@ -68,7 +68,7 @@ fn visit(
         .filter(|(selected, _)| *selected == path)
         .map_or(disk.as_str(), |(_, yaml)| yaml);
     let mut document: Mapping =
-        serde_yaml::from_str(text).map_err(|error| format!("{}: {error}", path.display()))?;
+        schema::parse_yaml(text).map_err(|error| format!("{}: {error}", path.display()))?;
     let imports = document.remove(Value::String("imports".to_owned()));
     let imports: Vec<String> = match imports {
         Some(value) => serde_yaml::from_value(value)

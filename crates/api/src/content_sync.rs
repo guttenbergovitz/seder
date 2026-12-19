@@ -413,7 +413,7 @@ pub async fn import_dir(
             let item: CanonicalRecordFile = if is_json {
                 serde_json::from_str(&raw)?
             } else {
-                serde_yaml::from_str(&raw)?
+                schema::parse_yaml(&raw)?
             };
             if item.version != FILE_VERSION {
                 return Err(format!(
