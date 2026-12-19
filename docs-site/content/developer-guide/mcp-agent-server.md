@@ -62,7 +62,7 @@ the current mode. Then call `tools/list`, `tools/call`, `resources/list` and
 | Tool | Arguments | Purpose |
 | --- | --- | --- |
 | `list_content_types` | none | Every collection, singleton, vocabulary and component, with field counts and localisation mode. |
-| `describe_content_type` | `type` (required) | Full field schema for one type: block variants, required fields, constants and localisation policy. |
+| `describe_content_type` | `type` (required) | Field schema for one type: block variants, required fields and localisation policy. |
 | `validate_document` | `type` (required), `data` (required), `locale`, `exclude_id` | Dry run. Checks a candidate document against the schema and returns errors. Writes nothing. Layout payloads are accepted. |
 | `search_records` | `type` (required), `q`, `limit` | Searches **draft** records by title or ID. Use it to find a real record, component, vocabulary term or media item to reference. |
 | `get_record` | `id` (required) | One record by ID, with its current revision and publication status. Returns the draft. |
@@ -83,8 +83,13 @@ Resources are read-only, and are listed with `resources/list`.
 
 | URI | Contents |
 | --- | --- |
-| `seder://schema` | The full content schema. |
-| `seder://schema/{key}` | The schema of one type. |
+| `seder://schema` | The content schema, without operator settings (see below). |
+| `seder://schema/{key}` | The schema of one type, without operator settings (see below). |
+
+The schema views are the same for every token, whatever its role. They leave out webhook
+secrets and target URLs, form notification recipients and webhook URLs, constants,
+permissions (including `hidden_from_public`) and preview URL templates. Field definitions
+stay. Read these settings from the server configuration, not from MCP.
 | `seder://llms.txt` | The published content index, in the same form as `/llms.txt`. |
 | `seder://content/{type}/{slug_or_id}` | One record, by slug or ID. |
 
