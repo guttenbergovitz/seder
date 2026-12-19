@@ -118,12 +118,12 @@ The response contains the items and a `meta` object:
 ```json
 {
   "items": [ { "id": "…", "type": "articles", "data": { } } ],
-  "meta": { "limit": 5, "offset": 0, "count": 1 }
+  "meta": { "limit": 5, "offset": 0, "count": 1, "has_next": false }
 }
 ```
 
-`count` is the number of items in this page, not the total. Page through a list with
-`offset`.
+`count` is the number of items in this page, not the total. `has_next` is `true` when
+another page exists; page through a list with `offset`, and stop when it is `false`.
 
 ### Predicates
 

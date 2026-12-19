@@ -382,7 +382,8 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                                                     "properties": {
                                                         "limit": { "type": "integer" },
                                                         "offset": { "type": "integer" },
-                                                        "count": { "type": "integer" }
+                                                        "count": { "type": "integer" },
+                                                        "has_next": { "type": "boolean" }
                                                     },
                                                     "required": ["limit", "offset", "count"]
                                                 }
@@ -716,7 +717,7 @@ pub fn generate_typescript(registry: &Registry) -> String {
          }\n\n\
          export interface SederListResponse<TRecord> {\n\
          \x20\x20readonly items: readonly TRecord[];\n\
-         \x20\x20readonly meta: { readonly limit: number; readonly offset: number; readonly count: number };\n\
+         \x20\x20readonly meta: { readonly limit: number; readonly offset: number; readonly count: number; readonly has_next?: boolean };\n\
          }\n\n",
     );
 
