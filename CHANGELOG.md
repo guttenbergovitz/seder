@@ -17,9 +17,6 @@ to the product contract.
 
 ### Fixed
 
-- `seder roles`, `seder content`, `seder migrate`, `seder schema-plan`, `seder reset-admin` and
-  `seder reset-totp` were refused as unknown commands in 0.48.0. They run again. Commands are
-  checked against an explicit list, and a test keeps that list in step with the handlers.
 - The MCP schema view keeps only listed keys at every field depth, including nested fields,
   blocks, admin layout, form fields and localisation. A key added to the schema later is withheld
   until it is listed.
@@ -30,6 +27,14 @@ to the product contract.
   read. Before, their names and keys were shown to every role.
 - `inbox_roles` entries must be valid role slugs (lowercase letters, digits, `-` and `_`). Startup
   warns about a listed role that does not exist, since custom roles live in the database.
+
+## [0.48.1] - 2026-12-20
+
+### Fixed
+
+- `seder roles`, `seder content`, `seder migrate`, `seder schema-plan`, `seder reset-admin` and
+  `seder reset-totp` were refused as unknown commands in 0.48.0. They run again. Commands are
+  checked against an explicit list, and a test keeps that list in step with the handlers.
 
 ## [0.48.0] - 2026-12-19
 

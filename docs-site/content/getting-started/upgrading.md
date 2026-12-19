@@ -90,6 +90,12 @@ seder migrate --dir ./migrations
 The `toggle_localized` operation depends on localisation, which is currently blocked by
 the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
 
+## Upgrading to 0.48.1
+
+Patch release. The `roles`, `content`, `migrate`, `schema-plan`, `reset-admin` and `reset-totp`
+commands were refused as unknown commands in 0.48.0. They run again, and no other behaviour
+changes. Deployments on 0.48.0 that use these commands from scripts should upgrade.
+
 ## Upgrading to 0.48.0
 
 Read these before you upgrade a deployment that has clients, scripts or integrations.
