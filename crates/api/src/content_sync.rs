@@ -428,18 +428,24 @@ pub async fn import_dir(
         }
     }
 
-    // Every base record is validated before anything is written, so one bad item cannot
-    // leave earlier items in the store. Translations are checked when they are saved.
+    // Every base record and translation is validated before anything is written, so one bad
+    // item cannot leave earlier items in the store.
     for item in &parsed_files {
         let exists = service.repository().read(&item.id).await?.is_some();
+        let exclude = exists.then_some(item.id.as_str());
         service
-            .validate_draft_dry_run(
-                &item.record_type,
-                item.data.clone(),
-                None,
-                exists.then_some(item.id.as_str()),
-            )
+            .validate_draft_dry_run(&item.record_type, item.data.clone(), None, exclude)
             .await?;
+        for (locale, translation) in &item.translations {
+            service
+                .validate_draft_dry_run(
+                    &item.record_type,
+                    translation.data.clone(),
+                    Some(locale.as_str()),
+                    exclude,
+                )
+                .await?;
+        }
     }
 
     if dry_run {
@@ -715,6 +721,47 @@ collections:
         assert!(
             restored.is_some(),
             "the exported id must survive the import"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_refuses_a_bad_translation_before_writing_any_item() {
+        let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true, max_length: 8}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let dir = std::env::temp_dir().join(format!("seder-import-tr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("articles")).unwrap();
+        for (name, body) in [
+            ("a.yaml", "id: aaa1\ntype: articles\ndata:\n  title: Good\n"),
+            (
+                "b.yaml",
+                "id: bbb2\ntype: articles\ndata:\n  title: Fine\ntranslations:\n  pl:\n    data:\n      title: Zbyt długi tytuł\n",
+            ),
+        ] {
+            fs::write(dir.join("articles").join(name), body).unwrap();
+        }
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        let result = import_dir(&service, &registry, &dir, false).await;
+        let _ = fs::remove_dir_all(&dir);
+        assert!(result.is_err(), "a bad translation must refuse the import");
+        assert!(
+            target.list("articles", 10, 0).await.unwrap().is_empty(),
+            "an earlier item was written before the bad translation was refused"
         );
     }
 
