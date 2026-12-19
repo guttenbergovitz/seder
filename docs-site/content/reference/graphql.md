@@ -95,17 +95,12 @@ offset and limit apply afterwards. See [REST API: sorting and filtering](@/devel
 | `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. With `expectedRevision`, the update is refused if the draft has moved on. Omitting `publish` publishes for now. |
 | `deleteDocument` | `id: String!` | `Boolean!` | Moves the record to the Trash. |
 | `publishDocument` | `id: String!`, `expectedRevision: Int` | `Boolean!` | Publishes the current draft. With `expectedRevision`, the publish is refused unless the draft is still at that revision. |
+| `unpublishDocument` | `id: String!` | `Boolean!` | Unpublishes the record. Needs the Publish grant on the record, as REST does. |
 | `setPublicationSchedule` | `id: String!`, `input: PublicationScheduleInput!` | `PublicationSchedule!` | Sets or clears the schedule of a draft. Times are RFC 3339 in UTC; omit both to clear. A stale `revision` or `version` is refused. |
 | `saveTranslation` | `id: String!`, `locale: String!`, `data: JSON!`, `publish: Boolean` | `Document!` | Saves a translation. |
 | `publishTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Publishes one locale. |
 | `unpublishTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Unpublishes one locale. |
 | `deleteTranslation` | `id: String!`, `locale: String!` | `Boolean!` | Removes one translation. |
-
-{% notice() %}
-**Gap.** GraphQL has no mutation that unpublishes a whole record. The REST API does
-(`POST /api/v1/content/{type}/{id}/unpublish`). Use REST for that operation until the
-GraphQL mutation is added.
-{% end %}
 
 `publish: true` on `createDocument`, `updateDocument` or `saveTranslation` publishes in
 the same call. Publishing checks the same rules as the REST API, including required

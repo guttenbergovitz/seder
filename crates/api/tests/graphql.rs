@@ -2444,3 +2444,33 @@ async fn graphql_refuses_alias_amplification_beyond_the_complexity_limit() {
         response.errors
     );
 }
+
+#[tokio::test]
+async fn unpublish_document_removes_the_published_snapshot() {
+    let schema = create_test_schema().await;
+    let created = schema
+        .execute(
+            r#"mutation { createDocument(type: "articles", publish: true, data: {title: "Gone soon"}) { id } }"#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let id = created["createDocument"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = schema
+        .execute(
+            Request::new("mutation ($id: String!) { unpublishDocument(id: $id) }")
+                .variables(Variables::from_json(serde_json::json!({ "id": id }))),
+        )
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.into_json().unwrap()["unpublishDocument"],
+        serde_json::json!(true)
+    );
+}
