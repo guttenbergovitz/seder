@@ -405,7 +405,7 @@ pub async fn import_dir(
         paths.sort();
 
         for path in paths {
-            let raw = fs::read_to_string(&path)?;
+            let raw = schema::read_document(&path)?;
             let is_json = path
                 .extension()
                 .and_then(|e| e.to_str())

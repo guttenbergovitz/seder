@@ -139,6 +139,30 @@ pub struct FormDefinition {
 }
 
 /// Key of the built-in media record type (ADR 0049).
+/// Largest YAML or JSON document an import or a schema load reads, in bytes.
+pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads a document whole, refusing one larger than [`MAX_DOCUMENT_BYTES`]. The read is
+/// bounded, so a file that grows during the read cannot exceed the limit either.
+pub fn read_document(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is larger than the {} MiB limit",
+                path.display(),
+                MAX_DOCUMENT_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(text)
+}
+
 /// Parses YAML into `T`, refusing a mapping that repeats a key at any depth. Typed maps
 /// such as collections and fields would otherwise keep only the last of two entries with
 /// the same name, silently.
@@ -1132,5 +1156,24 @@ mod duplicate_key_tests {
         assert!(err.contains("duplicate"), "{err}");
         let twice_field = "collections:\n  articles:\n    name: One\n    singular_name: A\n    fields:\n      title: {type: text}\n      title: {type: number}\n";
         assert!(Registry::from_yaml(twice_field).is_err());
+    }
+}
+
+#[cfg(test)]
+mod document_limit_tests {
+    use super::*;
+
+    #[test]
+    fn documents_over_the_limit_are_refused() {
+        let dir = std::env::temp_dir().join(format!("seder-doc-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.yaml");
+        std::fs::write(&small, "collections: {}\n").unwrap();
+        assert!(read_document(&small).is_ok());
+        let big = dir.join("big.yaml");
+        std::fs::write(&big, vec![b'#'; MAX_DOCUMENT_BYTES as usize + 1]).unwrap();
+        let err = read_document(&big).unwrap_err().to_string();
+        assert!(err.contains("limit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
