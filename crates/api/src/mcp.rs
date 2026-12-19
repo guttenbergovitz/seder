@@ -437,12 +437,14 @@ async fn handle_mcp(
                     .service
                     .public_record_by_slug(record_type, slug_or_id, locale)
                     .await
+                    .map(|found| found.map(|r| state.service.public_resolved_view(r)))
                 {
                     Ok(Some(resolved)) => Ok(Some(resolved)),
                     Ok(None) => state
                         .service
                         .public_record_view_localized(slug_or_id, locale)
                         .await
+                        .map(|found| found.map(|r| state.service.public_resolved_view(r)))
                         .map(|opt| opt.filter(|r| r.record.record_type == record_type)),
                     Err(error) => Err(error),
                 };

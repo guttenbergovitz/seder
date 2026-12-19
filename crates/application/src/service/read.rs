@@ -5,6 +5,31 @@ use crate::*;
 impl ContentService {
     /// Looks up a single published record by its primary top-level `slug` field
     /// scoped to `(record_type, locale)` (ADR 0070).
+    /// Removes the fields the content type keeps from anonymous readers
+    /// (`permissions.hidden_from_public`). Every public API surface applies this
+    /// to what it returns; internal reads keep the full record.
+    pub fn public_record_view(&self, mut record: Record) -> Record {
+        let hidden = self
+            .registry
+            .get_type(&record.record_type)
+            .and_then(|definition| definition.permissions.as_ref())
+            .map_or(&[][..], |permissions| {
+                permissions.hidden_from_public.as_slice()
+            });
+        if let (false, Value::Object(data)) = (hidden.is_empty(), &mut record.data) {
+            for field in hidden {
+                data.remove(field);
+            }
+        }
+        record
+    }
+
+    /// [`Self::public_record_view`] for a resolved record.
+    pub fn public_resolved_view(&self, mut resolved: ResolvedRecord) -> ResolvedRecord {
+        resolved.record = self.public_record_view(resolved.record);
+        resolved
+    }
+
     pub async fn public_record_by_slug(
         &self,
         record_type: &str,

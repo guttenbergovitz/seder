@@ -365,6 +365,10 @@ pub struct CollectionPermissions {
     /// Who may send a draft for review (ADR 0085).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_review: Option<Vec<String>>,
+    /// Fields that anonymous readers never receive, from any public surface
+    /// (REST, GraphQL, MCP, llms, search). Editors still see and edit them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_from_public: Vec<String>,
 }
 
 impl CollectionPermissions {
