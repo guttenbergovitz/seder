@@ -2079,6 +2079,96 @@ collections:
     assert!(visible[0].record.data.get("priority").is_none());
 }
 
+/// The public predicate and sort paths must not separate records by a hidden value: a
+/// predicate on the hidden value matches nothing, and sorting by it gives the same order
+/// as not sorting at all.
+#[tokio::test]
+async fn public_predicates_and_sorts_cannot_order_by_hidden_values() {
+    use crate::query::{Direction, Operator, Predicate, Sort};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      priority: {type: integer}
+    permissions:
+      hidden_from_public: [priority]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    for (title, priority) in [("First", 9), ("Second", 1), ("Third", 5)] {
+        let article = service
+            .create_draft("articles", json!({"title": title, "priority": priority}))
+            .await
+            .unwrap();
+        assert!(service.publish(&article.id).await.unwrap());
+    }
+
+    async fn published_ids(
+        service: &ContentService,
+        predicates: &[Predicate],
+        sort: Option<Sort<'_>>,
+    ) -> Vec<String> {
+        service
+            .query_published(
+                "articles",
+                crate::query::PublishedQuery {
+                    legacy_filter: None,
+                    predicates,
+                    locale: None,
+                    references_id: None,
+                    sort,
+                    limit: 10,
+                    offset: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record.id)
+            .collect()
+    }
+
+    let by_value = [Predicate {
+        field: "priority".into(),
+        operator: Operator::Equal,
+        value: json!(9),
+    }];
+    assert!(
+        published_ids(&service, &by_value, None).await.is_empty(),
+        "a predicate on a hidden value must match nothing"
+    );
+
+    let unsorted = published_ids(&service, &[], None).await;
+    assert_eq!(unsorted.len(), 3);
+    for direction in [Direction::Ascending, Direction::Descending] {
+        let sorted = published_ids(
+            &service,
+            &[],
+            Some(Sort {
+                field: "priority",
+                direction,
+            }),
+        )
+        .await;
+        assert_eq!(
+            sorted, unsorted,
+            "sorting on a hidden value must not reorder the public list"
+        );
+    }
+}
+
 #[tokio::test]
 async fn hidden_translation_values_do_not_leak_through_derived_fields() {
     let registry = Arc::new(
