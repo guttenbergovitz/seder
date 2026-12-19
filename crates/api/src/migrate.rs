@@ -206,20 +206,20 @@ async fn apply_operation(
         let mut record_changed = false;
         match op {
             MigrationOp::RenameField { from, to, .. } => {
-                if rename_in_object(&mut draft, from, to) {
+                if rename_in_object(&mut draft, from, to)? {
                     record_changed = true;
                 }
                 if let Some(pub_val) = published.as_mut() {
-                    if rename_in_object(pub_val, from, to) {
+                    if rename_in_object(pub_val, from, to)? {
                         record_changed = true;
                     }
                 }
                 for translation in translations {
                     let mut t_draft = translation.data.clone();
                     let mut t_pub = translation.published_data.clone();
-                    let mut t_changed = rename_in_object(&mut t_draft, from, to);
+                    let mut t_changed = rename_in_object(&mut t_draft, from, to)?;
                     if let Some(pub_val) = t_pub.as_mut() {
-                        if rename_in_object(pub_val, from, to) {
+                        if rename_in_object(pub_val, from, to)? {
                             t_changed = true;
                         }
                     }
@@ -351,18 +351,30 @@ async fn apply_operation(
     Ok((records_updated, translations_updated))
 }
 
-fn rename_in_object(value: &mut Value, from: &str, to: &str) -> bool {
+/// Renames `from` to `to` inside one stored object. A record that already holds
+/// `to` is refused: keeping one of the two values would silently drop the other.
+fn rename_in_object(
+    value: &mut Value,
+    from: &str,
+    to: &str,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let Some(obj) = value.as_object_mut() else {
-        return false;
+        return Ok(false);
     };
     if !obj.contains_key(from) {
-        return false;
+        return Ok(false);
+    }
+    if obj.contains_key(to) {
+        return Err(format!(
+            "rename_field '{from}' -> '{to}' refused: the target field already holds a value"
+        )
+        .into());
     }
     if let Some(moved) = obj.remove(from) {
-        obj.entry(to.to_owned()).or_insert(moved);
-        return true;
+        obj.insert(to.to_owned(), moved);
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 fn convert_in_object(
@@ -615,5 +627,25 @@ operations:
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rename_guard_tests {
+    use super::rename_in_object;
+    use serde_json::json;
+
+    #[test]
+    fn rename_onto_existing_field_is_refused_and_keeps_both_values() {
+        let mut value = json!({"old": "a", "new": "b"});
+        assert!(rename_in_object(&mut value, "old", "new").is_err());
+        assert_eq!(value, json!({"old": "a", "new": "b"}));
+    }
+
+    #[test]
+    fn rename_moves_a_value_when_the_target_is_free() {
+        let mut value = json!({"old": "a"});
+        assert!(rename_in_object(&mut value, "old", "new").unwrap());
+        assert_eq!(value, json!({"new": "a"}));
     }
 }
