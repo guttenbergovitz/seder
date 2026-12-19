@@ -603,7 +603,8 @@ pub(super) async fn update_content(
     if let Err(fields) = policy.check_write_data(&payload.data, Some(&existing.data)) {
         return forbidden_fields_response(&fields);
     }
-    let merged_data = policy.preserve_unwritable_fields(&payload.data, Some(&existing.data));
+    let incoming = application::policy::merge_record_data(&existing.data, &payload.data);
+    let merged_data = policy.preserve_unwritable_fields(&incoming, Some(&existing.data));
     let if_match_revision = match parse_if_match(&headers) {
         Ok(revision) => revision,
         Err(response) => return *response,

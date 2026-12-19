@@ -92,7 +92,7 @@ offset and limit apply afterwards. See [REST API: sorting and filtering](@/devel
 | Field | Arguments | Returns | Effect |
 | --- | --- | --- | --- |
 | `createDocument` | `type: String!`, `data: JSON!`, `locale: String`, `baseId: String`, `publish: Boolean` | `Document!` | Creates a record. Omitting `publish` publishes for now; see the note on publish defaults below. |
-| `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. With `expectedRevision`, the update is refused if the draft has moved on. Omitting `publish` publishes for now. |
+| `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. Fields you omit keep their values; `null` clears a field. With `expectedRevision`, the update is refused if the draft has moved on. Omitting `publish` publishes for now. |
 | `deleteDocument` | `id: String!` | `Boolean!` | Moves the record to the Trash. |
 | `publishDocument` | `id: String!`, `expectedRevision: Int` | `Boolean!` | Publishes the current draft. With `expectedRevision`, the publish is refused unless the draft is still at that revision. |
 | `unpublishDocument` | `id: String!` | `Boolean!` | Unpublishes the record. Needs the Publish grant on the record, as REST does. |

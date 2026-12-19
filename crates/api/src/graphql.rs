@@ -508,7 +508,7 @@ impl MutationRoot {
             .ok_or_else(|| format!("Record '{id}' not found"))?;
         let (actor_id, policy) =
             resolve_graphql_policy(ctx, service, &existing.record_type, Action::Update).await?;
-        let data = if let Some(ref policy) = policy {
+        if let Some(ref policy) = policy {
             if !policy.allows_record(
                 Action::Update,
                 actor_id.as_deref(),
@@ -532,9 +532,11 @@ impl MutationRoot {
                 )
                 .into());
             }
-            policy.preserve_unwritable_fields(&data, Some(&existing.data))
-        } else {
-            data
+        }
+        let incoming = application::policy::merge_record_data(&existing.data, &data);
+        let data = match &policy {
+            Some(policy) => policy.preserve_unwritable_fields(&incoming, Some(&existing.data)),
+            None => incoming,
         };
         let record = service
             .update_draft_checked(&id, data, expected_revision)
