@@ -155,6 +155,14 @@ pub async fn run_migrations(
         }
     }
 
+    // Check every pending operation against the schema before writing anything, so a
+    // refused operation does not leave earlier migrations half applied.
+    for migration in &pending {
+        for op in &migration.spec.operations {
+            check_operation(registry, op)?;
+        }
+    }
+
     for migration in pending {
         for op in &migration.spec.operations {
             let (rec_count, trans_count) = apply_operation(repository, op, dry_run).await?;
@@ -349,6 +357,40 @@ async fn apply_operation(
     }
 
     Ok((records_updated, translations_updated))
+}
+
+/// Rejects an operation that contradicts the schema it runs against. Disabling
+/// `localized` strips overlay values, which is only safe when the schema has
+/// already stopped localising that field.
+fn check_operation(
+    registry: &Registry,
+    op: &MigrationOp,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let record_type = match op {
+        MigrationOp::RenameField { record_type, .. }
+        | MigrationOp::ConvertField { record_type, .. }
+        | MigrationOp::ToggleLocalized { record_type, .. } => record_type,
+    };
+    let definition = registry
+        .get_type(record_type)
+        .ok_or_else(|| format!("migration targets unknown content type '{record_type}'"))?;
+    if let MigrationOp::ToggleLocalized {
+        field, localized, ..
+    } = op
+    {
+        let current = definition
+            .fields
+            .get(field)
+            .ok_or_else(|| format!("'{record_type}' has no field '{field}' to toggle"))?;
+        if current.is_localized() != *localized {
+            return Err(format!(
+                "toggle_localized {localized} for '{record_type}.{field}' refused: the schema says localized = {}; update the schema first",
+                current.is_localized()
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Renames `from` to `to` inside one stored object. A record that already holds
@@ -647,5 +689,40 @@ mod rename_guard_tests {
         let mut value = json!({"old": "a"});
         assert!(rename_in_object(&mut value, "old", "new").unwrap());
         assert_eq!(value, json!({"new": "a"}));
+    }
+}
+
+#[cfg(test)]
+mod toggle_guard_tests {
+    use super::{check_operation, MigrationOp};
+    use schema::Registry;
+
+    #[test]
+    fn disabling_localisation_is_refused_while_the_schema_still_localises() {
+        let registry = Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, localized: true}
+"#,
+        )
+        .unwrap();
+        let disable = MigrationOp::ToggleLocalized {
+            record_type: "articles".into(),
+            field: "title".into(),
+            localized: false,
+            prefer_locale: None,
+        };
+        assert!(check_operation(&registry, &disable).is_err());
+        let enable = MigrationOp::ToggleLocalized {
+            record_type: "articles".into(),
+            field: "title".into(),
+            localized: true,
+            prefer_locale: None,
+        };
+        assert!(check_operation(&registry, &enable).is_ok());
     }
 }
