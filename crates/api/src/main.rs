@@ -378,15 +378,9 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             env::var("TEMPLATE_PATH")
                 .unwrap_or_else(|_| "./themes/default/templates/record.html".to_string()),
         ),
-        env::var("COOKIE_SECURE")
-            .map(|value| !matches!(value.as_str(), "0" | "false" | "no"))
-            .unwrap_or(true),
+        switch_from_env("COOKIE_SECURE", true)?,
     )
-    .with_public_html(
-        env::var("ENABLE_PUBLIC_HTML")
-            .map(|value| !matches!(value.as_str(), "0" | "false" | "no"))
-            .unwrap_or(true),
-    );
+    .with_public_html(switch_from_env("ENABLE_PUBLIC_HTML", true)?);
     if let Some(mirror) = git_mirror {
         app_state = app_state.with_git_mirror(mirror);
     }
@@ -521,4 +515,40 @@ fn constant_time_equal(left: &str, right: &str) -> bool {
             difference | (left ^ right)
         })
         == 0
+}
+
+/// Reads an on/off setting. Unset uses `default`. A value that is not a recognised switch
+/// is an error at startup: a misspelt "off" must not quietly turn the setting on.
+fn switch_from_env(name: &str, default: bool) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    match env::var(name) {
+        Err(_) => Ok(default),
+        Ok(value) => parse_switch(name, &value),
+    }
+}
+
+fn parse_switch(name: &str, value: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        "" => Ok(true),
+        other => {
+            Err(format!("{name} must be on/off (1/0, true/false, yes/no): got '{other}'").into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::parse_switch;
+
+    #[test]
+    fn off_values_disable_and_unknown_values_are_refused() {
+        for off in ["0", "false", "no", "off", " OFF "] {
+            assert!(!parse_switch("X", off).unwrap(), "{off} must disable");
+        }
+        for on in ["1", "true", "yes", "on"] {
+            assert!(parse_switch("X", on).unwrap(), "{on} must enable");
+        }
+        assert!(parse_switch("ENABLE_PUBLIC_HTML", "of").is_err());
+    }
 }

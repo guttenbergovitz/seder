@@ -2264,6 +2264,13 @@ impl Repository for PostgresRepository {
         if !active {
             tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
                 .await?;
+            // Deactivation ends API tokens too, so reactivating the account does not
+            // bring them back.
+            tx.execute(
+                "UPDATE api_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+                &[&updated_at, &id],
+            )
+            .await?;
         }
         let updated = user_from_pg_row(
             tx.query_one(
@@ -2296,6 +2303,12 @@ impl Repository for PostgresRepository {
         }
         tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
             .await?;
+        // API tokens are credentials too: a reset ends them, not only the sessions.
+        tx.execute(
+            "UPDATE api_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+            &[&updated_at, &id],
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -3941,6 +3954,13 @@ mod tests {
             handle.await.unwrap();
         }
         assert_eq!(repo.list("articles", 100, 0).await.unwrap().len(), 16);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn api_tokens_end_with_reset_and_deactivation() {
+        let repo = test_repo().await;
+        crate::verify_api_tokens_end_with_reset_and_deactivation(&repo).await;
     }
 
     #[tokio::test]

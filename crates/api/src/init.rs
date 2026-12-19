@@ -158,15 +158,24 @@ seder
 "#;
 
 /// Scaffolds a runnable self-hosted Seder project in `target_dir`.
-/// Refuses to overwrite an existing `contenttypes.yaml` unless `force` is true.
+/// Refuses to overwrite any file it would write (schema, `.env.example`, README) unless
+/// `force` is true, so an existing README or environment file is never lost silently.
 pub fn scaffold(target_dir: &Path, force: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
     let schema_file = target_dir.join("contenttypes.yaml");
-    if schema_file.exists() && !force {
-        return Err(format!(
-            "'{}' already exists; pass --force to overwrite",
-            schema_file.display()
-        )
-        .into());
+    if !force {
+        for path in [
+            schema_file.clone(),
+            target_dir.join(".env.example"),
+            target_dir.join("README.md"),
+        ] {
+            if path.exists() {
+                return Err(format!(
+                    "'{}' already exists; pass --force to overwrite",
+                    path.display()
+                )
+                .into());
+            }
+        }
     }
 
     fs::create_dir_all(target_dir.join("data").join("media"))?;

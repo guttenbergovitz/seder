@@ -18,7 +18,7 @@ pub enum SmtpTlsMode {
     None,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
@@ -27,6 +27,21 @@ pub struct SmtpConfig {
     pub from: String,
     pub default_to: Vec<String>,
     pub tls: SmtpTlsMode,
+}
+
+/// Debug output never shows the SMTP password: logs and panics may print configs.
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("from", &self.from)
+            .field("default_to", &self.default_to)
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl SmtpConfig {
@@ -82,9 +97,17 @@ impl SmtpConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Mailer {
     config: Option<SmtpConfig>,
+}
+
+impl std::fmt::Debug for Mailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mailer")
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,5 +367,26 @@ forms:
         assert_eq!(rendered.reply_to.as_deref(), Some("ada@example.com"));
         assert!(rendered.body.contains("name: Ada Lovelace"));
         assert!(rendered.body.contains("message: Hello!"));
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn smtp_debug_output_never_shows_the_password() {
+        let config = SmtpConfig {
+            host: "smtp.example.test".into(),
+            port: 587,
+            username: Some("mailer".into()),
+            password: Some("smtp-password-value".into()),
+            from: "noreply@example.test".into(),
+            default_to: vec![],
+            tls: SmtpTlsMode::StartTls,
+        };
+        let shown = format!("{config:?} {:?}", Mailer::default());
+        assert!(!shown.contains("smtp-password-value"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 }
