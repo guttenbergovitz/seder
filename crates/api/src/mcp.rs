@@ -1117,6 +1117,55 @@ collections:
 
     /// A custom role with no grants must be refused by every MCP read and write tool and
     /// resource, even with draft writes switched on, and never see the draft's title.
+    /// Tools that read or change records on the caller's behalf: a role without grants is
+    /// refused on each, and the deny-all test below exercises it.
+    const MCP_RECORD_TOOLS: &[&str] = &[
+        "search_records",
+        "get_record",
+        "preview_document",
+        "create_draft",
+        "update_draft",
+    ];
+    /// Tools that answer every valid bearer by design: the schema views are redacted for
+    /// all of them, and validation reads no stored content.
+    const MCP_OPEN_TOOLS: &[&str] = &[
+        "list_content_types",
+        "describe_content_type",
+        "validate_document",
+    ];
+
+    /// Every tool in the catalogue is classified above, and no classified name is missing
+    /// from the catalogue. A new tool fails here until someone decides its policy.
+    #[test]
+    fn every_mcp_tool_is_classified_for_policy() {
+        let catalogue = tool_catalogue(true);
+        let served: Vec<&str> = catalogue
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        let classified: Vec<&str> = MCP_RECORD_TOOLS
+            .iter()
+            .chain(MCP_OPEN_TOOLS.iter())
+            .copied()
+            .collect();
+        let unclassified: Vec<&&str> = served
+            .iter()
+            .filter(|name| !classified.contains(name))
+            .collect();
+        assert!(
+            unclassified.is_empty(),
+            "tools without a policy decision: {unclassified:?}"
+        );
+        let missing: Vec<&&str> = classified
+            .iter()
+            .filter(|name| !served.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "classified tools not in the catalogue: {missing:?}"
+        );
+    }
+
     #[tokio::test]
     async fn deny_all_role_is_refused_by_every_mcp_tool_and_resource() {
         let yaml = r#"

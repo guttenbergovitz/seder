@@ -2896,6 +2896,8 @@ fn admin_record_post_uris(id: &str) -> Vec<String> {
         format!("/admin/records/{id}/review/request"),
         format!("/admin/records/{id}/duplicate"),
         format!("/admin/records/{id}/schedule"),
+        format!("/admin/records/{id}/review/approve"),
+        format!("/admin/records/{id}/review/reject"),
         format!("/admin/records/{id}/discard"),
         format!("/admin/records/{id}/revisions/1/restore"),
         format!("/admin/records/{id}/drawer"),
@@ -3184,6 +3186,147 @@ collections:
     );
     let stored = service.preview(&article.id).await.unwrap().unwrap();
     assert_eq!(stored.data["title"], "Alice secret", "the draft changed");
+}
+
+/// Every admin route is declared once, here, with a decision: refused to a role without
+/// grants by the matrix above, public by design, or open (handler-checked, no matrix yet).
+/// A new route fails this test until it has a line.
+#[test]
+fn every_admin_route_is_declared_with_a_policy_decision() {
+    // Refused to a custom role without grants, or to an own-only role on another user's
+    // record, by `custom_role_without_grants_is_refused_on_every_admin_record_post` and
+    // `own_only_role_is_refused_on_other_users_records_in_the_admin`, or by the inbox test.
+    const MATRIX_COVERED: &[&str] = &[
+        "POST /records/{id}/publish",
+        "POST /records/{id}/review/request",
+        "POST /records/{id}/review/approve",
+        "POST /records/{id}/review/reject",
+        "POST /records/{id}/duplicate",
+        "POST /records/{id}/schedule",
+        "POST /records/{id}/unpublish",
+        "POST /records/{id}/discard",
+        "POST /records/{id}/revisions/{revision}/restore",
+        "POST /records/{id}/drawer",
+        "POST /records/{id}/edit",
+        "GET /records/{id}/edit",
+        "GET /forms/{form_key}",
+        "GET /forms/{form_key}/export.csv",
+        "POST /forms/{form_key}/submissions/{id}/status",
+        "POST /forms/{form_key}/submissions/{id}/delete",
+    ];
+    // Unauthenticated by design (sign-in, password reset, SSO, static assets, probes).
+    const PUBLIC: &[&str] = &[
+        "GET /login",
+        "POST /login",
+        "GET /login/totp",
+        "POST /login/totp",
+        "GET /password/forgot",
+        "POST /password/forgot",
+        "GET /password/reset",
+        "POST /password/reset",
+        "GET /oidc/login",
+        "GET /oidc/callback",
+        "GET /assets/{*path}",
+        "GET /health",
+        "GET /ready",
+        "GET /favicon.ico",
+        "GET /",
+    ];
+    // Act on the signed-in user's own account only.
+    const ACCOUNT: &[&str] = &[
+        "GET /account",
+        "POST /account/password",
+        "POST /account/totp/setup",
+        "POST /account/totp/confirm",
+        "POST /account/totp/disable",
+        "POST /account/tokens",
+        "POST /account/tokens/{id}/revoke",
+        "POST /logout",
+    ];
+    // Checked in the handler (a permission or admin check), but not yet in a role matrix.
+    // Each line is a backlog item for the route matrix (seder-8zk).
+    const OPEN_BACKLOG: &[&str] = &[
+        "GET /dashboard",
+        "GET /search",
+        "GET /admin",
+        "GET /design-system",
+        "GET /graphql",
+        "POST /graphql",
+        "GET /{record_type}",
+        "POST /{record_type}",
+        "POST /{record_type}/bulk",
+        "GET /{record_type}/new",
+        "GET /{record_type}/drawer/new",
+        "POST /{record_type}/drawer",
+        "GET /{record_type}/options",
+        "GET /{record_type}/navigation",
+        "GET /{record_type}/{id}",
+        "POST /{record_type}/seo-preview",
+        "POST /records/{record_type}/ai-draft",
+        "GET /records/{id}/drawer/edit",
+        "GET /records/{id}/preview",
+        "GET /records/{id}/consumer-preview",
+        "POST /media/upload",
+        "GET /media/{id}/{file}",
+        "GET /video-lookup",
+        "GET /embed-lookup",
+        "GET /location-geocode",
+        "GET /settings/content/{record_type}",
+        "GET /settings/users",
+        "POST /settings/users/create",
+        "POST /settings/users/{id}/update",
+        "POST /settings/users/{id}/password",
+        "POST /settings/users/tokens",
+        "POST /settings/users/tokens/{id}/revoke",
+        "GET /settings/roles",
+        "POST /settings/roles/create",
+        "GET /settings/roles/{slug}",
+        "POST /settings/roles/{slug}/delete",
+        "POST /settings/roles/{slug}/permissions/{record_type}",
+        "GET /settings/audit",
+        "GET /settings/trash",
+        "POST /settings/trash/{id}/restore",
+        "POST /settings/trash/{id}/purge",
+        "GET /settings/mcp",
+        "POST /settings/mcp",
+        "GET /settings/ai",
+        "POST /settings/ai",
+        "GET /admin/settings/schema",
+        "POST /admin/settings/schema",
+    ];
+    let source = include_str!("../admin.rs");
+    let mut declared = std::collections::BTreeSet::new();
+    for chunk in source.split(".route(").skip(1) {
+        let Some(start) = chunk.find('"').map(|i| i + 1) else {
+            continue;
+        };
+        let Some(end) = chunk[start..].find('"').map(|i| start + i) else {
+            continue;
+        };
+        let path = &chunk[start..end];
+        for method in ["get", "post", "put", "delete", "patch"] {
+            if chunk.contains(&format!("{method}(")) {
+                declared.insert(format!("{} {path}", method.to_uppercase()));
+            }
+        }
+    }
+    let known: std::collections::BTreeSet<String> = MATRIX_COVERED
+        .iter()
+        .chain(PUBLIC.iter())
+        .chain(ACCOUNT.iter())
+        .chain(OPEN_BACKLOG.iter())
+        .map(|route| route.to_string())
+        .collect();
+    let unlisted: Vec<&String> = declared.difference(&known).collect();
+    let stale: Vec<&String> = known.difference(&declared).collect();
+    assert!(
+        unlisted.is_empty(),
+        "admin routes with no policy decision: {unlisted:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "declared admin routes that no longer exist: {stale:?}"
+    );
 }
 
 /// Changing or deleting a submission needs the inbox read rights of its form, and the
