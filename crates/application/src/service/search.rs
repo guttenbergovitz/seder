@@ -51,6 +51,21 @@ impl ContentService {
         translation_data: &Value,
         scope: SearchScope,
     ) {
+        // The published index merges the published base snapshot, never the draft:
+        // shared fields of a Fields-mode overlay would otherwise leak unpublished text.
+        let published_base;
+        let base_record = if scope == SearchScope::Published {
+            match self.repository.read_published(&base_record.id).await {
+                Ok(Some(published)) => {
+                    published_base = published;
+                    &published_base
+                }
+                // No published base means no published translation to index.
+                _ => return,
+            }
+        } else {
+            base_record
+        };
         let Some(definition) = self.registry.get_type(&base_record.record_type) else {
             return;
         };

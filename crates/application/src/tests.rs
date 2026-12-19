@@ -1828,3 +1828,68 @@ collections:
         );
     }
 }
+
+#[tokio::test]
+async fn published_translation_index_never_contains_unpublished_shared_text() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    fields:
+      title: {type: text, required: true, localized: true}
+      note: {type: text, searchable: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let record = service
+        .create_draft(
+            "articles",
+            json!({"title": "Hello", "note": "published-note"}),
+        )
+        .await
+        .unwrap();
+    service.publish(&record.id).await.unwrap();
+    // The shared field changes in the draft only; it is not published.
+    service
+        .update_draft(
+            &record.id,
+            json!({"title": "Hello", "note": "unpublished-secret"}),
+        )
+        .await
+        .unwrap();
+    service
+        .save_translation(&record.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    service.publish_translation(&record.id, "pl").await.unwrap();
+
+    let leaked = service
+        .search(
+            "unpublished",
+            Some("articles"),
+            Some("pl"),
+            SearchScope::Published,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
