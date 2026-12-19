@@ -160,19 +160,20 @@ pub(super) async fn submit_form(
         }
     }
 
-    // Email stays a best-effort detached task.
-    let form_clone = form.clone();
-    let form_key_clone = form_key.clone();
-    let submission_clone = submission.clone();
-    tokio::spawn(async move {
-        let mailer = application::mailer::Mailer::from_env();
-        if let Err(error) = mailer
-            .send_form_notification(&form_key_clone, &form_clone, &submission_clone)
-            .await
+    // Email is queued in the same durable table, so a restart does not lose it.
+    let mailer = application::mailer::Mailer::from_env();
+    if mailer.is_configured() {
+        if let Err(error) = application::webhooks::enqueue_form_email(
+            state.service.repository().as_ref(),
+            &form_key,
+            &form,
+            &submission,
+        )
+        .await
         {
-            eprintln!("form email notification failed for '{form_key_clone}': {error}");
+            eprintln!("form email could not be queued for '{form_key}': {error}");
         }
-    });
+    }
 
     (
         StatusCode::CREATED,

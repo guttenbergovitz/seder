@@ -1585,3 +1585,41 @@ async fn form_webhook_is_queued_durably_with_its_submission() {
     assert_eq!(due[0].event, "form.submitted");
     assert!(due[0].body.contains("sub-1"), "{}", due[0].body);
 }
+
+#[tokio::test]
+async fn queued_form_email_round_trips_and_completes_without_smtp() {
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let form: schema::FormDefinition = serde_json::from_value(json!({
+        "name": "Contact",
+        "fields": {"email": {"type": "text"}}
+    }))
+    .unwrap();
+    let submission = crate::FormSubmission {
+        id: "sub-9".into(),
+        form_key: "contact".into(),
+        data: json!({"email": "a@example.org"}),
+        status: "unread".into(),
+        submitted_at: "1".into(),
+        ip_hash: Some("hash".into()),
+    };
+    crate::webhooks::enqueue_form_email(repository.as_ref(), "contact", &form, &submission)
+        .await
+        .unwrap();
+    let due = repository
+        .due_webhook_deliveries(crate::webhooks::unix_now(), 10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].event, crate::webhooks::FORM_EMAIL_EVENT);
+    assert!(due[0].body.contains("sub-9") && due[0].body.contains("Contact"));
+    // Without SMTP the worker completes the row rather than leaving it pending.
+    crate::webhooks::process_due(repository.as_ref(), 10)
+        .await
+        .unwrap();
+    let after = repository.recent_webhook_deliveries(5).await.unwrap();
+    assert_eq!(after[0].status, "delivered", "{after:?}");
+}
