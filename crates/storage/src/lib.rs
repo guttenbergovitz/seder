@@ -852,11 +852,15 @@ pub trait Repository: Send + Sync {
         data: &Value,
         references: Vec<RelationReference>,
     ) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>>;
+    /// Publishes the stored translation draft. With `expected_revision`, publication
+    /// is refused (`false`) unless the draft still has that revision. Trashed records
+    /// are never published.
     async fn publish_translation(
         &self,
         record_id: &str,
         locale: &str,
         references: Vec<RelationReference>,
+        expected_revision: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn unpublish_translation(
         &self,

@@ -894,6 +894,16 @@ impl Repository for PostgresRepository {
                 &[&id, &now, &deleted_by],
             )
             .await?;
+        // A restored record must not bring back translations published before the trash.
+        if changed > 0 {
+            transaction
+                .execute(
+                    "UPDATE record_translations SET published_revision = NULL, published_data = NULL
+                     WHERE record_id = $1",
+                    &[&id],
+                )
+                .await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -2698,6 +2708,7 @@ impl Repository for PostgresRepository {
         record_id: &str,
         locale: &str,
         references: Vec<RelationReference>,
+        expected_revision: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut client = self.conn.lock().await;
@@ -2713,8 +2724,11 @@ impl Repository for PostgresRepository {
                  SET published_revision = revision,
                      published_data = data,
                      updated_at = $3
-                 WHERE record_id = $1 AND locale = $2",
-                &[&record_id, &locale, &now],
+                 WHERE record_id = $1 AND locale = $2
+                   AND ($4::bigint IS NULL OR revision = $4)
+                   AND EXISTS (SELECT 1 FROM records r
+                               WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
+                &[&record_id, &locale, &now, &expected_revision],
             )
             .await?;
         transaction.commit().await?;
