@@ -134,7 +134,20 @@ impl ContentService {
     }
 
     /// Resolves a published singleton view for `requested_locale`.
+    /// The published singleton as anonymous readers see it: fields listed in
+    /// `permissions.hidden_from_public` are removed, including derived values.
     pub async fn public_singleton_view_localized(
+        &self,
+        record_type: &str,
+        requested_locale: Option<&str>,
+    ) -> Result<Option<ResolvedRecord>, ApplicationError> {
+        let found = self
+            .unfiltered_public_singleton_view_localized(record_type, requested_locale)
+            .await?;
+        Ok(found.map(|resolved| self.public_resolved_view(resolved)))
+    }
+
+    async fn unfiltered_public_singleton_view_localized(
         &self,
         record_type: &str,
         requested_locale: Option<&str>,
