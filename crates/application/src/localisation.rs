@@ -441,6 +441,18 @@ impl ContentService {
         alternates
     }
 
+    /// Bumps the base revision of an approval-workflow record after a translation
+    /// edit, so an earlier approval no longer covers the changed text.
+    async fn invalidate_review_after_translation_edit(
+        &self,
+        record: &Record,
+    ) -> Result<(), ApplicationError> {
+        if self.requires_review(&record.record_type) {
+            self.update_draft(&record.id, record.data.clone()).await?;
+        }
+        Ok(())
+    }
+
     /// Creates or updates a non-default locale overlay (`fields` mode) or complete
     /// document edition (`document` mode).
     pub async fn save_translation(
@@ -556,6 +568,8 @@ impl ContentService {
                     .upsert_translation(id, locale, &Value::Object(overlay), Vec::new())
                     .await
                     .map_err(record_write_error)?;
+                self.invalidate_review_after_translation_edit(&current)
+                    .await?;
                 self.index_translation(&current, locale, &saved.data, storage::SearchScope::Draft)
                     .await;
                 Ok(saved)
@@ -587,6 +601,8 @@ impl ContentService {
                     .upsert_translation(id, locale, &prepared, references)
                     .await
                     .map_err(record_write_error)?;
+                self.invalidate_review_after_translation_edit(&current)
+                    .await?;
                 self.index_translation(&current, locale, &saved.data, storage::SearchScope::Draft)
                     .await;
                 Ok(saved)
@@ -623,6 +639,10 @@ impl ContentService {
         else {
             return Ok(false);
         };
+        // Approval covers the record's current revision; translation edits bump it
+        // (see `invalidate_review_after_translation_edit`), so an approved record
+        // with an unchanged revision carries approved translation text too.
+        self.ensure_publishable(&record).await?;
         let Some(translation) = self
             .repository
             .get_translation(id, locale)
@@ -657,21 +677,32 @@ impl ContentService {
             }
             LocalisationMode::Shared => Vec::new(),
         };
+        // Pinned to the draft revision that was validated above: a save that lands in
+        // between makes this publish refuse instead of publishing unchecked text.
         let published = self
             .repository
-            .publish_translation(id, locale, references)
+            .publish_translation(id, locale, references, Some(translation.revision))
             .await
             .map_err(record_write_error)?;
-        if published {
-            self.index_translation(
-                &record,
-                locale,
-                &translation.data,
-                storage::SearchScope::Published,
-            )
-            .await;
+        if !published {
+            let still_there = self
+                .repository
+                .get_translation(id, locale)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            return match still_there {
+                Some(_) => Err(ApplicationError::PublicationConflict),
+                None => Ok(false),
+            };
         }
-        Ok(published)
+        self.index_translation(
+            &record,
+            locale,
+            &translation.data,
+            storage::SearchScope::Published,
+        )
+        .await;
+        Ok(true)
     }
 
     /// Unpublishes a non-default locale translation/edition (or the base record for the default locale).

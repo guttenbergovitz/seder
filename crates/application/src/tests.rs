@@ -1553,3 +1553,68 @@ singletons:
     assert!(service.restore_record(&first.id).await.is_err());
     assert!(service.read_trashed(&first.id).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn translation_publication_follows_the_approval_workflow() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    workflow: approval
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    fields:
+      title: {type: text, required: true, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let record = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+
+    service
+        .save_translation(&record.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.publish_translation(&record.id, "pl").await,
+        Err(ApplicationError::ReviewRequired)
+    ));
+
+    service.request_review(&record.id, "author").await.unwrap();
+    service
+        .decide_review(&record.id, ReviewDecision::Approve, "editor", None)
+        .await
+        .unwrap();
+    assert!(service.publish_translation(&record.id, "pl").await.unwrap());
+
+    // Editing the translation after approval makes the approval stale again.
+    service
+        .save_translation(
+            &record.id,
+            "pl",
+            json!({"title": "Zmienione po zatwierdzeniu"}),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.publish_translation(&record.id, "pl").await,
+        Err(ApplicationError::ReviewRequired)
+    ));
+}

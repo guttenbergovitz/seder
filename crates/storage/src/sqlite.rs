@@ -2913,6 +2913,7 @@ impl Repository for SqliteRepository {
         record_id: &str,
         locale: &str,
         references: Vec<RelationReference>,
+        expected_revision: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
@@ -2929,8 +2930,11 @@ impl Repository for SqliteRepository {
                  SET published_revision = revision,
                      published_data = data,
                      updated_at = ?3
-                 WHERE record_id = ?1 AND locale = ?2",
-                params![&record_id, &locale, &now],
+                 WHERE record_id = ?1 AND locale = ?2
+                   AND (?4 IS NULL OR revision = ?4)
+                   AND EXISTS (SELECT 1 FROM records r
+                               WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
+                params![&record_id, &locale, &now, expected_revision],
             )?;
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
@@ -3933,7 +3937,7 @@ mod tests {
         assert!(pl.published_data.is_none());
 
         assert!(repo
-            .publish_translation(&base.id, "pl", Vec::new())
+            .publish_translation(&base.id, "pl", Vec::new(), None)
             .await
             .unwrap());
         let pl_pub = repo.get_translation(&base.id, "pl").await.unwrap().unwrap();
@@ -4236,11 +4240,21 @@ mod trash_translation_tests {
         repo.upsert_translation(&created.id, "pl", &json!({"title": "Polski"}), Vec::new())
             .await
             .unwrap();
+        // A stale revision is refused, so a concurrent save cannot be published unchecked.
+        assert!(!repo
+            .publish_translation(&created.id, "pl", Vec::new(), Some(99))
+            .await
+            .unwrap());
         assert!(repo
-            .publish_translation(&created.id, "pl", Vec::new())
+            .publish_translation(&created.id, "pl", Vec::new(), Some(1))
             .await
             .unwrap());
         assert!(repo.trash_checked(&created.id, None, None).await.unwrap());
+        // Trashed records are not published, even by a direct call.
+        assert!(!repo
+            .publish_translation(&created.id, "pl", Vec::new(), None)
+            .await
+            .unwrap());
         assert!(repo
             .restore_checked(&created.id, Vec::new(), false)
             .await
