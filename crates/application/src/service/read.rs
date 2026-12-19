@@ -2,6 +2,10 @@
 
 use crate::*;
 
+/// Most rows one published query returns: the REST maximum of 100 plus one row to tell whether
+/// another page exists.
+const MAX_PUBLISHED_FETCH: usize = 101;
+
 impl ContentService {
     /// Every draft (or published snapshot) of a type, read page by page. Storage orders
     /// both queries by id, so paging is stable. A fixed cap silently dropped records
@@ -695,7 +699,9 @@ impl ContentService {
         Ok(records
             .into_iter()
             .skip(query.offset)
-            .take(query.limit.min(100))
+            // The REST list asks for one row above its 100-row maximum to report `has_next`,
+            // so the cap here is one higher than that maximum.
+            .take(query.limit.min(MAX_PUBLISHED_FETCH))
             .collect())
     }
 }

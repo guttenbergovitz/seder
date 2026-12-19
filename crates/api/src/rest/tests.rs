@@ -4205,3 +4205,50 @@ async fn hidden_field_value_stays_out_of_rest_drafts_for_a_role_without_the_fiel
         "hidden value reached the reader: {reader_view}"
     );
 }
+
+/// A page of the largest allowed size reports `has_next` when more records follow. The page
+/// is fetched one row longer than requested, so the storage cap must allow that row.
+#[tokio::test]
+async fn list_at_the_maximum_page_size_reports_has_next() {
+    let yaml = "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n";
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        registry.clone(),
+        repo.clone(),
+    ));
+    for index in 0..101 {
+        let draft = service
+            .create_draft("articles", json!({"title": format!("Article {index:03}")}))
+            .await
+            .unwrap();
+        service.publish_snapshot(&draft).await.unwrap();
+    }
+    let graphql = crate::build_schema(registry.clone(), service.clone());
+    let state = crate::admin::AppState::new(
+        service,
+        registry,
+        graphql,
+        None,
+        None,
+        std::path::PathBuf::from("themes/default/templates/record.html"),
+        false,
+    );
+    let runtime = Arc::new(crate::admin::settings::Runtime::new(state.clone(), None));
+    let app = crate::admin::router(state, runtime, false);
+
+    let (status, _, page) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=100&offset=0")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"].as_array().unwrap().len(), 100);
+    assert_eq!(
+        page["meta"]["has_next"], true,
+        "101 records, first page of 100"
+    );
+}

@@ -20,13 +20,23 @@ to the product contract.
 - The MCP schema view keeps only listed keys at every field depth, including nested fields,
   blocks, admin layout, form fields and localisation. A key added to the schema later is withheld
   until it is listed.
-- Changing the status of, or deleting, a form submission needs the inbox read rights of its form.
-  Before, any role that could update content could do it by ID. A submission is changed only
-  through the form it belongs to.
 - The admin sidebar and command search list only the forms whose inbox the signed-in role may
   read. Before, their names and keys were shown to every role.
 - `inbox_roles` entries must be valid role slugs (lowercase letters, digits, `-` and `_`). Startup
   warns about a listed role that does not exist, since custom roles live in the database.
+
+## [0.48.2] - 2026-12-20
+
+### Fixed
+
+- Changing the status of, or deleting, a form submission needs the inbox read rights of its form.
+  Before, any role that could update content could do it by ID. A submission is changed only
+  through the form it belongs to.
+- A password reset through the emailed link ends the account's API tokens, as an administrator
+  reset already did. Admin recovery ends them too. Before, a token issued before the reset kept
+  working.
+- `meta.has_next` is true when a page of 100 records has more behind it. Before, it was always
+  false at the maximum page size.
 
 ## [0.48.1] - 2026-12-20
 
