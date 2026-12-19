@@ -3278,28 +3278,63 @@ mod tests {
         std::env::var("TEST_POSTGRES").is_ok()
     }
 
-    async fn test_repo() -> PostgresRepository {
+    /// A schema of its own for one test, so leftovers from an earlier run or another
+    /// test cannot change what the test sees. Schemas are not dropped afterwards;
+    /// remove them with `DROP SCHEMA seder_test_% CASCADE` when the database is reused.
+    async fn new_test_schema() -> (String, String) {
         assert!(
             should_test_postgres(),
             "set TEST_POSTGRES=1 when running ignored PostgreSQL tests"
         );
-
         let conn_str = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
             "host=localhost user=postgres password=postgres dbname=seder_test".to_string()
         });
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let schema = format!(
+            "seder_test_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let (admin, connection) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("failed to connect to PostgreSQL test database: {error}")
+            });
+        tokio::spawn(connection);
+        admin
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("create test schema");
+        (conn_str, schema)
+    }
 
-        PostgresRepository::connect(&conn_str)
+    async fn open_in_schema(conn_str: &str, schema: &str) -> PostgresRepository {
+        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        PostgresRepository::connect(&scoped)
             .await
             .unwrap_or_else(|error| {
                 panic!("failed to connect to PostgreSQL test database: {error}")
             })
     }
 
+    async fn test_repo() -> PostgresRepository {
+        let (conn_str, schema) = new_test_schema().await;
+        open_in_schema(&conn_str, &schema).await
+    }
+
+    /// Two connections to the same schema, for tests that race across connections.
+    async fn test_repo_pair() -> (PostgresRepository, PostgresRepository) {
+        let (conn_str, schema) = new_test_schema().await;
+        (
+            open_in_schema(&conn_str, &schema).await,
+            open_in_schema(&conn_str, &schema).await,
+        )
+    }
+
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn singleton_creation_is_atomic_across_connections() {
-        let first = test_repo().await;
-        let second = test_repo().await;
+        let (first, second) = test_repo_pair().await;
         crate::verify_singleton_creation(&first, &second).await;
     }
 
@@ -3424,8 +3459,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn parent_updates_cannot_create_cycles_across_connections() {
-        let first = test_repo().await;
-        let second = test_repo().await;
+        let (first, second) = test_repo_pair().await;
         crate::verify_concurrent_parent_updates(&first, &second).await;
         crate::verify_scheduled_parent_remains_in_the_graph(&first).await;
     }
@@ -3433,8 +3467,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn references_prevent_concurrent_deletion_across_connections() {
-        let writer = test_repo().await;
-        let deleter = test_repo().await;
+        let (writer, deleter) = test_repo_pair().await;
         crate::verify_reference_guard_across_connections(&writer, &deleter).await;
     }
 
