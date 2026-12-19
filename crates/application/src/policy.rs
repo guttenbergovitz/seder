@@ -221,6 +221,22 @@ impl TypePolicy {
     }
 }
 
+/// Applies a partial update: keys the client sends replace the stored values,
+/// keys it omits keep them. An explicit `null` clears the value. Editor forms
+/// send every field and keep replace semantics; API writes use this merge.
+pub fn merge_record_data(existing: &Value, incoming: &Value) -> Value {
+    match (existing, incoming) {
+        (Value::Object(current), Value::Object(changes)) => {
+            let mut merged = current.clone();
+            for (key, value) in changes {
+                merged.insert(key.clone(), value.clone());
+            }
+            Value::Object(merged)
+        }
+        _ => incoming.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,21 +291,5 @@ mod tests {
         assert_eq!(preserved.get("slug"), Some(&json!("hello")));
         assert_eq!(preserved.get("internal_notes"), Some(&json!("Secret")));
         assert_eq!(preserved.get("title"), Some(&json!("Updated")));
-    }
-}
-
-/// Applies a partial update: keys the client sends replace the stored values,
-/// keys it omits keep them. An explicit `null` clears the value. Editor forms
-/// send every field and keep replace semantics; API writes use this merge.
-pub fn merge_record_data(existing: &Value, incoming: &Value) -> Value {
-    match (existing, incoming) {
-        (Value::Object(current), Value::Object(changes)) => {
-            let mut merged = current.clone();
-            for (key, value) in changes {
-                merged.insert(key.clone(), value.clone());
-            }
-            Value::Object(merged)
-        }
-        _ => incoming.clone(),
     }
 }

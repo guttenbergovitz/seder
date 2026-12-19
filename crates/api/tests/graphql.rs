@@ -948,7 +948,7 @@ async fn taxonomy_parents_are_optional_and_reject_cycles_across_active_revisions
     }
 
     schema
-        .execute(update(b, json!({"name": "B"}), true))
+        .execute(update(b, json!({"name": "B", "parent": null}), true))
         .await
         .into_result()
         .unwrap();
@@ -1251,7 +1251,7 @@ async fn inverse_query_pages_published_references_once_and_uses_published_snapsh
             Request::new(
                 r#"
         mutation ($id: String!) {
-            updateDocument(id: $id, publish: false, data: {title: "A: repeated"}) { id }
+            updateDocument(id: $id, publish: false, data: {title: "A: repeated", primary_category: null, categories: []}) { id }
         }
     "#,
             )
