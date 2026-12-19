@@ -1590,14 +1590,14 @@ forms:
     );
 
     service
-        .set_form_submission_status(id, "read")
+        .set_form_submission_status("contact", id, "read")
         .await
         .unwrap();
     assert_eq!(
         service.count_form_submissions("contact").await.unwrap(),
         (1, 0)
     );
-    service.delete_form_submission(id).await.unwrap();
+    service.delete_form_submission("contact", id).await.unwrap();
     assert_eq!(
         service.count_form_submissions("contact").await.unwrap(),
         (0, 0)
@@ -4102,4 +4102,51 @@ async fn list_pages_report_has_next_at_the_last_page() {
     .await;
     assert_eq!(last["items"].as_array().unwrap().len(), 1);
     assert_eq!(last["meta"]["has_next"], false);
+}
+
+/// A page of the largest allowed size reports `has_next` when more records follow. The page
+/// is fetched one row longer than requested, so the storage cap must allow that row.
+#[tokio::test]
+async fn list_at_the_maximum_page_size_reports_has_next() {
+    let yaml = "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n";
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        registry.clone(),
+        repo.clone(),
+    ));
+    for index in 0..101 {
+        let draft = service
+            .create_draft("articles", json!({"title": format!("Article {index:03}")}))
+            .await
+            .unwrap();
+        service.publish_snapshot(&draft).await.unwrap();
+    }
+    let graphql = crate::build_schema(registry.clone(), service.clone());
+    let state = crate::admin::AppState::new(
+        service,
+        registry,
+        graphql,
+        None,
+        None,
+        std::path::PathBuf::from("themes/default/templates/record.html"),
+        false,
+    );
+    let runtime = Arc::new(crate::admin::settings::Runtime::new(state.clone(), None));
+    let app = crate::admin::router(state, runtime, false);
+
+    let (status, _, page) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=100&offset=0")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"].as_array().unwrap().len(), 100);
+    assert_eq!(
+        page["meta"]["has_next"], true,
+        "101 records, first page of 100"
+    );
 }

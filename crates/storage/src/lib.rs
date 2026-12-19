@@ -1073,12 +1073,19 @@ pub trait Repository: Send + Sync {
         &self,
         form_key: &str,
     ) -> Result<(usize, usize), Box<dyn Error + Send + Sync>>;
+    /// Sets a submission's status, only when it belongs to `form_key`.
     async fn set_form_submission_status(
         &self,
+        form_key: &str,
         id: &str,
         status: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
-    async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Deletes a submission, only when it belongs to `form_key`.
+    async fn delete_form_submission(
+        &self,
+        form_key: &str,
+        id: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn list_applied_migrations(
         &self,
     ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>>;
@@ -1948,6 +1955,75 @@ pub(crate) async fn verify_api_tokens_end_with_reset_and_deactivation(repo: &dyn
             .unwrap()
             .is_none(),
         "reactivation must not bring deactivated tokens back"
+    );
+}
+
+/// The reset link and admin recovery end API tokens too, as an administrator reset does.
+#[cfg(test)]
+pub(crate) async fn verify_reset_link_and_recovery_end_api_tokens(repo: &dyn Repository) {
+    use crate::auth::{ApiToken, PasswordReset, Role, User};
+    repo.create_user(&User {
+        id: "u-link".into(),
+        username: "linkuser".into(),
+        email: None,
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    })
+    .await
+    .unwrap();
+    repo.create_api_token(&ApiToken {
+        id: "t-link".into(),
+        user_id: "u-link".into(),
+        name: "ci".into(),
+        token_hash: "hash-of-link".into(),
+        created_at: "1".into(),
+        revoked_at: None,
+    })
+    .await
+    .unwrap();
+    repo.create_password_reset(&PasswordReset {
+        token_hash: "reset-link-token".into(),
+        user_id: "u-link".into(),
+        expires_at: 4_000_000_000,
+        created_at: 1,
+    })
+    .await
+    .unwrap();
+    let consumed = repo
+        .consume_password_reset("reset-link-token", 2, "new-hash", "2")
+        .await
+        .unwrap();
+    assert_eq!(consumed.as_deref(), Some("u-link"));
+    assert!(
+        repo.get_user_by_api_token("hash-of-link")
+            .await
+            .unwrap()
+            .is_none(),
+        "a reset link must end API tokens"
+    );
+
+    repo.create_api_token(&ApiToken {
+        id: "t-recover".into(),
+        user_id: "u-link".into(),
+        name: "after-reset".into(),
+        token_hash: "hash-of-recover".into(),
+        created_at: "3".into(),
+        revoked_at: None,
+    })
+    .await
+    .unwrap();
+    repo.recover_admin("u-link", "linkuser", "recovered-hash", "4")
+        .await
+        .unwrap();
+    assert!(
+        repo.get_user_by_api_token("hash-of-recover")
+            .await
+            .unwrap()
+            .is_none(),
+        "recovery must end API tokens"
     );
 }
 

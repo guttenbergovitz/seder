@@ -2285,6 +2285,11 @@ impl Repository for SqliteRepository {
                     params![password_hash, now, existing.id],
                 )?;
                 tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&existing.id])?;
+                // Recovery replaces the credential, so tokens issued under the old one end too.
+                tx.execute(
+                    "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                    params![now, existing.id],
+                )?;
                 tx.query_row(
                     "SELECT id, username, password_hash, role, active, created_at, updated_at, email
                      FROM users WHERE id = ?1",
@@ -2722,6 +2727,11 @@ impl Repository for SqliteRepository {
                 params![password_hash, updated_at, user_id],
             )?;
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&user_id])?;
+            // API tokens are credentials too: a reset ends them, not only the sessions.
+            tx.execute(
+                "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![updated_at, user_id],
+            )?;
             tx.execute(
                 "DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL",
                 [&user_id],
@@ -3828,9 +3838,11 @@ impl Repository for SqliteRepository {
 
     async fn set_form_submission_status(
         &self,
+        form_key: &str,
         id: &str,
         status: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let form_key = form_key.to_string();
         let id = id.to_string();
         let status = status.to_string();
         let conn = self.conn.clone();
@@ -3839,8 +3851,8 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let updated = conn.execute(
-                "UPDATE form_submissions SET status = ?1 WHERE id = ?2",
-                params![&status, &id],
+                "UPDATE form_submissions SET status = ?1 WHERE id = ?2 AND form_key = ?3",
+                params![&status, &id, &form_key],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(updated > 0)
         })
@@ -3848,15 +3860,22 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn delete_form_submission(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    async fn delete_form_submission(
+        &self,
+        form_key: &str,
+        id: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let form_key = form_key.to_string();
         let id = id.to_string();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let deleted =
-                conn.execute("DELETE FROM form_submissions WHERE id = ?1", params![&id])?;
+            let deleted = conn.execute(
+                "DELETE FROM form_submissions WHERE id = ?1 AND form_key = ?2",
+                params![&id, &form_key],
+            )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
         })
         .await
@@ -4772,6 +4791,7 @@ mod migration_rewrite_tests {
     async fn api_tokens_end_with_reset_and_deactivation() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_api_tokens_end_with_reset_and_deactivation(&repo).await;
+        crate::verify_reset_link_and_recovery_end_api_tokens(&repo).await;
     }
 
     #[tokio::test]

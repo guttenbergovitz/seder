@@ -85,20 +85,27 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// Sets a submission's status. Only a submission of `form_key` is changed.
     pub async fn set_form_submission_status(
         &self,
+        form_key: &str,
         id: &str,
         status: &str,
     ) -> Result<bool, ApplicationError> {
         self.repository
-            .set_form_submission_status(id, status)
+            .set_form_submission_status(form_key, id, status)
             .await
             .map_err(ApplicationError::Storage)
     }
 
-    pub async fn delete_form_submission(&self, id: &str) -> Result<bool, ApplicationError> {
+    /// Deletes a submission. Only a submission of `form_key` is deleted.
+    pub async fn delete_form_submission(
+        &self,
+        form_key: &str,
+        id: &str,
+    ) -> Result<bool, ApplicationError> {
         self.repository
-            .delete_form_submission(id)
+            .delete_form_submission(form_key, id)
             .await
             .map_err(ApplicationError::Storage)
     }

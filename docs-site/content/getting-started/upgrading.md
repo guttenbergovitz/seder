@@ -90,6 +90,16 @@ seder migrate --dir ./migrations
 The `toggle_localized` operation depends on localisation, which is currently blocked by
 the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
 
+## Upgrading to 0.48.2
+
+Patch release with three fixes:
+
+- A password reset through the emailed link, and admin recovery, now end the account's API tokens.
+  Create new tokens for integrations after a reset.
+- Form submissions can be marked read or deleted only by roles that may read that form's inbox
+  (see `inbox_roles`). Editors and custom roles outside the list lose that ability.
+- A list at the maximum page size of 100 reports `meta.has_next` correctly.
+
 ## Upgrading to 0.48.1
 
 Patch release. The `roles`, `content`, `migrate`, `schema-plan`, `reset-admin` and `reset-totp`

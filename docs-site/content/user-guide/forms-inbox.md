@@ -17,6 +17,10 @@ cannot, unless the form lists their role in `inbox_roles`, as described in
 [Forms and e-mail](@/developer-guide/forms-and-mailer.md). Ask an administrator if you cannot
 open an inbox you expect to see.
 
+Changing a submission's status or deleting it needs the same access as reading the inbox, plus
+permission to update content. A role listed in `inbox_roles` that cannot update content can read
+and export submissions, but not change or delete them.
+
 ## Reading the inbox
 
 The header shows three counts: **Total**, **Unread** and **Read**.
