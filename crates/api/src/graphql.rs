@@ -453,10 +453,9 @@ impl MutationRoot {
         publish: Option<bool>,
     ) -> Result<Document> {
         let service = ctx.data::<Arc<ContentService>>()?;
-        warn_implicit_publish(ctx, publish);
         let (actor_id, policy) =
             resolve_graphql_policy(ctx, service, &record_type, Action::Create).await?;
-        if publish.unwrap_or(true) {
+        if publish.unwrap_or(false) {
             if let Some(ref policy) = policy {
                 if !policy.scope_for(Action::Publish).allows_any() {
                     return Err("Your role does not permit publishing this content type".into());
@@ -476,7 +475,7 @@ impl MutationRoot {
             .create_draft_localized_by(&record_type, data, locale, base_id, actor_id)
             .await
             .map_err(|error| error.to_string())?;
-        if publish.unwrap_or(true) {
+        if publish.unwrap_or(false) {
             publish_after_save(service, &record).await?;
         }
         let mut resolved = service
@@ -500,7 +499,6 @@ impl MutationRoot {
         expected_revision: Option<i64>,
     ) -> Result<Document> {
         let service = ctx.data::<Arc<ContentService>>()?;
-        warn_implicit_publish(ctx, publish);
         let existing = service
             .preview(&id)
             .await
@@ -516,7 +514,7 @@ impl MutationRoot {
             ) {
                 return Err("Your role may only update its own records".into());
             }
-            if publish.unwrap_or(true)
+            if publish.unwrap_or(false)
                 && !policy.allows_record(
                     Action::Publish,
                     actor_id.as_deref(),
@@ -542,7 +540,7 @@ impl MutationRoot {
             .update_draft_checked(&id, data, expected_revision)
             .await
             .map_err(|error| error.to_string())?;
-        if publish.unwrap_or(true) {
+        if publish.unwrap_or(false) {
             publish_after_save(service, &record).await?;
         }
         let mut resolved = service
@@ -1055,16 +1053,6 @@ async fn publish_after_save(service: &ContentService, record: &storage::Record) 
 /// Compatibility window: `createDocument` and `updateDocument` publish when `publish`
 /// is omitted, unlike REST and MCP. The default flips to "do not publish" in the next
 /// minor release. Until then the response says so, so clients can pass `publish`.
-fn warn_implicit_publish(ctx: &Context<'_>, publish: Option<bool>) {
-    if publish.is_none() {
-        ctx.append_http_header(
-            "Warning",
-            "299 seder \"publish omitted: createDocument/updateDocument publish by default; \
-         pass publish explicitly. The default changes in the next minor release\"",
-        );
-    }
-}
-
 /// Depth and complexity limits for every GraphQL schema. Complexity counts aliased
 /// fields too, so repeating an expensive list query under many aliases is refused
 /// before it runs.

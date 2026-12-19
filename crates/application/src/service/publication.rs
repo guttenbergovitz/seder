@@ -50,7 +50,18 @@ impl ContentService {
         .await?;
         if self
             .repository
-            .publish_checked(&record.id, Some(record.revision), references)
+            .publish_checked(
+                &record.id,
+                Some(record.revision),
+                references,
+                Some(self.slug_claims(
+                    &record.record_type,
+                    &record.data,
+                    storage::ClaimScope::Record,
+                    storage::ClaimSource::Published,
+                    record.locale.as_deref(),
+                )),
+            )
             .await
             .map_err(record_write_error)?
         {

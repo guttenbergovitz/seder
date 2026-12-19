@@ -76,6 +76,13 @@ impl ContentService {
                 id,
                 references,
                 self.registry.singletons.contains_key(&record.record_type),
+                Some(self.slug_claims(
+                    &record.record_type,
+                    &record.data,
+                    storage::ClaimScope::Record,
+                    storage::ClaimSource::Draft,
+                    record.locale.as_deref(),
+                )),
             )
             .await
             .map_err(record_write_error)?;

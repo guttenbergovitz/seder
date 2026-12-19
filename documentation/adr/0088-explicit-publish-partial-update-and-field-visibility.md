@@ -1,6 +1,6 @@
 # ADR 0088: Explicit publish contract, partial updates and field visibility
 
-- **Status:** Accepted. The contract is implemented in 0.45.0.
+- **Status:** Accepted. Implemented in 0.45.0; the GraphQL publish default became explicit in 0.46.0.
 - **Date:** 2026-12-19
 
 ## Context

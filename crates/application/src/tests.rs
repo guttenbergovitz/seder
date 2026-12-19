@@ -1958,3 +1958,198 @@ collections:
         Err(ApplicationError::ReviewRequired)
     ));
 }
+
+#[tokio::test]
+async fn localised_slug_lookup_finds_a_translated_slug_and_refuses_other_locales() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    fields:
+      title: {type: text, required: true, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let record = service
+        .create_draft("articles", json!({"title": "Hello", "slug": "hello"}))
+        .await
+        .unwrap();
+    service.publish(&record.id).await.unwrap();
+    service
+        .save_translation(
+            &record.id,
+            "pl",
+            json!({"title": "Cześć", "slug": "czesc-dalej"}),
+        )
+        .await
+        .unwrap();
+    service.publish_translation(&record.id, "pl").await.unwrap();
+
+    let found = service
+        .public_record_by_slug("articles", "czesc-dalej", Some("pl"))
+        .await
+        .unwrap()
+        .expect("translated slug resolves in its locale");
+    assert_eq!(found.record.id, record.id);
+    // The English slug is not a Polish slug, so the Polish lookup must not match it.
+    assert!(service
+        .public_record_by_slug("articles", "hello", Some("pl"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(service
+        .public_record_by_slug("articles", "nieistniejacy", Some("pl"))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn slug_backfill_claims_existing_records_and_reports_duplicates() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  pages:
+    name: Pages
+    singular_name: Page
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    // Written straight to storage, as records from before claims existed were.
+    for title in ["Same", "Same", "Unique"] {
+        repository
+            .create(&storage::CreateRecord {
+                record_type: "pages".into(),
+                data: json!({"title": title, "slug": title.to_lowercase()}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+    }
+    let service = ContentService::new(registry, repository.clone());
+    let problems = service.backfill_slug_claims().await.unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    // The claimed record now holds its slug: a new draft with it is refused.
+    let error = service
+        .create_draft("pages", json!({"title": "Unique", "slug": "unique"}))
+        .await
+        .expect_err("claimed slug is taken");
+    assert!(
+        matches!(error, ApplicationError::Validation(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn slug_backfill_claims_translations_in_locale() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  pages:
+    name: Pages
+    singular_name: Page
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    fields:
+      title: {type: text, required: true, localized: true}
+      slug: {type: slug, uses: title, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let mut ids = Vec::new();
+    for slug in ["base-a", "base-b"] {
+        let record = repository
+            .create(&storage::CreateRecord {
+                record_type: "pages".into(),
+                data: json!({"title": slug, "slug": slug}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        ids.push(record.id);
+    }
+    // Two translations with the same Polish slug, written without claims.
+    for id in &ids {
+        repository
+            .upsert_translation(id, "pl", &json!({"slug": "czesc"}), Vec::new(), None)
+            .await
+            .unwrap();
+    }
+    let service = ContentService::new(registry, repository.clone());
+    let problems = service.backfill_slug_claims().await.unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    // The first record in id order holds the Polish slug, so a third record cannot take it.
+    let third = repository
+        .create(&storage::CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "c", "slug": "base-c"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let refused = repository
+        .upsert_translation(
+            &third.id,
+            "pl",
+            &json!({"slug": "czesc"}),
+            Vec::new(),
+            Some(vec![storage::SlugClaim {
+                scope: storage::ClaimScope::Translation,
+                field: "slug".into(),
+                locale: "pl".into(),
+                value: "czesc".into(),
+                source: storage::ClaimSource::Draft,
+            }]),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "backfilled translation claim blocks a new holder"
+    );
+}

@@ -128,14 +128,17 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
   publishing, saved-revision reporting when a publish fails, partial updates that keep omitted fields,
   `hidden_from_public` enforced on every anonymous surface, GraphQL review and unpublish mutations,
   durable form e-mails and webhook claims, and a bounded set of integrity fixes from two audit rounds.
+- **Slug claims in the database (`v0.46.0`, ADR 0089):** record and translation slugs are
+  claimed in the same transaction as each write, with startup backfill. GraphQL publish is
+  explicit by default, as ADR 0088 planned.
 
 ## Next horizons
 
 Open work is tracked in [Beads](guides/beads.md) as individual issues. Known gaps:
 PostgreSQL has no live test for password reset or TOTP; SSO sign-ins and API tokens bypass
-two-factor. Publishing by GraphQL still defaults to publishing on save until 0.46.0. Slug
-uniqueness is checked before writing, not enforced by the database. Migrations are not one
-transaction. Locale-aware lookups still scan a whole type.
+two-factor. Migrations are not one transaction. Locale-aware lists still scan a whole type. Slug claims
+are enforced by the database (ADR 0089); the translation-key index that would speed up
+localised lookups is not done.
 
 All four pillars of [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)
 are implemented. Future tasks and priorities are tracked in [Beads](guides/beads.md)

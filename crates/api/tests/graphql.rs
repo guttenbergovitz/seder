@@ -231,7 +231,7 @@ async fn test_graphql_create_document() {
     let schema = create_test_schema().await;
     let query = r#"
         mutation {
-            createDocument(type: "articles", data: {title: "Test Article", summary: "A short summary", status: "published", published: true, views: 42}) {
+            createDocument(publish: true, type: "articles", data: {title: "Test Article", summary: "A short summary", status: "published", published: true, views: 42}) {
                 id
                 type
                 data
@@ -288,7 +288,7 @@ async fn publishing_scalar_fields_round_trip_through_graphql() {
 
     let response = schema
         .execute(format!(
-            r#"mutation {{ updateDocument(id: "{id}", data: {{title: "Changed again", slug: 123}}) {{ id }} }}"#,
+            r#"mutation {{ updateDocument(publish: true, id: "{id}", data: {{title: "Changed again", slug: 123}}) {{ id }} }}"#,
         ))
         .await;
     assert!(response.errors[0].message.contains("expected string slug"));
@@ -329,7 +329,7 @@ async fn address_fields_round_trip_through_graphql() {
     let result = schema
         .execute(format!(
             r#"mutation {{
-            updateDocument(id: "{id}", data: {{
+            updateDocument(publish: true, id: "{id}", data: {{
                 title: "Contact", email: 12, links: [{{website: "ftp://example.com"}}]
             }}) {{ id }}
         }}"#
@@ -378,7 +378,7 @@ async fn multiple_select_preserves_order_and_can_clear_a_default_through_graphql
         let updated = schema
             .execute(format!(
                 r#"mutation {{
-            updateDocument(id: "{id}", data: {{title: "Choices", topics: {submitted}}}) {{ data }}
+            updateDocument(publish: true, id: "{id}", data: {{title: "Choices", topics: {submitted}}}) {{ data }}
         }}"#
             ))
             .await;
@@ -390,7 +390,7 @@ async fn multiple_select_preserves_order_and_can_clear_a_default_through_graphql
     let invalid = schema
         .execute(format!(
             r#"mutation {{
-        updateDocument(id: "{id}", data: {{title: "Choices", topics: ["news", "news"]}}) {{ id }}
+        updateDocument(publish: true, id: "{id}", data: {{title: "Choices", topics: ["news", "news"]}}) {{ id }}
     }}"#
         ))
         .await;
@@ -427,7 +427,7 @@ async fn typed_blocks_keep_variants_order_and_relations_through_graphql() {
     let update = |entries| {
         Request::new(
             r#"mutation($id: String!, $data: JSON!) {
-            updateDocument(id: $id, data: $data) { data }
+            updateDocument(publish: true, id: $id, data: $data) { data }
         }"#,
         )
         .variables(Variables::from_json(serde_json::json!({
@@ -471,7 +471,7 @@ async fn deleting_referenced_document_checks_draft_and_published_block_payloads(
     let target = schema
         .execute(
             r#"mutation {
-        createDocument(type: "articles", data: {title: "Target"}) { id }
+        createDocument(publish: true, type: "articles", data: {title: "Target"}) { id }
     }"#,
         )
         .await;
@@ -525,7 +525,7 @@ async fn deleting_referenced_document_checks_draft_and_published_block_payloads(
     assert_eq!(published.data.into_json().unwrap()["getDocument"]["id"], id);
 
     let update_target = schema.execute(format!(r#"mutation {{
-        updateDocument(id: "{id}", data: {{
+        updateDocument(publish: true, id: "{id}", data: {{
             title: "Target", body_blocks: [{{type: "quote", data: {{content: "Self", source: "{id}"}}}}]
         }}) {{ id }}
     }}"#)).await;
@@ -560,7 +560,7 @@ async fn component_references_validate_target_type_and_protect_deletion_in_graph
     let host = schema
         .execute(format!(
             r#"mutation {{
-        createDocument(type: "articles", data: {{title: "Host", body_blocks: [
+        createDocument(publish: true, type: "articles", data: {{title: "Host", body_blocks: [
             {{type: "text", data: {{content: "Opening"}}}},
             {{type: "cta", ref: "{id}"}}
         ]}}) {{ id data }}
@@ -577,7 +577,7 @@ async fn component_references_validate_target_type_and_protect_deletion_in_graph
 
     for target in [host_id, "missing"] {
         let rejected = schema.execute(format!(r#"mutation {{
-            createDocument(type: "articles", data: {{title: "Invalid", body_blocks: [{{type: "cta", ref: "{target}"}}]}}) {{ id }}
+            createDocument(publish: true, type: "articles", data: {{title: "Invalid", body_blocks: [{{type: "cta", ref: "{target}"}}]}}) {{ id }}
         }}"#)).await;
         assert!(rejected.errors[0].message.contains("body_blocks[0].ref"));
         assert!(rejected.errors[0].message.contains("calls_to_action"));
@@ -594,7 +594,7 @@ async fn component_references_validate_target_type_and_protect_deletion_in_graph
     let locale = schema
         .execute(
             r#"mutation {
-        createDocument(type: "calls_to_action", locale: "pl", data: {label: "Dołącz"}) { id }
+        createDocument(publish: true, type: "calls_to_action", locale: "pl", data: {label: "Dołącz"}) { id }
     }"#,
         )
         .await;
@@ -606,7 +606,7 @@ async fn test_graphql_rejects_unknown_select_option() {
     let schema = create_test_schema().await;
     let query = r#"
         mutation {
-            createDocument(type: "articles", data: {title: "Test", status: "hidden"}) {
+            createDocument(publish: true, type: "articles", data: {title: "Test", status: "hidden"}) {
                 id
             }
         }
@@ -625,7 +625,7 @@ async fn test_graphql_crud_flow() {
     // Create
     let create_query = r#"
         mutation {
-            createDocument(type: "articles", data: {title: "CRUD Test", published: false, views: 0}) {
+            createDocument(publish: true, type: "articles", data: {title: "CRUD Test", published: false, views: 0}) {
                 id
                 type
                 data
@@ -647,7 +647,7 @@ async fn test_graphql_crud_flow() {
 
     // Update
     let update_query = format!(
-        r#"mutation {{ updateDocument(id: "{}", data: {{title: "Updated", published: true, views: 10}}) {{ id data }} }}"#,
+        r#"mutation {{ updateDocument(publish: true, id: "{}", data: {{title: "Updated", published: true, views: 10}}) {{ id data }} }}"#,
         id
     );
     let response = schema.execute(Request::new(update_query)).await;
@@ -674,7 +674,7 @@ async fn test_graphql_list_documents() {
     // Create multiple documents
     for i in 1..=3 {
         let query = format!(
-            r#"mutation {{ createDocument(type: "articles", data: {{title: "Article {}", published: true, views: {}}}) {{ id }} }}"#,
+            r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Article {}", published: true, views: {}}}) {{ id }} }}"#,
             i,
             i * 10
         );
@@ -695,7 +695,7 @@ async fn test_graphql_list_options_defaults() {
 
     for views in 0..12 {
         let query = format!(
-            r#"mutation {{ createDocument(type: "articles", data: {{title: "Article {}", published: true, views: {}}}) {{ id }} }}"#,
+            r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Article {}", published: true, views: {}}}) {{ id }} }}"#,
             views, views
         );
         schema.execute(Request::new(query)).await;
@@ -717,7 +717,7 @@ async fn test_graphql_list_options_pagination() {
 
     for (title, views) in [("First", 10), ("Second", 20), ("Third", 30)] {
         let query = format!(
-            r#"mutation {{ createDocument(type: "articles", data: {{title: "{}", published: true, views: {}}}) {{ id }} }}"#,
+            r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "{}", published: true, views: {}}}) {{ id }} }}"#,
             title, views
         );
         schema.execute(Request::new(query)).await;
@@ -772,7 +772,7 @@ async fn typed_query_filters_published_references_and_pages_within_locale() {
     let term = schema
         .execute(
             r#"
-        mutation { createDocument(type: "categories", data: {name: "Botany"}) { id } }
+        mutation { createDocument(publish: true, type: "categories", data: {name: "Botany"}) { id } }
     "#,
         )
         .await
@@ -894,9 +894,9 @@ async fn taxonomy_parents_are_optional_and_reject_cycles_across_active_revisions
     let schema = create_test_schema().await;
     let records = schema.execute(r#"
         mutation {
-            a: createDocument(type: "categories", data: {name: "A"}) { id data }
-            b: createDocument(type: "categories", data: {name: "B"}) { id data }
-            flat: createDocument(type: "labels", data: {name: "General", parent: "ordinary text"}) { id data }
+            a: createDocument(publish: true, type: "categories", data: {name: "A"}) { id data }
+            b: createDocument(publish: true, type: "categories", data: {name: "B"}) { id data }
+            flat: createDocument(publish: true, type: "labels", data: {name: "General", parent: "ordinary text"}) { id data }
         }
     "#).await.into_result().unwrap().data.into_json().unwrap();
     let a = records["a"]["id"].as_str().unwrap();
@@ -972,8 +972,8 @@ async fn filtered_choices_keep_ids_and_check_eligibility_on_save_and_publish() {
         .execute(
             r#"
         mutation {
-            active: createDocument(type: "reviewers", data: {name: "Ada", active: true}) { id }
-            inactive: createDocument(type: "reviewers", data: {name: "Grace", active: false}) { id }
+            active: createDocument(publish: true, type: "reviewers", data: {name: "Ada", active: true}) { id }
+            inactive: createDocument(publish: true, type: "reviewers", data: {name: "Grace", active: false}) { id }
         }
     "#,
         )
@@ -1078,8 +1078,8 @@ async fn taxonomy_assignments_validate_vocabulary_and_preserve_configured_cardin
         .execute(
             r#"
         mutation {
-            category: createDocument(type: "categories", data: {name: "Botany"}) { id }
-            label: createDocument(type: "labels", data: {name: "Recommended"}) { id }
+            category: createDocument(publish: true, type: "categories", data: {name: "Botany"}) { id }
+            label: createDocument(publish: true, type: "labels", data: {name: "Recommended"}) { id }
         }
     "#,
         )
@@ -1094,7 +1094,7 @@ async fn taxonomy_assignments_validate_vocabulary_and_preserve_configured_cardin
     let create = |data: serde_json::Value| {
         Request::new(
             r#"
-        mutation ($data: JSON!) { createDocument(type: "articles", data: $data) { data } }
+        mutation ($data: JSON!) { createDocument(publish: true, type: "articles", data: $data) { data } }
     "#,
         )
         .variables(Variables::from_json(json!({"data": data})))
@@ -1189,7 +1189,7 @@ async fn inverse_query_pages_published_references_once_and_uses_published_snapsh
         .execute(
             Request::new(
                 r#"
-        mutation ($data: JSON!) { createDocument(type: "articles", data: $data) { id } }
+        mutation ($data: JSON!) { createDocument(publish: true, type: "articles", data: $data) { id } }
     "#,
             )
             .variables(Variables::from_json(json!({"data": {
@@ -1338,22 +1338,21 @@ collections:
         .finish();
 
     // Create author
-    let create_author =
-        r#"mutation { createDocument(type: "authors", data: {name: "John Doe"}) { id } }"#;
+    let create_author = r#"mutation { createDocument(publish: true, type: "authors", data: {name: "John Doe"}) { id } }"#;
     let response = schema.execute(Request::new(create_author)).await;
     let data = response.data.into_json().unwrap();
     let author_id = data["createDocument"]["id"].as_str().unwrap();
 
     // Create article with valid reference
     let create_article = format!(
-        r#"mutation {{ createDocument(type: "articles", data: {{title: "Test", author: "{}"}}) {{ id data }} }}"#,
+        r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Test", author: "{}"}}) {{ id data }} }}"#,
         author_id
     );
     let response = schema.execute(Request::new(create_article)).await;
     assert!(response.errors.is_empty());
 
     // Try to create article with invalid reference
-    let create_invalid = r#"mutation { createDocument(type: "articles", data: {title: "Test", author: "999"}) { id } }"#;
+    let create_invalid = r#"mutation { createDocument(publish: true, type: "articles", data: {title: "Test", author: "999"}) { id } }"#;
     let response = schema.execute(Request::new(create_invalid)).await;
     assert!(!response.errors.is_empty());
     let error_msg = response.errors[0].message.to_lowercase();
@@ -1398,7 +1397,7 @@ collections:
     // Create tags
     let tag1 = schema
         .execute(Request::new(
-            r#"mutation { createDocument(type: "tags", data: {name: "Rust"}) { id } }"#,
+            r#"mutation { createDocument(publish: true, type: "tags", data: {name: "Rust"}) { id } }"#,
         ))
         .await;
     let tag1_id = tag1.data.into_json().unwrap()["createDocument"]["id"]
@@ -1408,7 +1407,7 @@ collections:
 
     let tag2 = schema
         .execute(Request::new(
-            r#"mutation { createDocument(type: "tags", data: {name: "GraphQL"}) { id } }"#,
+            r#"mutation { createDocument(publish: true, type: "tags", data: {name: "GraphQL"}) { id } }"#,
         ))
         .await;
     let tag2_id = tag2.data.into_json().unwrap()["createDocument"]["id"]
@@ -1418,7 +1417,7 @@ collections:
 
     // Create article with multiple tags
     let create_article = format!(
-        r#"mutation {{ createDocument(type: "articles", data: {{title: "Test", tags: ["{}", "{}"]}}) {{ id }} }}"#,
+        r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Test", tags: ["{}", "{}"]}}) {{ id }} }}"#,
         tag1_id, tag2_id
     );
     let response = schema.execute(Request::new(create_article)).await;
@@ -1426,7 +1425,7 @@ collections:
 
     // Try with one invalid tag
     let create_invalid = format!(
-        r#"mutation {{ createDocument(type: "articles", data: {{title: "Test", tags: ["{}", "999"]}}) {{ id }} }}"#,
+        r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Test", tags: ["{}", "999"]}}) {{ id }} }}"#,
         tag1_id
     );
     let response = schema.execute(Request::new(create_invalid)).await;
@@ -1440,7 +1439,7 @@ async fn test_graphql_filter() {
     // Create test documents
     for i in 1..=5 {
         let query = format!(
-            r#"mutation {{ createDocument(type: "articles", data: {{title: "Article {}", published: {}, views: {}}}) {{ id }} }}"#,
+            r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Article {}", published: {}, views: {}}}) {{ id }} }}"#,
             i,
             i % 2 == 0,
             i * 10
@@ -1475,7 +1474,7 @@ async fn test_graphql_sort() {
     // Create test documents with different views
     for i in [30, 10, 20].iter() {
         let query = format!(
-            r#"mutation {{ createDocument(type: "articles", data: {{title: "Article", published: false, views: {}}}) {{ id }} }}"#,
+            r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Article", published: false, views: {}}}) {{ id }} }}"#,
             i
         );
         schema.execute(Request::new(query)).await;
@@ -1505,7 +1504,7 @@ async fn test_graphql_filter_and_sort() {
         ("D", false, 40),
     ] {
         let query = format!(
-            r#"mutation {{ createDocument(type: "articles", data: {{title: "{}", published: {}, views: {}}}) {{ id }} }}"#,
+            r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "{}", published: {}, views: {}}}) {{ id }} }}"#,
             title, published, views
         );
         schema.execute(Request::new(query)).await;
@@ -1534,7 +1533,7 @@ async fn test_graphql_localization() {
     let schema = create_test_schema().await;
 
     // Create base document (no locale)
-    let create_base = r#"mutation { createDocument(type: "articles", data: {title: "Hello", published: true, views: 0}) { id locale baseId } }"#;
+    let create_base = r#"mutation { createDocument(publish: true, type: "articles", data: {title: "Hello", published: true, views: 0}) { id locale baseId } }"#;
     let response = schema.execute(Request::new(create_base)).await;
     let data = response.data.into_json().unwrap();
     let base_id = data["createDocument"]["id"].as_str().unwrap().to_string();
@@ -1543,7 +1542,7 @@ async fn test_graphql_localization() {
 
     // Create translation
     let create_pl = format!(
-        r#"mutation {{ createDocument(type: "articles", data: {{title: "Cześć", published: true, views: 0}}, locale: "pl", baseId: "{}") {{ id locale baseId }} }}"#,
+        r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Cześć", published: true, views: 0}}, locale: "pl", baseId: "{}") {{ id locale baseId }} }}"#,
         base_id
     );
     let response = schema.execute(Request::new(create_pl)).await;
@@ -1759,7 +1758,7 @@ async fn table_grid_expands_merged_cells_and_rejects_overlaps() {
     // Stored documents keep merged cells through a write.
     let response = schema
         .execute(format!(
-            r#"mutation {{ createDocument(type: "articles", data: {{title: "Merged", body: {{type: "doc", content: [{table}]}}}}) {{ data }} }}"#
+            r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Merged", body: {{type: "doc", content: [{table}]}}}}) {{ data }} }}"#
         ))
         .await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
@@ -1775,7 +1774,7 @@ async fn table_grid_expands_merged_cells_and_rejects_overlaps() {
 async fn video_fields_normalise_links_and_reject_other_providers_and_markup() {
     let schema = create_test_schema().await;
     let response = schema
-        .execute(r#"mutation { createDocument(type: "articles", data: {title: "Clip", clip: "https://youtu.be/dQw4w9WgXcQ?si=x"}) { data } }"#)
+        .execute(r#"mutation { createDocument(publish: true, type: "articles", data: {title: "Clip", clip: "https://youtu.be/dQw4w9WgXcQ?si=x"}) { data } }"#)
         .await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
     assert_eq!(
@@ -1795,7 +1794,7 @@ async fn video_fields_normalise_links_and_reject_other_providers_and_markup() {
     ] {
         let response = schema
             .execute(format!(
-                r#"mutation {{ createDocument(type: "articles", data: {{title: "Clip", clip: {bad}}}) {{ id }} }}"#
+                r#"mutation {{ createDocument(publish: true, type: "articles", data: {{title: "Clip", clip: {bad}}}) {{ id }} }}"#
             ))
             .await;
         assert!(
@@ -1878,7 +1877,7 @@ collections:
     );
 
     execute(
-        r#"mutation { createDocument(type: "guides", data: {title: "Map", views: 2}) { id } }"#
+        r#"mutation { createDocument(publish: true, type: "guides", data: {title: "Map", views: 2}) { id } }"#
             .to_string(),
     )
     .await;
@@ -1919,7 +1918,7 @@ collections:
         .is_none());
 
     let cleared = execute(format!(
-        r#"mutation {{ updateDocument(id: "{id}",
+        r#"mutation {{ updateDocument(publish: true, id: "{id}",
         data: {{title: "New shore", heading: "", views: 5}}) {{ data derivedFields }} }}"#
     ))
     .await;
@@ -1976,7 +1975,7 @@ collections:
     };
 
     let published = execute(
-        r#"mutation { createDocument(type: "guides", data: {
+        r#"mutation { createDocument(publish: true, type: "guides", data: {
         title: "Harbour", summary: "A short editorial summary.",
         seo: {title: "Read about <Gdańsk>", noindex: false, description: " "}
     }) { id data seoOverriddenFields } }"#
@@ -2138,7 +2137,7 @@ async fn media_records_are_created_by_upload_and_expose_their_url() {
         .finish();
 
     let created = schema
-        .execute(r#"mutation { createDocument(type: "media", data: {title: "x", filename: "x.png", mime: "image/png", bytes: 1}) { id } }"#)
+        .execute(r#"mutation { createDocument(publish: true, type: "media", data: {title: "x", filename: "x.png", mime: "image/png", bytes: 1}) { id } }"#)
         .await;
     assert!(
         created.errors[0].message.contains("uploading a file"),
@@ -2165,7 +2164,7 @@ async fn media_records_are_created_by_upload_and_expose_their_url() {
 
     let update = schema
         .execute(format!(
-            r#"mutation {{ updateDocument(id: "{}", data: {{title: "Annual report", mime: "text/html", bytes: 1}}) {{ data }} }}"#,
+            r#"mutation {{ updateDocument(publish: true, id: "{}", data: {{title: "Annual report", mime: "text/html", bytes: 1}}) {{ data }} }}"#,
             media.id
         ))
         .await;
@@ -2202,7 +2201,7 @@ async fn asset_fields_keep_ids_in_data_and_resolve_published_assets() {
 
     let rejected = schema
         .execute(format!(
-            r#"mutation {{ createDocument(type: "pages", data: {{title: "x", gallery: ["{}"]}}) {{ id }} }}"#,
+            r#"mutation {{ createDocument(publish: true, type: "pages", data: {{title: "x", gallery: ["{}"]}}) {{ id }} }}"#,
             pdf.id
         ))
         .await;
@@ -2214,7 +2213,7 @@ async fn asset_fields_keep_ids_in_data_and_resolve_published_assets() {
 
     let created = schema
         .execute(format!(
-            r#"mutation {{ createDocument(type: "pages", data: {{title: "x", gallery: ["{}", "{}"]}}) {{ id }} }}"#,
+            r#"mutation {{ createDocument(publish: true, type: "pages", data: {{title: "x", gallery: ["{}", "{}"]}}) {{ id }} }}"#,
             b.id, a.id
         ))
         .await;

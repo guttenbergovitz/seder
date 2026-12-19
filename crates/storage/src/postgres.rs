@@ -1,10 +1,11 @@
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
-    AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
-    InvalidReference, PasswordReset, Publication, Record, RecordRevision, RecordTranslation,
-    ReferenceInspector, RelationReference, Repository, ReviewState, ReviewStatus, RevisionConflict,
-    Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
-    SortOptions, TrashedRecord, UpdateRecord, User,
+    AuditEvent, AuthError, ClaimScope, ClaimSource, CreateRecord, DuePublication, FieldAccess,
+    HierarchyParent, InvalidReference, PasswordReset, Publication, Record, RecordRevision,
+    RecordTranslation, ReferenceInspector, RelationReference, Repository, ReviewState,
+    ReviewStatus, RevisionConflict, Role, RoleDefinition, RolePermission, Schedule, ScheduleChange,
+    Session, SingletonExists, SlugClaim, SlugConflict, SortOptions, TrashedRecord, UpdateRecord,
+    User,
 };
 use crate::{TotpRecord, WebhookDelivery};
 use async_trait::async_trait;
@@ -17,6 +18,88 @@ use tokio_postgres::{Client, IsolationLevel, NoTls, Transaction};
 
 pub struct PostgresRepository {
     conn: Arc<Mutex<Client>>,
+}
+
+/// Replaces one source's slug claims for a record inside the caller's transaction.
+/// The table lock serialises claim writers so the existence check cannot race.
+async fn write_slug_claims(
+    transaction: &Transaction<'_>,
+    record_id: &str,
+    scope: &str,
+    locale: Option<&str>,
+    source: &str,
+    claims: &[SlugClaim],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    transaction
+        .execute("LOCK TABLE slug_claims IN SHARE ROW EXCLUSIVE MODE", &[])
+        .await?;
+    let record_type: String = transaction
+        .query_one("SELECT type FROM records WHERE id = $1", &[&record_id])
+        .await?
+        .get(0);
+    transaction
+        .execute(
+            "DELETE FROM slug_claims
+             WHERE record_id = $1 AND scope = $2 AND source = $3 AND ($4::TEXT IS NULL OR locale = $4)",
+            &[&record_id, &scope, &source, &locale],
+        )
+        .await?;
+    for claim in claims {
+        let held: bool = transaction
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM slug_claims
+                 WHERE record_type = $1 AND scope = $2 AND locale = $3 AND field = $4 AND value = $5
+                   AND record_id <> $6)",
+                &[
+                    &record_type,
+                    &scope,
+                    &claim.locale,
+                    &claim.field,
+                    &claim.value,
+                    &record_id,
+                ],
+            )
+            .await?
+            .get(0);
+        if held {
+            return Err(Box::new(SlugConflict {
+                field: claim.field.clone(),
+                value: claim.value.clone(),
+            }));
+        }
+        transaction
+            .execute(
+                "INSERT INTO slug_claims (record_type, scope, locale, field, value, source, record_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+                &[&record_type, &scope, &claim.locale, &claim.field, &claim.value, &source, &record_id],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Publishing a translation copies its draft claims to the published source.
+async fn copy_translation_claims(
+    transaction: &Transaction<'_>,
+    record_id: &str,
+    locale: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    transaction
+        .execute(
+            "DELETE FROM slug_claims
+             WHERE record_id = $1 AND scope = 'translation' AND locale = $2 AND source = 'published'",
+            &[&record_id, &locale],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO slug_claims (record_type, scope, locale, field, value, source, record_id)
+             SELECT record_type, scope, locale, field, value, 'published', record_id FROM slug_claims
+             WHERE record_id = $1 AND scope = 'translation' AND locale = $2 AND source = 'draft'",
+            &[&record_id, &locale],
+        )
+        .await?;
+    Ok(())
 }
 
 async fn check_relation_targets(
@@ -262,6 +345,27 @@ impl PostgresRepository {
                     note TEXT,
                     updated_at TEXT NOT NULL
                 )",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS slug_claims (
+                    record_type TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    locale TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    PRIMARY KEY (record_type, scope, locale, field, value, source, record_id)
+                )",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_slug_claims_record ON slug_claims(record_id)",
                 &[],
             )
             .await?;
@@ -639,11 +743,64 @@ impl PostgresRepository {
 
 #[async_trait]
 impl Repository for PostgresRepository {
+    async fn replace_slug_claims(
+        &self,
+        record_id: &str,
+        scope: ClaimScope,
+        locale: Option<&str>,
+        source: ClaimSource,
+        claims: Vec<SlugClaim>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut conn = self.conn.lock().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        write_slug_claims(
+            &transaction,
+            record_id,
+            scope.as_str(),
+            locale,
+            source.as_str(),
+            &claims,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn record_ids_mentioning(
+        &self,
+        record_type: &str,
+        needle: &str,
+    ) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.lock().await;
+        let rows = conn
+            .query(
+                "SELECT r.id FROM records r
+                 WHERE r.type = $1 AND r.deleted_at IS NULL AND (
+                     strpos(r.data, $2) > 0
+                     OR EXISTS (SELECT 1 FROM record_revisions v
+                                WHERE v.record_id = r.id AND v.revision = r.published_revision
+                                  AND strpos(v.data, $2) > 0)
+                     OR EXISTS (SELECT 1 FROM record_translations t
+                                WHERE t.record_id = r.id
+                                  AND (strpos(t.data, $2) > 0
+                                       OR strpos(COALESCE(t.published_data, ''), $2) > 0))
+                 ) ORDER BY r.id",
+                &[&record_type, &needle],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    }
+
     async fn create_checked(
         &self,
         record: &CreateRecord,
         references: Vec<RelationReference>,
         singleton: bool,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let id = Self::generate_id()?;
         let now = Self::now()?;
@@ -681,6 +838,9 @@ impl Repository for PostgresRepository {
             "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, 1, $2, $3)",
             &[&id, &data_json, &now],
         ).await?;
+        if let Some(claims) = &claims {
+            write_slug_claims(&transaction, &id, "record", None, "draft", claims).await?;
+        }
         transaction.commit().await?;
 
         Ok(Record {
@@ -728,6 +888,7 @@ impl Repository for PostgresRepository {
         references: Vec<RelationReference>,
         parent: Option<HierarchyParent>,
         expected_revision: Option<i64>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
@@ -790,6 +951,9 @@ impl Repository for PostgresRepository {
                 &[&id, &next_revision, &data_json, &now],
             )
             .await?;
+        if let Some(claims) = &claims {
+            write_slug_claims(&transaction, id, "record", None, "draft", claims).await?;
+        }
         transaction.commit().await?;
 
         Ok(Record {
@@ -857,6 +1021,9 @@ impl Repository for PostgresRepository {
         let affected = transaction
             .execute("DELETE FROM records WHERE id = $1", &[&id])
             .await?;
+        transaction
+            .execute("DELETE FROM slug_claims WHERE record_id = $1", &[&id])
+            .await?;
         transaction.commit().await?;
         Ok(affected > 0)
     }
@@ -904,6 +1071,14 @@ impl Repository for PostgresRepository {
                 )
                 .await?;
         }
+        if changed > 0 {
+            transaction
+                .execute(
+                    "DELETE FROM slug_claims WHERE record_id = $1 AND (scope = 'record' OR source = 'published')",
+                    &[&id],
+                )
+                .await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -913,6 +1088,7 @@ impl Repository for PostgresRepository {
         id: &str,
         references: Vec<RelationReference>,
         singleton: bool,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let mut conn = self.conn.lock().await;
         let transaction = conn
@@ -953,6 +1129,9 @@ impl Repository for PostgresRepository {
                 &[&id],
             )
             .await?;
+        if let (true, Some(claims)) = (changed > 0, &claims) {
+            write_slug_claims(&transaction, id, "record", None, "draft", claims).await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -1121,6 +1300,7 @@ impl Repository for PostgresRepository {
         id: &str,
         expected: Option<i64>,
         references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut conn = self.conn.lock().await;
@@ -1141,6 +1321,9 @@ impl Repository for PostgresRepository {
                 &[&id, &now, &expected],
             )
             .await?;
+        if let (true, Some(claims)) = (changed > 0, &claims) {
+            write_slug_claims(&transaction, id, "record", None, "published", claims).await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -1178,6 +1361,20 @@ impl Repository for PostgresRepository {
                  FROM record_revisions v
                  WHERE r.id = $1 AND v.record_id = r.id AND v.revision = $3",
                 &[&id, &now, &revision],
+            )
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'record' AND source = 'draft'",
+                &[&id],
+            )
+            .await?;
+        transaction
+            .execute(
+                "INSERT INTO slug_claims (record_type, scope, locale, field, value, source, record_id)
+                 SELECT record_type, scope, locale, field, value, 'draft', record_id FROM slug_claims
+                 WHERE record_id = $1 AND scope = 'record' AND source = 'published'",
+                &[&id],
             )
             .await?;
         transaction.commit().await?;
@@ -2687,6 +2884,7 @@ impl Repository for PostgresRepository {
         locale: &str,
         data: &Value,
         references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
     ) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>> {
         let data_json = serde_json::to_string(data)?;
         let now = Self::now()?;
@@ -2716,6 +2914,17 @@ impl Repository for PostgresRepository {
                 &[&record_id, &locale, &data_json, &now],
             )
             .await?;
+        if let Some(claims) = &claims {
+            write_slug_claims(
+                &transaction,
+                record_id,
+                "translation",
+                Some(locale),
+                "draft",
+                claims,
+            )
+            .await?;
+        }
         transaction.commit().await?;
         translation_from_pg_row(row)
     }
@@ -2748,6 +2957,9 @@ impl Repository for PostgresRepository {
                 &[&record_id, &locale, &now, &expected_revision],
             )
             .await?;
+        if changed > 0 {
+            copy_translation_claims(&transaction, record_id, locale).await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -2758,8 +2970,13 @@ impl Repository for PostgresRepository {
         locale: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
-        let client = self.conn.lock().await;
-        let changed = client
+        let mut client = self.conn.lock().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let changed = transaction
             .execute(
                 "UPDATE record_translations
                  SET published_revision = NULL,
@@ -2769,6 +2986,14 @@ impl Repository for PostgresRepository {
                 &[&record_id, &locale, &now],
             )
             .await?;
+        transaction
+            .execute(
+                "DELETE FROM slug_claims
+                 WHERE record_id = $1 AND scope = 'translation' AND locale = $2 AND source = 'published'",
+                &[&record_id, &locale],
+            )
+            .await?;
+        transaction.commit().await?;
         Ok(changed > 0)
     }
 
@@ -2777,13 +3002,25 @@ impl Repository for PostgresRepository {
         record_id: &str,
         locale: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.conn.lock().await;
-        let changed = client
+        let mut client = self.conn.lock().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let changed = transaction
             .execute(
                 "DELETE FROM record_translations WHERE record_id = $1 AND locale = $2",
                 &[&record_id, &locale],
             )
             .await?;
+        transaction
+            .execute(
+                "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
+                &[&record_id, &locale],
+            )
+            .await?;
+        transaction.commit().await?;
         Ok(changed > 0)
     }
 
@@ -3192,6 +3429,10 @@ impl Repository for PostgresRepository {
                 &[&draft_json, &id, &revision],
             )
             .await?;
+        // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
+        transaction
+            .execute("DELETE FROM slug_claims WHERE record_id = $1", &[&id])
+            .await?;
         if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
             transaction
                 .execute(
@@ -3231,6 +3472,15 @@ impl Repository for PostgresRepository {
                 ],
             )
             .await?;
+        if changed > 0 {
+            // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
+            client
+                .execute(
+                    "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
+                    &[&record_id, &locale],
+                )
+                .await?;
+        }
         Ok(changed > 0)
     }
 }
@@ -3364,6 +3614,27 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn slug_claims_refuse_clashes_and_release_on_trash() {
+        let repo = test_repo().await;
+        crate::verify_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn translation_slug_claims_follow_draft_published_and_trash() {
+        let repo = test_repo().await;
+        crate::verify_translation_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn slug_prefilter_finds_drafts_published_revisions_and_translations() {
+        let repo = test_repo().await;
+        crate::verify_record_ids_mentioning(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn singleton_creation_is_atomic_across_connections() {
         let (first, second) = test_repo_pair().await;
         crate::verify_singleton_creation(&first, &second).await;
@@ -3463,7 +3734,7 @@ mod tests {
             .await
             .unwrap();
         assert!(repository
-            .publish_checked(&source.id, Some(source.revision), references())
+            .publish_checked(&source.id, Some(source.revision), references(), None)
             .await
             .unwrap());
         repository
@@ -3476,7 +3747,7 @@ mod tests {
             .await
             .unwrap();
         let error = repository
-            .publish_checked(&source.id, Some(source.revision), references())
+            .publish_checked(&source.id, Some(source.revision), references(), None)
             .await
             .unwrap_err();
         assert!(error.is::<InvalidReference>());
