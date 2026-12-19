@@ -8,6 +8,9 @@ to the product contract.
 
 ### Fixed
 
+- SQLite enforces foreign keys, as PostgreSQL already did. A session or role link to a missing
+  user or role is refused, and deleting a user removes its sessions. SQLite also waits up to five
+  seconds for a locked database instead of failing at once.
 - A scheduled publish checks its revision when it comes due. If the type has an approval workflow,
   the revision must still be approved, and its slugs must still be free. Before, a revision whose
   approval had lapsed could go live from the schedule.
