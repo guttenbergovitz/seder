@@ -3493,6 +3493,20 @@ impl Repository for PostgresRepository {
             )
             .await?;
         if changed > 0 {
+            // Approval covers the record's revision, which translation edits bump too.
+            client
+                .execute(
+                    "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                     SELECT id, revision + 1, data, $2 FROM records WHERE id = $1",
+                    &[&record_id, &now],
+                )
+                .await?;
+            client
+                .execute(
+                    "UPDATE records SET revision = revision + 1 WHERE id = $1",
+                    &[&record_id],
+                )
+                .await?;
             // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
             client
                 .execute(
