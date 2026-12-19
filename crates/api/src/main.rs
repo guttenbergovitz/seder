@@ -148,13 +148,15 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
                 "--dry-run" => dry_run = true,
                 "--dir" => {
                     idx += 1;
-                    if let Some(path) = args.get(idx) {
-                        dir = PathBuf::from(path);
-                    }
+                    let path = args.get(idx).ok_or("--dir needs a directory")?;
+                    dir = PathBuf::from(path);
                 }
-                _ => {}
+                other => return Err(format!("unknown migrate argument '{other}'").into()),
             }
             idx += 1;
+        }
+        if !dir.is_dir() {
+            return Err(format!("migrations directory '{}' does not exist", dir.display()).into());
         }
         let migrations = migrate::load_migrations(&dir)?;
         let summary = migrate::run_migrations(
@@ -303,6 +305,9 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
 
     let admin_credentials = match (env::var("ADMIN_USERNAME"), env::var("ADMIN_PASSWORD")) {
         (Ok(username), Ok(password)) => {
+            if username.trim().is_empty() || password.is_empty() {
+                return Err("ADMIN_USERNAME and ADMIN_PASSWORD must not be empty".into());
+            }
             let password_hash = auth::hash_password(password).await?;
             let _ = auth::bootstrap_initial_admin(repository.as_ref(), &username, &password_hash)
                 .await?;
