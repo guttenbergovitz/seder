@@ -755,7 +755,7 @@ impl Repository for PostgresRepository {
         check_relation_targets(&transaction, references).await?;
         let row = transaction
             .query_opt(
-                "SELECT type, revision FROM records WHERE id = $1 FOR UPDATE",
+                "SELECT type, revision FROM records WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
                 &[&id],
             )
             .await?
@@ -902,6 +902,7 @@ impl Repository for PostgresRepository {
         &self,
         id: &str,
         references: Vec<RelationReference>,
+        singleton: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let mut conn = self.conn.lock().await;
         let transaction = conn
@@ -909,6 +910,31 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        if singleton {
+            transaction
+                .execute("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE", &[])
+                .await?;
+            let Some(row) = transaction
+                .query_opt(
+                    "SELECT type FROM records WHERE id = $1 AND deleted_at IS NOT NULL",
+                    &[&id],
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            let record_type: String = row.get(0);
+            let exists: bool = transaction
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE type = $1 AND deleted_at IS NULL)",
+                    &[&record_type],
+                )
+                .await?
+                .get(0);
+            if exists {
+                return Err(Box::new(SingletonExists(record_type)));
+            }
+        }
         check_relation_targets(&transaction, references).await?;
         let changed = transaction
             .execute(
@@ -1099,7 +1125,7 @@ impl Repository for PostgresRepository {
                 &format!(
                     "UPDATE records SET published_revision = revision, last_published_at = $2,
                    first_published_at = COALESCE(first_published_at, $2), {}
-                 WHERE id = $1 AND ($3::BIGINT IS NULL OR revision = $3)",
+                 WHERE id = $1 AND deleted_at IS NULL AND ($3::BIGINT IS NULL OR revision = $3)",
                     schedule::CLEAR
                 ),
                 &[&id, &now, &expected],
@@ -1191,7 +1217,7 @@ impl Repository for PostgresRepository {
         let changed = conn
             .execute(
                 &format!(
-                    "UPDATE records SET published_revision = NULL, {} WHERE id = $1",
+                    "UPDATE records SET published_revision = NULL, {} WHERE id = $1 AND deleted_at IS NULL",
                     schedule::CLEAR
                 ),
                 &[&id],

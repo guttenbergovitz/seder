@@ -72,7 +72,11 @@ impl ContentService {
         .await?;
         let restored = self
             .repository
-            .restore_checked(id, references)
+            .restore_checked(
+                id,
+                references,
+                self.registry.singletons.contains_key(&record.record_type),
+            )
             .await
             .map_err(record_write_error)?;
         if restored {
