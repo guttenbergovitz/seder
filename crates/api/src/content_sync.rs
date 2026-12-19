@@ -40,6 +40,26 @@ pub struct CanonicalRecordFile {
     pub translations: BTreeMap<String, CanonicalTranslation>,
 }
 
+/// Every live record of a type, read in pages. An export must not stop at a fixed
+/// count: a type past that count would otherwise be exported partially.
+async fn all_of_type(
+    repo: &dyn storage::Repository,
+    record_type: &str,
+) -> Result<Vec<storage::Record>, Box<dyn Error + Send + Sync>> {
+    const PAGE: usize = 500;
+    let mut records = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = repo.list(record_type, PAGE, offset).await?;
+        let count = page.len();
+        records.extend(page);
+        if count < PAGE {
+            return Ok(records);
+        }
+        offset += count;
+    }
+}
+
 fn default_version() -> u32 {
     FILE_VERSION
 }
@@ -245,7 +265,7 @@ pub async fn export_dir(
     types.sort_unstable();
 
     for record_type in types {
-        let mut records = repo.list(record_type, 10_000, 0).await?;
+        let mut records = all_of_type(repo.as_ref(), record_type).await?;
         records.sort_by(|a, b| a.id.cmp(&b.id));
         for record in records {
             let public_view = service
@@ -1031,5 +1051,26 @@ collections:
         assert_eq!(pl.record.data["title"], "Oszczędna chmura");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// An export reads every record of a type, not the first 10,000 of it.
+    #[tokio::test]
+    async fn export_reads_past_ten_thousand_records() {
+        let repo = storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap();
+        for n in 0..10_003 {
+            repo.create(&storage::CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": format!("Item {n}")}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        }
+        let all = all_of_type(&repo, "articles").await.unwrap();
+        assert_eq!(all.len(), 10_003);
     }
 }

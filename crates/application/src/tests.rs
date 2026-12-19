@@ -2823,3 +2823,41 @@ async fn refused_publish_stores_no_webhook_delivery() {
     assert_eq!(queued.len(), 2, "unpublish queues its own delivery");
     assert!(queued.iter().any(|d| d.event == "record.unpublished"));
 }
+
+/// A picker finds a record past the first 10,000 of its type: the scan keeps reading
+/// pages until the limit is met, instead of stopping at a fixed cap.
+#[tokio::test]
+async fn picker_options_reach_records_beyond_ten_thousand() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    for n in 0..10_005 {
+        repository
+            .create(&storage::CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": format!("Item {n}")}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+    }
+    let last = repository.list("articles", 1, 10_004).await.unwrap();
+    let last_id = last[0].id.clone();
+    let found = service
+        .filtered_record_options("articles", &last_id, 5, &serde_json::Map::new())
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "the last record of the type must be found");
+    assert_eq!(found[0].id, last_id);
+}

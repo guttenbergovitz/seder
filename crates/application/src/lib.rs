@@ -134,8 +134,6 @@ pub struct RecordOption {
     pub mime: Option<String>,
 }
 
-const MAX_OPTION_SCAN: usize = 10_000;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RenderMode {
     Draft,
