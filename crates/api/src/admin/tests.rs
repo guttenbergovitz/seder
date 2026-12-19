@@ -2571,3 +2571,177 @@ collections:
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
     }
 }
+
+/// A save that fails validation re-renders the editor. A role that cannot see a hidden field
+/// must not get its stored value back in that error view.
+#[tokio::test]
+async fn validation_error_view_keeps_hidden_field_values_out_of_reach() {
+    const SECRET: &str = "stored-hidden-note";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, max_length: 8}
+      internal_notes: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-limited".to_string(),
+        username: "limited".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("limited".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "limited".to_string(),
+        name: "Limited".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "limited".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::All,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::All,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::from([(
+            "internal_notes".to_string(),
+            storage::FieldAccess::Hidden,
+        )]),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Short", "internal_notes": SECRET}),
+        )
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=limited&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("limited user signs in")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let edit = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(format!("/admin/records/{}/edit", article.id))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let edit_html = String::from_utf8(
+        to_bytes(edit.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!edit_html.contains(SECRET), "edit page leaked hidden value");
+    let csrf = edit_html
+        .split("name='csrf_token' value='")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .expect("edit form carries a csrf token")
+        .to_string();
+
+    // Too long for max_length: the service refuses, and the error view re-renders.
+    let save = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri(format!("/admin/records/{}/edit", article.id))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf_token={csrf}&intent=save&title=This+title+is+far+too+long"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = String::from_utf8(
+        to_bytes(save.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !html.contains(SECRET),
+        "error view leaked a hidden value: {html}"
+    );
+    // The refusal must come from validation and re-render the editor, not from an early exit.
+    assert!(
+        html.contains("title: max_length 8 exceeded"),
+        "expected the validation message in the editor: {html}"
+    );
+}
