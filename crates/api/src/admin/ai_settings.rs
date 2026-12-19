@@ -86,13 +86,7 @@ pub(super) async fn update(
         .await;
     };
     let (existing, _) = ai::current_settings(state.service.repository().as_ref()).await;
-    let api_key = if form.clear_key.is_some() || provider == AiProvider::Disabled {
-        String::new()
-    } else if form.api_key.trim().is_empty() {
-        existing.api_key
-    } else {
-        form.api_key.trim().to_string()
-    };
+    let api_key = next_api_key(&existing, provider, &form.api_key, form.clear_key.is_some());
     let model = if form.model.trim().is_empty() && provider != AiProvider::Disabled {
         provider.default_model().to_string()
     } else {
@@ -312,4 +306,53 @@ async fn render_page(
         )),
     )
         .into_response()
+}
+
+/// The key to store after a save. A typed key replaces the stored one. A blank field keeps
+/// the stored key only for the same provider: a key for one provider is never sent to
+/// another one's endpoint.
+fn next_api_key(
+    existing: &ai::AiSettings,
+    provider: AiProvider,
+    typed: &str,
+    clear: bool,
+) -> String {
+    if clear || provider == AiProvider::Disabled {
+        String::new()
+    } else if !typed.trim().is_empty() {
+        typed.trim().to_string()
+    } else if existing.provider == provider {
+        existing.api_key.clone()
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod key_carry_tests {
+    use super::*;
+
+    fn stored(provider: AiProvider) -> ai::AiSettings {
+        ai::AiSettings {
+            provider,
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: "stored-key".into(),
+        }
+    }
+
+    #[test]
+    fn a_stored_key_is_not_carried_to_another_provider() {
+        let existing = stored(AiProvider::Anthropic);
+        assert_eq!(
+            next_api_key(&existing, AiProvider::Anthropic, "", false),
+            "stored-key"
+        );
+        assert_eq!(next_api_key(&existing, AiProvider::Gemini, "", false), "");
+        assert_eq!(
+            next_api_key(&existing, AiProvider::Gemini, "new-key", false),
+            "new-key"
+        );
+        assert_eq!(next_api_key(&existing, AiProvider::Anthropic, "", true), "");
+    }
 }

@@ -49,6 +49,7 @@ impl S3Config {
             .map(|v| v.trim().trim_end_matches('/').to_string())
             .filter(|v| !v.is_empty())
             .ok_or("MEDIA_S3_ENDPOINT must be set when MEDIA_S3_BUCKET is configured")?;
+        validate_endpoint(&endpoint)?;
         let access_key_id = env::var("MEDIA_S3_ACCESS_KEY_ID")
             .ok()
             .map(|v| v.trim().to_string())
@@ -155,6 +156,9 @@ impl S3Config {
         ureq::Agent::config_builder()
             .tls_config(tls)
             .timeout_global(Some(Duration::from_secs(30)))
+            // A signed request is never followed to another host: the signature is for
+            // this endpoint only, and a redirect would send it elsewhere.
+            .max_redirects(0)
             .http_status_as_error(false)
             .build()
             .into()
@@ -350,5 +354,41 @@ mod tests {
             .starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261216/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="));
         assert_eq!(headers[1].1, "20261216T000000Z");
         assert_eq!(headers[2].1.len(), 64);
+    }
+}
+
+/// Accepts `https://host[:port][/path]`, or plain `http` only for a loopback host (a local
+/// MinIO). Credentials in the URL, a query or a fragment are refused: the endpoint is
+/// signed against, so it must be exactly what the operator meant.
+fn validate_endpoint(endpoint: &str) -> Result<(), String> {
+    let (scheme, rest) = endpoint
+        .split_once("://")
+        .ok_or("MEDIA_S3_ENDPOINT must start with https:// (or http:// for localhost)")?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if authority.contains('@') || rest.contains('?') || rest.contains('#') {
+        return Err("MEDIA_S3_ENDPOINT must not contain credentials, a query or a fragment".into());
+    }
+    let host_only = host.split(':').next().unwrap_or_default();
+    let loopback = matches!(host_only, "localhost" | "127.0.0.1" | "[::1]" | "::1");
+    match scheme {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        _ => Err("MEDIA_S3_ENDPOINT must use https (http is allowed for localhost only)".into()),
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::validate_endpoint;
+
+    #[test]
+    fn endpoints_must_be_https_unless_local() {
+        assert!(validate_endpoint("https://acct.r2.cloudflarestorage.com").is_ok());
+        assert!(validate_endpoint("http://localhost:9000").is_ok());
+        assert!(validate_endpoint("http://minio.internal").is_err());
+        assert!(validate_endpoint("https://user:pw@s3.example.test").is_err());
+        assert!(validate_endpoint("https://s3.example.test/?x=1").is_err());
+        assert!(validate_endpoint("s3.example.test").is_err());
     }
 }
