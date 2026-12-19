@@ -212,6 +212,9 @@ async fn apply_operation(
         let translations = repository.list_translations(&record.id).await?;
 
         let mut record_changed = false;
+        // Each translation rewrite bumps the record revision (see storage), so the record
+        // rewrite below must expect the revision those rewrites left behind.
+        let mut translation_bumps: i64 = 0;
         match op {
             MigrationOp::RenameField { from, to, .. } => {
                 if rename_in_object(&mut draft, from, to)? {
@@ -246,6 +249,7 @@ async fn apply_operation(
                             if !written {
                                 return Err(changed_during_migration(&record.id).into());
                             }
+                            translation_bumps += 1;
                         }
                     }
                 }
@@ -283,6 +287,7 @@ async fn apply_operation(
                             if !written {
                                 return Err(changed_during_migration(&record.id).into());
                             }
+                            translation_bumps += 1;
                         }
                     }
                 }
@@ -349,6 +354,7 @@ async fn apply_operation(
                                 if !written {
                                     return Err(changed_during_migration(&record.id).into());
                                 }
+                                translation_bumps += 1;
                             }
                         }
                     }
@@ -364,7 +370,7 @@ async fn apply_operation(
                 let written = repository
                     .rewrite_record_snapshots(
                         &record.id,
-                        record.revision,
+                        record.revision + translation_bumps,
                         &draft,
                         published.as_ref(),
                     )
