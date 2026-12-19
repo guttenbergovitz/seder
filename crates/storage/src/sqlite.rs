@@ -3742,13 +3742,17 @@ impl Repository for SqliteRepository {
                 // would overwrite it, so nothing is changed.
                 return Ok::<_, Box<dyn Error + Send + Sync>>(false);
             }
+            // A rewrite is a new revision: approvals, review requests and schedules made
+            // for the old content no longer match, so they must be made again.
+            let next = revision + 1;
             transaction.execute(
-                "UPDATE records SET data = ?1, updated_at = ?2 WHERE id = ?3",
-                params![&draft_json, &now, &id],
+                "UPDATE records SET data = ?1, updated_at = ?2, revision = ?3 WHERE id = ?4",
+                params![&draft_json, &now, next, &id],
             )?;
             transaction.execute(
-                "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
-                params![&draft_json, &id, revision],
+                "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![&id, next, &draft_json, &now],
             )?;
             // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
             transaction.execute("DELETE FROM slug_claims WHERE record_id = ?1", params![&id])?;
@@ -4527,6 +4531,36 @@ fn webhook_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeli
 mod migration_rewrite_tests {
     use super::*;
     use serde_json::json;
+
+    /// A migration rewrite is a new revision, so anything that was approved or scheduled for
+    /// the old content stops matching it.
+    #[tokio::test]
+    async fn rewriting_a_record_moves_it_to_a_new_revision() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let created = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Before"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        let before = created.revision;
+        assert!(repo
+            .rewrite_record_snapshots(&created.id, before, &json!({"title": "After"}), None)
+            .await
+            .unwrap());
+        let after = repo.read(&created.id).await.unwrap().unwrap();
+        assert_eq!(after.revision, before + 1, "rewrite must bump the revision");
+        assert_eq!(after.data["title"], "After");
+        // A second rewrite that still names the old revision is refused.
+        assert!(!repo
+            .rewrite_record_snapshots(&created.id, before, &json!({"title": "Stale"}), None)
+            .await
+            .unwrap());
+    }
 
     #[tokio::test]
     async fn migration_rewrite_refuses_to_overwrite_a_newer_revision() {

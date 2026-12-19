@@ -3433,16 +3433,20 @@ impl Repository for PostgresRepository {
             // A newer edit landed after the migration read the record; leave it alone.
             return Ok(false);
         }
+        // A rewrite is a new revision: approvals, review requests and schedules made for
+        // the old content no longer match, so they must be made again.
+        let next = revision + 1;
         transaction
             .execute(
-                "UPDATE records SET data = $1, updated_at = $2 WHERE id = $3",
-                &[&draft_json, &now, &id],
+                "UPDATE records SET data = $1, updated_at = $2, revision = $3 WHERE id = $4",
+                &[&draft_json, &now, &next, &id],
             )
             .await?;
         transaction
             .execute(
-                "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
-                &[&draft_json, &id, &revision],
+                "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                 VALUES ($1, $2, $3, $4)",
+                &[&id, &next, &draft_json, &now],
             )
             .await?;
         // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
