@@ -814,6 +814,14 @@ impl Repository for SqliteRepository {
                 ),
                 params![&id, &now, &deleted_by],
             )?;
+            // A restored record must not bring back translations published before the trash.
+            if changed > 0 {
+                transaction.execute(
+                    "UPDATE record_translations SET published_revision = NULL, published_data = NULL
+                     WHERE record_id = ?1",
+                    params![&id],
+                )?;
+            }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
@@ -4205,4 +4213,45 @@ fn webhook_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeli
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
     })
+}
+
+#[cfg(test)]
+mod trash_translation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn restored_record_does_not_bring_back_published_translations() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let created = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Base"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.upsert_translation(&created.id, "pl", &json!({"title": "Polski"}), Vec::new())
+            .await
+            .unwrap();
+        assert!(repo
+            .publish_translation(&created.id, "pl", Vec::new())
+            .await
+            .unwrap());
+        assert!(repo.trash_checked(&created.id, None, None).await.unwrap());
+        assert!(repo
+            .restore_checked(&created.id, Vec::new(), false)
+            .await
+            .unwrap());
+
+        let translation = repo
+            .get_translation(&created.id, "pl")
+            .await
+            .unwrap()
+            .expect("translation kept");
+        assert!(translation.published_revision.is_none());
+        assert!(translation.published_data.is_none());
+    }
 }

@@ -894,6 +894,16 @@ impl Repository for PostgresRepository {
                 &[&id, &now, &deleted_by],
             )
             .await?;
+        // A restored record must not bring back translations published before the trash.
+        if changed > 0 {
+            transaction
+                .execute(
+                    "UPDATE record_translations SET published_revision = NULL, published_data = NULL
+                     WHERE record_id = $1",
+                    &[&id],
+                )
+                .await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
