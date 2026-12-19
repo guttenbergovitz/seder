@@ -3212,6 +3212,12 @@ fn every_admin_route_is_declared_with_a_policy_decision() {
         "GET /forms/{form_key}",
         "GET /forms/{form_key}/export.csv",
         "GET /settings/webhooks",
+        "GET /settings/users",
+        "GET /settings/roles",
+        "GET /settings/audit",
+        "GET /settings/mcp",
+        "GET /settings/ai",
+        "GET /admin/settings/schema",
         "POST /forms/{form_key}/submissions/{id}/status",
         "POST /forms/{form_key}/submissions/{id}/delete",
     ];
@@ -3273,26 +3279,20 @@ fn every_admin_route_is_declared_with_a_policy_decision() {
         "GET /embed-lookup",
         "GET /location-geocode",
         "GET /settings/content/{record_type}",
-        "GET /settings/users",
         "POST /settings/users/create",
         "POST /settings/users/{id}/update",
         "POST /settings/users/{id}/password",
         "POST /settings/users/tokens",
         "POST /settings/users/tokens/{id}/revoke",
-        "GET /settings/roles",
         "POST /settings/roles/create",
         "GET /settings/roles/{slug}",
         "POST /settings/roles/{slug}/delete",
         "POST /settings/roles/{slug}/permissions/{record_type}",
-        "GET /settings/audit",
         "GET /settings/trash",
         "POST /settings/trash/{id}/restore",
         "POST /settings/trash/{id}/purge",
-        "GET /settings/mcp",
         "POST /settings/mcp",
-        "GET /settings/ai",
         "POST /settings/ai",
-        "GET /admin/settings/schema",
         "POST /admin/settings/schema",
     ];
     let source = include_str!("../admin.rs");
@@ -3709,4 +3709,275 @@ async fn delivery_history_is_for_administrators_and_hides_payloads_and_urls() {
             "{planted} reached the history page"
         );
     }
+}
+
+/// Administrative settings pages are for administrators. Roles without user-management rights
+/// are refused on each, with an administrator control so the refusal comes from the role. The
+/// trash page is not listed: it shows each record only to roles that may read it, by design.
+#[tokio::test]
+async fn non_administrator_roles_are_refused_on_every_settings_page() {
+    let registry = Arc::new(Registry::from_yaml("collections: {}").unwrap());
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        ("u-editor", "editor-user", Role::Editor),
+        ("u-viewer", "viewer-user", Role::Viewer),
+        (
+            "u-custom",
+            "custom-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let pages = [
+        "/admin/settings/users",
+        "/admin/settings/roles",
+        "/admin/settings/audit",
+        "/admin/settings/mcp",
+        "/admin/settings/ai",
+        "/admin/settings/webhooks",
+        "/admin/settings/schema",
+    ];
+    let status_for = |cookie: String, path: &'static str| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .header(header::COOKIE, format!("seder_session={cookie}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    let (admin_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    for path in pages {
+        assert_eq!(
+            status_for(admin_cookie.clone(), path).await,
+            StatusCode::OK,
+            "administrator control refused on {path}"
+        );
+    }
+    let mut failures = Vec::new();
+    for user in ["u-editor", "u-viewer", "u-custom"] {
+        let (cookie, _) = auth::create_browser_session(repo.as_ref(), user)
+            .await
+            .unwrap();
+        for path in pages {
+            let status = status_for(cookie.clone(), path).await;
+            if status != StatusCode::FORBIDDEN {
+                failures.push(format!("{user} on {path} -> {status}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "non-administrator reached a settings page:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A role that may read every article but has no right to a hidden field gets no value of
+/// that field on any admin editor surface. An administrator control shows the value, so the
+/// absence comes from the role.
+#[tokio::test]
+async fn hidden_field_value_stays_out_of_every_admin_editor_surface() {
+    const SECRET: &str = "SECRET-PRIORITY-7731";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      priority: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reader".to_string(),
+        name: "Reader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let mut field_rules = std::collections::BTreeMap::new();
+    field_rules.insert("priority".to_string(), storage::FieldAccess::Hidden);
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "reader".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::None,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::All,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules,
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        (
+            "u-reader",
+            "reader-user",
+            Role::Custom("reader".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let record = service
+        .create_draft_by(
+            "articles",
+            serde_json::json!({"title": "Visible", "priority": SECRET}),
+            Some("u-admin".to_string()),
+        )
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let (admin_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let (reader_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-reader")
+        .await
+        .unwrap();
+
+    let surfaces = [
+        format!("/admin/records/{}/edit", record.id),
+        format!("/admin/records/{}/drawer/edit", record.id),
+        format!("/admin/records/{}/preview", record.id),
+        format!("/admin/records/{}/consumer-preview", record.id),
+    ];
+    // Control: the administrator sees the value on the editor, so the value reaches the page.
+    let mut control_seen = false;
+    for uri in &surfaces {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, format!("seder_session={admin_cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        control_seen |= String::from_utf8_lossy(&bytes).contains(SECRET);
+    }
+    assert!(
+        control_seen,
+        "administrator control does not show the value"
+    );
+
+    let mut failures = Vec::new();
+    for uri in &surfaces {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, format!("seder_session={reader_cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains(SECRET) {
+            failures.push(format!("{uri} shows the hidden value ({status})"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
