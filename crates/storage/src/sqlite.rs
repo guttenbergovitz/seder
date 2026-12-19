@@ -95,6 +95,19 @@ fn write_verified_snapshot(
     source: &std::path::Path,
     partial: &std::path::Path,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // The file is created owner-only before SQLite writes into it: a backup holds
+    // credentials and sessions, so it is never readable by others, even briefly.
+    // VACUUM INTO accepts an existing empty file.
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(partial)?;
+    }
     {
         let conn = Connection::open(source)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -2190,6 +2203,12 @@ impl Repository for SqliteRepository {
             )?;
             if !active {
                 tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
+                // Deactivation ends API tokens too, so reactivating the account does not
+                // bring them back.
+                tx.execute(
+                    "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                    params![updated_at, id],
+                )?;
             }
             let updated = tx.query_row(
                 "SELECT id, username, password_hash, role, active, created_at, updated_at, email
@@ -2225,6 +2244,11 @@ impl Repository for SqliteRepository {
                 return Err(Box::new(AuthError::NotFound(id)) as Box<dyn Error + Send + Sync>);
             }
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
+            // API tokens are credentials too: a reset ends them, not only the sessions.
+            tx.execute(
+                "UPDATE api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![updated_at, id],
+            )?;
             tx.commit()?;
             Ok(())
         })
@@ -4745,6 +4769,12 @@ mod migration_rewrite_tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn api_tokens_end_with_reset_and_deactivation() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_api_tokens_end_with_reset_and_deactivation(&repo).await;
+    }
+
+    #[tokio::test]
     async fn a_change_stores_its_deliveries_with_it_or_not_at_all() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_outbox_commits_with_the_change(&repo).await;
@@ -4993,5 +5023,31 @@ mod foreign_key_tests {
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(left, 0, "deleting the user removes its sessions");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod backup_permission_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn backup_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!("seder-backup-perm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("live.db");
+        let repo = SqliteRepository::connect(source.to_str().unwrap())
+            .await
+            .unwrap();
+        drop(repo);
+        let destination = dir.join("backup.db");
+        backup_database(source.to_str().unwrap(), &destination, false).unwrap();
+        let mode = std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "backup must not be readable by others");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1728,7 +1728,7 @@ pub(crate) async fn verify_auth_lifecycle(repo: &dyn Repository) {
         .unwrap()
         .is_none());
 
-    // Re-activating allows API token until explicitly revoked.
+    // Re-activating does not bring the deactivated token back: it stays ended.
     repo.update_user("u-editor", Role::Editor, true, "14")
         .await
         .unwrap();
@@ -1736,13 +1736,8 @@ pub(crate) async fn verify_auth_lifecycle(repo: &dyn Repository) {
         .get_user_by_api_token("tok-hash")
         .await
         .unwrap()
-        .is_some());
-    assert!(repo.revoke_api_token("tok-1", "15").await.unwrap());
-    assert!(repo
-        .get_user_by_api_token("tok-hash")
-        .await
-        .unwrap()
         .is_none());
+    assert!(!repo.revoke_api_token("tok-1", "15").await.unwrap());
 
     // Operator recovery promotes/activates and resets password.
     let recovered = repo
@@ -1886,6 +1881,76 @@ pub(crate) async fn verify_record_ids_mentioning(repo: &dyn Repository) {
 /// written and the migration is recorded. Runs against every backend.
 /// Stores the deliveries of a change with the change: a refused change stores none, an
 /// applied one stores exactly its own rows. Shared by every backend's test module.
+/// API tokens end with a password reset and with deactivation, and stay ended when the
+/// account is reactivated. Shared by every backend's test module.
+#[cfg(test)]
+pub(crate) async fn verify_api_tokens_end_with_reset_and_deactivation(repo: &dyn Repository) {
+    use crate::auth::{ApiToken, Role, User};
+    let user = repo
+        .create_user(&User {
+            id: "u-token".into(),
+            username: "tokenuser".into(),
+            email: None,
+            password_hash: "hash".into(),
+            role: Role::Editor,
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+    repo.create_api_token(&ApiToken {
+        id: "t-1".into(),
+        user_id: user.id.clone(),
+        name: "ci".into(),
+        token_hash: "hash-of-ci".into(),
+        created_at: "1".into(),
+        revoked_at: None,
+    })
+    .await
+    .unwrap();
+    assert!(repo
+        .get_user_by_api_token("hash-of-ci")
+        .await
+        .unwrap()
+        .is_some());
+
+    repo.reset_user_password(&user.id, "new-hash", "2")
+        .await
+        .unwrap();
+    assert!(
+        repo.get_user_by_api_token("hash-of-ci")
+            .await
+            .unwrap()
+            .is_none(),
+        "a password reset must end API tokens"
+    );
+
+    repo.create_api_token(&ApiToken {
+        id: "t-2".into(),
+        user_id: user.id.clone(),
+        name: "after".into(),
+        token_hash: "hash-of-after".into(),
+        created_at: "3".into(),
+        revoked_at: None,
+    })
+    .await
+    .unwrap();
+    repo.update_user(&user.id, Role::Editor, false, "4")
+        .await
+        .unwrap();
+    repo.update_user(&user.id, Role::Editor, true, "5")
+        .await
+        .unwrap();
+    assert!(
+        repo.get_user_by_api_token("hash-of-after")
+            .await
+            .unwrap()
+            .is_none(),
+        "reactivation must not bring deactivated tokens back"
+    );
+}
+
 #[cfg(test)]
 pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository) {
     use crate::WebhookDelivery;
