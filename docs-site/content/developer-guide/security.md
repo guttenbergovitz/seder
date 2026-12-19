@@ -15,7 +15,7 @@ see the repository's security policy.
 - Changing your own password ends your other sessions. The browser that made the change
   keeps its session.
 - An administrator can reset another user's password in **Users & access**. The reset
-  ends that user's active sessions.
+  ends that user's active sessions and API tokens.
 - The last active administrator is protected: Seder refuses any change that would remove
   the last one.
 
@@ -67,6 +67,8 @@ default and can never grant the `admin` role. See [Single sign-on](@/developer-g
 - A token has the form `seder_` followed by 64 hexadecimal characters.
 - Seder shows it once. It stores only a SHA-256 digest.
 - A revoked token stops working on the next request.
+- Deactivating a user, or resetting their password, revokes their tokens. Reactivating the user
+  does not restore them: create new tokens.
 - A token acts as its owner, so its role limits what it can do. A token does not bypass
   field or record rules.
 

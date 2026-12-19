@@ -89,7 +89,8 @@ on the receiving side.
 
 Every matching webhook is written to the `webhook_deliveries` table before the first
 attempt, so a restart or a crash after a publish does not lose the notification.
-A background worker sends queued deliveries and records each outcome.
+A change and the deliveries it causes are stored in one transaction. A refused change queues
+nothing. A background worker sends queued deliveries and records each outcome.
 
 - Each attempt has a 10-second timeout.
 - A response in the `2xx` range is success. Any other status, or a network error,

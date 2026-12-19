@@ -90,6 +90,45 @@ seder migrate --dir ./migrations
 The `toggle_localized` operation depends on localisation, which is currently blocked by
 the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
 
+## Upgrading to 0.48.0
+
+Read these before you upgrade a deployment that has clients, scripts or integrations.
+
+- **Each migration commits as one transaction.** A failed migration leaves the migrations
+  before it applied and rolls itself back. Run `seder migrate --dry-run` first; a rerun
+  resumes at the first migration not yet applied.
+- **Imports validate before they write, and keep IDs.** An import checks every file, and every
+  translation, before it writes any record. Records keep the ID they had in the export. A repeated
+  or non-portable ID is refused, and a file larger than 16 MiB is refused.
+- **Forms inbox access.** Viewers no longer read form submissions by default. Add their role to a
+  form's `inbox_roles` to restore access. Administrators are unaffected.
+- **Exports and pickers are complete.** The content export, the picker options and the forms
+  CSV no longer stop at 10,000 records. A large export now takes longer.
+- **Switch values are checked.** `ENABLE_PUBLIC_HTML` and `COOKIE_SECURE` accept `0`, `1`,
+  `false`, `true`, `no`, `yes`, `off` and `on`. Any other value stops startup, so a misspelt
+  `off` no longer turns the setting on.
+- **Overwrite protection.** `seder init` refuses to replace an existing README, `.env.example`
+  or schema without `--force`. `seder codegen --out` refuses an existing file without `--force`.
+- **Repeated YAML keys are refused.** A file that repeats a key, such as two collections with the
+  same name, fails to load. Before, the last one silently won. Fix the duplicates.
+- **S3 endpoints.** `MEDIA_S3_ENDPOINT` must use `https://` (`http://` only for `localhost`) and
+  must not carry credentials, a query or a fragment.
+- **API tokens end with the account's password reset or deactivation.** Reactivating the user does
+  not restore them. Create new tokens for integrations after an administrator resets a password.
+- **Stored AI keys.** Changing the AI provider no longer carries the stored key to the new provider.
+  Enter the key for the new provider.
+- **Backup files are owner-only.** `seder backup` writes mode `0600`. Scripts that read backups as
+  another user need a different mode or owner.
+- **Webhook and form deliveries are queued with the change.** A refused change queues nothing. An
+  applied change queues exactly its own deliveries. Receivers still get at-least-once delivery;
+  deduplicate on `X-Seder-Delivery`.
+- **PostgreSQL connections.** The server keeps a small pool. Set `SEDER_POSTGRES_POOL_SIZE` if you
+  need more or fewer connections (default `4`).
+- **Lists report `has_next`.** Content and audit list responses add `meta.has_next`. Page until it
+  is `false`, or keep using `offset` and `count`.
+- **MCP schema views keep only listed keys.** A key added to the schema later is withheld from MCP
+  clients until it is listed in the server.
+
 ## Upgrading to 0.47.0
 
 Read these before you upgrade a deployment that has clients or scripts.

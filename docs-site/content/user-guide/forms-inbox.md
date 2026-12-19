@@ -10,6 +10,13 @@ Every form declared under `forms:` in `contenttypes.yaml` has its own inbox, lis
 Submissions are stored whether or not e-mail notification works. The inbox is where you
 read them.
 
+## Who can read an inbox
+
+Administrators can always read every form's inbox. Editors can read it by default. Viewers
+cannot, unless the form lists their role in `inbox_roles`, as described in
+[Forms and e-mail](@/developer-guide/forms-and-mailer.md). Ask an administrator if you cannot
+open an inbox you expect to see.
+
 ## Reading the inbox
 
 The header shows three counts: **Total**, **Unread** and **Read**.
@@ -38,7 +45,7 @@ or anything else.
 
 Choose **Export CSV** to download the form's submissions.
 
-- The file has one row per submission, up to **10,000** rows.
+- The file has one row per submission, with every submission of the form.
 - The first columns are `id`, `status` and `submitted_at`. They are followed by one column
   per form field, in the declared order.
 - Values containing commas, quotes or line breaks are quoted.
