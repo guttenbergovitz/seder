@@ -154,6 +154,14 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
                     }
                 }
             }
+            for (index, field) in permissions.hidden_from_public.iter().enumerate() {
+                if !definition.fields.contains_key(field) {
+                    errors.push(FieldError {
+                        path: format!("{record_type}.permissions.hidden_from_public[{index}]"),
+                        message: format!("unknown field '{field}'"),
+                    });
+                }
+            }
         }
         for (const_key, const_val) in &definition.constants {
             if definition.fields.contains_key(const_key) {

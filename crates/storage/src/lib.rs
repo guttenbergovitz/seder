@@ -509,11 +509,13 @@ pub trait Repository: Send + Sync {
         inspector: Option<ReferenceInspector>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Returns a trashed record to the active set as an unpublished draft after
-    /// confirming its relation targets still exist.
+    /// confirming its relation targets still exist. A singleton type refuses the
+    /// restore with `SingletonExists` when an active record of that type exists.
     async fn restore_checked(
         &self,
         id: &str,
         references: Vec<RelationReference>,
+        singleton: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn read_trashed(
         &self,

@@ -37,6 +37,9 @@ pub(super) async fn inbox_page(
     Path(form_key): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    if !session.role.can(Action::Read) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(form) = state.registry.forms.get(&form_key) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -274,8 +277,12 @@ pub(super) async fn delete_submission(
 
 pub(super) async fn export_csv(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
     Path(form_key): Path<String>,
 ) -> Response {
+    if !session.role.can(Action::Read) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(form) = state.registry.forms.get(&form_key) else {
         return StatusCode::NOT_FOUND.into_response();
     };

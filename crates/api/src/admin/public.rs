@@ -64,7 +64,12 @@ pub(super) async fn public_record(
     if !state.public_html_enabled || state.registry.components.contains_key(&record_type) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let record = match state.service.public_record(&id).await {
+    let record = match state
+        .service
+        .public_record(&id)
+        .await
+        .map(|found| found.map(|r| state.service.public_record_view(r)))
+    {
         Ok(Some(record)) if record.record_type == record_type => record,
         Ok(_) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal_error(error),

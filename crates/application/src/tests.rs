@@ -1461,3 +1461,95 @@ async fn an_unreachable_receiver_is_retried_with_backoff_and_survives_restart() 
         0
     );
 }
+
+#[tokio::test]
+async fn failed_role_lookup_denies_instead_of_falling_back_to_defaults() {
+    let dir = std::env::temp_dir().join(format!(
+        "seder-policy-fail-closed-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("seder.db");
+    let repository = storage::sqlite::SqliteRepository::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE role_permissions")
+        .unwrap();
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let service = ContentService::new(registry, Arc::new(repository));
+
+    let policy = service
+        .resolve_policy("articles", &storage::Role::Editor)
+        .await;
+    assert_eq!(policy, TypePolicy::deny_all());
+}
+
+#[tokio::test]
+async fn trashed_records_cannot_be_edited_or_published_and_singletons_stay_unique_on_restore() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+singletons:
+  settings:
+    name: Settings
+    singular_name: Settings
+    fields:
+      name: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+
+    let article = service
+        .create_draft("articles", json!({"title": "Gone"}))
+        .await
+        .unwrap();
+    assert!(service.delete_draft(&article.id).await.unwrap());
+    assert!(service
+        .update_draft(&article.id, json!({"title": "Edited"}))
+        .await
+        .is_err());
+    assert!(!service.publish(&article.id).await.unwrap());
+    assert!(service.read_trashed(&article.id).await.unwrap().is_some());
+
+    let first = service
+        .create_draft("settings", json!({"name": "A"}))
+        .await
+        .unwrap();
+    assert!(service.delete_draft(&first.id).await.unwrap());
+    service
+        .create_draft("settings", json!({"name": "B"}))
+        .await
+        .unwrap();
+    assert!(service.restore_record(&first.id).await.is_err());
+    assert!(service.read_trashed(&first.id).await.unwrap().is_some());
+}

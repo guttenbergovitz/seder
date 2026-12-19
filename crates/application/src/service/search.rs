@@ -22,7 +22,12 @@ impl ContentService {
             return;
         };
         let locale = self.base_search_locale(record);
-        let (title, body) = schema::search::extract_searchable_document(definition, &record.data);
+        let data = if scope == SearchScope::Published {
+            self.public_record_view(record.clone()).data
+        } else {
+            record.data.clone()
+        };
+        let (title, body) = schema::search::extract_searchable_document(definition, &data);
         if let Err(error) = self
             .repository
             .upsert_search_document(
@@ -61,6 +66,15 @@ impl ContentService {
             Value::Object(merged)
         } else {
             translation_data.clone()
+        };
+        let effective = if scope == SearchScope::Published {
+            self.public_record_view(Record {
+                data: effective,
+                ..base_record.clone()
+            })
+            .data
+        } else {
+            effective
         };
         let (title, body) = schema::search::extract_searchable_document(definition, &effective);
         if let Err(error) = self
@@ -191,6 +205,11 @@ impl ContentService {
                         None => continue,
                     },
                 },
+            };
+            let record = if scope == SearchScope::Published {
+                self.public_record_view(record)
+            } else {
+                record
             };
             let title = self.record_label(&record);
             let slug = record

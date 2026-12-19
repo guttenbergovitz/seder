@@ -19,6 +19,9 @@ pub struct SqliteRepository {
 }
 
 /// Creates a consistent online SQLite snapshot using `VACUUM INTO` (WAL-safe).
+///
+/// The snapshot is written to a sibling `.partial` file, checked with `integrity_check`,
+/// fsynced and renamed over `destination`, so a failed run never replaces an existing backup.
 pub fn backup_database(
     database_url: &str,
     destination: &std::path::Path,
@@ -35,15 +38,21 @@ pub fn backup_database(
     if source_path == ":memory:" {
         return Err("cannot back up an in-memory SQLite database".into());
     }
+    let source = std::path::Path::new(source_path);
+    // Connection::open would create a missing file and "back up" an empty database.
+    if !source.is_file() {
+        return Err(format!("source database '{source_path}' does not exist").into());
+    }
     if destination.exists() {
-        if force {
-            std::fs::remove_file(destination)?;
-        } else {
+        if !force {
             return Err(format!(
                 "backup destination '{}' already exists (pass --force to overwrite)",
                 destination.display()
             )
             .into());
+        }
+        if std::fs::canonicalize(destination)? == std::fs::canonicalize(source)? {
+            return Err("backup destination is the live database; choose another path".into());
         }
     }
     if let Some(parent) = destination.parent() {
@@ -51,14 +60,39 @@ pub fn backup_database(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let conn = Connection::open(source_path)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let dest_str = destination
-        .to_str()
-        .ok_or("backup destination path must be valid UTF-8")?;
-    conn.execute("VACUUM INTO ?1", params![dest_str])?;
-    let bytes = std::fs::metadata(destination)?.len();
-    Ok(bytes)
+    let mut partial_name = destination.as_os_str().to_owned();
+    partial_name.push(".partial");
+    let partial = std::path::PathBuf::from(partial_name);
+    let _ = std::fs::remove_file(&partial);
+    let result = write_verified_snapshot(source, &partial)
+        .and_then(|()| std::fs::rename(&partial, destination).map_err(Into::into))
+        .and_then(|()| Ok(std::fs::metadata(destination)?.len()));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
+}
+
+fn write_verified_snapshot(
+    source: &std::path::Path,
+    partial: &std::path::Path,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    {
+        let conn = Connection::open(source)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let partial_str = partial
+            .to_str()
+            .ok_or("backup destination path must be valid UTF-8")?;
+        conn.execute("VACUUM INTO ?1", params![partial_str])?;
+    }
+    let check = Connection::open(partial)?;
+    let verdict: String = check.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    if verdict != "ok" {
+        return Err(format!("backup failed integrity check: {verdict}").into());
+    }
+    drop(check);
+    std::fs::File::open(partial)?.sync_all()?;
+    Ok(())
 }
 
 fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
@@ -658,7 +692,7 @@ impl Repository for SqliteRepository {
             }
             let (record_type, current_revision, next_revision): (String, i64, i64) = transaction.query_row(
                 "SELECT type, revision, (SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = ?1)
-                 FROM records WHERE id = ?1",
+                 FROM records WHERE id = ?1 AND deleted_at IS NULL",
                 params![&id_clone],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
@@ -791,6 +825,7 @@ impl Repository for SqliteRepository {
         &self,
         id: &str,
         references: Vec<RelationReference>,
+        singleton: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let conn = self.conn.clone();
@@ -799,6 +834,28 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if singleton {
+                let trashed_type: Option<String> = transaction
+                    .query_row(
+                        "SELECT type FROM records WHERE id = ?1 AND deleted_at IS NOT NULL",
+                        params![&id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(record_type) = trashed_type else {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                };
+                let exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM records WHERE type = ?1 AND deleted_at IS NULL)",
+                    [&record_type],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    return Err(
+                        Box::new(SingletonExists(record_type)) as Box<dyn Error + Send + Sync>
+                    );
+                }
+            }
             check_relation_targets(&transaction, references)?;
             let changed = transaction.execute(
                 "UPDATE records SET deleted_at = NULL, deleted_by = NULL
@@ -1015,7 +1072,7 @@ impl Repository for SqliteRepository {
                 &format!(
                     "UPDATE records SET published_revision = revision, last_published_at = ?2,
                    first_published_at = COALESCE(first_published_at, ?2), {}
-                 WHERE id = ?1 AND (?3 IS NULL OR revision = ?3)",
+                 WHERE id = ?1 AND deleted_at IS NULL AND (?3 IS NULL OR revision = ?3)",
                     schedule::CLEAR
                 ),
                 params![id, now, expected],
@@ -1121,7 +1178,7 @@ impl Repository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let changed = conn.execute(
                 &format!(
-                    "UPDATE records SET published_revision = NULL, {} WHERE id = ?1",
+                    "UPDATE records SET published_revision = NULL, {} WHERE id = ?1 AND deleted_at IS NULL",
                     schedule::CLEAR
                 ),
                 params![id],
@@ -3899,6 +3956,43 @@ mod tests {
 
         assert!(repo.delete(&base.id).await.unwrap());
         assert!(repo.list_translations(&base.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn backup_database_refuses_missing_source_and_live_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "seder-backup-guard-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.db");
+        let live = dir.join("live.db");
+        let dst = dir.join("snapshot.db");
+        assert!(super::backup_database(missing.to_str().unwrap(), &dst, false).is_err());
+        assert!(!missing.exists());
+        assert!(!dst.exists());
+
+        let repo = crate::create_repository(live.to_str().unwrap())
+            .await
+            .unwrap();
+        let created = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Still here"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        drop(repo);
+        let live_str = live.to_str().unwrap();
+        assert!(super::backup_database(live_str, &live, true).is_err());
+        let kept = crate::create_repository(live_str).await.unwrap();
+        assert!(kept.read(&created.id).await.unwrap().is_some());
     }
 
     #[tokio::test]
