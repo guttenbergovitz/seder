@@ -283,15 +283,20 @@ impl ContentService {
                 };
                 let message = match result {
                     Ok(()) => {
-                        if !self.registry.webhooks.is_empty() {
-                            if let Ok(Some(record)) = self.repository.read(&action.id).await {
-                                let event = if action.expires {
-                                    schema::WebhookEvent::RecordUnpublished
-                                } else {
-                                    schema::WebhookEvent::RecordPublished
-                                };
+                        // The mirror and webhooks follow scheduled changes like any other.
+                        if let Ok(Some(record)) = self.repository.read(&action.id).await {
+                            let (event, verb) = if action.expires {
+                                (schema::WebhookEvent::RecordUnpublished, "expire")
+                            } else {
+                                (schema::WebhookEvent::RecordPublished, "publish")
+                            };
+                            if !self.registry.webhooks.is_empty() {
                                 self.emit_webhooks(event, &record).await;
                             }
+                            self.notify_change(format!(
+                                "content({}): scheduled {verb} {}",
+                                record.record_type, record.id
+                            ));
                         }
                         continue;
                     }
