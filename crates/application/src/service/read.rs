@@ -365,7 +365,13 @@ impl ContentService {
                         .values()
                         .any(|field| field.fallback().is_some())
             }) {
-            resolved = self.resolve_record(record.clone()).await?;
+            let fresh = self.resolve_record(record.clone()).await?;
+            // Public output: resolution can fill a hidden field from a visible fallback.
+            resolved = if mode == RenderMode::Published {
+                self.public_resolved_view(fresh)
+            } else {
+                fresh
+            };
             &resolved.record
         } else {
             record
