@@ -975,6 +975,7 @@ fn inline_record_drawer() -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)] // ponytail: a params struct once the drawer grows another input
 pub(super) async fn drawer_form_response(
     state: &AppState,
     record_type: &str,
