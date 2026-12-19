@@ -2166,7 +2166,10 @@ async fn scheduled_publish_is_refused_when_its_approval_no_longer_stands() {
         .decide_review(&draft.id, ReviewDecision::Approve, "editor", None)
         .await
         .unwrap();
-    let mut states = service.publication(std::slice::from_ref(&draft.id)).await.unwrap();
+    let mut states = service
+        .publication(std::slice::from_ref(&draft.id))
+        .await
+        .unwrap();
     let state = states.remove(&draft.id).unwrap();
     service
         .change_schedule(
@@ -2191,4 +2194,25 @@ async fn scheduled_publish_is_refused_when_its_approval_no_longer_stands() {
     service.request_review(&draft.id, "author").await.unwrap();
     service.apply_due_schedules(150).await.unwrap();
     assert!(service.public_record(&draft.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn audit_event_ids_are_unique_within_one_second() {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    for _ in 0..50 {
+        service
+            .record_audit(None, "tester", "test.action", "articles", "x", json!({}))
+            .await;
+    }
+    let events = service.list_audit_events(100, 0).await.unwrap();
+    assert_eq!(events.len(), 50);
+    let ids: std::collections::HashSet<_> = events.iter().map(|event| event.id.clone()).collect();
+    assert_eq!(ids.len(), 50);
 }
