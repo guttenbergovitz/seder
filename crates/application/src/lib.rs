@@ -95,10 +95,15 @@ pub fn publication_clock() -> Result<i64, Box<dyn Error + Send + Sync>> {
     )?)
 }
 
+/// Listener for publication changes, set once at startup.
+pub type ChangeNotifier = Arc<std::sync::OnceLock<Arc<dyn Fn(String) + Send + Sync>>>;
+
 pub struct ContentService {
     registry: Arc<Registry>,
     repository: Arc<dyn Repository>,
     media: Option<MediaStore>,
+    /// Told about every publication change, whichever surface made it (git mirror).
+    change_notifier: ChangeNotifier,
 }
 
 /// A media original ready for delivery.

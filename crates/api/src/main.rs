@@ -331,6 +331,9 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
 
     let git_mirror = content_sync::GitMirrorConfig::from_env()
         .map(|cfg| content_sync::GitMirror::spawn(cfg, service.clone(), registry.clone()));
+    if let Some(mirror) = &git_mirror {
+        service.set_change_notifier(mirror.notifier());
+    }
     service.apply_due_schedules(publication_clock()?).await?;
     // OIDC sign-in is opt-in: set only when the OIDC_* variables are present (ADR 0084).
     let oidc_config = oidc::OidcConfig::from_env()?;

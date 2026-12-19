@@ -670,6 +670,10 @@ impl ContentService {
                 storage::SearchScope::Published,
             )
             .await;
+            self.notify_change(format!(
+                "content({}): publish translation {locale} {id}",
+                record.record_type
+            ));
         }
         Ok(published)
     }

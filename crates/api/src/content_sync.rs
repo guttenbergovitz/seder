@@ -511,6 +511,14 @@ pub struct GitMirror {
 }
 
 impl GitMirror {
+    /// A listener for `ContentService::set_change_notifier` that feeds this mirror.
+    pub fn notifier(&self) -> impl Fn(String) + Send + Sync + 'static {
+        let tx = self.tx.clone();
+        move |reason| {
+            let _ = tx.send(reason);
+        }
+    }
+
     pub fn spawn(
         config: GitMirrorConfig,
         service: Arc<ContentService>,
@@ -550,10 +558,6 @@ impl GitMirror {
             }
         });
         Self { tx }
-    }
-
-    pub fn notify(&self, reason: impl Into<String>) {
-        let _ = self.tx.send(reason.into());
     }
 }
 
