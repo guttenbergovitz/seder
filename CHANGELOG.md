@@ -6,6 +6,19 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-19
+
+### Changed
+
+- A scheduled publish goes live only if its revision is still approved, where the type has an
+  approval workflow. Schedules whose approval has lapsed are refused.
+- SQLite enforces foreign keys. Writes that point at a missing user or role are refused.
+- Public webhook payloads leave out fields marked `hidden_from_public`.
+- MCP schema views no longer return constants, permissions, preview URL templates, webhook URLs
+  or form notification targets.
+- The stored schema copy no longer holds webhook signing secrets, webhook URLs, form notification
+  targets or preview URL templates.
+
 ### Fixed
 
 - Published-only exports and the git mirror no longer write fields marked `hidden_from_public` inside translations.
@@ -1367,6 +1380,8 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.47.0...HEAD
+[0.47.0]: https://github.com/guttenbergovitz/seder/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/guttenbergovitz/seder/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/guttenbergovitz/seder/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/guttenbergovitz/seder/compare/v0.43.1...v0.44.0

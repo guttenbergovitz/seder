@@ -131,6 +131,9 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
 - **Slug claims in the database (`v0.46.0`, ADR 0089):** record and translation slugs are
   claimed in the same transaction as each write, with startup backfill. GraphQL publish is
   explicit by default, as ADR 0088 planned.
+- **Integrity and visibility fixes (`v0.47.0`):** scheduled publish rechecks approval and slugs,
+  SQLite enforces foreign keys, audit IDs are unique across processes, and hidden fields stay out
+  of translations, derived values, webhook payloads, exports and MCP schema views.
 
 ## Next horizons
 
