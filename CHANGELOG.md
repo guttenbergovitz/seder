@@ -17,6 +17,8 @@ to the product contract.
 
 ### Fixed
 
+- The video, embed and map lookups used by the editor now need a role that may read content, like
+  the geocode lookup already did. Before, any signed-in role could fetch link metadata.
 - The MCP schema view keeps only listed keys at every field depth, including nested fields,
   blocks, admin layout, form fields and localisation. A key added to the schema later is withheld
   until it is listed.

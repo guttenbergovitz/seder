@@ -3197,6 +3197,9 @@ fn every_admin_route_is_declared_with_a_policy_decision() {
     // record, by `custom_role_without_grants_is_refused_on_every_admin_record_post` and
     // `own_only_role_is_refused_on_other_users_records_in_the_admin`, or by the inbox test.
     const MATRIX_COVERED: &[&str] = &[
+        "GET /video-lookup",
+        "GET /embed-lookup",
+        "GET /location-geocode",
         "POST /records/{id}/publish",
         "POST /records/{id}/review/request",
         "POST /records/{id}/review/approve",
@@ -3275,9 +3278,6 @@ fn every_admin_route_is_declared_with_a_policy_decision() {
         "GET /records/{id}/consumer-preview",
         "POST /media/upload",
         "GET /media/{id}/{file}",
-        "GET /video-lookup",
-        "GET /embed-lookup",
-        "GET /location-geocode",
         "GET /settings/content/{record_type}",
         "POST /settings/users/create",
         "POST /settings/users/{id}/update",
@@ -4201,4 +4201,129 @@ collections:
         repo.read_published(&bulk_target).await.unwrap().is_none(),
         "a refused bulk publish published the record"
     );
+}
+
+/// The editor's lookup routes need a signed-in user who may read content. Anonymous callers
+/// are sent to sign in; a custom role without grants is refused before any provider is called.
+/// An editor's request reaches the handler and gets the handler's own answer for an
+/// unsupported link, which needs no network.
+#[tokio::test]
+async fn lookup_routes_need_a_signed_in_reader() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-editor", "editor-user", Role::Editor),
+        (
+            "u-outsider",
+            "outsider-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let (editor_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-editor")
+        .await
+        .unwrap();
+    let (outsider_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-outsider")
+        .await
+        .unwrap();
+    let get = |cookie: Option<&str>, uri: &str| {
+        let mut builder = HttpRequest::builder().method("GET").uri(uri);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, format!("seder_session={cookie}"));
+        }
+        builder.body(Body::empty()).unwrap()
+    };
+    let routes = [
+        "/admin/video-lookup?url=https%3A%2F%2Fexample.com%2Fnope",
+        "/admin/embed-lookup?url=https%3A%2F%2Fexample.com%2Fnope",
+        "/admin/location-geocode",
+    ];
+
+    let mut failures = Vec::new();
+    for uri in routes {
+        let anonymous = router.clone().oneshot(get(None, uri)).await.unwrap();
+        if !(anonymous.status().is_redirection() || anonymous.status() == StatusCode::UNAUTHORIZED)
+        {
+            failures.push(format!("anonymous {uri} -> {}", anonymous.status()));
+        }
+
+        let outsider = router
+            .clone()
+            .oneshot(get(Some(&outsider_cookie), uri))
+            .await
+            .unwrap();
+        if outsider.status() != StatusCode::FORBIDDEN {
+            failures.push(format!("outsider {uri} -> {}", outsider.status()));
+        }
+    }
+
+    // The editor reaches the handler. Geocode without a query is the handler's own 400, and an
+    // unsupported link is the lookup's own 422; neither touches a provider.
+    let editor = router
+        .clone()
+        .oneshot(get(
+            Some(&editor_cookie),
+            "/admin/video-lookup?url=https%3A%2F%2Fexample.com%2Fnope",
+        ))
+        .await
+        .unwrap();
+    if editor.status() != StatusCode::UNPROCESSABLE_ENTITY {
+        failures.push(format!("editor video-lookup -> {}", editor.status()));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
