@@ -206,6 +206,13 @@ impl ContentService {
             .list_translations(&record.id)
             .await
             .map_err(ApplicationError::Storage)?;
+        // Public reads must not let a translation's hidden fields reach the merge, where
+        // derived fallbacks and SEO would copy them into public fields.
+        let translations = if mode == RenderMode::Published {
+            hide_translation_fields(definition, translations)
+        } else {
+            translations
+        };
         let translations_by_locale: HashMap<&str, &RecordTranslation> = translations
             .iter()
             .map(|t| (t.locale.as_str(), t))
@@ -1004,6 +1011,35 @@ pub(crate) fn primary_slug_field(definition: &RecordType) -> Option<&str> {
                 .find(|(_, field)| matches!(field, Field::Slug { .. }))
                 .map(|(name, _)| name.as_str())
         })
+}
+
+/// Removes the fields a type hides from anonymous readers from every stored translation
+/// edition, so no later step of a public read can see them.
+fn hide_translation_fields(
+    definition: &RecordType,
+    mut translations: Vec<RecordTranslation>,
+) -> Vec<RecordTranslation> {
+    let hidden = definition
+        .permissions
+        .as_ref()
+        .map_or(&[][..], |permissions| {
+            permissions.hidden_from_public.as_slice()
+        });
+    if hidden.is_empty() {
+        return translations;
+    }
+    for translation in &mut translations {
+        for data in
+            std::iter::once(&mut translation.data).chain(translation.published_data.as_mut())
+        {
+            if let Value::Object(map) = data {
+                for field in hidden {
+                    map.remove(field);
+                }
+            }
+        }
+    }
+    translations
 }
 
 #[cfg(test)]
