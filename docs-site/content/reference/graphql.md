@@ -92,7 +92,7 @@ offset and limit apply afterwards. See [REST API: sorting and filtering](@/devel
 | Field | Arguments | Returns | Effect |
 | --- | --- | --- | --- |
 | `createDocument` | `type: String!`, `data: JSON!`, `locale: String`, `baseId: String`, `publish: Boolean` | `Document!` | Creates a record. |
-| `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. With `expectedRevision`, the update is refused if the draft has moved on. |
+| `updateDocument` | `id: String!`, `data: JSON!`, `publish: Boolean`, `expectedRevision: Int` | `Document!` | Saves a new draft revision. Fields you omit keep their values; `null` clears a field. With `expectedRevision`, the update is refused if the draft has moved on. |
 | `deleteDocument` | `id: String!` | `Boolean!` | Moves the record to the Trash. |
 | `publishDocument` | `id: String!` | `Boolean!` | Publishes the current draft. |
 | `setPublicationSchedule` | `id: String!`, `input: PublicationScheduleInput!` | `PublicationSchedule!` | Sets or clears the schedule of a draft. Times are RFC 3339 in UTC; omit both to clear. A stale `revision` or `version` is refused. |
