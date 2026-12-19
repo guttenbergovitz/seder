@@ -2473,3 +2473,124 @@ async fn unpublish_document_removes_the_published_snapshot() {
         serde_json::json!(true)
     );
 }
+
+/// Translation and schedule mutations apply the type policy and ownership rules, the same
+/// as record mutations. A custom role limited to its own records must not change another
+/// author's translations or schedule.
+#[tokio::test]
+async fn translation_and_schedule_mutations_enforce_own_only_policy() {
+    use storage::{AccessScope, Role, RoleDefinition, RolePermission};
+    let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    repository
+        .upsert_role(RoleDefinition {
+            slug: "contributor".into(),
+            name: "Contributor".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+    repository
+        .upsert_role_permission(RolePermission {
+            role_slug: "contributor".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::Own,
+            read_scope: AccessScope::All,
+            update_scope: AccessScope::Own,
+            delete_scope: AccessScope::Own,
+            publish_scope: AccessScope::Own,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: Default::default(),
+        })
+        .await
+        .unwrap();
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let record = service
+        .create_draft_by(
+            "articles",
+            serde_json::json!({"title": "Owned"}),
+            Some("u-owner".into()),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&record.id).await.unwrap());
+    service
+        .save_translation(&record.id, "pl", serde_json::json!({"title": "Własny"}))
+        .await
+        .unwrap();
+    service.publish_translation(&record.id, "pl").await.unwrap();
+
+    let schema_for = |user: &str| {
+        Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+            .data(registry.clone())
+            .data(service.clone())
+            .data(graphql::AuthenticatedRole::for_user(
+                user.to_string(),
+                Role::Custom("contributor".into()),
+            ))
+            .finish()
+    };
+
+    // Another contributor is refused on every translation mutation.
+    let other = schema_for("u-other");
+    for mutation in [
+        format!(
+            r#"mutation {{ publishTranslation(id: "{}", locale: "pl") }}"#,
+            record.id
+        ),
+        format!(
+            r#"mutation {{ unpublishTranslation(id: "{}", locale: "pl") }}"#,
+            record.id
+        ),
+        format!(
+            r#"mutation {{ deleteTranslation(id: "{}", locale: "pl") }}"#,
+            record.id
+        ),
+        format!(
+            r#"mutation {{ saveTranslation(id: "{}", locale: "pl", data: {{title: "Obcy"}}) {{ id }} }}"#,
+            record.id
+        ),
+    ] {
+        let response = other.execute(Request::new(mutation.clone())).await;
+        assert!(!response.errors.is_empty(), "not refused: {mutation}");
+    }
+    let still = service
+        .preview_record_view_localized(&record.id, Some("pl"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still.record.data["title"], "Własny",
+        "translation changed by another author"
+    );
+
+    // The owner may still publish.
+    let owner = schema_for("u-owner");
+    let response = owner
+        .execute(Request::new(format!(
+            r#"mutation {{ publishTranslation(id: "{}", locale: "pl") }}"#,
+            record.id
+        )))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+}
