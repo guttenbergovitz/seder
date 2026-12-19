@@ -894,6 +894,16 @@ impl Repository for PostgresRepository {
                 &[&id, &now, &deleted_by],
             )
             .await?;
+        // A restored record must not bring back translations published before the trash.
+        if changed > 0 {
+            transaction
+                .execute(
+                    "UPDATE record_translations SET published_revision = NULL, published_data = NULL
+                     WHERE record_id = $1",
+                    &[&id],
+                )
+                .await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -2106,6 +2116,23 @@ impl Repository for PostgresRepository {
         Ok(())
     }
 
+    async fn claim_webhook_delivery(
+        &self,
+        id: i64,
+        expected_next_attempt_at: i64,
+        lease_until: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let client = self.conn.lock().await;
+        let changed = client
+            .execute(
+                "UPDATE webhook_deliveries SET next_attempt_at = $3
+                  WHERE id = $1 AND next_attempt_at = $2 AND status = 'pending'",
+                &[&id, &expected_next_attempt_at, &lease_until],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
     async fn recent_webhook_deliveries(
         &self,
         limit: i64,
@@ -2698,6 +2725,7 @@ impl Repository for PostgresRepository {
         record_id: &str,
         locale: &str,
         references: Vec<RelationReference>,
+        expected_revision: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut client = self.conn.lock().await;
@@ -2713,8 +2741,11 @@ impl Repository for PostgresRepository {
                  SET published_revision = revision,
                      published_data = data,
                      updated_at = $3
-                 WHERE record_id = $1 AND locale = $2",
-                &[&record_id, &locale, &now],
+                 WHERE record_id = $1 AND locale = $2
+                   AND ($4::bigint IS NULL OR revision = $4)
+                   AND EXISTS (SELECT 1 FROM records r
+                               WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
+                &[&record_id, &locale, &now, &expected_revision],
             )
             .await?;
         transaction.commit().await?;
@@ -3124,9 +3155,10 @@ impl Repository for PostgresRepository {
     async fn rewrite_record_snapshots(
         &self,
         id: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
@@ -3144,6 +3176,10 @@ impl Repository for PostgresRepository {
             .await?;
         let revision: i32 = row.get(0);
         let published_revision: Option<i32> = row.get(1);
+        if i64::from(revision) != expected_revision {
+            // A newer edit landed after the migration read the record; leave it alone.
+            return Ok(false);
+        }
         transaction
             .execute(
                 "UPDATE records SET data = $1, updated_at = $2 WHERE id = $3",
@@ -3165,29 +3201,37 @@ impl Repository for PostgresRepository {
                 .await?;
         }
         transaction.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn rewrite_translation_snapshots(
         &self,
         record_id: &str,
         locale: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
         let client = self.conn.lock().await;
-        client
+        let changed = client
             .execute(
                 "UPDATE record_translations
                  SET data = $1, published_data = COALESCE($2, published_data), updated_at = $3
-                 WHERE record_id = $4 AND locale = $5",
-                &[&draft_json, &published_json, &now, &record_id, &locale],
+                 WHERE record_id = $4 AND locale = $5 AND revision = $6",
+                &[
+                    &draft_json,
+                    &published_json,
+                    &now,
+                    &record_id,
+                    &locale,
+                    &expected_revision,
+                ],
             )
             .await?;
-        Ok(())
+        Ok(changed > 0)
     }
 }
 
@@ -3265,28 +3309,63 @@ mod tests {
         std::env::var("TEST_POSTGRES").is_ok()
     }
 
-    async fn test_repo() -> PostgresRepository {
+    /// A schema of its own for one test, so leftovers from an earlier run or another
+    /// test cannot change what the test sees. Schemas are not dropped afterwards;
+    /// remove them with `DROP SCHEMA seder_test_% CASCADE` when the database is reused.
+    async fn new_test_schema() -> (String, String) {
         assert!(
             should_test_postgres(),
             "set TEST_POSTGRES=1 when running ignored PostgreSQL tests"
         );
-
         let conn_str = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
             "host=localhost user=postgres password=postgres dbname=seder_test".to_string()
         });
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let schema = format!(
+            "seder_test_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let (admin, connection) = tokio_postgres::connect(&conn_str, tokio_postgres::NoTls)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("failed to connect to PostgreSQL test database: {error}")
+            });
+        tokio::spawn(connection);
+        admin
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("create test schema");
+        (conn_str, schema)
+    }
 
-        PostgresRepository::connect(&conn_str)
+    async fn open_in_schema(conn_str: &str, schema: &str) -> PostgresRepository {
+        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        PostgresRepository::connect(&scoped)
             .await
             .unwrap_or_else(|error| {
                 panic!("failed to connect to PostgreSQL test database: {error}")
             })
     }
 
+    async fn test_repo() -> PostgresRepository {
+        let (conn_str, schema) = new_test_schema().await;
+        open_in_schema(&conn_str, &schema).await
+    }
+
+    /// Two connections to the same schema, for tests that race across connections.
+    async fn test_repo_pair() -> (PostgresRepository, PostgresRepository) {
+        let (conn_str, schema) = new_test_schema().await;
+        (
+            open_in_schema(&conn_str, &schema).await,
+            open_in_schema(&conn_str, &schema).await,
+        )
+    }
+
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn singleton_creation_is_atomic_across_connections() {
-        let first = test_repo().await;
-        let second = test_repo().await;
+        let (first, second) = test_repo_pair().await;
         crate::verify_singleton_creation(&first, &second).await;
     }
 
@@ -3411,8 +3490,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn parent_updates_cannot_create_cycles_across_connections() {
-        let first = test_repo().await;
-        let second = test_repo().await;
+        let (first, second) = test_repo_pair().await;
         crate::verify_concurrent_parent_updates(&first, &second).await;
         crate::verify_scheduled_parent_remains_in_the_graph(&first).await;
     }
@@ -3420,8 +3498,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn references_prevent_concurrent_deletion_across_connections() {
-        let writer = test_repo().await;
-        let deleter = test_repo().await;
+        let (writer, deleter) = test_repo_pair().await;
         crate::verify_reference_guard_across_connections(&writer, &deleter).await;
     }
 

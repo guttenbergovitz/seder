@@ -490,10 +490,14 @@ async fn handle_mcp(
                 };
             }
             let payload = if uri == "seder://schema" {
-                serde_json::to_value(state.registry.as_ref()).unwrap_or(Value::Null)
+                schema_for_clients(state.registry.as_ref())
             } else if let Some(type_key) = uri.strip_prefix("seder://schema/") {
                 match state.registry.get_type(type_key) {
-                    Some(def) => serde_json::to_value(def).unwrap_or(Value::Null),
+                    Some(def) => {
+                        let mut value = serde_json::to_value(def).unwrap_or(Value::Null);
+                        strip_secrets(&mut value);
+                        value
+                    }
                     None => {
                         return rpc_error(
                             request.id,
@@ -605,6 +609,37 @@ async fn dispatch_tool(
             };
             let locale = args.get("locale").and_then(Value::as_str);
             let exclude_id = args.get("exclude_id").and_then(Value::as_str);
+            // Uniqueness and relation errors name other records, so validation is a
+            // write-side tool: it needs a write grant on the type, and an exclude_id
+            // must be a record the caller could update.
+            let policy = state.service.resolve_policy(record_type, &user.role).await;
+            if !policy.scope_for(Action::Create).allows_any()
+                && !policy.scope_for(Action::Update).allows_any()
+            {
+                return tool_result(
+                    json!({ "error": "Your role does not permit validating this content type." }),
+                    true,
+                );
+            }
+            if let Some(id) = exclude_id {
+                match state.service.preview(id).await {
+                    Ok(Some(existing)) if existing.record_type == record_type => {
+                        if !policy.allows_record(
+                            Action::Update,
+                            Some(&user.id),
+                            existing.created_by.as_deref(),
+                        ) {
+                            return tool_result(
+                                json!({ "error": "Your role may not validate against this record." }),
+                                true,
+                            );
+                        }
+                    }
+                    _ => {
+                        return tool_result(json!({ "error": "Record not found." }), true);
+                    }
+                }
+            }
             match state
                 .service
                 .validate_draft_dry_run(record_type, data, locale, exclude_id)
@@ -952,7 +987,8 @@ async fn dispatch_tool(
                     true,
                 );
             }
-            let merged_data = policy.preserve_unwritable_fields(&data, Some(&existing.data));
+            let incoming = application::policy::merge_record_data(&existing.data, &data);
+            let merged_data = policy.preserve_unwritable_fields(&incoming, Some(&existing.data));
             match state
                 .service
                 .update_draft_checked(id, merged_data, expected_revision)
@@ -1097,6 +1133,30 @@ collections:
     }
 
     #[tokio::test]
+    async fn validate_document_needs_a_write_grant_so_it_is_no_slug_oracle() {
+        let (app, _repo, _editor_token, viewer_token) = test_app().await;
+        let (_, reply) = mcp_call(
+            &app,
+            &viewer_token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "validate_document",
+                    "arguments": { "type": "articles", "data": { "title": "x" } }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(
+            reply.to_string().contains("does not permit validating"),
+            "{reply}"
+        );
+    }
+
+    #[tokio::test]
     async fn mcp_defaults_to_read_only_validates_dry_run_and_gates_writes() {
         let (app, repo, editor_token, viewer_token) = test_app().await;
 
@@ -1236,5 +1296,47 @@ collections:
         .await;
         assert_eq!(disabled_status, StatusCode::NOT_FOUND);
         assert!(!id.is_empty());
+    }
+}
+
+/// The registry as MCP clients may read it: the full schema without secret
+/// material. Webhook signing secrets and form notification targets are
+/// configuration, not schema, and never leave the server.
+fn schema_for_clients(registry: &schema::Registry) -> Value {
+    let mut value = serde_json::to_value(registry).unwrap_or(Value::Null);
+    strip_secrets(&mut value);
+    value
+}
+
+fn strip_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("secret");
+            map.remove("webhook_url");
+            for child in map.values_mut() {
+                strip_secrets(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_secrets),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::strip_secrets;
+    use serde_json::json;
+
+    #[test]
+    fn schema_for_clients_drops_webhook_secrets_and_notify_targets() {
+        let mut value = json!({
+            "webhooks": [{"name": "deploy", "secret": "hmac-secret-value"}],
+            "forms": {"contact": {"notify": {"webhook_url": "https://hooks.example/?token=abc"}}}
+        });
+        strip_secrets(&mut value);
+        let text = value.to_string();
+        assert!(!text.contains("hmac-secret-value"), "{text}");
+        assert!(!text.contains("token=abc"), "{text}");
+        assert_eq!(value["webhooks"][0]["name"], "deploy");
     }
 }

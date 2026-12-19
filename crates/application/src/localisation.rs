@@ -69,12 +69,27 @@ impl ContentService {
     }
 
     /// Resolves a published record view for `requested_locale` under its type policy.
+    /// Hidden fields are removed at this boundary, so every public surface gets the
+    /// same stripped result.
     pub async fn public_record_view_localized(
         &self,
         id: &str,
         requested_locale: Option<&str>,
     ) -> Result<Option<ResolvedRecord>, ApplicationError> {
-        let Some(base_draft) = self.preview(id).await? else {
+        Ok(self
+            .unfiltered_public_record_view_localized(id, requested_locale)
+            .await?
+            .map(|resolved| self.public_resolved_view(resolved)))
+    }
+
+    async fn unfiltered_public_record_view_localized(
+        &self,
+        id: &str,
+        requested_locale: Option<&str>,
+    ) -> Result<Option<ResolvedRecord>, ApplicationError> {
+        // Hidden fields are stripped from every stored record before resolution, so
+        // derived values (fallbacks, SEO, alternates) cannot copy them.
+        let Some(base_draft) = self.preview(id).await?.map(|r| self.public_record_view(r)) else {
             return Ok(None);
         };
         let Some(definition) = self.registry.get_type(&base_draft.record_type) else {
@@ -85,6 +100,7 @@ impl ContentService {
             let Some(published) = self.public_record(id).await? else {
                 return Ok(None);
             };
+            let published = self.public_record_view(published);
             return self
                 .resolve_record_for_locale(published, requested_locale, RenderMode::Published)
                 .await;
@@ -92,7 +108,10 @@ impl ContentService {
 
         // In `document` mode, a non-default edition may be published even if the default
         // edition is unpublished; in `fields` mode, the base record must be published.
-        let published_base = self.public_record(id).await?;
+        let published_base = self
+            .public_record(id)
+            .await?
+            .map(|record| self.public_record_view(record));
         match policy.mode {
             LocalisationMode::Fields => {
                 let Some(published) = published_base else {
@@ -115,7 +134,20 @@ impl ContentService {
     }
 
     /// Resolves a published singleton view for `requested_locale`.
+    /// The published singleton as anonymous readers see it: fields listed in
+    /// `permissions.hidden_from_public` are removed, including derived values.
     pub async fn public_singleton_view_localized(
+        &self,
+        record_type: &str,
+        requested_locale: Option<&str>,
+    ) -> Result<Option<ResolvedRecord>, ApplicationError> {
+        let found = self
+            .unfiltered_public_singleton_view_localized(record_type, requested_locale)
+            .await?;
+        Ok(found.map(|resolved| self.public_resolved_view(resolved)))
+    }
+
+    async fn unfiltered_public_singleton_view_localized(
         &self,
         record_type: &str,
         requested_locale: Option<&str>,
@@ -441,6 +473,18 @@ impl ContentService {
         alternates
     }
 
+    /// Bumps the base revision of an approval-workflow record after a translation
+    /// edit, so an earlier approval no longer covers the changed text.
+    async fn invalidate_review_after_translation_edit(
+        &self,
+        record: &Record,
+    ) -> Result<(), ApplicationError> {
+        if self.requires_review(&record.record_type) {
+            self.update_draft(&record.id, record.data.clone()).await?;
+        }
+        Ok(())
+    }
+
     /// Creates or updates a non-default locale overlay (`fields` mode) or complete
     /// document edition (`document` mode).
     pub async fn save_translation(
@@ -556,6 +600,8 @@ impl ContentService {
                     .upsert_translation(id, locale, &Value::Object(overlay), Vec::new())
                     .await
                     .map_err(record_write_error)?;
+                self.invalidate_review_after_translation_edit(&current)
+                    .await?;
                 self.index_translation(&current, locale, &saved.data, storage::SearchScope::Draft)
                     .await;
                 Ok(saved)
@@ -587,6 +633,8 @@ impl ContentService {
                     .upsert_translation(id, locale, &prepared, references)
                     .await
                     .map_err(record_write_error)?;
+                self.invalidate_review_after_translation_edit(&current)
+                    .await?;
                 self.index_translation(&current, locale, &saved.data, storage::SearchScope::Draft)
                     .await;
                 Ok(saved)
@@ -623,6 +671,10 @@ impl ContentService {
         else {
             return Ok(false);
         };
+        // Approval covers the record's current revision; translation edits bump it
+        // (see `invalidate_review_after_translation_edit`), so an approved record
+        // with an unchanged revision carries approved translation text too.
+        self.ensure_publishable(&record).await?;
         let Some(translation) = self
             .repository
             .get_translation(id, locale)
@@ -657,21 +709,36 @@ impl ContentService {
             }
             LocalisationMode::Shared => Vec::new(),
         };
+        // Pinned to the draft revision that was validated above: a save that lands in
+        // between makes this publish refuse instead of publishing unchecked text.
         let published = self
             .repository
-            .publish_translation(id, locale, references)
+            .publish_translation(id, locale, references, Some(translation.revision))
             .await
             .map_err(record_write_error)?;
-        if published {
-            self.index_translation(
-                &record,
-                locale,
-                &translation.data,
-                storage::SearchScope::Published,
-            )
-            .await;
+        if !published {
+            let still_there = self
+                .repository
+                .get_translation(id, locale)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            return match still_there {
+                Some(_) => Err(ApplicationError::PublicationConflict),
+                None => Ok(false),
+            };
         }
-        Ok(published)
+        self.index_translation(
+            &record,
+            locale,
+            &translation.data,
+            storage::SearchScope::Published,
+        )
+        .await;
+        self.notify_change(format!(
+            "content({}): publish translation {locale} {id}",
+            record.record_type
+        ));
+        Ok(true)
     }
 
     /// Unpublishes a non-default locale translation/edition (or the base record for the default locale).

@@ -948,7 +948,7 @@ async fn taxonomy_parents_are_optional_and_reject_cycles_across_active_revisions
     }
 
     schema
-        .execute(update(b, json!({"name": "B"}), true))
+        .execute(update(b, json!({"name": "B", "parent": null}), true))
         .await
         .into_result()
         .unwrap();
@@ -1251,7 +1251,7 @@ async fn inverse_query_pages_published_references_once_and_uses_published_snapsh
             Request::new(
                 r#"
         mutation ($id: String!) {
-            updateDocument(id: $id, publish: false, data: {title: "A: repeated"}) { id }
+            updateDocument(id: $id, publish: false, data: {title: "A: repeated", primary_category: null, categories: []}) { id }
         }
     "#,
             )
@@ -2380,5 +2380,97 @@ async fn set_publication_schedule_applies_versioned_changes_and_clears() {
     assert_eq!(
         cleared.data.into_json().unwrap()["setPublicationSchedule"],
         serde_json::json!({"publishAt": null, "unpublishAt": null})
+    );
+}
+
+#[tokio::test]
+async fn publish_document_refuses_a_stale_expected_revision() {
+    let schema = create_test_schema().await;
+    let created = schema
+        .execute(
+            r#"mutation { createDocument(type: "articles", publish: false, data: {title: "Draft"}) { id revision } }"#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let id = created["createDocument"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let read_revision = created["createDocument"]["revision"].as_i64().unwrap();
+    // A save after the read moves the draft on.
+    let saved = schema
+        .execute(
+            Request::new("mutation ($id: String!) { updateDocument(id: $id, data: {title: \"Newer\"}, publish: false) { revision } }")
+                .variables(Variables::from_json(serde_json::json!({ "id": id }))),
+        )
+        .await;
+    assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+    let stale = schema
+        .execute(
+            Request::new("mutation ($id: String!, $rev: Int) { publishDocument(id: $id, expectedRevision: $rev) }")
+                .variables(Variables::from_json(
+                    serde_json::json!({ "id": id, "rev": read_revision }),
+                )),
+        )
+        .await;
+    assert!(!stale.errors.is_empty(), "stale publish must be refused");
+}
+
+#[tokio::test]
+async fn graphql_refuses_alias_amplification_beyond_the_complexity_limit() {
+    let schema = graphql::limited_schema_builder()
+        .data(Arc::new(
+            Registry::from_yaml("collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n").unwrap(),
+        ))
+        .finish();
+    let query = format!(
+        "{{ {} }}",
+        (0..graphql::MAX_QUERY_COMPLEXITY + 500)
+            .map(|n| format!("a{n}: listDocuments(type: \"articles\") {{ id }}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let response = schema.execute(query).await;
+    assert!(
+        response
+            .errors
+            .iter()
+            .any(|e| e.message.to_lowercase().contains("complex")),
+        "{:?}",
+        response.errors
+    );
+}
+
+#[tokio::test]
+async fn unpublish_document_removes_the_published_snapshot() {
+    let schema = create_test_schema().await;
+    let created = schema
+        .execute(
+            r#"mutation { createDocument(type: "articles", publish: true, data: {title: "Gone soon"}) { id } }"#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let id = created["createDocument"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = schema
+        .execute(
+            Request::new("mutation ($id: String!) { unpublishDocument(id: $id) }")
+                .variables(Variables::from_json(serde_json::json!({ "id": id }))),
+        )
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.into_json().unwrap()["unpublishDocument"],
+        serde_json::json!(true)
     );
 }

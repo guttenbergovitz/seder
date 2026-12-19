@@ -45,6 +45,18 @@ impl ContentService {
             registry,
             repository,
             media: None,
+            change_notifier: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// Sets the publication-change listener once, at startup.
+    pub fn set_change_notifier(&self, notify: impl Fn(String) + Send + Sync + 'static) {
+        let _ = self.change_notifier.set(Arc::new(notify));
+    }
+
+    pub(crate) fn notify_change(&self, reason: String) {
+        if let Some(notify) = self.change_notifier.get() {
+            notify(reason);
         }
     }
 
@@ -54,6 +66,7 @@ impl ContentService {
             registry,
             repository: self.repository.clone(),
             media: self.media.clone(),
+            change_notifier: self.change_notifier.clone(),
         }
     }
 

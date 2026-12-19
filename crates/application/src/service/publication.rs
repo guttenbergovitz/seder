@@ -16,6 +16,28 @@ impl ContentService {
         Ok(true)
     }
 
+    /// Publishes the draft only if it is still at `expected_revision`. A client that
+    /// read revision N and asks to publish N cannot publish text saved after that read.
+    pub async fn publish_expected(
+        &self,
+        id: &str,
+        expected_revision: i64,
+    ) -> Result<bool, ApplicationError> {
+        let Some(record) = self
+            .repository
+            .read(id)
+            .await
+            .map_err(ApplicationError::Storage)?
+        else {
+            return Ok(false);
+        };
+        if record.revision != expected_revision {
+            return Err(ApplicationError::PublicationConflict);
+        }
+        self.publish_snapshot(&record).await?;
+        Ok(true)
+    }
+
     pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
         self.ensure_publishable(record).await?;
         let references = self.validate_shape(&record.record_type, &record.data)?;
@@ -36,6 +58,10 @@ impl ContentService {
             self.index_record(record, SearchScope::Draft).await;
             self.emit_webhooks(schema::WebhookEvent::RecordPublished, record)
                 .await;
+            self.notify_change(format!(
+                "content({}): publish {}",
+                record.record_type, record.id
+            ));
             Ok(())
         } else {
             Err(ApplicationError::PublicationConflict)
@@ -63,6 +89,7 @@ impl ContentService {
             if let Some(record) = record_snapshot {
                 self.emit_webhooks(schema::WebhookEvent::RecordUnpublished, &record)
                     .await;
+                self.notify_change(format!("content({}): unpublish {}", record.record_type, id));
             }
         }
         Ok(unpublished)

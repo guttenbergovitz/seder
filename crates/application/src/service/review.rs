@@ -23,6 +23,13 @@ fn now_seconds() -> String {
 }
 
 impl ContentService {
+    /// Whether an approval of this type also publishes the approved revision.
+    pub fn publishes_on_approve(&self, record_type: &str) -> bool {
+        self.registry
+            .get_type(record_type)
+            .is_some_and(|definition| definition.publish_on_approve)
+    }
+
     /// Whether the record's type requires review before publication.
     pub fn requires_review(&self, record_type: &str) -> bool {
         self.registry
@@ -137,10 +144,7 @@ impl ContentService {
         }
         self.emit_webhooks(WebhookEvent::ReviewDecided, &record)
             .await;
-        let publish_on_approve = self
-            .registry
-            .get_type(&record.record_type)
-            .is_some_and(|definition| definition.publish_on_approve);
+        let publish_on_approve = self.publishes_on_approve(&record.record_type);
         // The approval is recorded before publishing. If publication fails, the
         // approval stands and the error is returned, so the record shows as approved
         // but unpublished and can be published again without a second review.

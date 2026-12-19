@@ -40,6 +40,16 @@ impl ContentService {
         let kind = MediaKind::sniff(bytes).ok_or_else(|| {
             upload_error("This file type is not accepted. Upload an image, PDF, Word, Excel, PowerPoint, CSV or plain text file.".to_string())
         })?;
+        // Refuse decompression bombs before anything is decoded or stored: the header
+        // states the pixel count, and a huge canvas exhausts memory on every crop.
+        if let Some((width, height)) = media::dimensions(kind, bytes) {
+            if width.saturating_mul(height) > media::MAX_IMAGE_PIXELS {
+                return Err(upload_error(format!(
+                    "The image is too large to process ({width} x {height} pixels; the limit is {} megapixels).",
+                    media::MAX_IMAGE_PIXELS / 1_000_000
+                )));
+            }
+        }
         // Scan before anything is stored: an unreachable scanner refuses the upload.
         if let Some(scanner) = store.scanner() {
             scanner.scan(bytes).await.map_err(|error| {

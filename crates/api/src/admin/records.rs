@@ -21,7 +21,17 @@ pub(super) async fn singleton_editor(
                 Redirect::to(&format!("/admin/records/{}/edit", record.id)).into_response()
             }
             None => {
-                editor_response(&state, &record_type, None, None, &session.csrf_token, &[]).await
+                editor_response(
+                    &state,
+                    &record_type,
+                    None,
+                    None,
+                    &session.role,
+                    &session.csrf_token,
+                    &[],
+                    Some(&session.user_id),
+                )
+                .await
             }
         },
         Err(error) => internal_error(error),
@@ -786,6 +796,7 @@ pub(super) async fn new_record(
         &[],
         None,
         Some(&policy),
+        Some(&session.user_id),
     )
     .await
 }
@@ -818,6 +829,7 @@ pub(super) async fn create_record(
             &input_errors,
             None,
             Some(&policy),
+            Some(&session.user_id),
         )
         .await;
     }
@@ -833,7 +845,9 @@ pub(super) async fn create_record(
                 &record_type,
                 None,
                 &form.fields,
+                &session.role,
                 &session.csrf_token,
+                Some(&session.user_id),
                 error,
             )
             .await
@@ -913,6 +927,7 @@ pub(super) async fn edit_record(
                     field_locales,
                 }),
                 Some(&access_policy),
+                Some(&session.user_id),
             )
             .await;
         }
@@ -926,6 +941,7 @@ pub(super) async fn edit_record(
         &[],
         None,
         Some(&access_policy),
+        Some(&session.user_id),
     )
     .await
 }
@@ -976,8 +992,10 @@ pub(super) async fn update_record(
             &current.record_type,
             Some(&data),
             Some(&id),
+            &session.role,
             &session.csrf_token,
             &input_errors,
+            Some(&session.user_id),
         )
         .await;
     }
@@ -1045,7 +1063,9 @@ pub(super) async fn update_record(
                                         &current.record_type,
                                         Some(&id),
                                         &form.fields,
+                                        &session.role,
                                         &session.csrf_token,
+                                        Some(&session.user_id),
                                         error,
                                     )
                                     .await;
@@ -1065,7 +1085,9 @@ pub(super) async fn update_record(
                                 &current.record_type,
                                 Some(&id),
                                 &form.fields,
+                                &session.role,
                                 &session.csrf_token,
+                                Some(&session.user_id),
                                 error,
                             )
                             .await
@@ -1106,7 +1128,9 @@ pub(super) async fn update_record(
                 &current.record_type,
                 Some(&id),
                 &form.fields,
+                &session.role,
                 &session.csrf_token,
+                Some(&session.user_id),
                 error,
             )
             .await
@@ -1135,12 +1159,15 @@ pub(super) fn keep_stored_values(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn render_write_error(
     state: &AppState,
     record_type: &str,
     id: Option<&str>,
     fields: &HashMap<String, String>,
+    role: &Role,
     csrf_token: &str,
+    viewer: Option<&str>,
     error: ApplicationError,
 ) -> Response {
     let Some(messages) = editor_error_messages(&error) else {
@@ -1158,8 +1185,10 @@ pub(super) async fn render_write_error(
         record_type,
         Some(&preserved),
         id,
+        role,
         csrf_token,
         &messages,
+        viewer,
     )
     .await
 }
@@ -1233,8 +1262,10 @@ pub(super) async fn finish_write(
                         &record.record_type,
                         Some(&record.data),
                         Some(id),
+                        &session.role,
                         &session.csrf_token,
                         &messages,
+                        Some(&session.user_id),
                     )
                     .await
                 }

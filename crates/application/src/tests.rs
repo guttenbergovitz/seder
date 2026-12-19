@@ -1553,3 +1553,408 @@ singletons:
     assert!(service.restore_record(&first.id).await.is_err());
     assert!(service.read_trashed(&first.id).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn publish_pinned_to_a_revision_refuses_text_saved_after_the_read() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      slug: {type: slug}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let draft = service
+        .create_draft("articles", json!({"title": "One", "slug": "pinned"}))
+        .await
+        .unwrap();
+    let read_revision = draft.revision;
+    // Someone saves a newer draft after the client read revision N.
+    let newer = service
+        .update_draft_checked(&draft.id, json!({"title": "Two", "slug": "pinned"}), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.publish_expected(&draft.id, read_revision).await,
+        Err(ApplicationError::PublicationConflict)
+    ));
+    assert!(service.public_record(&draft.id).await.unwrap().is_none());
+    // Publishing the revision the client actually saved succeeds.
+    assert!(service
+        .publish_expected(&draft.id, newer.revision)
+        .await
+        .unwrap());
+    assert!(service.public_record(&draft.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn form_webhook_is_queued_durably_with_its_submission() {
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let submission = crate::FormSubmission {
+        id: "sub-1".into(),
+        form_key: "contact".into(),
+        data: json!({"email": "a@example.org"}),
+        status: "unread".into(),
+        submitted_at: "1".into(),
+        ip_hash: None,
+    };
+    crate::webhooks::enqueue_form_webhook(
+        repository.as_ref(),
+        "https://hooks.example.org/form",
+        "contact",
+        &submission,
+    )
+    .await
+    .unwrap();
+    let due = repository
+        .due_webhook_deliveries(crate::webhooks::unix_now(), 10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].event, "form.submitted");
+    assert!(due[0].body.contains("sub-1"), "{}", due[0].body);
+}
+
+#[tokio::test]
+async fn queued_form_email_round_trips_and_completes_without_smtp() {
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let form: schema::FormDefinition = serde_json::from_value(json!({
+        "name": "Contact",
+        "fields": {"email": {"type": "text"}}
+    }))
+    .unwrap();
+    let submission = crate::FormSubmission {
+        id: "sub-9".into(),
+        form_key: "contact".into(),
+        data: json!({"email": "a@example.org"}),
+        status: "unread".into(),
+        submitted_at: "1".into(),
+        ip_hash: Some("hash".into()),
+    };
+    crate::webhooks::enqueue_form_email(repository.as_ref(), "contact", &form, &submission)
+        .await
+        .unwrap();
+    let due = repository
+        .due_webhook_deliveries(crate::webhooks::unix_now(), 10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].event, crate::webhooks::FORM_EMAIL_EVENT);
+    assert!(due[0].body.contains("sub-9") && due[0].body.contains("Contact"));
+    // Without SMTP the worker completes the row rather than leaving it pending.
+    crate::webhooks::process_due(repository.as_ref(), 10)
+        .await
+        .unwrap();
+    let after = repository.recent_webhook_deliveries(5).await.unwrap();
+    assert_eq!(after[0].status, "delivered", "{after:?}");
+}
+
+#[tokio::test]
+async fn every_publication_reaches_the_change_notifier() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    service.set_change_notifier(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let record = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    service.publish(&record.id).await.unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    service.unpublish(&record.id).await.unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn public_queries_cannot_filter_or_sort_on_hidden_from_public_fields() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      priority: {type: integer}
+      internal_notes: {type: text}
+    permissions:
+      hidden_from_public: [internal_notes, priority]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft(
+            "articles",
+            json!({"title": "One", "priority": 7, "internal_notes": "secret-note"}),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+
+    let by_hidden_value =
+        serde_json::Map::from_iter([("internal_notes".to_string(), json!("secret-note"))]);
+    let found = service
+        .query_published(
+            "articles",
+            crate::query::PublishedQuery {
+                legacy_filter: Some(&Value::Object(by_hidden_value)),
+                predicates: &[],
+                locale: None,
+                references_id: None,
+                sort: None,
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(found.is_empty(), "filter on a hidden value must not match");
+
+    let visible = service
+        .query_published(
+            "articles",
+            crate::query::PublishedQuery {
+                legacy_filter: None,
+                predicates: &[],
+                locale: None,
+                references_id: None,
+                sort: None,
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0].record.data.get("internal_notes").is_none());
+    assert!(visible[0].record.data.get("priority").is_none());
+}
+
+#[tokio::test]
+async fn hidden_slug_field_removes_locale_alternates_from_public_views() {
+    let yaml = |hidden: &str| {
+        format!(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    permissions:
+      hidden_from_public: [{hidden}]
+    fields:
+      title: {{type: text, required: true, localized: true}}
+      slug: {{type: slug, uses: title, localized: true}}
+"#
+        )
+    };
+    for (hidden, expect_alternates) in [("", true), ("slug", false)] {
+        let registry = Arc::new(Registry::from_yaml(&yaml(hidden)).unwrap());
+        let repository = Arc::new(
+            storage::sqlite::SqliteRepository::connect(":memory:")
+                .await
+                .unwrap(),
+        );
+        let service = ContentService::new(registry, repository);
+        let record = service
+            .create_draft("articles", json!({"title": "Hello", "slug": "hello"}))
+            .await
+            .unwrap();
+        service.publish(&record.id).await.unwrap();
+        service
+            .save_translation(&record.id, "pl", json!({"title": "Cześć", "slug": "czesc"}))
+            .await
+            .unwrap();
+        service.publish_translation(&record.id, "pl").await.unwrap();
+
+        let view = service
+            .public_record_view_localized(&record.id, Some("pl"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            !view.alternates.is_empty(),
+            expect_alternates,
+            "hidden={hidden:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn published_translation_index_never_contains_unpublished_shared_text() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    fields:
+      title: {type: text, required: true, localized: true}
+      note: {type: text, searchable: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let record = service
+        .create_draft(
+            "articles",
+            json!({"title": "Hello", "note": "published-note"}),
+        )
+        .await
+        .unwrap();
+    service.publish(&record.id).await.unwrap();
+    // The shared field changes in the draft only; it is not published.
+    service
+        .update_draft(
+            &record.id,
+            json!({"title": "Hello", "note": "unpublished-secret"}),
+        )
+        .await
+        .unwrap();
+    service
+        .save_translation(&record.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    service.publish_translation(&record.id, "pl").await.unwrap();
+
+    let leaked = service
+        .search(
+            "unpublished",
+            Some("articles"),
+            Some("pl"),
+            SearchScope::Published,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+#[tokio::test]
+async fn translation_publication_follows_the_approval_workflow() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    workflow: approval
+    localisation:
+      mode: fields
+      fallback: default
+      public_fallback: default
+    fields:
+      title: {type: text, required: true, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let record = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+
+    service
+        .save_translation(&record.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.publish_translation(&record.id, "pl").await,
+        Err(ApplicationError::ReviewRequired)
+    ));
+
+    service.request_review(&record.id, "author").await.unwrap();
+    service
+        .decide_review(&record.id, ReviewDecision::Approve, "editor", None)
+        .await
+        .unwrap();
+    assert!(service.publish_translation(&record.id, "pl").await.unwrap());
+
+    // Editing the translation after approval makes the approval stale again.
+    service
+        .save_translation(
+            &record.id,
+            "pl",
+            json!({"title": "Zmienione po zatwierdzeniu"}),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.publish_translation(&record.id, "pl").await,
+        Err(ApplicationError::ReviewRequired)
+    ));
+}

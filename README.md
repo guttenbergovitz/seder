@@ -121,10 +121,14 @@ curl -X POST http://127.0.0.1:3000/api/v1/content/articles \
   -d '{"data": {"title": "Harbour notes"}, "publish": false}'
 ```
 
+- Writes are partial: a field you leave out keeps its value, and `null` clears it. Publishing
+  is explicit in REST and MCP. GraphQL `createDocument` and `updateDocument` still publish
+  when `publish` is omitted, until 0.46.0. Pass `publish` explicitly.
 - **REST** (`/api/v1`) serves published content, slug lookups, drafts,
   revisions, translations, signed previews and form submissions.
 - **GraphQL** (`/graphql`) offers typed queries, filtering, search and
-  mutations. The playground is at `GET /graphql`.
+  mutations, including editorial review and revision-pinned publishing
+  (`publishDocument(expectedRevision)`). The playground is at `GET /graphql`.
 - **MCP** (`/mcp`) gives agents schema introspection, dry-run validation and
   search. It is read-only by default. Draft writing is an explicit choice under
   **Settings → Agent access (MCP)**, and MCP never publishes on its own.
@@ -142,8 +146,8 @@ Useful commands:
 | `seder` | Start the server. |
 | `seder init [dir]` | Scaffold a starter schema and `.env.example`. |
 | `seder schema-plan` | Report what the next start does with schema changes. |
-| `seder migrate` | Run explicit data migrations. |
-| `seder backup <file>` | Take a consistent online SQLite backup. |
+| `seder migrate [--dir d] [--dry-run]` | Run explicit data migrations, or report what they would change. |
+| `seder backup <file> [--force]` | Take a consistent online SQLite backup. |
 | `seder content export\|import` | Move content to and from canonical YAML or JSON files. |
 | `seder roles export\|import` | Move custom roles between instances. |
 | `seder codegen ts\|openapi` | Generate TypeScript types or an OpenAPI 3.1 document. |

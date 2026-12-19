@@ -346,6 +346,12 @@ impl QueryRoot {
 
 pub struct MutationRoot;
 
+#[derive(Clone, Copy, PartialEq, Eq, Enum)]
+pub enum ReviewDecisionInput {
+    Approve,
+    Reject,
+}
+
 #[derive(Clone, Copy)]
 pub struct MutationAccess(pub bool);
 
@@ -447,6 +453,7 @@ impl MutationRoot {
         publish: Option<bool>,
     ) -> Result<Document> {
         let service = ctx.data::<Arc<ContentService>>()?;
+        warn_implicit_publish(ctx, publish);
         let (actor_id, policy) =
             resolve_graphql_policy(ctx, service, &record_type, Action::Create).await?;
         if publish.unwrap_or(true) {
@@ -470,10 +477,7 @@ impl MutationRoot {
             .await
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {
-            service
-                .publish_snapshot(&record)
-                .await
-                .map_err(|error| error.to_string())?;
+            publish_after_save(service, &record).await?;
         }
         let mut resolved = service
             .resolve_record(record)
@@ -496,6 +500,7 @@ impl MutationRoot {
         expected_revision: Option<i64>,
     ) -> Result<Document> {
         let service = ctx.data::<Arc<ContentService>>()?;
+        warn_implicit_publish(ctx, publish);
         let existing = service
             .preview(&id)
             .await
@@ -503,7 +508,7 @@ impl MutationRoot {
             .ok_or_else(|| format!("Record '{id}' not found"))?;
         let (actor_id, policy) =
             resolve_graphql_policy(ctx, service, &existing.record_type, Action::Update).await?;
-        let data = if let Some(ref policy) = policy {
+        if let Some(ref policy) = policy {
             if !policy.allows_record(
                 Action::Update,
                 actor_id.as_deref(),
@@ -527,19 +532,18 @@ impl MutationRoot {
                 )
                 .into());
             }
-            policy.preserve_unwritable_fields(&data, Some(&existing.data))
-        } else {
-            data
+        }
+        let incoming = application::policy::merge_record_data(&existing.data, &data);
+        let data = match &policy {
+            Some(policy) => policy.preserve_unwritable_fields(&incoming, Some(&existing.data)),
+            None => incoming,
         };
         let record = service
             .update_draft_checked(&id, data, expected_revision)
             .await
             .map_err(|error| error.to_string())?;
         if publish.unwrap_or(true) {
-            service
-                .publish_snapshot(&record)
-                .await
-                .map_err(|error| error.to_string())?;
+            publish_after_save(service, &record).await?;
         }
         let mut resolved = service
             .resolve_record(record)
@@ -549,6 +553,102 @@ impl MutationRoot {
             resolved.record = policy.filter_read_record(resolved.record);
         }
         Ok(resolved.into())
+    }
+
+    /// Sends the current draft to editorial review (ADR 0085). Needs a request-review
+    /// grant on the record; the review is bound to the draft's current revision.
+    async fn request_review(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let existing = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Record '{id}' not found"))?;
+        let (actor_id, policy) =
+            resolve_graphql_policy(ctx, service, &existing.record_type, Action::RequestReview)
+                .await?;
+        if let Some(ref policy) = policy {
+            if !policy.allows_record(
+                Action::RequestReview,
+                actor_id.as_deref(),
+                existing.created_by.as_deref(),
+            ) {
+                return Err("Your role may only request review for its own records".into());
+            }
+        }
+        let requester = actor_id.ok_or("Requesting review needs a signed-in user")?;
+        service
+            .request_review(&id, &requester)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// Approves or rejects the pending review of a draft. Reviewers cannot decide on
+    /// their own request, and approving a publish-on-approve type also needs Publish.
+    async fn decide_review(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        decision: ReviewDecisionInput,
+        note: Option<String>,
+    ) -> Result<bool> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let existing = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Record '{id}' not found"))?;
+        let (actor_id, policy) =
+            resolve_graphql_policy(ctx, service, &existing.record_type, Action::Approve).await?;
+        let author = existing.created_by.as_deref();
+        if let Some(ref policy) = policy {
+            if !policy.allows_record(Action::Approve, actor_id.as_deref(), author) {
+                return Err("Your role may only decide reviews on its own records".into());
+            }
+            if decision == ReviewDecisionInput::Approve
+                && service.publishes_on_approve(&existing.record_type)
+                && !policy.allows_record(Action::Publish, actor_id.as_deref(), author)
+            {
+                return Err("Your role does not permit publishing on approval".into());
+            }
+        }
+        let decided_by = actor_id.ok_or("Deciding a review needs a signed-in user")?;
+        let decision = match decision {
+            ReviewDecisionInput::Approve => application::ReviewDecision::Approve,
+            ReviewDecisionInput::Reject => application::ReviewDecision::Reject,
+        };
+        service
+            .decide_review(&id, decision, &decided_by, note)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// Unpublishes a record. Needs the same Publish grant, on the same record, as
+    /// REST `POST /content/{type}/{id}/unpublish`.
+    async fn unpublish_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        let existing = service
+            .preview(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Record '{id}' not found"))?;
+        let (actor_id, policy) =
+            resolve_graphql_policy(ctx, service, &existing.record_type, Action::Publish).await?;
+        if let Some(ref policy) = policy {
+            if !policy.allows_record(
+                Action::Publish,
+                actor_id.as_deref(),
+                existing.created_by.as_deref(),
+            ) {
+                return Err("Your role may only unpublish its own records".into());
+            }
+        }
+        service
+            .unpublish(&id)
+            .await
+            .map_err(|error| error.to_string().into())
     }
 
     async fn delete_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
@@ -578,7 +678,14 @@ impl MutationRoot {
             .map_err(|error| error.to_string().into())
     }
 
-    async fn publish_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
+    /// Publishes the current draft. Pass `expectedRevision` (the revision the client
+    /// read or got back from a save) to refuse publishing if the draft has moved on.
+    async fn publish_document(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        expected_revision: Option<i64>,
+    ) -> Result<bool> {
         let service = ctx.data::<Arc<ContentService>>()?;
         if let Some(existing) = service
             .preview(&id)
@@ -600,10 +707,11 @@ impl MutationRoot {
         } else {
             require_action(ctx, Action::Publish)?;
         }
-        service
-            .publish(&id)
-            .await
-            .map_err(|error| error.to_string().into())
+        let outcome = match expected_revision {
+            Some(revision) => service.publish_expected(&id, revision).await,
+            None => service.publish(&id).await,
+        };
+        outcome.map_err(|error| error.to_string().into())
     }
 
     /// Sets or clears the publication schedule of a draft (ADR 0085 approval rules apply).
@@ -795,6 +903,8 @@ pub struct DocumentAlternate {
 #[graphql(complex)]
 pub struct Document {
     pub id: String,
+    /// Draft revision. Pass it back as `expectedRevision` to refuse a stale write or publish.
+    pub revision: i64,
     #[graphql(name = "type")]
     pub record_type: String,
     pub data: Value,
@@ -889,6 +999,7 @@ impl From<ResolvedRecord> for Document {
         );
         let constants = Value::Object(constants.into_iter().collect());
         Self {
+            revision: record.revision,
             id: record.id,
             record_type: record.record_type,
             data: record.data,
@@ -925,4 +1036,44 @@ pub struct ValidationResult {
 pub struct FieldError {
     pub path: String,
     pub message: String,
+}
+
+/// Publishes a draft that was just saved. The save already happened, so a failure
+/// reports the saved revision and the way to retry, instead of a bare error.
+async fn publish_after_save(service: &ContentService, record: &storage::Record) -> Result<()> {
+    service.publish_snapshot(record).await.map_err(|error| {
+        format!(
+            "Draft saved as revision {rev}, but publishing failed: {error}. Retry with \
+         publishDocument(id: \"{id}\", expectedRevision: {rev}).",
+            rev = record.revision,
+            id = record.id,
+        )
+        .into()
+    })
+}
+
+/// Compatibility window: `createDocument` and `updateDocument` publish when `publish`
+/// is omitted, unlike REST and MCP. The default flips to "do not publish" in the next
+/// minor release. Until then the response says so, so clients can pass `publish`.
+fn warn_implicit_publish(ctx: &Context<'_>, publish: Option<bool>) {
+    if publish.is_none() {
+        ctx.append_http_header(
+            "Warning",
+            "299 seder \"publish omitted: createDocument/updateDocument publish by default; \
+         pass publish explicitly. The default changes in the next minor release\"",
+        );
+    }
+}
+
+/// Depth and complexity limits for every GraphQL schema. Complexity counts aliased
+/// fields too, so repeating an expensive list query under many aliases is refused
+/// before it runs.
+pub const MAX_QUERY_DEPTH: usize = 12;
+pub const MAX_QUERY_COMPLEXITY: usize = 2_000;
+
+pub fn limited_schema_builder(
+) -> async_graphql::SchemaBuilder<QueryRoot, MutationRoot, async_graphql::EmptySubscription> {
+    async_graphql::Schema::build(QueryRoot, MutationRoot, async_graphql::EmptySubscription)
+        .limit_depth(MAX_QUERY_DEPTH)
+        .limit_complexity(MAX_QUERY_COMPLEXITY)
 }

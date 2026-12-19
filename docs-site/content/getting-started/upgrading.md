@@ -90,6 +90,34 @@ seder migrate --dir ./migrations
 The `toggle_localized` operation depends on localisation, which is currently blocked by
 the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
 
+## Upgrading to 0.45.0
+
+Read these before you upgrade a deployment that has clients or scripts.
+
+- **Partial updates keep omitted fields.** `PUT /api/v1/content/{type}/{id}`, the GraphQL
+  `updateDocument` mutation and the MCP update tool now merge the data you send into the
+  draft. Before, a field you left out was cleared. To clear a field now, send `null` for it.
+- **GraphQL publishes by default on save.** `createDocument` and `updateDocument` still
+  publish when `publish` is omitted, which REST and MCP do not do. The response carries a
+  `Warning` header while this applies. Pass `publish` explicitly in your clients. The
+  default changes to "do not publish" in 0.46.0.
+- **Hidden fields stay hidden.** Fields listed in `permissions.hidden_from_public` are
+  removed from anonymous reads everywhere, including singletons, derived fallbacks, filters
+  and sorting. If a field was readable publicly before, check whether it belongs on this list.
+- **Migrations are stricter.** A `rename_field` onto an existing field is refused. A
+  `toggle_localized` that does not match the schema is refused before any write. A rewrite
+  that finds a newer revision stops and asks you to run the migration again.
+- **Schema checkpoints.** If the stored schema definition cannot be read, the next start
+  requires an acknowledgement before it applies changes.
+- **Operator commands fail on typos.** Unknown commands and unknown `migrate` flags are
+  errors, not no-ops. `ADMIN_USERNAME` and `ADMIN_PASSWORD` must not be empty. A busy port
+  now stops the server before it touches the database.
+- **Imports refuse duplicate IDs.** `content import` rejects a repeated ID, or one that
+  belongs to another type, including in `--dry-run`.
+- **Trash clears translation publication.** Trashing a record unpublishes its translations,
+  and restoring it does not publish them again.
+- **Large rasters are refused.** Images above 50 megapixels are rejected at upload.
+
 ## Rolling back
 
 Stop the server and restore the backup:

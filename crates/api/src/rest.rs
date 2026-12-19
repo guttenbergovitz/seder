@@ -137,6 +137,26 @@ fn problem(
     response
 }
 
+/// A save succeeded but publishing it failed. The draft is kept, so the response keeps
+/// the status the error maps to and names the saved revision to publish next.
+pub(super) fn publish_after_save_error(
+    revision: i64,
+    id: &str,
+    error: ApplicationError,
+) -> Response {
+    let detail = format!(
+        "Draft saved as revision {revision}, but publishing failed: {error}. \
+         Publish with POST /api/v1/content/{{type}}/{id}/publish and If-Match: {revision}."
+    );
+    let status = map_app_error(error).status();
+    problem(
+        status,
+        "Draft saved, not published",
+        detail,
+        Some(json!({ "saved_revision": revision })),
+    )
+}
+
 fn map_app_error(error: ApplicationError) -> Response {
     match error {
         ApplicationError::Validation(fields) => {

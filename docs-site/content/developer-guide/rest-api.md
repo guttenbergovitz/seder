@@ -309,6 +309,13 @@ or an omitted time clears it. A malformed time returns `422`. For a type with
 Publishing checks the rules for the whole record, including required fields, and the
 references it uses.
 
+To publish only a revision you have read, send `If-Match: <revision>` with the publish
+request. If the draft has moved on, publish returns `409` and nothing is published.
+
+When a save with `"publish": true` succeeds but its publish then fails, the draft is kept.
+The error is `Draft saved, not published` and carries `saved_revision`. Publish that
+revision with `If-Match` to retry.
+
 ### Editorial review
 
 For a type with `workflow: approval`, publishing needs an approved review of the

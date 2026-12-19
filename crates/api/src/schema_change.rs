@@ -105,9 +105,11 @@ pub async fn evaluate(
                 .await?
                 .and_then(|json| serde_json::from_str::<Registry>(&json).ok());
             let plan = plan(repository, registry, previous.as_ref()).await?;
+            // Without the stored definition, removed fields cannot be detected, so the
+            // change needs the same explicit acknowledgement as orphaned values.
             if !plan.invalid.is_empty() {
                 Decision::Refuse(plan)
-            } else if !plan.orphaned.is_empty() {
+            } else if !plan.orphaned.is_empty() || plan.without_previous {
                 Decision::NeedsAcknowledgement(plan)
             } else {
                 Decision::Accept(plan)
@@ -454,6 +456,24 @@ taxonomies:
             .await
             .unwrap();
         start(&repository, &hierarchy, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreadable_stored_definition_needs_acknowledgement_for_any_change() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        assert!(start(&repository, BASE, false).await.unwrap().is_none());
+        // Removed fields cannot be detected without the stored definition, so a
+        // change must be acknowledged explicitly instead of passing silently.
+        repository
+            .set_metadata("schema_definition", "{not json")
+            .await
+            .unwrap();
+        let added = BASE.replace(
+            "      title: {type: text}\n",
+            "      title: {type: text}\n      summary: {type: textarea}\n",
+        );
+        assert!(start(&repository, &added, false).await.is_err());
+        assert!(start(&repository, &added, true).await.unwrap().is_some());
     }
 
     #[tokio::test]

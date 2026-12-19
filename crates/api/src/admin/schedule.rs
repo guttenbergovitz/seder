@@ -90,6 +90,26 @@ pub(super) async fn change(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    match state.service.preview(&id).await {
+        Ok(Some(record)) => {
+            if !super::records::record_is_readable(&state, &session, &record).await {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let policy = state
+                .service
+                .resolve_policy(&record.record_type, &session.role)
+                .await;
+            if !policy.allows_record(
+                application::Action::Publish,
+                Some(&session.user_id),
+                record.created_by.as_deref(),
+            ) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    }
     let now = match publication_clock() {
         Ok(now) => now,
         Err(error) => return internal_error(error),
@@ -134,9 +154,11 @@ pub(super) async fn change(
         &record.record_type,
         Some(&record.data),
         Some(&id),
+        &session.role,
         &session.csrf_token,
         &messages,
         feedback,
+        Some(&session.user_id),
     )
     .await
 }

@@ -6,18 +6,91 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-19
+
+### Upgrade notes
+
+- REST `PUT` and GraphQL and MCP updates keep fields the request omits. Send `null` to clear a
+  field. See the 0.45.0 section of [upgrading](docs-site/content/getting-started/upgrading.md).
+- GraphQL `createDocument` and `updateDocument` still publish when `publish` is omitted, and
+  responses carry a `Warning` header. The default changes in 0.46.0. Pass `publish` explicitly.
+- Hidden fields (`permissions.hidden_from_public`) are removed from every anonymous read.
+  Check the list for fields that were public before.
+
+### Added
+
+- GraphQL `requestReview`, `decideReview` and `unpublishDocument` mutations. Each applies the
+  same policy as its REST route. Reviewers cannot decide on their own request.
+- Revision-pinned publishing. GraphQL `publishDocument(expectedRevision)` and REST publish with
+  `If-Match` refuse a publish when the draft has moved on. GraphQL `Document.revision` gives
+  clients the value to pin to.
+- A save whose publish then fails reports the saved revision and how to retry. REST returns
+  `Draft saved, not published` with `saved_revision`.
+- `permissions.hidden_from_public` in the schema. Anonymous reads remove those fields from
+  lists, slug lookups, singletons, filters, sorting, references, derived fallbacks and
+  alternates. The search index omits them too. See ADR 0088.
+- GraphQL query depth (12) and complexity (2000) limits, counting aliased fields.
+- Webhook deliveries carry an `X-Seder-Delivery` identifier that stays the same across retries.
+- The git mirror exports the whole store once at startup.
+
 ### Changed
 
 - Content webhooks are durable. Each delivery is stored before its first attempt and
   retried with backoff (up to six attempts, then `failed`), and it survives a restart.
   Previously a delivery that failed three times, or was in flight during a restart, was
   lost. The worker starts with the server.
+- Form notification e-mails and submission webhooks are queued in the same durable table
+  before the response is sent. Before, a crash after a submission could lose them.
+- Webhook deliveries are claimed before they are sent, so two instances do not send the same
+  delivery twice.
+- Partial updates. REST `PUT`, GraphQL `updateDocument` and the MCP update tool merge the
+  fields they receive into the draft, as the documentation already described.
+- Review decisions by an author with `Own` scope are limited to their own records. Approving a
+  type that publishes on approval needs the Publish grant. The approve control is hidden from
+  the author of a request.
+- Trashing a record unpublishes its translations, and restoring it does not publish them.
+- Translation publication follows the approval workflow. It is pinned to the draft revision that
+  was validated and refuses trashed records.
+- Migrations are checked against the schema before any write. `rename_field` refuses an existing
+  target. Rewrites compare the revision they read and stop if it moved.
+- A schema checkpoint with an unreadable stored definition needs acknowledgement at the next start.
+- The git mirror commits only its own directory and notifies from every publication path. Failed
+  pushes are retried with backoff, and the commit stays local until a push succeeds.
+- `content import` rejects repeated IDs and IDs that belong to another type, including in
+  `--dry-run`.
+- Operator commands: unknown commands and `migrate` flags are errors. `--dir` needs a value.
+  `ADMIN_USERNAME` and `ADMIN_PASSWORD` must not be empty. The listener binds before any database
+  side effect, so a busy port no longer changes data.
+- Images above 50 megapixels are refused at upload. Crops decode with size limits.
+- Backups refuse the live database and its sidecars, and write to a temporary file that is checked
+  before it replaces the destination.
+- Search indexes published translations from the published base only, so unpublished shared text
+  does not reach public snippets.
+- Locale-aware lists, lookups and reindexing read every record of a type, in pages. A fixed
+  10,000-record cap dropped records silently.
+- MCP `validate_document` needs a write grant on the type. It no longer answers slug questions to
+  read-only callers.
+
+### Security
+
+- Anonymous readers no longer receive hidden fields through singletons, derived fallbacks, filters,
+  sorting or the search index. Previously a singleton was not stripped at all.
+- Every admin page that renders a record checks the type policy: the drawer, preview, pickers,
+  media, dashboard, forms inbox, schedule and editor error renders. Editor error renders used to
+  show hidden fields.
+- GraphQL translation and schedule mutations apply the record policy.
+- Access fails closed. A failed lookup of a role's policy denies access instead of falling back to
+  the default policy.
+- The MCP schema view omits webhook secrets, form notification targets, webhook URLs and constants.
+- A webhook whose secret refers to an unset environment variable is skipped, not sent unsigned.
+- Hydrated S3 originals are checked against their kind and the size limit before they are cached.
+- Temporary files for media writes, hydration and crops have unique names.
 
 ### Fixed
 
 - Expanded REST reads carry an `ETag` computed from the body that is sent, so a change to a
   related record is no longer answered with `304 Not Modified` and stale data. Plain reads
-  include the locale in their tag.
+  include the locale in their tag. Single-record ETags are computed from the body too.
 - A malformed `If-Match` header returns `400` instead of being ignored, and `If-Match` that
   disagrees with `expected_revision` also returns `400`. GraphQL `updateDocument` accepts
   `expectedRevision`.
@@ -28,6 +101,11 @@ to the product contract.
   deciding at once can no longer overwrite each other; the second gets a conflict. An
   approval is recorded before publication, so a failed publish leaves it approved and
   unpublished rather than rolled back silently.
+- Restoring a trashed singleton is refused when another live singleton exists.
+- Publication, unpublish and update on a trashed record are refused in both SQLite and PostgreSQL.
+- Migration rewrites no longer overwrite a newer edit made while the migration ran.
+- The PostgreSQL test suite gives each test its own schema, so a rerun against the same database
+  passes.
 
 ## [0.44.0] - 2026-12-17
 
@@ -1244,6 +1322,8 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
+[0.45.0]: https://github.com/guttenbergovitz/seder/compare/v0.44.0...v0.45.0
+[0.44.0]: https://github.com/guttenbergovitz/seder/compare/v0.43.1...v0.44.0
 [0.14.1]: https://github.com/guttenbergovitz/seder/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/guttenbergovitz/seder/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/guttenbergovitz/seder/compare/v0.12.0...v0.13.0

@@ -104,10 +104,113 @@ pub fn build_payload(event: WebhookEvent, record: &Record) -> Value {
 
 /// Backoff after each failed attempt, in seconds. One delivery gets this many
 /// retries after its first attempt, then it is marked `failed`.
+/// How long a worker holds a delivery while sending it.
+const DELIVERY_LEASE_SECS: i64 = 60;
+
 const BACKOFF_SECS: [i64; 5] = [1, 5, 25, 125, 625];
 const MAX_ATTEMPTS: i64 = BACKOFF_SECS.len() as i64 + 1;
 
 /// Current time as Unix seconds, the clock used by stored deliveries.
+/// Event name of a queued form notification email. Its rows carry the notification
+/// instead of an endpoint, so the same durable queue and retry policy apply.
+pub const FORM_EMAIL_EVENT: &str = "form.email";
+
+/// Queues a form notification email in the delivery table.
+pub async fn enqueue_form_email(
+    repository: &dyn storage::Repository,
+    form_key: &str,
+    form: &schema::FormDefinition,
+    submission: &crate::FormSubmission,
+) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
+    let body = serde_json::json!({
+        "form_key": form_key,
+        "form": form,
+        "submission": {
+            "id": submission.id,
+            "form_key": submission.form_key,
+            "data": submission.data,
+            "status": submission.status,
+            "submitted_at": submission.submitted_at,
+            "ip_hash": submission.ip_hash,
+        }
+    });
+    let now = unix_now();
+    repository
+        .enqueue_webhook_delivery(&storage::WebhookDelivery {
+            id: 0,
+            webhook: format!("form-email:{form_key}"),
+            url: "mailto:form-notification".to_string(),
+            event: FORM_EMAIL_EVENT.to_string(),
+            body: body.to_string(),
+            signature: None,
+            status: "pending".to_string(),
+            attempts: 0,
+            last_error: None,
+            next_attempt_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+}
+
+/// Sends one queued form email. Without SMTP there is nothing to send, so the row
+/// completes instead of retrying forever.
+async fn send_form_email(body: &str) -> Result<(), String> {
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let form_key = value["form_key"].as_str().unwrap_or_default().to_string();
+    let form: schema::FormDefinition =
+        serde_json::from_value(value["form"].clone()).map_err(|e| e.to_string())?;
+    let raw = &value["submission"];
+    let submission = crate::FormSubmission {
+        id: raw["id"].as_str().unwrap_or_default().to_string(),
+        form_key: raw["form_key"].as_str().unwrap_or_default().to_string(),
+        data: raw["data"].clone(),
+        status: raw["status"].as_str().unwrap_or("unread").to_string(),
+        submitted_at: raw["submitted_at"].as_str().unwrap_or_default().to_string(),
+        ip_hash: raw["ip_hash"].as_str().map(str::to_string),
+    };
+    crate::mailer::Mailer::from_env()
+        .send_form_notification(&form_key, &form, &submission)
+        .await
+        .map(|_| ())
+}
+
+/// Queues a form-submission webhook in the durable delivery table, so it is retried
+/// across restarts instead of living only in a detached task.
+pub async fn enqueue_form_webhook(
+    repository: &dyn storage::Repository,
+    url: &str,
+    form_key: &str,
+    submission: &crate::FormSubmission,
+) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
+    let body = serde_json::json!({
+        "event": "form.submitted",
+        "form": form_key,
+        "submission": {
+            "id": submission.id,
+            "submitted_at": submission.submitted_at,
+            "data": submission.data,
+        }
+    });
+    let now = unix_now();
+    repository
+        .enqueue_webhook_delivery(&storage::WebhookDelivery {
+            id: 0,
+            webhook: format!("form:{form_key}"),
+            url: url.to_string(),
+            event: "form.submitted".to_string(),
+            body: body.to_string(),
+            signature: None,
+            status: "pending".to_string(),
+            attempts: 0,
+            last_error: None,
+            next_attempt_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+}
+
 pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -119,6 +222,7 @@ fn deliver_once(
     event: &str,
     body: &[u8],
     signature: Option<&str>,
+    delivery_id: i64,
 ) -> Result<(), String> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
@@ -132,7 +236,9 @@ fn deliver_once(
             "User-Agent",
             concat!("seder-cms/", env!("CARGO_PKG_VERSION")),
         )
-        .header("X-Seder-Event", event);
+        .header("X-Seder-Event", event)
+        // Stable across retries, so a receiver can drop a repeated delivery.
+        .header("X-Seder-Delivery", delivery_id.to_string());
     if let Some(sig) = signature {
         req = req.header("X-Seder-Signature", sig);
     }
@@ -165,8 +271,21 @@ pub async fn enqueue(
     let body = serde_json::to_string(&build_payload(event, record))?;
     let now = unix_now();
     for webhook in &matching {
-        let signature = resolve_secret(webhook.secret.as_deref())
-            .map(|secret| sign_payload(&secret, body.as_bytes()));
+        // A configured secret that does not resolve (unset `${VAR}`) must not turn
+        // into an unsigned delivery: skip this endpoint and report it.
+        let signature = match (
+            webhook.secret.as_deref(),
+            resolve_secret(webhook.secret.as_deref()),
+        ) {
+            (Some(raw), None) if !raw.trim().is_empty() => {
+                eprintln!(
+                    "Webhook '{}' not delivered: its secret '{}' does not resolve to a value.",
+                    webhook.name, raw
+                );
+                continue;
+            }
+            (_, resolved) => resolved.map(|secret| sign_payload(&secret, body.as_bytes())),
+        };
         repository
             .enqueue_webhook_delivery(&storage::WebhookDelivery {
                 id: 0,
@@ -197,15 +316,32 @@ pub async fn process_due(
     let due = repository.due_webhook_deliveries(now, limit).await?;
     let attempted = due.len();
     for mut delivery in due {
+        // Claim before sending. A worker that dies mid-send leaves the lease to expire,
+        // so the delivery is retried later rather than lost; a second worker that finds
+        // the claim taken skips it.
+        let lease_until = now + DELIVERY_LEASE_SECS;
+        if !repository
+            .claim_webhook_delivery(delivery.id, delivery.next_attempt_at, lease_until)
+            .await?
+        {
+            continue;
+        }
+        delivery.next_attempt_at = lease_until;
+        let delivery_id = delivery.id;
         let url = delivery.url.clone();
         let event = delivery.event.clone();
+        let body_text = delivery.body.clone();
         let body = delivery.body.clone().into_bytes();
         let signature = delivery.signature.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            deliver_once(&url, &event, &body, signature.as_deref())
-        })
-        .await
-        .map_err(|e| format!("webhook task join error: {e}"))?;
+        let outcome = if event == FORM_EMAIL_EVENT {
+            send_form_email(&body_text).await
+        } else {
+            tokio::task::spawn_blocking(move || {
+                deliver_once(&url, &event, &body, signature.as_deref(), delivery_id)
+            })
+            .await
+            .map_err(|e| format!("webhook task join error: {e}"))?
+        };
         let now = unix_now();
         delivery.attempts += 1;
         delivery.updated_at = now;

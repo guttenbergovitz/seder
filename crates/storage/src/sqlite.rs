@@ -40,30 +40,46 @@ pub fn backup_database(
     }
     let source = std::path::Path::new(source_path);
     // Connection::open would create a missing file and "back up" an empty database.
-    if !source.is_file() {
-        return Err(format!("source database '{source_path}' does not exist").into());
+    if !source.is_file() || std::fs::metadata(source)?.len() == 0 {
+        return Err(format!("source database '{source_path}' does not exist or is empty").into());
     }
-    if destination.exists() {
-        if !force {
-            return Err(format!(
-                "backup destination '{}' already exists (pass --force to overwrite)",
-                destination.display()
-            )
-            .into());
-        }
-        if std::fs::canonicalize(destination)? == std::fs::canonicalize(source)? {
-            return Err("backup destination is the live database; choose another path".into());
-        }
+    let source_canonical = std::fs::canonicalize(source)?;
+    let destination_parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(destination_parent)?;
+    let destination_name = destination
+        .file_name()
+        .ok_or("backup destination must name a file")?;
+    let destination_path = std::fs::canonicalize(destination_parent)?.join(destination_name);
+    // The live database and its WAL/SHM/journal sidecars must never be a target.
+    let live_files: Vec<std::path::PathBuf> = ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| {
+            let mut name = source_canonical.as_os_str().to_owned();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        })
+        .collect();
+    if live_files.contains(&destination_path) {
+        return Err("backup destination is the live database or one of its sidecar files".into());
     }
-    if let Some(parent) = destination.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if destination.exists() && !force {
+        return Err(format!(
+            "backup destination '{}' already exists (pass --force to overwrite)",
+            destination.display()
+        )
+        .into());
     }
-    let mut partial_name = destination.as_os_str().to_owned();
-    partial_name.push(".partial");
-    let partial = std::path::PathBuf::from(partial_name);
-    let _ = std::fs::remove_file(&partial);
+    // A unique temporary name in the destination directory: concurrent runs never share it,
+    // and an existing file is never removed as a side effect.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let mut partial_name = destination_name.to_owned();
+    partial_name.push(format!(".{}-{nonce}.partial", std::process::id()));
+    let partial = destination_parent.join(partial_name);
     let result = write_verified_snapshot(source, &partial)
         .and_then(|()| std::fs::rename(&partial, destination).map_err(Into::into))
         .and_then(|()| Ok(std::fs::metadata(destination)?.len()));
@@ -814,6 +830,14 @@ impl Repository for SqliteRepository {
                 ),
                 params![&id, &now, &deleted_by],
             )?;
+            // A restored record must not bring back translations published before the trash.
+            if changed > 0 {
+                transaction.execute(
+                    "UPDATE record_translations SET published_revision = NULL, published_data = NULL
+                     WHERE record_id = ?1",
+                    params![&id],
+                )?;
+            }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
@@ -2166,6 +2190,26 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn claim_webhook_delivery(
+        &self,
+        id: i64,
+        expected_next_attempt_at: i64,
+        lease_until: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let changed = conn.execute(
+                "UPDATE webhook_deliveries SET next_attempt_at = ?3
+                  WHERE id = ?1 AND next_attempt_at = ?2 AND status = 'pending'",
+                params![id, expected_next_attempt_at, lease_until],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn recent_webhook_deliveries(
         &self,
         limit: i64,
@@ -2905,6 +2949,7 @@ impl Repository for SqliteRepository {
         record_id: &str,
         locale: &str,
         references: Vec<RelationReference>,
+        expected_revision: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
@@ -2921,8 +2966,11 @@ impl Repository for SqliteRepository {
                  SET published_revision = revision,
                      published_data = data,
                      updated_at = ?3
-                 WHERE record_id = ?1 AND locale = ?2",
-                params![&record_id, &locale, &now],
+                 WHERE record_id = ?1 AND locale = ?2
+                   AND (?4 IS NULL OR revision = ?4)
+                   AND EXISTS (SELECT 1 FROM records r
+                               WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
+                params![&record_id, &locale, &now, expected_revision],
             )?;
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
@@ -3453,9 +3501,10 @@ impl Repository for SqliteRepository {
     async fn rewrite_record_snapshots(
         &self,
         id: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
@@ -3471,6 +3520,11 @@ impl Repository for SqliteRepository {
                 params![&id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            if revision != expected_revision {
+                // A newer edit landed after the migration read the record; writing now
+                // would overwrite it, so nothing is changed.
+                return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+            }
             transaction.execute(
                 "UPDATE records SET data = ?1, updated_at = ?2 WHERE id = ?3",
                 params![&draft_json, &now, &id],
@@ -3486,7 +3540,7 @@ impl Repository for SqliteRepository {
                 )?;
             }
             transaction.commit()?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
+            Ok::<_, Box<dyn Error + Send + Sync>>(true)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -3496,9 +3550,10 @@ impl Repository for SqliteRepository {
         &self,
         record_id: &str,
         locale: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
         let draft_json = serde_json::to_string(draft)?;
@@ -3509,13 +3564,20 @@ impl Repository for SqliteRepository {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE record_translations
                  SET data = ?1, published_data = COALESCE(?2, published_data), updated_at = ?3
-                 WHERE record_id = ?4 AND locale = ?5",
-                params![&draft_json, &published_json, &now, &record_id, &locale],
+                 WHERE record_id = ?4 AND locale = ?5 AND revision = ?6",
+                params![
+                    &draft_json,
+                    &published_json,
+                    &now,
+                    &record_id,
+                    &locale,
+                    expected_revision
+                ],
             )?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -3925,7 +3987,7 @@ mod tests {
         assert!(pl.published_data.is_none());
 
         assert!(repo
-            .publish_translation(&base.id, "pl", Vec::new())
+            .publish_translation(&base.id, "pl", Vec::new(), None)
             .await
             .unwrap());
         let pl_pub = repo.get_translation(&base.id, "pl").await.unwrap().unwrap();
@@ -3993,6 +4055,34 @@ mod tests {
         assert!(super::backup_database(live_str, &live, true).is_err());
         let kept = crate::create_repository(live_str).await.unwrap();
         assert!(kept.read(&created.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn backup_database_never_targets_the_live_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "seder-backup-sidecar-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.db");
+        let repo = crate::create_repository(live.to_str().unwrap())
+            .await
+            .unwrap();
+        drop(repo);
+        let live_str = live.to_str().unwrap();
+        let before = std::fs::read(&live).unwrap();
+        assert!(super::backup_database(live_str, &dir.join("live.db-wal"), true).is_err());
+        assert!(super::backup_database(live_str, &dir.join("live.db"), true).is_err());
+        assert_eq!(std::fs::read(&live).unwrap(), before);
+
+        let empty = dir.join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let target = dir.join("good.db");
+        assert!(super::backup_database(empty.to_str().unwrap(), &target, true).is_err());
+        assert!(!target.exists());
     }
 
     #[tokio::test]
@@ -4205,4 +4295,139 @@ fn webhook_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeli
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
     })
+}
+
+#[cfg(test)]
+mod migration_rewrite_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn migration_rewrite_refuses_to_overwrite_a_newer_revision() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let created = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "First"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        // The record moves on to a newer revision after the migration read it.
+        let newer = repo
+            .update_checked_revision(
+                &created.id,
+                &UpdateRecord {
+                    data: json!({"title": "Newer edit"}),
+                },
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!repo
+            .rewrite_record_snapshots(
+                &created.id,
+                created.revision,
+                &json!({"title": "Migrated"}),
+                None
+            )
+            .await
+            .unwrap());
+        let current = repo.read(&created.id).await.unwrap().unwrap();
+        assert_eq!(current.data, json!({"title": "Newer edit"}));
+        assert!(repo
+            .rewrite_record_snapshots(
+                &created.id,
+                newer.revision,
+                &json!({"title": "Migrated"}),
+                None
+            )
+            .await
+            .unwrap());
+    }
+}
+
+#[cfg(test)]
+mod trash_translation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn restored_record_does_not_bring_back_published_translations() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let created = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Base"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.upsert_translation(&created.id, "pl", &json!({"title": "Polski"}), Vec::new())
+            .await
+            .unwrap();
+        // A stale revision is refused, so a concurrent save cannot be published unchecked.
+        assert!(!repo
+            .publish_translation(&created.id, "pl", Vec::new(), Some(99))
+            .await
+            .unwrap());
+        assert!(repo
+            .publish_translation(&created.id, "pl", Vec::new(), Some(1))
+            .await
+            .unwrap());
+        assert!(repo.trash_checked(&created.id, None, None).await.unwrap());
+        // Trashed records are not published, even by a direct call.
+        assert!(!repo
+            .publish_translation(&created.id, "pl", Vec::new(), None)
+            .await
+            .unwrap());
+        assert!(repo
+            .restore_checked(&created.id, Vec::new(), false)
+            .await
+            .unwrap());
+
+        let translation = repo
+            .get_translation(&created.id, "pl")
+            .await
+            .unwrap()
+            .expect("translation kept");
+        assert!(translation.published_revision.is_none());
+        assert!(translation.published_data.is_none());
+    }
+}
+
+#[cfg(test)]
+mod webhook_claim_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_delivery_can_be_claimed_by_one_worker_only() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let id = repo
+            .enqueue_webhook_delivery(&WebhookDelivery {
+                id: 0,
+                webhook: "hook".into(),
+                url: "http://127.0.0.1:1/".into(),
+                event: "record.published".into(),
+                body: "{}".into(),
+                signature: None,
+                status: "pending".into(),
+                attempts: 0,
+                last_error: None,
+                next_attempt_at: 100,
+                created_at: 100,
+                updated_at: 100,
+            })
+            .await
+            .unwrap();
+        assert!(repo.claim_webhook_delivery(id, 100, 160).await.unwrap());
+        // The second worker still sees the old due time and must not send again.
+        assert!(!repo.claim_webhook_delivery(id, 100, 160).await.unwrap());
+    }
 }

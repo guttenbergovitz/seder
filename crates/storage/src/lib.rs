@@ -543,6 +543,15 @@ pub trait Repository: Send + Sync {
         now: i64,
         limit: i64,
     ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>>;
+    /// Claims a due delivery for one worker: moves its `next_attempt_at` to
+    /// `lease_until` if it still holds `expected_next_attempt_at`. Returns `false`
+    /// when another worker already took it, so two instances never send it twice.
+    async fn claim_webhook_delivery(
+        &self,
+        id: i64,
+        expected_next_attempt_at: i64,
+        lease_until: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Writes back the outcome of an attempt.
     async fn save_webhook_delivery(
         &self,
@@ -852,11 +861,15 @@ pub trait Repository: Send + Sync {
         data: &Value,
         references: Vec<RelationReference>,
     ) -> Result<RecordTranslation, Box<dyn Error + Send + Sync>>;
+    /// Publishes the stored translation draft. With `expected_revision`, publication
+    /// is refused (`false`) unless the draft still has that revision. Trashed records
+    /// are never published.
     async fn publish_translation(
         &self,
         record_id: &str,
         locale: &str,
         references: Vec<RelationReference>,
+        expected_revision: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn unpublish_translation(
         &self,
@@ -939,22 +952,25 @@ pub trait Repository: Send + Sync {
         migration: &AppliedMigration,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
     /// Rewrites a record's draft data and (when present) its published revision snapshot
-    /// in place during an explicit schema data migration (ADR 0016).
+    /// in place during an explicit schema data migration (ADR 0016). Returns `false`
+    /// without writing when the record is no longer at `expected_revision`.
     async fn rewrite_record_snapshots(
         &self,
         id: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Rewrites a translation row's draft and published overlay snapshots in place
     /// during an explicit schema data migration (ADR 0016).
     async fn rewrite_translation_snapshots(
         &self,
         record_id: &str,
         locale: &str,
+        expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(

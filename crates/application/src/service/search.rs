@@ -51,6 +51,21 @@ impl ContentService {
         translation_data: &Value,
         scope: SearchScope,
     ) {
+        // The published index merges the published base snapshot, never the draft:
+        // shared fields of a Fields-mode overlay would otherwise leak unpublished text.
+        let published_base;
+        let base_record = if scope == SearchScope::Published {
+            match self.repository.read_published(&base_record.id).await {
+                Ok(Some(published)) => {
+                    published_base = published;
+                    &published_base
+                }
+                // No published base means no published translation to index.
+                _ => return,
+            }
+        } else {
+            base_record
+        };
         let Some(definition) = self.registry.get_type(&base_record.record_type) else {
             return;
         };
@@ -101,11 +116,7 @@ impl ContentService {
     pub async fn reindex_search(&self) -> Result<usize, ApplicationError> {
         let mut count = 0usize;
         for (key, _) in self.registry.all_types() {
-            let drafts = self
-                .repository
-                .list(key, 10_000, 0)
-                .await
-                .map_err(ApplicationError::Storage)?;
+            let drafts = self.all_records(key, false).await?;
             for record in &drafts {
                 self.index_record(record, SearchScope::Draft).await;
                 count += 1;
@@ -132,11 +143,7 @@ impl ContentService {
                     }
                 }
             }
-            let published = self
-                .repository
-                .list_published(key, 10_000, 0)
-                .await
-                .map_err(ApplicationError::Storage)?;
+            let published = self.all_records(key, true).await?;
             for record in &published {
                 self.index_record(record, SearchScope::Published).await;
                 count += 1;
