@@ -192,6 +192,7 @@ pub(super) async fn audit_log_page(
 
     Html(admin_page(
         &state.registry,
+        &session.role,
         Some("/settings/audit"),
         "Audit log",
         &content,

@@ -77,6 +77,7 @@ pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: 
 
 pub fn admin_page(
     registry: &Registry,
+    role: &storage::Role,
     active: Option<&str>,
     title: &str,
     content: &str,
@@ -155,7 +156,11 @@ pub fn admin_page(
         }
         body.push_str("</div></details>");
     }
-    if !registry.forms.is_empty() {
+    if registry
+        .forms
+        .values()
+        .any(|form| super::forms_inbox::may_read_inbox(form, role))
+    {
         let forms_active = active.is_some_and(|key| key.starts_with("/forms/"));
         body.push_str(&format!(
             "<details class='nav-group' data-nav-group='forms'{} open><summary>{}<span>Forms</span>{}</summary><div class='nav-group-items'>",
@@ -163,7 +168,11 @@ pub fn admin_page(
             icon(Icon::Inbox),
             icon(Icon::ChevronRight),
         ));
-        for (key, form) in &registry.forms {
+        for (key, form) in registry
+            .forms
+            .iter()
+            .filter(|(_, form)| super::forms_inbox::may_read_inbox(form, role))
+        {
             let expected = format!("/forms/{key}");
             let is_active = active == Some(expected.as_str());
             let escaped_name = escape_html(&form.name);

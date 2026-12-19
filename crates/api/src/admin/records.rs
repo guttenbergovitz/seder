@@ -492,6 +492,7 @@ pub(super) async fn record_list(
     }
     Html(admin_page(
         &state.registry,
+        &session.role,
         Some(&record_type),
         &definition.name,
         &content,
@@ -789,6 +790,7 @@ pub(super) async fn new_record(
     }
     editor::editor_response_with_policy(
         &state,
+        &session.role,
         &record_type,
         None,
         None,
@@ -822,6 +824,7 @@ pub(super) async fn create_record(
     if !input_errors.is_empty() {
         return editor::editor_response_with_policy(
             &state,
+            &session.role,
             &record_type,
             Some(&data),
             None,
@@ -914,6 +917,7 @@ pub(super) async fn edit_record(
             };
             return editor::editor_response_with_policy(
                 &state,
+                &session.role,
                 &record.record_type,
                 Some(&data),
                 Some(&record.id),
@@ -934,6 +938,7 @@ pub(super) async fn edit_record(
     }
     editor::editor_response_with_policy(
         &state,
+        &session.role,
         &record.record_type,
         Some(&record.data),
         Some(&record.id),

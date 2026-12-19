@@ -299,6 +299,7 @@ async fn render_page(
         status,
         Html(admin_page(
             &state.content_registry,
+            &session.role,
             Some("/settings/ai"),
             "AI assistant",
             &body,
