@@ -82,7 +82,7 @@ impl ContentService {
             data["folder"] = folder.into();
         }
         let record = self
-            .insert_draft(MEDIA_TYPE, data, None, None, None)
+            .insert_draft(MEDIA_TYPE, data, None, None, None, None)
             .await?;
         if let Err(error) = store.write(&record.id, kind, bytes).await {
             // Without its original the record is useless; remove it again.

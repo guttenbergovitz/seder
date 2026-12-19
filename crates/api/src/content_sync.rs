@@ -484,7 +484,12 @@ pub async fn import_dir(
                 service.update_draft(&id, item.data).await?;
                 id
             }
-            None => service.create_draft(&item.record_type, item.data).await?.id,
+            None => {
+                service
+                    .create_draft_with_id(&item.id, &item.record_type, item.data)
+                    .await?
+                    .id
+            }
         };
         records_imported += 1;
 
@@ -667,6 +672,78 @@ mod tests {
     use super::*;
     use serde_json::json;
     use storage::{sqlite::SqliteRepository, Repository};
+
+    #[tokio::test]
+    async fn import_keeps_record_ids_from_the_export() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source);
+        let original = source_service
+            .create_draft("articles", json!({"title": "Kept"}))
+            .await
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("seder-import-ids-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        export_dir(
+            &source_service,
+            &registry,
+            &tmp,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let target_service = ContentService::new(registry.clone(), target.clone());
+        import_dir(&target_service, &registry, &tmp, false)
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        let restored = target.read(&original.id).await.unwrap();
+        assert!(
+            restored.is_some(),
+            "the exported id must survive the import"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_refuses_ids_that_are_not_portable() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+            )
+            .unwrap(),
+        );
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry, target.clone());
+        for bad in ["../escape", "has space", ""] {
+            let result = service
+                .create_draft_with_id(bad, "articles", json!({"title": "x"}))
+                .await;
+            assert!(result.is_err(), "id {bad:?} must be refused");
+        }
+        assert!(target.list("articles", 10, 0).await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn import_refuses_a_bad_item_before_writing_any_item() {
