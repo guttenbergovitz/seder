@@ -543,6 +543,15 @@ pub trait Repository: Send + Sync {
         now: i64,
         limit: i64,
     ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>>;
+    /// Claims a due delivery for one worker: moves its `next_attempt_at` to
+    /// `lease_until` if it still holds `expected_next_attempt_at`. Returns `false`
+    /// when another worker already took it, so two instances never send it twice.
+    async fn claim_webhook_delivery(
+        &self,
+        id: i64,
+        expected_next_attempt_at: i64,
+        lease_until: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Writes back the outcome of an attempt.
     async fn save_webhook_delivery(
         &self,
