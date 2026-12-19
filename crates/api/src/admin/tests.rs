@@ -2745,3 +2745,143 @@ collections:
         "expected the validation message in the editor: {html}"
     );
 }
+
+/// Form submissions are readable by editors and admins by default, never by viewers.
+/// A form can list its own roles, which replaces the default.
+#[tokio::test]
+async fn form_inbox_follows_the_default_and_the_configured_roles() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+forms:
+  contact:
+    name: Contact
+    fields:
+      email: {type: text}
+  support:
+    name: Support
+    inbox_roles: [reviewer]
+    fields:
+      email: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    for (id, username, role) in [
+        ("u-editor", "editor", Role::Editor),
+        ("u-viewer", "viewer", Role::Viewer),
+        (
+            "u-reviewer",
+            "reviewer",
+            Role::Custom("reviewer".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: password_hash.clone(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reviewer".to_string(),
+        name: "Reviewer".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+
+    let mut expectations = Vec::new();
+    for (username, form, expected) in [
+        ("viewer", "contact", StatusCode::FORBIDDEN),
+        ("editor", "contact", StatusCode::OK),
+        ("reviewer", "contact", StatusCode::FORBIDDEN),
+        ("viewer", "support", StatusCode::FORBIDDEN),
+        ("editor", "support", StatusCode::FORBIDDEN),
+        ("reviewer", "support", StatusCode::OK),
+    ] {
+        let login = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("username={username}&password=secret")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("user signs in")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        for path in [
+            format!("/admin/forms/{form}"),
+            format!("/admin/forms/{form}/export.csv"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(&path)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            expectations.push((username, path, response.status(), expected));
+        }
+    }
+    for (username, path, actual, expected) in expectations {
+        assert_eq!(actual, expected, "{username} on {path}");
+    }
+}
