@@ -3,6 +3,27 @@
 use crate::*;
 
 impl ContentService {
+    /// Every draft (or published snapshot) of a type, read page by page. Storage orders
+    /// both queries by id, so paging is stable. A fixed cap silently dropped records
+    /// beyond it, so lookups and lists could miss content.
+    pub(crate) async fn all_records(
+        &self,
+        record_type: &str,
+        published: bool,
+    ) -> Result<Vec<Record>, ApplicationError> {
+        all_pages(PAGE_SIZE, |limit, offset| async move {
+            if published {
+                self.repository
+                    .list_published(record_type, limit, offset)
+                    .await
+            } else {
+                self.repository.list(record_type, limit, offset).await
+            }
+            .map_err(ApplicationError::Storage)
+        })
+        .await
+    }
+
     /// Looks up a single published record by its primary top-level `slug` field
     /// scoped to `(record_type, locale)` (ADR 0070).
     /// Removes the fields the content type keeps from anonymous readers
@@ -62,11 +83,7 @@ impl ContentService {
             && definition.localisation_policy().mode
                 != schema::localisation::LocalisationMode::Shared;
         if uses_policy_localisation {
-            let records = self
-                .repository
-                .list(record_type, 10_000, 0)
-                .await
-                .map_err(ApplicationError::Storage)?;
+            let records = self.all_records(record_type, false).await?;
             for record in records {
                 if let Some(resolved) = self
                     .public_record_view_localized(&record.id, locale)
@@ -534,11 +551,7 @@ impl ContentService {
             && definition.localisation_policy().mode
                 != schema::localisation::LocalisationMode::Shared;
         let mut records: Vec<ResolvedRecord> = if uses_policy_localisation {
-            let all_records = self
-                .repository
-                .list(record_type, 10_000, 0)
-                .await
-                .map_err(ApplicationError::Storage)?;
+            let all_records = self.all_records(record_type, false).await?;
             let mut resolved_list = Vec::new();
             for record in all_records {
                 if let Some(resolved) = self
@@ -562,11 +575,7 @@ impl ContentService {
             }
             resolved_list
         } else {
-            let mut raw = self
-                .repository
-                .list_published(record_type, 10_000, 0)
-                .await
-                .map_err(ApplicationError::Storage)?;
+            let mut raw = self.all_records(record_type, true).await?;
             if let Some(locale) = query.locale {
                 raw.retain(|record| record.locale.as_deref() == Some(locale));
             }
@@ -660,4 +669,55 @@ fn option_list(
         })
         .take(limit)
         .collect()
+}
+
+/// Rows fetched per storage call when a whole type is read.
+const PAGE_SIZE: usize = 500;
+
+/// Collects every row by asking for pages until one comes back short.
+async fn all_pages<T, F, Fut>(page: usize, mut fetch: F) -> Result<Vec<T>, ApplicationError>
+where
+    F: FnMut(usize, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>, ApplicationError>>,
+{
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    loop {
+        let batch = fetch(page, offset).await?;
+        let count = batch.len();
+        rows.extend(batch);
+        if count < page {
+            return Ok(rows);
+        }
+        offset += count;
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pages_cover_every_row_past_the_old_cap() {
+        let data: Vec<usize> = (0..7).collect();
+        let rows = all_pages(3, |limit, offset| {
+            let slice: Vec<usize> = data.iter().skip(offset).take(limit).copied().collect();
+            async move { Ok::<_, ApplicationError>(slice) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows, data);
+    }
+
+    #[tokio::test]
+    async fn exact_multiple_of_page_terminates() {
+        let data: Vec<usize> = (0..6).collect();
+        let rows = all_pages(3, |limit, offset| {
+            let slice: Vec<usize> = data.iter().skip(offset).take(limit).copied().collect();
+            async move { Ok::<_, ApplicationError>(slice) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 6);
+    }
 }
