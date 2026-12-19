@@ -153,6 +153,8 @@ impl QueryRoot {
         id: String,
     ) -> Result<Option<PublicationSchedule>> {
         require_action(ctx, Action::Publish)?;
+        let service = ctx.data::<Arc<ContentService>>()?;
+        record_policy(ctx, service, &id, Action::Publish).await?;
         Ok(publication(ctx, &id)
             .await?
             .map(|state| schedule_view(&state)))
@@ -396,6 +398,30 @@ async fn resolve_graphql_policy(
     }
 }
 
+/// Enforces the type policy and record ownership for a mutation on the record
+/// `id`. Returns the policy to filter responses with, or `None` for a bearer
+/// token that carries no actor.
+async fn record_policy(
+    ctx: &Context<'_>,
+    service: &ContentService,
+    id: &str,
+    action: Action,
+) -> Result<Option<application::TypePolicy>> {
+    let existing = service
+        .preview(id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("Record '{id}' was not found"))?;
+    let (actor_id, policy) =
+        resolve_graphql_policy(ctx, service, &existing.record_type, action).await?;
+    if let Some(ref policy) = policy {
+        if !policy.allows_record(action, actor_id.as_deref(), existing.created_by.as_deref()) {
+            return Err(format!("Your role may only {action:?} its own records").into());
+        }
+    }
+    Ok(policy)
+}
+
 #[Object]
 impl MutationRoot {
     async fn create_document(
@@ -576,22 +602,7 @@ impl MutationRoot {
         input: PublicationScheduleInput,
     ) -> Result<PublicationSchedule> {
         let service = ctx.data::<Arc<ContentService>>()?;
-        let existing = service
-            .preview(&id)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("Record '{id}' was not found"))?;
-        let (actor_id, policy) =
-            resolve_graphql_policy(ctx, service, &existing.record_type, Action::Publish).await?;
-        if let Some(ref policy) = policy {
-            if !policy.allows_record(
-                Action::Publish,
-                actor_id.as_deref(),
-                existing.created_by.as_deref(),
-            ) {
-                return Err("Your role may only schedule its own records".into());
-            }
-        }
+        record_policy(ctx, service, &id, Action::Publish).await?;
         let change = storage::ScheduleChange {
             version: schedule_number(&input.version, "version")?,
             revision: schedule_number(&input.revision, "revision")?,
@@ -617,11 +628,11 @@ impl MutationRoot {
         data: Value,
         publish: Option<bool>,
     ) -> Result<Document> {
-        require_action(ctx, Action::Update)?;
-        if publish.unwrap_or(false) {
-            require_action(ctx, Action::Publish)?;
-        }
         let service = ctx.data::<Arc<ContentService>>()?;
+        let policy = record_policy(ctx, service, &id, Action::Update).await?;
+        if publish.unwrap_or(false) {
+            record_policy(ctx, service, &id, Action::Publish).await?;
+        }
         service
             .save_translation(&id, &locale, data)
             .await
@@ -637,6 +648,10 @@ impl MutationRoot {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("Document '{id}' not found"))?;
+        let mut resolved = resolved;
+        if let Some(policy) = policy {
+            resolved.record = policy.filter_read_record(resolved.record);
+        }
         Ok(resolved.into())
     }
 
@@ -646,8 +661,8 @@ impl MutationRoot {
         id: String,
         locale: String,
     ) -> Result<bool> {
-        require_action(ctx, Action::Publish)?;
         let service = ctx.data::<Arc<ContentService>>()?;
+        record_policy(ctx, service, &id, Action::Publish).await?;
         service
             .publish_translation(&id, &locale)
             .await
@@ -660,8 +675,8 @@ impl MutationRoot {
         id: String,
         locale: String,
     ) -> Result<bool> {
-        require_action(ctx, Action::Publish)?;
         let service = ctx.data::<Arc<ContentService>>()?;
+        record_policy(ctx, service, &id, Action::Publish).await?;
         service
             .unpublish_translation(&id, &locale)
             .await
@@ -674,8 +689,8 @@ impl MutationRoot {
         id: String,
         locale: String,
     ) -> Result<bool> {
-        require_action(ctx, Action::Delete)?;
         let service = ctx.data::<Arc<ContentService>>()?;
+        record_policy(ctx, service, &id, Action::Delete).await?;
         service
             .delete_translation(&id, &locale)
             .await

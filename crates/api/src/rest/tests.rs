@@ -2991,3 +2991,82 @@ async fn if_match_is_exact_and_must_agree_with_the_body() {
     let (status, _, _) = send_json(&app, put(Some("*"), r#"{"data":{"title":"Two"}}"#)).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn graphql_translation_mutations_apply_the_record_policy() {
+    let (app, repo, admin_token, _editor_token, _viewer_token) = setup().await;
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"Admin draft"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "copywriter".to_string(),
+        name: "Copywriter".to_string(),
+        description: "Own articles only.".to_string(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "copywriter".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::Own,
+        read_scope: storage::AccessScope::Own,
+        update_scope: storage::AccessScope::Own,
+        delete_scope: storage::AccessScope::Own,
+        publish_scope: storage::AccessScope::Own,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    repo.create_user(&User {
+        email: None,
+        id: "u-gql-copy".to_string(),
+        username: "gql_copy".to_string(),
+        password_hash: "unused".to_string(),
+        role: Role::Custom("copywriter".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let (_, copy_token) = auth::create_user_api_token(repo.as_ref(), "u-gql-copy", "gql")
+        .await
+        .unwrap();
+
+    // The article belongs to the admin, so a copywriter with own-only delete is refused.
+    let query =
+        format!(r#"{{"query":"mutation {{ deleteTranslation(id: \"{id}\", locale: \"pt\") }}"}}"#);
+    let (status, _, response) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/graphql")
+            .header(header::AUTHORIZATION, format!("Bearer {copy_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(query))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let message = response["errors"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("may only"), "{response}");
+}
