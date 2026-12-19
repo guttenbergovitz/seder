@@ -19,7 +19,13 @@ pub(super) struct VideoQuery {
 
 /// Recognises a pasted video link and fetches its oEmbed metadata for the
 /// editor (ADR 0056). A provider failure still returns the parsed video.
-pub(super) async fn video_lookup(Query(query): Query<VideoQuery>) -> Response {
+pub(super) async fn video_lookup(
+    Extension(session): Extension<AuthenticatedSession>,
+    Query(query): Query<VideoQuery>,
+) -> Response {
+    if !session.role.can(Action::Read) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     lookup_response(query.url, |link| {
         let parsed = schema::video::parse_url(link).map(|video| video.to_value());
         (application::embed::lookup_video(link), parsed)
@@ -79,7 +85,13 @@ pub(super) async fn location_geocode(
     }
 }
 
-pub(super) async fn embed_lookup(Query(query): Query<VideoQuery>) -> Response {
+pub(super) async fn embed_lookup(
+    Extension(session): Extension<AuthenticatedSession>,
+    Query(query): Query<VideoQuery>,
+) -> Response {
+    if !session.role.can(Action::Read) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     lookup_response(query.url, |link| {
         let parsed = schema::embed::parse_url(link).map(|embed| embed.to_value(link));
         (application::embed::lookup(link), parsed)
