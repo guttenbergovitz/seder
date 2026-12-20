@@ -44,6 +44,43 @@ const SUBCOMMANDS: &[&str] = &[
     "reindex-search",
 ];
 
+/// `seder init [dir] [--force]`. An unknown flag is an error, not a directory name.
+fn parse_init_args(args: &[String]) -> Result<(PathBuf, bool), String> {
+    const USAGE: &str = "usage: seder init [dir] [--force]";
+    let mut dir: Option<PathBuf> = None;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}'; {USAGE}"));
+            }
+            _ if dir.is_none() => dir = Some(PathBuf::from(arg)),
+            _ => return Err(format!("unexpected argument '{arg}'; {USAGE}")),
+        }
+    }
+    Ok((dir.unwrap_or_else(|| PathBuf::from(".")), force))
+}
+
+/// `seder backup <output.db> [--force]`. An unknown flag is an error, never an output path.
+fn parse_backup_args(args: &[String]) -> Result<(PathBuf, bool), String> {
+    const USAGE: &str = "usage: seder backup <output.db> [--force]";
+    let mut dest: Option<PathBuf> = None;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}'; {USAGE}"));
+            }
+            _ if dest.is_none() => dest = Some(PathBuf::from(arg)),
+            _ => return Err(format!("unexpected argument '{arg}'; {USAGE}")),
+        }
+    }
+    dest.map(|dest| (dest, force))
+        .ok_or_else(|| USAGE.to_string())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
@@ -61,15 +98,8 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             return Ok(());
         }
         Some("init") => {
-            let mut dir = PathBuf::from(".");
-            let mut force = false;
-            for arg in args.iter().skip(2) {
-                if arg == "--force" || arg == "-f" {
-                    force = true;
-                } else {
-                    dir = PathBuf::from(arg);
-                }
-            }
+            // Parse everything before touching the filesystem: a bad flag changes nothing.
+            let (dir, force) = parse_init_args(&args[2..])?;
             init::scaffold(&dir, force)?;
             println!(
                 "Initialised Seder starter project in '{}'.\nNext steps:\n  1. Copy .env.example to .env and set ADMIN_PASSWORD\n  2. Run `seder` and open http://127.0.0.1:3000/admin",
@@ -82,18 +112,8 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             return Ok(());
         }
         Some("backup") => {
-            let mut dest: Option<PathBuf> = None;
-            let mut force = false;
-            for arg in args.iter().skip(2) {
-                if arg == "--force" || arg == "-f" {
-                    force = true;
-                } else if dest.is_none() {
-                    dest = Some(PathBuf::from(arg));
-                } else {
-                    return Err(format!("unexpected backup argument '{arg}'").into());
-                }
-            }
-            let dest = dest.ok_or("usage: seder backup <output.db> [--force]")?;
+            // Parse everything before touching the database or the output path.
+            let (dest, force) = parse_backup_args(&args[2..])?;
             let database_url =
                 env::var("DATABASE_URL").unwrap_or_else(|_| "./data/seder.db".to_string());
             let bytes = storage::sqlite::backup_database(&database_url, &dest, force)?;
@@ -624,5 +644,43 @@ mod subcommand_tests {
             .filter(|word| !SUBCOMMANDS.contains(word))
             .collect();
         assert!(missing.is_empty(), "handled but not accepted: {missing:?}");
+    }
+}
+
+#[cfg(test)]
+mod cli_arg_tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn init_accepts_a_directory_and_force_and_refuses_anything_else() {
+        assert_eq!(
+            parse_init_args(&args(&[])).unwrap(),
+            (PathBuf::from("."), false)
+        );
+        assert_eq!(
+            parse_init_args(&args(&["site", "--force"])).unwrap(),
+            (PathBuf::from("site"), true)
+        );
+        // A mistyped flag must not become the directory name.
+        let typo = parse_init_args(&args(&["--forc"])).unwrap_err();
+        assert!(typo.contains("unknown option '--forc'"), "{typo}");
+        assert!(parse_init_args(&args(&["a", "b"])).is_err());
+    }
+
+    #[test]
+    fn backup_needs_one_output_and_refuses_unknown_flags() {
+        assert_eq!(
+            parse_backup_args(&args(&["out.db", "--force"])).unwrap(),
+            (PathBuf::from("out.db"), true)
+        );
+        // `--forc` must not be written as a file named `--forc`.
+        let typo = parse_backup_args(&args(&["--forc"])).unwrap_err();
+        assert!(typo.contains("unknown option '--forc'"), "{typo}");
+        assert!(parse_backup_args(&args(&[])).is_err());
+        assert!(parse_backup_args(&args(&["a.db", "b.db"])).is_err());
     }
 }
