@@ -2581,6 +2581,196 @@ collections:
 /// A save that fails validation re-renders the editor. A role that cannot see a hidden field
 /// must not get its stored value back in that error view.
 #[tokio::test]
+async fn duplicate_and_restore_leave_hidden_and_read_only_values_out_of_the_copy() {
+    const SECRET: &str = "stored-hidden-note";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      internal_notes: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-limited".to_string(),
+        username: "limited".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("limited".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "limited".to_string(),
+        name: "Limited".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "limited".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::All,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::All,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::from([(
+            "internal_notes".to_string(),
+            storage::FieldAccess::Hidden,
+        )]),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Plan", "internal_notes": SECRET}),
+        )
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=limited&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("limited user signs in")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let edit = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri(format!("/admin/records/{}/edit", article.id))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let edit_html = String::from_utf8(
+        to_bytes(edit.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let csrf = edit_html
+        .split("name='csrf_token' value='")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .expect("edit form carries a csrf token")
+        .to_string();
+
+    let duplicate = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri(format!("/admin/records/{}/duplicate", article.id))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf_token={csrf}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(duplicate.status().is_redirection(), "duplicate was refused");
+    let copies: Vec<_> = repo
+        .list("articles", 10, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.id != article.id)
+        .collect();
+    assert_eq!(copies.len(), 1, "duplicate did not create a record");
+    assert_eq!(copies[0].data["title"], "Plan (Copy)");
+    assert!(
+        copies[0].data.get("internal_notes").is_none(),
+        "duplicate carried a hidden value into the copy"
+    );
+
+    // Restore of an older revision by the same role keeps the hidden value it cannot write.
+    let older = repo
+        .get_revision(&article.id, article.revision)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(older.data.get("internal_notes").is_some());
+    service
+        .update_draft(
+            &article.id,
+            serde_json::json!({"title": "Newer", "internal_notes": "fresh"}),
+        )
+        .await
+        .unwrap();
+    let restored_policy = service
+        .resolve_policy("articles", &Role::Custom("limited".to_string()))
+        .await;
+    service
+        .restore_revision(&article.id, article.revision, &restored_policy)
+        .await
+        .unwrap();
+    let draft = repo.read(&article.id).await.unwrap().unwrap();
+    assert_eq!(draft.data["title"], "Plan");
+    assert_eq!(draft.data["internal_notes"], "fresh");
+}
+
+#[tokio::test]
 async fn validation_error_view_keeps_hidden_field_values_out_of_reach() {
     const SECRET: &str = "stored-hidden-note";
     let registry = Arc::new(

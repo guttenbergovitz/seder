@@ -220,7 +220,7 @@ pub(super) async fn restore_revision(
     ) {
         return forbidden_ownership_response(&user.role, &record_type);
     }
-    let restored = match state.service.restore_revision(&id, revision).await {
+    let restored = match state.service.restore_revision(&id, revision, &policy).await {
         Ok(record) => record,
         Err(error) => return map_app_error(error),
     };

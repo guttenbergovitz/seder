@@ -164,6 +164,78 @@ collections:
 }
 
 #[tokio::test]
+async fn restoring_a_revision_keeps_the_fields_the_role_cannot_write() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      featured: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let first = service
+        .create_draft("articles", json!({"title": "First", "featured": "gold"}))
+        .await
+        .unwrap();
+    service
+        .update_draft(&first.id, json!({"title": "Second", "featured": "silver"}))
+        .await
+        .unwrap();
+
+    // A role that cannot write `featured` restores only the title.
+    let mut restricted = TypePolicy::full_access();
+    restricted
+        .field_rules
+        .insert("featured".into(), storage::FieldAccess::ReadOnly);
+    service
+        .restore_revision(&first.id, first.revision, &restricted)
+        .await
+        .unwrap();
+    let draft = service.preview(&first.id).await.unwrap().unwrap();
+    assert_eq!(draft.data, json!({"title": "First", "featured": "silver"}));
+
+    // A role that can write everything restores the whole revision.
+    service
+        .restore_revision(&first.id, first.revision, &TypePolicy::full_access())
+        .await
+        .unwrap();
+    let draft = service.preview(&first.id).await.unwrap().unwrap();
+    assert_eq!(draft.data, json!({"title": "First", "featured": "gold"}));
+}
+
+#[tokio::test]
+async fn copied_data_drops_the_fields_the_role_cannot_write() {
+    let mut policy = TypePolicy::full_access();
+    policy
+        .field_rules
+        .insert("featured".into(), storage::FieldAccess::Hidden);
+    policy
+        .field_rules
+        .insert("slug".into(), storage::FieldAccess::ReadOnly);
+    let copied = policy.without_unwritable_fields(&json!({
+        "title": "Kept",
+        "slug": "source-slug",
+        "featured": "secret"
+    }));
+    assert_eq!(copied, json!({"title": "Kept"}));
+    assert!(policy.is_field_writable("title"));
+    assert!(!policy.is_field_writable("featured"));
+    assert!(!policy.is_field_writable("slug"));
+}
+
+#[tokio::test]
 async fn stale_saved_revision_cannot_be_published() {
     let registry =
         Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());

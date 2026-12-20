@@ -282,10 +282,13 @@ impl ContentService {
     }
 
     /// Restores historical `revision` as a new draft revision without rewriting history (ADR 0009).
+    /// Restores an older revision as the new draft. Fields the role may not write keep their
+    /// current values: an old revision must not overwrite a read-only or hidden field.
     pub async fn restore_revision(
         &self,
         id: &str,
         revision: i64,
+        policy: &TypePolicy,
     ) -> Result<Record, ApplicationError> {
         let Some(snapshot) = self
             .repository
@@ -297,7 +300,16 @@ impl ContentService {
                 "revision {revision} for record '{id}' was not found"
             )));
         };
-        self.update_draft(id, snapshot.data).await
+        let current = self
+            .repository
+            .read(id)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        let data = policy.preserve_unwritable_fields(
+            &snapshot.data,
+            current.as_ref().map(|record| &record.data),
+        );
+        self.update_draft(id, data).await
     }
 
     pub(crate) fn missing_slug_fields(&self, record_type: &str, data: &Value) -> Vec<String> {

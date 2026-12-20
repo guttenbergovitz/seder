@@ -62,6 +62,9 @@ to the product contract.
   which had exposed hidden fields to that role.
 ## [0.48.2] - 2026-12-20
 
+- Duplicating a record does not copy its hidden or read-only values into the copy; a restricted
+  slug gets a fresh value. Restoring a revision keeps the current values of fields the role may not
+  write, in the admin and the REST API.
 ### Fixed
 
 - Changing the status of, or deleting, a form submission needs the inbox read rights of its form.
