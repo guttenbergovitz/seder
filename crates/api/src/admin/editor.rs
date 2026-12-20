@@ -132,7 +132,7 @@ async fn editor_response_inner(
     policy: Option<&TypePolicy>,
     viewer: Option<&str>,
 ) -> Response {
-    let mut datalists = match relation_datalists(state, record_type).await {
+    let mut datalists = match relation_datalists(state, role, viewer, record_type).await {
         Ok(datalists) => datalists,
         Err(error) => return internal_error(error),
     };
@@ -368,8 +368,12 @@ pub(super) fn relation_datalist_id(target: &str) -> String {
     id
 }
 
+/// Options for relation fields. Only records the caller may read are listed, so a datalist never
+/// reveals a record the editor could not open.
 pub(super) async fn relation_datalists(
     state: &AppState,
+    role: &Role,
+    actor_id: Option<&str>,
     record_type: &str,
 ) -> Result<String, ApplicationError> {
     let mut targets = BTreeMap::new();
@@ -383,7 +387,14 @@ pub(super) async fn relation_datalists(
         let empty = Map::new();
         for option in state
             .service
-            .filtered_record_options(target, "", 100, source.filter.unwrap_or(&empty))
+            .readable_record_options(
+                target,
+                role,
+                actor_id,
+                "",
+                100,
+                source.filter.unwrap_or(&empty),
+            )
             .await?
         {
             html.push_str(&format!(
@@ -1028,6 +1039,7 @@ pub(super) async fn drawer_form_response(
     data: Option<&Value>,
     record_id: Option<&str>,
     role: &Role,
+    actor_id: Option<&str>,
     csrf_token: &str,
     errors: &[String],
     status: StatusCode,
@@ -1036,7 +1048,7 @@ pub(super) async fn drawer_form_response(
         return StatusCode::NOT_FOUND.into_response();
     };
     let policy = state.service.resolve_policy(record_type, role).await;
-    let datalists = match relation_datalists(state, record_type).await {
+    let datalists = match relation_datalists(state, role, actor_id, record_type).await {
         Ok(datalists) => datalists,
         Err(error) => return internal_error(error),
     };
