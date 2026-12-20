@@ -29,7 +29,7 @@ pub(super) async fn review_view(
     state: &AppState,
     record_type: &str,
     id: &str,
-    policy: Option<&TypePolicy>,
+    policy: &TypePolicy,
     viewer: Option<&str>,
 ) -> Option<ReviewView> {
     if !state.service.requires_review(record_type) {
@@ -40,8 +40,7 @@ pub(super) async fn review_view(
         _ => return None,
     };
     let review = state.service.current_review(&record).await.ok().flatten();
-    // No policy means unrestricted access, as for the publish controls.
-    let allowed = |action: Action| policy.is_none_or(|p| p.scope_for(action).allows_any());
+    let allowed = |action: Action| policy.scope_for(action).allows_any();
     Some(ReviewView {
         record_id: id.to_string(),
         state: review,

@@ -54,7 +54,7 @@ pub(super) async fn editor_response(
         errors,
         None,
         None,
-        Some(&policy),
+        &policy,
         viewer,
     )
     .await
@@ -70,7 +70,7 @@ pub(super) async fn editor_response_with_policy(
     csrf_token: &str,
     errors: &[String],
     locale_ctx: Option<EditorLocaleContext>,
-    policy: Option<&TypePolicy>,
+    policy: &TypePolicy,
     viewer: Option<&str>,
 ) -> Response {
     editor_response_inner(
@@ -112,7 +112,7 @@ pub(super) async fn editor_response_with_schedule(
         errors,
         schedule_feedback,
         None,
-        Some(&policy),
+        &policy,
         viewer,
     )
     .await
@@ -129,17 +129,14 @@ async fn editor_response_inner(
     errors: &[String],
     schedule_feedback: Option<&schedule::Feedback<'_>>,
     locale_ctx: Option<EditorLocaleContext>,
-    policy: Option<&TypePolicy>,
+    policy: &TypePolicy,
     viewer: Option<&str>,
 ) -> Response {
     let mut datalists = match relation_datalists(state, role, viewer, record_type).await {
         Ok(datalists) => datalists,
         Err(error) => return internal_error(error),
     };
-    let data = data.map(|data| match policy {
-        Some(policy) => policy.filter_read_data(data),
-        None => data.clone(),
-    });
+    let data = data.map(|data| policy.filter_read_data(data));
     let data = data.as_ref();
     if let Some(data) = data {
         match state
@@ -171,9 +168,7 @@ async fn editor_response_inner(
         match state.service.preview(id).await {
             Ok(Some(mut record)) => {
                 current_revision = Some(record.revision);
-                if let Some(policy) = policy {
-                    record = policy.filter_read_record(record);
-                }
+                record = policy.filter_read_record(record);
                 let view = state
                     .service
                     .resolve_with_publication(record, publication.as_ref());
@@ -183,16 +178,13 @@ async fn editor_response_inner(
             Err(error) => return internal_error(error),
         }
         if let Ok(list) = state.service.list_revisions(id).await {
-            revisions = match policy {
-                Some(policy) => list
-                    .into_iter()
-                    .map(|mut revision| {
-                        revision.data = policy.filter_read_data(&revision.data);
-                        revision
-                    })
-                    .collect(),
-                None => list,
-            };
+            revisions = list
+                .into_iter()
+                .map(|mut revision| {
+                    revision.data = policy.filter_read_data(&revision.data);
+                    revision
+                })
+                .collect();
         }
     }
     let mut used_in = Vec::new();
@@ -446,7 +438,7 @@ pub(super) fn render_editor(
     errors: &[String],
     relation_datalists: &str,
 ) -> String {
-    // The administrator reads every collection.
+    // The administrator reads every collection and every field.
     let readable = registry.collections.keys().cloned().collect();
     render_editor_with_policy(
         registry,
@@ -458,7 +450,7 @@ pub(super) fn render_editor(
         csrf_token,
         errors,
         relation_datalists,
-        None,
+        &TypePolicy::full_access(),
         false,
         None,
     )
@@ -475,7 +467,7 @@ pub(super) fn render_editor_with_policy(
     csrf_token: &str,
     errors: &[String],
     relation_datalists: &str,
-    policy: Option<&TypePolicy>,
+    policy: &TypePolicy,
     ai_enabled: bool,
     public_base: Option<&str>,
 ) -> String {
@@ -540,9 +532,7 @@ pub(super) fn render_editor_with_policy(
         }
         let can_duplicate = record_type != MEDIA_TYPE
             && !registry.singletons.contains_key(record_type)
-            && policy.is_none_or(|p| {
-                p.scope_for(application::Action::Create) != application::AccessScope::None
-            });
+            && policy.scope_for(application::Action::Create) != application::AccessScope::None;
         if can_duplicate {
             content.push_str(&format!(
                 "<form method='post' action='/admin/records/{}/duplicate'><input type='hidden' name='csrf_token' value='{}'><button type='submit' class='button button-secondary'>Duplicate</button></form>",
@@ -676,7 +666,7 @@ pub(super) fn render_editor_with_policy(
         .iter()
         .filter(|(name, _)| !(is_media && MEDIA_FILE_FIELDS.contains(&name.as_str())))
         .filter(|(_, field)| !field.admin().is_some_and(|admin| admin.hidden))
-        .filter(|(name, _)| !policy.is_some_and(|p| !p.field_access(name).is_readable()))
+        .filter(|(name, _)| policy.field_access(name).is_readable())
         .partition(|(_, field)| {
             field.admin().and_then(|admin| admin.placement) != Some(FieldPlacement::Sidebar)
         });
@@ -769,7 +759,7 @@ pub(super) fn render_editor_with_policy(
                 close_wrapper = true;
             }
         }
-        let force_readonly = policy.is_some_and(|p| !p.field_access(name).is_writable());
+        let force_readonly = !policy.field_access(name).is_writable();
         render_editor_field_with_readonly(
             out,
             name,
@@ -905,7 +895,7 @@ pub(super) fn render_editor_with_policy(
     if !sidebar.is_empty() {
         content.push_str("<section class='ui-box editor-sidebar' aria-labelledby='editor-sidebar-heading'><h2 id='editor-sidebar-heading'>Details</h2>");
         for (name, field) in sidebar {
-            let force_readonly = policy.is_some_and(|p| !p.field_access(name).is_writable());
+            let force_readonly = !policy.field_access(name).is_writable();
             render_editor_field_with_readonly(
                 &mut content,
                 name,

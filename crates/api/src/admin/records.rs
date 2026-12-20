@@ -820,7 +820,7 @@ pub(super) async fn new_record(
         &session.csrf_token,
         &[],
         None,
-        Some(&policy),
+        &policy,
         Some(&session.user_id),
     )
     .await
@@ -854,7 +854,7 @@ pub(super) async fn create_record(
             &session.csrf_token,
             &input_errors,
             None,
-            Some(&policy),
+            &policy,
             Some(&session.user_id),
         )
         .await;
@@ -953,7 +953,7 @@ pub(super) async fn edit_record(
                     completeness,
                     field_locales,
                 }),
-                Some(&access_policy),
+                &access_policy,
                 Some(&session.user_id),
             )
             .await;
@@ -968,7 +968,7 @@ pub(super) async fn edit_record(
         &session.csrf_token,
         &[],
         None,
-        Some(&access_policy),
+        &access_policy,
         Some(&session.user_id),
     )
     .await

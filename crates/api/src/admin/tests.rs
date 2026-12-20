@@ -5715,3 +5715,57 @@ collections:
         "a role without read rights on articles sees the used-in entry"
     );
 }
+
+/// The editor form renders the values it is given through the role's field policy. A role
+/// without access to a hidden field gets the rest of the record, never the hidden value, even
+/// when the caller hands the value in (as a re-rendered save does).
+#[test]
+fn editor_form_keeps_hidden_values_out_for_a_role_without_the_field() {
+    const SECRET: &str = "render-hidden-secret";
+    let registry = Registry::from_yaml(
+        r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      internal_notes: {type: text}
+"#,
+    )
+    .unwrap();
+    let policy = application::TypePolicy::from_permission(storage::RolePermission {
+        role_slug: "limited".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::All,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::All,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::from([(
+            "internal_notes".to_string(),
+            storage::FieldAccess::Hidden,
+        )]),
+    });
+    let readable: std::collections::HashSet<String> =
+        std::iter::once("articles".to_string()).collect();
+    let data = serde_json::json!({"title": "Shown", "internal_notes": SECRET});
+    let html = super::editor::render_editor_with_policy(
+        &registry,
+        &Role::Custom("limited".to_string()),
+        &readable,
+        "articles",
+        Some(&data),
+        None,
+        "csrf",
+        &[],
+        "",
+        &policy,
+        false,
+        None,
+    );
+    assert!(html.contains("Shown"), "the readable field is missing");
+    assert!(!html.contains(SECRET), "the form leaked a hidden value");
+}
