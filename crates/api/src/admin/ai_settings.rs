@@ -319,6 +319,8 @@ async fn render_page(
         Html(admin_page(
             &state.content_registry,
             &session.role,
+            &super::ui::readable_types(&state.service, &state.content_registry, &session.role)
+                .await,
             Some("/settings/ai"),
             "AI assistant",
             &body,

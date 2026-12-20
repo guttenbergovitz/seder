@@ -70,6 +70,7 @@ pub(super) async fn delivery_history_page(
     Html(admin_page(
         &state.registry,
         &session.role,
+        &super::ui::readable_types(&state.service, &state.registry, &session.role).await,
         Some("/settings/webhooks"),
         "Webhook deliveries",
         &content,

@@ -155,7 +155,14 @@ pub(super) async fn page(
     }
     let state = runtime.active.read().await;
     let Some(editor) = &runtime.editor else {
-        return Html(render(&state, &session, None, None)).into_response();
+        return Html(render(
+            &state,
+            &session,
+            &super::ui::readable_types(&state.service, &state.registry, &session.role).await,
+            None,
+            None,
+        ))
+        .into_response();
     };
     match editor.snapshot(&state.content_registry) {
         Ok(files) => {
@@ -165,6 +172,7 @@ pub(super) async fn page(
             Html(render(
                 &state,
                 &session,
+                &super::ui::readable_types(&state.service, &state.registry, &session.role).await,
                 Some((&files, selection.file, yaml, &files.version())),
                 None,
             ))
@@ -206,7 +214,7 @@ pub(super) async fn apply(
         if matches!(form.intent, Intent::Save) && form.version != disk_version {
             let state = runtime.active.read().await;
             return (StatusCode::CONFLICT, Html(render(
-                &state, &session, Some((&files, form.file, &candidate, &form.version)),
+                &state, &session, &super::ui::readable_types(&state.service, &state.registry, &session.role).await, Some((&files, form.file, &candidate, &form.version)),
                 Some((false, "A schema file has changed since this form opened. Reload Settings to review it.")),
             ))).into_response();
         }
@@ -229,7 +237,7 @@ pub(super) async fn apply(
         } else {
             form.version
         };
-        (status, Html(render(&state, &session,
+        (status, Html(render(&state, &session, &super::ui::readable_types(&state.service, &state.registry, &session.role).await,
             Some((&current, selected, &candidate, &next_version)), Some((success, &message))))).into_response()
     }).await {
         Ok(response) => response,
@@ -358,6 +366,7 @@ async fn save(
 fn render(
     state: &AppState,
     session: &AuthenticatedSession,
+    readable: &std::collections::HashSet<String>,
     editor: Option<(&crate::schema_files::SchemaFiles, usize, &str, &str)>,
     notice: Option<(bool, &str)>,
 ) -> String {
@@ -418,6 +427,7 @@ fn render(
     admin_page(
         &state.registry,
         &session.role,
+        readable,
         Some("/settings/schema"),
         "Settings",
         &content,

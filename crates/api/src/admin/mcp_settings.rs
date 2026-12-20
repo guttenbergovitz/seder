@@ -232,6 +232,7 @@ async fn render_page(
         Html(admin_page(
             &state.registry,
             &session.role,
+            &super::ui::readable_types(&state.service, &state.registry, &session.role).await,
             Some("/settings/mcp"),
             "Agent access (MCP)",
             &content,
