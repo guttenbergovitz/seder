@@ -34,6 +34,9 @@ to the product contract.
   or sending webhooks. Search index write failures are now reported by the rebuild, which lists
   every failed row.
 
+- A manual publish that needs review applies only while the review of the published revision is
+  approved, checked in the same write. An approval withdrawn during the publish no longer lets an
+  unapproved revision go live.
 ### Fixed
 
 - The singleton editor needs read rights on the singleton, like the collection editor. The design-system

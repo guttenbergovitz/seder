@@ -680,11 +680,13 @@ pub trait Repository: Send + Sync {
         id: &str,
         expected: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        self.publish_checked(id, expected, Vec::new(), None, Vec::new())
+        self.publish_checked(id, expected, Vec::new(), None, Vec::new(), false)
             .await
     }
     /// Publishes the revision `expected` names, and stores `outbox` in the same
-    /// transaction. Nothing is stored when the publish is refused.
+    /// transaction. Nothing is stored when the publish is refused. With `require_approval`,
+    /// the publish applies only while the review of `expected` is approved, checked in the
+    /// same transaction; without an `expected` revision that check always refuses.
     async fn publish_checked(
         &self,
         id: &str,
@@ -692,6 +694,7 @@ pub trait Repository: Send + Sync {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Replaces one unit of claims: a record's (`locale` of `None`) or a translation's
     /// for `locale`, in one source. Used by the startup backfill.
@@ -1595,6 +1598,103 @@ pub(crate) async fn check_scheduled_publish_needs_approval_at_apply(repo: &dyn R
     );
 }
 
+/// A review-gated publish applies only while the review of the revision it names is approved,
+/// checked in the same write, so an approval withdrawn after the application's check is not used.
+#[cfg(test)]
+pub(crate) async fn check_publish_needs_approval_at_write(repo: &dyn Repository) {
+    use serde_json::json;
+    let created = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "First"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let id = created.id.as_str();
+    let review = |revision, status| ReviewState {
+        record_id: id.to_string(),
+        revision,
+        status,
+        requested_by: Some("author".into()),
+        decided_by: None,
+        note: None,
+        updated_at: "1".into(),
+    };
+    repo.set_review_state(
+        &review(created.revision, ReviewStatus::Approved),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert!(repo
+        .publish_checked(
+            id,
+            Some(created.revision),
+            Vec::new(),
+            None,
+            Vec::new(),
+            true
+        )
+        .await
+        .unwrap());
+
+    let edited = repo
+        .update(
+            id,
+            &UpdateRecord {
+                data: json!({"title": "Second"}),
+            },
+        )
+        .await
+        .unwrap();
+    repo.set_review_state(&review(edited.revision, ReviewStatus::InReview), Vec::new())
+        .await
+        .unwrap();
+    assert!(!repo
+        .publish_checked(
+            id,
+            Some(edited.revision),
+            Vec::new(),
+            None,
+            Vec::new(),
+            true
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.read_published(id).await.unwrap().unwrap().data,
+        json!({"title": "First"}),
+        "an unapproved revision went live"
+    );
+
+    // Without a named revision the approval cannot be established, so the publish is refused.
+    repo.set_review_state(&review(edited.revision, ReviewStatus::Approved), Vec::new())
+        .await
+        .unwrap();
+    assert!(!repo
+        .publish_checked(id, None, Vec::new(), None, Vec::new(), true)
+        .await
+        .unwrap());
+    assert!(repo
+        .publish_checked(
+            id,
+            Some(edited.revision),
+            Vec::new(),
+            None,
+            Vec::new(),
+            true
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.read_published(id).await.unwrap().unwrap().data,
+        json!({"title": "Second"})
+    );
+}
+
 /// Discarding the draft drops a scheduled publish of the discarded revision, and keeps a scheduled
 /// unpublish of the live revision.
 #[cfg(test)]
@@ -2223,7 +2323,8 @@ pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository)
             Some(created.revision + 1),
             Vec::new(),
             None,
-            vec![row("stale")]
+            vec![row("stale")],
+            false
         )
         .await
         .unwrap());
@@ -2239,7 +2340,8 @@ pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository)
             Some(created.revision),
             Vec::new(),
             None,
-            vec![row("applied")]
+            vec![row("applied")],
+            false
         )
         .await
         .unwrap());

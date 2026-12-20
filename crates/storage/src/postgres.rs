@@ -1512,6 +1512,7 @@ impl Repository for PostgresRepository {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut conn = self.pool.get().await;
@@ -1521,6 +1522,21 @@ impl Repository for PostgresRepository {
             .start()
             .await?;
         check_relation_targets(&transaction, references).await?;
+        if require_approval {
+            // FOR SHARE keeps a concurrent decision from moving the review off `approved`
+            // until this transaction commits.
+            let approved = transaction
+                .query_opt(
+                    "SELECT 1 FROM record_reviews
+                     WHERE record_id = $1 AND revision = $2::BIGINT AND status = 'approved' FOR SHARE",
+                    &[&id, &expected],
+                )
+                .await?
+                .is_some();
+            if !approved {
+                return Ok(false);
+            }
+        }
         let changed = transaction
             .execute(
                 &format!(
@@ -4154,7 +4170,8 @@ mod tests {
                 Some(source.revision),
                 references(),
                 None,
-                Vec::new()
+                Vec::new(),
+                false
             )
             .await
             .unwrap());
@@ -4174,6 +4191,7 @@ mod tests {
                 references(),
                 None,
                 Vec::new(),
+                false,
             )
             .await
             .unwrap_err();
@@ -4206,6 +4224,7 @@ mod tests {
         crate::check_schedule_lifecycle(&test_repo().await).await;
         crate::check_discard_drops_only_the_scheduled_publish(&test_repo().await).await;
         crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
+        crate::check_publish_needs_approval_at_write(&test_repo().await).await;
     }
 
     #[tokio::test]
