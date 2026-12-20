@@ -1,10 +1,14 @@
 //! Bounded relation and media expansion for `?expand=`.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(super) const MAX_EXPAND_SPECS: usize = 16;
 
 pub(super) const MAX_EXPAND_ITEMS_PER_FIELD: usize = 50;
+
+/// Target resolves one request may perform, shared by every record the request returns.
+pub(super) const MAX_EXPAND_RESOLVES: usize = 200;
 
 #[derive(Debug, Clone)]
 pub(super) struct ExpandSpec {
@@ -12,35 +16,120 @@ pub(super) struct ExpandSpec {
     pub(super) nested: Option<String>,
 }
 
-pub(super) fn parse_expand_param(raw: Option<&str>) -> Vec<ExpandSpec> {
+/// Parses `?expand=`. A segment with more than two parts, or an empty part, is an error
+/// (ADR 0082: depth at most 2).
+pub(super) fn parse_expand_param(raw: Option<&str>) -> Result<Vec<ExpandSpec>, String> {
     let Some(raw) = raw else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    raw.split(',')
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .take(MAX_EXPAND_SPECS)
-        .filter_map(|segment| {
-            let mut parts = segment.split('.');
-            let field = parts.next()?.trim();
-            if field.is_empty() {
-                return None;
+    let mut specs = Vec::new();
+    for segment in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = segment.split('.').map(str::trim).collect();
+        if parts.len() > 2 || parts.iter().any(|part| part.is_empty()) {
+            return Err(format!(
+                "expand '{segment}' must name a field or a field.nested pair (depth at most 2)."
+            ));
+        }
+        specs.push(ExpandSpec {
+            field: parts[0].to_string(),
+            nested: parts.get(1).map(|part| part.to_string()),
+        });
+    }
+    if specs.len() > MAX_EXPAND_SPECS {
+        return Err(format!("expand accepts at most {MAX_EXPAND_SPECS} fields."));
+    }
+    Ok(specs)
+}
+
+/// Parses `?expand=` and checks each field against the schema, so an unknown or
+/// non-expandable field is refused instead of being skipped silently.
+pub(super) fn expand_specs_for(
+    state: &AppState,
+    record_type: &str,
+    raw: Option<&str>,
+) -> Result<Vec<ExpandSpec>, String> {
+    let specs = parse_expand_param(raw)?;
+    let Some(def) = state.content_registry.get_type(record_type) else {
+        // Taxonomies and other non-collection routes have no relation fields to expand.
+        return Ok(specs);
+    };
+    for spec in &specs {
+        let field = def
+            .fields
+            .get(&spec.field)
+            .ok_or_else(|| format!("unknown expand field '{}'.", spec.field))?;
+        match (&spec.nested, field) {
+            (
+                None,
+                schema::Field::Relation { .. } | schema::Field::Image(_) | schema::Field::File(_),
+            ) => {}
+            (None, _) => return Err(format!("field '{}' cannot be expanded.", spec.field)),
+            (Some(nested), schema::Field::Relation { to, .. }) => {
+                let target = state
+                    .content_registry
+                    .get_type(to)
+                    .ok_or_else(|| format!("expand target type '{to}' is not declared."))?;
+                if !target.fields.contains_key(nested) {
+                    return Err(format!("unknown expand field '{}.{nested}'.", spec.field));
+                }
             }
-            let nested = parts
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            // Enforce ADR 0082 max depth 2: reject paths with 3+ segments.
-            if parts.next().is_some() {
-                return None;
+            (Some(_), _) => {
+                return Err(format!(
+                    "field '{}' cannot be expanded further.",
+                    spec.field
+                ));
             }
-            Some(ExpandSpec {
-                field: field.to_string(),
-                nested,
-            })
-        })
-        .collect()
+        }
+    }
+    Ok(specs)
+}
+
+/// Resolves that one request may perform. Shared by every record the request returns, so a
+/// list cannot multiply the work by its page size.
+pub(super) struct ExpandBudget {
+    remaining: AtomicUsize,
+    truncated: AtomicBool,
+}
+
+impl Default for ExpandBudget {
+    fn default() -> Self {
+        Self {
+            remaining: AtomicUsize::new(MAX_EXPAND_RESOLVES),
+            truncated: AtomicBool::new(false),
+        }
+    }
+}
+
+impl ExpandBudget {
+    /// Takes one resolve. A refused take records that the response is incomplete.
+    fn take(&self) -> bool {
+        let mut left = self.remaining.load(Ordering::Relaxed);
+        loop {
+            if left == 0 {
+                self.truncated.store(true, Ordering::Relaxed);
+                return false;
+            }
+            match self.remaining.compare_exchange_weak(
+                left,
+                left - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => left = actual,
+            }
+        }
+    }
+
+    /// Adds `x-expand-truncated: true` when some expansions were skipped for the budget.
+    pub(super) fn mark(&self, response: &mut Response) {
+        if self.truncated.load(Ordering::Relaxed) {
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-expand-truncated"),
+                HeaderValue::from_static("true"),
+            );
+        }
+    }
 }
 
 pub(super) async fn resolve_single_expanded_target(
@@ -49,8 +138,9 @@ pub(super) async fn resolve_single_expanded_target(
     target_id: &str,
     locale: Option<&str>,
     visited: &std::collections::HashSet<String>,
+    budget: &ExpandBudget,
 ) -> Option<(RestRecord, bool)> {
-    if visited.contains(target_id) {
+    if visited.contains(target_id) || !budget.take() {
         return None;
     }
     match field_def {
@@ -102,10 +192,11 @@ pub(super) async fn expand_rest_record(
     record: &mut RestRecord,
     locale: Option<&str>,
     specs: &[ExpandSpec],
+    budget: &ExpandBudget,
 ) {
     let mut visited = std::collections::HashSet::new();
     visited.insert(record.id.clone());
-    expand_rest_record_depth(state, record, locale, specs, &visited, 0).await;
+    expand_rest_record_depth(state, record, locale, specs, &visited, 0, budget).await;
 }
 
 pub(super) fn expand_rest_record_depth<'a>(
@@ -115,6 +206,7 @@ pub(super) fn expand_rest_record_depth<'a>(
     specs: &'a [ExpandSpec],
     visited: &'a std::collections::HashSet<String>,
     depth: usize,
+    budget: &'a ExpandBudget,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
         if depth >= 2 || specs.is_empty() {
@@ -144,7 +236,7 @@ pub(super) fn expand_rest_record_depth<'a>(
             match raw_val {
                 Value::String(target_id) => {
                     if let Some((mut target, is_media)) = resolve_single_expanded_target(
-                        state, field_def, &target_id, locale, visited,
+                        state, field_def, &target_id, locale, visited, budget,
                     )
                     .await
                     {
@@ -158,6 +250,7 @@ pub(super) fn expand_rest_record_depth<'a>(
                                 &nested_specs,
                                 &next_visited,
                                 depth + 1,
+                                budget,
                             )
                             .await;
                         }
@@ -174,7 +267,7 @@ pub(super) fn expand_rest_record_depth<'a>(
                             continue;
                         };
                         if let Some((mut target, is_media)) = resolve_single_expanded_target(
-                            state, field_def, target_id, locale, visited,
+                            state, field_def, target_id, locale, visited, budget,
                         )
                         .await
                         {
@@ -188,6 +281,7 @@ pub(super) fn expand_rest_record_depth<'a>(
                                     &nested_specs,
                                     &next_visited,
                                     depth + 1,
+                                    budget,
                                 )
                                 .await;
                             }
@@ -202,4 +296,32 @@ pub(super) fn expand_rest_record_depth<'a>(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_grammar_refuses_depth_three_and_empty_parts() {
+        assert!(parse_expand_param(Some("author.books")).is_ok());
+        assert!(parse_expand_param(Some("author.books.cover")).is_err());
+        assert!(parse_expand_param(Some("author..books")).is_err());
+        assert!(parse_expand_param(Some("author.")).is_err());
+        assert_eq!(parse_expand_param(None).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn budget_caps_resolves_and_reports_truncation() {
+        let budget = ExpandBudget::default();
+        for _ in 0..MAX_EXPAND_RESOLVES {
+            assert!(budget.take());
+        }
+        assert!(!budget.truncated.load(Ordering::Relaxed));
+        assert!(!budget.take());
+        assert!(budget.truncated.load(Ordering::Relaxed));
+        let mut response = StatusCode::OK.into_response();
+        budget.mark(&mut response);
+        assert_eq!(response.headers()["x-expand-truncated"], "true");
+    }
 }

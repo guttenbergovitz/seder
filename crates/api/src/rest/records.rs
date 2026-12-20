@@ -156,6 +156,10 @@ pub(super) async fn list_content(
             None,
         );
     }
+    let expand_specs = match expand_specs_for(&state, &record_type, query.expand.as_deref()) {
+        Ok(specs) => specs,
+        Err(detail) => return problem(StatusCode::BAD_REQUEST, "Invalid expand", detail, None),
+    };
     let filter_value = match query.filter.as_deref() {
         Some(raw) => match serde_json::from_str::<Value>(raw) {
             Ok(value) => Some(value),
@@ -250,10 +254,17 @@ pub(super) async fn list_content(
             let has_next = records.len() > limit;
             records.truncate(limit);
             let mut items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
-            let expand_specs = parse_expand_param(query.expand.as_deref());
+            let budget = ExpandBudget::default();
             if !expand_specs.is_empty() {
                 for item in &mut items {
-                    expand_rest_record(&state, item, query.locale.as_deref(), &expand_specs).await;
+                    expand_rest_record(
+                        &state,
+                        item,
+                        query.locale.as_deref(),
+                        &expand_specs,
+                        &budget,
+                    )
+                    .await;
                 }
             }
             let count = items.len();
@@ -274,6 +285,7 @@ pub(super) async fn list_content(
                 header::CACHE_CONTROL,
                 public_cache_control(&state, Some(&record_type)),
             );
+            budget.mark(&mut response);
             response
         }
         Err(error) => map_app_error(error),
