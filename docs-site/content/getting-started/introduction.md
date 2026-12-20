@@ -1,7 +1,7 @@
 +++
 title = "Introduction"
 description = "What Seder is, where the name comes from, which problems it addresses for each role, and what it deliberately leaves out."
-weight = 0
+weight = 1
 +++
 
 Seder is a self-hosted content management system written in Rust. You describe your
@@ -25,8 +25,8 @@ When a site needs something outside its scope, your application provides it, and
 content API is the boundary between the two.
 
 Where to start depends on your role. Owners and managers can read the problems table
-below. Editors can read the admin guide. Developers and operators can go straight to the
-quick start and the reference pages.
+below. Editors can read the admin guide. Developers and operators can go straight to
+[install](@/getting-started/install.md), the quick start and the reference pages.
 
 ## The name
 

@@ -1,11 +1,12 @@
 +++
 title = "Quick start"
 description = "Run Seder locally on SQLite in a few minutes, or on PostgreSQL with Docker Compose, and sign in for the first time."
-weight = 1
+weight = 3
 +++
 
 Seder is one binary with no external services. This page gets you to a working
-workspace on your own machine. Production advice is in the
+workspace on your own machine, from the source tree. For a release binary or Docker, see
+[Install](@/getting-started/install.md). Production advice is in the
 [deployment guide](@/developer-guide/deployment.md).
 
 ## Run on SQLite
@@ -38,11 +39,13 @@ Leave it out in any shared or public environment.
 **3. Open the workspace.** Go to `http://127.0.0.1:3000/`. The welcome page shows
 live counts from your schema and links to:
 
-- **Open admin:** `/admin/dashboard`
-- **GraphQL playground:** `/graphql`
-- **Component catalogue:** `/design-system`, when `ENABLE_COMPONENT_CATALOGUE=1`
+- **Open Admin:** `/admin/dashboard`
+- **GraphQL Playground:** `/graphql`
+- **Design system:** `/design-system`, when `ENABLE_COMPONENT_CATALOGUE=1`
 
 The database is created at `./data/seder.db` unless you set `DATABASE_URL`.
+
+![The Overview page after the first sign-in, with counts, items that need attention and collections](/screenshots/dashboard.png)
 
 ## Run with Docker Compose and PostgreSQL
 

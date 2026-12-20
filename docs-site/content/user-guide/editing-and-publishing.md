@@ -10,6 +10,7 @@ to the published version. The two stay separate until you publish.
 
 ## Creating a record
 
+
 Open the type in the sidebar, then choose **New record**. A new record starts as a draft and
 is not public until you publish it.
 
@@ -17,6 +18,8 @@ Fill in the fields in the editor. The editor checks each value against the schem
 work, and reports the same messages the API would return on save. See [Field types](@/developer-guide/field-types.md).
 
 ## Saving and publishing
+
+![An article open in the editor, with the Publishing panel on the right showing Published status and the Schedule and Manage publication actions](/screenshots/editor.png)
 
 | Action | Button | Effect |
 | --- | --- | --- |
