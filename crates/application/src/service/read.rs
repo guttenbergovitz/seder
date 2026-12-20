@@ -780,19 +780,29 @@ pub(crate) fn plain_select(
     legacy_filter: Option<&Map<String, Value>>,
 ) -> Option<storage::PublishedSelect> {
     use crate::query::{Direction, Operator};
+    let hidden = |name: &str| {
+        definition
+            .permissions
+            .as_ref()
+            .is_some_and(|p| p.hidden_from_public.iter().any(|hidden| hidden == name))
+    };
     let plain = |name: &str| {
         definition
             .fields
             .get(name)
             .is_some_and(|field| field.fallback().is_none())
-            && definition
-                .permissions
-                .as_ref()
-                .is_none_or(|p| !p.hidden_from_public.iter().any(|hidden| hidden == name))
+            && !hidden(name)
     };
+    // A hidden field is absent from every public record, so a condition on it matches nothing:
+    // the page is empty, which a zero limit returns without reading any row.
+    let mut matches_nothing = false;
     let mut equals = Vec::new();
     for (field, value) in legacy_filter.into_iter().flatten() {
         let schema_field = definition.fields.get(field)?;
+        if hidden(field) {
+            matches_nothing = true;
+            continue;
+        }
         if !plain(field) || !schema::validate::scalar_value(schema_field, value) {
             return None;
         }
@@ -801,6 +811,10 @@ pub(crate) fn plain_select(
     let mut contains = Vec::new();
     for predicate in query.predicates {
         let schema_field = definition.fields.get(&predicate.field)?;
+        if hidden(&predicate.field) {
+            matches_nothing = true;
+            continue;
+        }
         if !plain(&predicate.field) {
             return None;
         }
@@ -817,6 +831,8 @@ pub(crate) fn plain_select(
         }
     }
     let sort = match &query.sort {
+        // Every public record reads as missing in a hidden field, so the order is by id alone.
+        Some(sort) if hidden(sort.field) => None,
         None => None,
         Some(sort) => {
             let schema_field = definition.fields.get(sort.field)?;
@@ -835,7 +851,11 @@ pub(crate) fn plain_select(
         contains,
         locale: query.locale.map(str::to_string),
         sort,
-        limit: query.limit.min(MAX_PUBLISHED_FETCH),
+        limit: if matches_nothing {
+            0
+        } else {
+            query.limit.min(MAX_PUBLISHED_FETCH)
+        },
         offset: query.offset,
     })
 }

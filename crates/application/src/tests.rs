@@ -3892,7 +3892,15 @@ collections:
             sort: None,
             limit: 101,
             offset: 0,
-            pushable: false,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("secret", Direction::Descending)),
+            limit: 101,
+            offset: 0,
+            pushable: true,
         },
         Case {
             predicates: vec![],
@@ -3948,7 +3956,9 @@ collections:
             .map(|r| (r.record.id, r.record.data))
             .collect();
         assert_eq!(pushed, in_memory, "case {number}: pages differ");
-        if case.pushable {
+        // A condition on a hidden field matches nothing by design, so only other cases must have rows.
+        let hidden_condition = case.predicates.iter().any(|p| p.field == "secret");
+        if case.pushable && !hidden_condition {
             assert!(
                 !pushed.is_empty(),
                 "case {number} matched nothing; the comparison is empty"
