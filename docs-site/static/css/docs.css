@@ -467,6 +467,11 @@ button { cursor: pointer; font: inherit; color: inherit; }
   text-transform: uppercase;
 }
 .docs-prose > table tbody tr:last-child td { border-bottom: 0; }
+
+.docs-prose img { display: block; max-width: 100%; height: auto; }
+.docs-screenshot { margin: var(--space-5) 0; }
+.docs-screenshot img { border: 1px solid var(--border-strong); border-radius: 10px; }
+.docs-screenshot figcaption { margin-top: var(--space-2); color: var(--muted); font-size: var(--type-ui); }
 .docs-table-wrap .ui-table tbody td { vertical-align: top; }
 .docs-prose blockquote {
   margin: var(--space-4) 0;
