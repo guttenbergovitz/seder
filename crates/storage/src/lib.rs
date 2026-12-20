@@ -2867,6 +2867,76 @@ pub(crate) async fn verify_translation_writes_refuse_trashed_records(repo: &dyn 
     assert_eq!(kept.data["title"], "Tytul");
 }
 
+/// Unpublishing a record releases the slug it published, as expiry does.
+#[cfg(test)]
+pub(crate) async fn verify_unpublish_releases_published_slug(repo: &dyn Repository) {
+    use serde_json::json;
+    fn claim(source: ClaimSource, value: &str) -> Vec<SlugClaim> {
+        vec![SlugClaim {
+            scope: ClaimScope::Record,
+            field: "slug".into(),
+            locale: String::new(),
+            value: value.into(),
+            source,
+        }]
+    }
+    fn draft(value: &str) -> CreateRecord {
+        CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": value, "slug": value}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        }
+    }
+    let live = repo
+        .create_checked(
+            &draft("draft-only"),
+            Vec::new(),
+            false,
+            Some(claim(ClaimSource::Draft, "draft-only")),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(repo
+        .publish_checked(
+            &live.id,
+            None,
+            Vec::new(),
+            Some(claim(ClaimSource::Published, "live")),
+            Vec::new(),
+            false,
+        )
+        .await
+        .unwrap());
+    let blocked = repo
+        .create_checked(
+            &draft("live"),
+            Vec::new(),
+            false,
+            Some(claim(ClaimSource::Draft, "live")),
+            None,
+        )
+        .await
+        .expect_err("a published slug is held while the record is live");
+    assert!(
+        blocked.downcast_ref::<SlugConflict>().is_some(),
+        "{blocked}"
+    );
+
+    assert!(repo.unpublish(&live.id).await.unwrap());
+    repo.create_checked(
+        &draft("live"),
+        Vec::new(),
+        false,
+        Some(claim(ClaimSource::Draft, "live")),
+        None,
+    )
+    .await
+    .expect("unpublishing releases the published slug");
+}
+
 #[cfg(test)]
 pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
     use serde_json::json;

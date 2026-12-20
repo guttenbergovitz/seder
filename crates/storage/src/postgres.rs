@@ -1792,6 +1792,12 @@ impl Repository for PostgresRepository {
             )
             .await?;
         if changed > 0 {
+            transaction
+                .execute(
+                    "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'record' AND source = 'published'",
+                    &[&id],
+                )
+                .await?;
             for delivery in &outbox {
                 insert_webhook_delivery(&transaction, delivery).await?;
             }
@@ -4277,6 +4283,13 @@ mod tests {
     async fn translation_slug_claims_follow_draft_published_and_trash() {
         let repo = test_repo().await;
         crate::verify_translation_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn unpublish_releases_the_published_slug() {
+        let repo = test_repo().await;
+        crate::verify_unpublish_releases_published_slug(&repo).await;
     }
 
     #[tokio::test]

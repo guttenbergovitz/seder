@@ -12,6 +12,8 @@ to the product contract.
 
 ### Fixed
 
+- Unpublishing a record releases the slug it published, as expiry already did. Another record can take that slug at once, on SQLite and PostgreSQL.
+
 - The development compose file no longer starts with the administrator password `admin`. `docker compose up` now requires `ADMIN_PASSWORD` in the environment or in `docker/.env`.
 
 - Import dry run models the write for slugs. A bundle without a slug over an existing record keeps the stored slug, and a generated slug is disambiguated, so a dry run no longer refuses what the import accepts.
