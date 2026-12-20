@@ -6,6 +6,16 @@ to the product contract.
 
 ## [Unreleased]
 
+### Fixed
+
+- A migration is refused, and nothing is recorded as applied, when an operation names a field the
+  schema does not define, a locale that is not supported, or leaves a stored record or translation
+  invalid. The schema check at startup does not read stored data, so this was not caught before.
+- A migration reads every record of a type, not only the first page of 1000. Records past the
+  first page were skipped while the migration was recorded as applied.
+- A dry run applies the whole chain of operations, so a conflict that appears only in a later
+  operation is reported by the dry run as it is by a real run.
+
 ## [0.49.0] - 2026-12-20
 
 ### Added
