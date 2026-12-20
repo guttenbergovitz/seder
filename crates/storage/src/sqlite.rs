@@ -5318,6 +5318,26 @@ mod slug_claims_tests {
     }
 
     #[tokio::test]
+    async fn concurrent_slug_creates_admit_one_winner_across_connections() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-slug-race-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let first: Arc<dyn Repository> = Arc::new(
+            SqliteRepository::connect(path.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let second: Arc<dyn Repository> = Arc::new(
+            SqliteRepository::connect(path.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        crate::verify_concurrent_slug_create(first, second).await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn unpublish_releases_the_published_slug() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_unpublish_releases_published_slug(&repo).await;

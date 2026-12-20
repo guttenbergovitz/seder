@@ -4287,6 +4287,17 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn concurrent_slug_creates_admit_one_winner_across_connections() {
+        let (first, second) = test_repo_pair().await;
+        crate::verify_concurrent_slug_create(
+            std::sync::Arc::new(first),
+            std::sync::Arc::new(second),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn unpublish_releases_the_published_slug() {
         let repo = test_repo().await;
         crate::verify_unpublish_releases_published_slug(&repo).await;

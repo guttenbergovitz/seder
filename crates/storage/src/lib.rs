@@ -2867,6 +2867,55 @@ pub(crate) async fn verify_translation_writes_refuse_trashed_records(repo: &dyn 
     assert_eq!(kept.data["title"], "Tytul");
 }
 
+/// Racing creates of one slug across two connections admit exactly one winner. Each connection
+/// is a separate instance of the server sharing the database.
+#[cfg(test)]
+pub(crate) async fn verify_concurrent_slug_create(
+    first: std::sync::Arc<dyn Repository>,
+    second: std::sync::Arc<dyn Repository>,
+) {
+    use serde_json::json;
+    let mut tasks = Vec::new();
+    for attempt in 0..8 {
+        let repo = if attempt % 2 == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        tasks.push(tokio::spawn(async move {
+            repo.create_checked(
+                &CreateRecord {
+                    record_type: "pages".into(),
+                    data: json!({"title": "Contested", "slug": "contested"}),
+                    locale: None,
+                    base_id: None,
+                    created_by: None,
+                },
+                Vec::new(),
+                false,
+                Some(vec![SlugClaim {
+                    scope: ClaimScope::Record,
+                    field: "slug".into(),
+                    locale: String::new(),
+                    value: "contested".into(),
+                    source: ClaimSource::Draft,
+                }]),
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }));
+    }
+    let mut winners = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(_) => winners += 1,
+            Err(error) => assert!(error.contains("already in use"), "{error}"),
+        }
+    }
+    assert_eq!(winners, 1, "exactly one racing create keeps the slug");
+}
+
 /// Unpublishing a record releases the slug it published, as expiry does.
 #[cfg(test)]
 pub(crate) async fn verify_unpublish_releases_published_slug(repo: &dyn Repository) {
