@@ -17,7 +17,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-const FILE_VERSION: u32 = 1;
+/// Version 2 adds `published_data`: the live snapshot when it differs from the draft `data`.
+/// Version 1 files hold one `data` value and still import.
+const FILE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -36,6 +38,8 @@ pub struct CanonicalRecordFile {
     #[serde(default)]
     pub published: bool,
     pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_data: Option<Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub translations: BTreeMap<String, CanonicalTranslation>,
 }
@@ -70,6 +74,8 @@ pub struct CanonicalTranslation {
     #[serde(default)]
     pub published: bool,
     pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_data: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +281,13 @@ pub async fn export_dir(
             if published_only && !is_published {
                 continue;
             }
+            // Operator exports keep the draft and the live snapshot apart; a published-only
+            // export is public output and carries only the snapshot.
+            let snapshot = if published_only {
+                None
+            } else {
+                repo.read_published(&record.id).await?
+            };
             let effective_data = if published_only {
                 public_view
                     .as_ref()
@@ -310,21 +323,36 @@ pub async fn export_dir(
                         }
                     }
                 }
+                let published_data = if published_only {
+                    None
+                } else {
+                    tr.published_data
+                        .as_ref()
+                        .map(canonicalize_json)
+                        .filter(|snapshot| *snapshot != canonicalize_json(&tr.data))
+                };
                 translations.insert(
                     tr.locale,
                     CanonicalTranslation {
                         published: tr_published,
                         data: canonicalize_json(&tr_data),
+                        published_data,
                     },
                 );
             }
 
+            let published_data = snapshot
+                .as_ref()
+                .filter(|_| is_published)
+                .map(|record| canonicalize_json(&record.data))
+                .filter(|snapshot| *snapshot != canonicalize_json(&record.data));
             let file = CanonicalRecordFile {
                 version: FILE_VERSION,
                 id: record.id.clone(),
                 record_type: record.record_type.clone(),
                 published: is_published,
                 data: canonicalize_json(effective_data),
+                published_data,
                 translations,
             };
 
@@ -415,7 +443,7 @@ pub async fn import_dir(
             } else {
                 schema::parse_yaml(&raw)?
             };
-            if item.version != FILE_VERSION {
+            if !(1..=FILE_VERSION).contains(&item.version) {
                 return Err(format!(
                     "unsupported content file version {} in '{}'",
                     item.version,
@@ -459,9 +487,40 @@ pub async fn import_dir(
         service
             .validate_draft_dry_run(&item.record_type, item.data.clone(), None, exclude)
             .await?;
-        for (locale, translation) in &item.translations {
-            check_translation_overlay(service, registry, item, locale, &translation.data, exclude)
+        // The live snapshot is what publishing makes public, so it is validated too.
+        let snapshot = item.published_data.as_ref().filter(|_| item.published);
+        if let Some(snapshot) = snapshot {
+            service
+                .validate_draft_dry_run(&item.record_type, snapshot.clone(), None, exclude)
                 .await?;
+        }
+        for (locale, translation) in &item.translations {
+            check_translation_overlay(
+                service,
+                registry,
+                item,
+                &item.data,
+                locale,
+                &translation.data,
+                exclude,
+            )
+            .await?;
+            if let Some(snapshot) = translation
+                .published_data
+                .as_ref()
+                .filter(|_| translation.published)
+            {
+                check_translation_overlay(
+                    service,
+                    registry,
+                    item,
+                    snapshot_base(item),
+                    locale,
+                    snapshot,
+                    exclude,
+                )
+                .await?;
+            }
         }
     }
 
@@ -502,14 +561,22 @@ pub async fn import_dir(
             None
         };
 
+        // Publishing takes the draft, so a published item is written as its snapshot, published,
+        // and then given its draft back when the two differ.
+        let restores_draft = item.published && item.published_data.is_some();
+        let written = if item.published {
+            snapshot_base(&item).clone()
+        } else {
+            item.data.clone()
+        };
         let target_id = match existing_id {
             Some(id) => {
-                service.update_draft(&id, item.data).await?;
+                service.update_draft(&id, written).await?;
                 id
             }
             None => {
                 service
-                    .create_draft_with_id(&item.id, &item.record_type, item.data)
+                    .create_draft_with_id(&item.id, &item.record_type, written)
                     .await?
                     .id
             }
@@ -520,14 +587,27 @@ pub async fn import_dir(
             service.publish(&target_id).await?;
             records_published += 1;
         }
+        if restores_draft {
+            service.update_draft(&target_id, item.data).await?;
+        }
 
         for (locale, tr) in item.translations {
+            let written = if tr.published {
+                tr.published_data.clone().unwrap_or_else(|| tr.data.clone())
+            } else {
+                tr.data.clone()
+            };
             service
-                .save_translation(&target_id, &locale, tr.data)
+                .save_translation(&target_id, &locale, written)
                 .await?;
             translations_imported += 1;
             if tr.published {
                 service.publish_translation(&target_id, &locale).await?;
+                if tr.published_data.is_some() {
+                    service
+                        .save_translation(&target_id, &locale, tr.data)
+                        .await?;
+                }
             }
         }
     }
@@ -540,6 +620,11 @@ pub async fn import_dir(
     })
 }
 
+/// The record as publishing makes it live: the snapshot when the bundle has one.
+fn snapshot_base(item: &CanonicalRecordFile) -> &Value {
+    item.published_data.as_ref().unwrap_or(&item.data)
+}
+
 /// Mirrors `save_translation` for one locale of a bundle item, so the dry run refuses what the
 /// real write refuses. A fields-mode overlay holds only localised fields and is validated merged
 /// over the base record; a document-mode translation is a whole record; shared mode has none.
@@ -547,6 +632,7 @@ async fn check_translation_overlay(
     service: &ContentService,
     registry: &Registry,
     item: &CanonicalRecordFile,
+    base: &Value,
     locale: &str,
     data: &Value,
     target: Option<&str>,
@@ -581,7 +667,7 @@ async fn check_translation_overlay(
             let incoming = data
                 .as_object()
                 .ok_or_else(|| refuse("translation must be a JSON object".to_string()))?;
-            let mut merged = item.data.as_object().cloned().unwrap_or_default();
+            let mut merged = base.as_object().cloned().unwrap_or_default();
             for (key, value) in incoming {
                 match definition.fields.get(key) {
                     // Null clears an override, so it adds nothing to the merged record.
@@ -1212,6 +1298,116 @@ collections:
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[tokio::test]
+    async fn export_import_import_keeps_drafts_and_published_snapshots_apart() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true}
+"#,
+            )
+            .unwrap(),
+        );
+
+        // A record whose draft has moved on past its live snapshot, with a translation that
+        // does the same.
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source.clone());
+        let record = source_service
+            .create_draft("articles", json!({"title": "A"}))
+            .await
+            .unwrap();
+        source_service.publish(&record.id).await.unwrap();
+        source_service
+            .update_draft(&record.id, json!({"title": "B"}))
+            .await
+            .unwrap();
+        source_service
+            .save_translation(&record.id, "pl", json!({"title": "Ai"}))
+            .await
+            .unwrap();
+        source_service
+            .publish_translation(&record.id, "pl")
+            .await
+            .unwrap();
+        source_service
+            .save_translation(&record.id, "pl", json!({"title": "Ai2"}))
+            .await
+            .unwrap();
+
+        let first = std::env::temp_dir().join(format!("seder-roundtrip-1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&first);
+        export_dir(
+            &source_service,
+            &registry,
+            &first,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        import_dir(&service, &registry, &first, false)
+            .await
+            .unwrap();
+        // Importing the same bundle again must land in the same state.
+        import_dir(&service, &registry, &first, false)
+            .await
+            .unwrap();
+
+        let draft = target.read(&record.id).await.unwrap().unwrap();
+        assert_eq!(
+            draft.data["title"], "B",
+            "the draft survives the round trip"
+        );
+        let live = target.read_published(&record.id).await.unwrap().unwrap();
+        assert_eq!(
+            live.data["title"], "A",
+            "the live snapshot survives the round trip"
+        );
+        let translations = target.list_translations(&record.id).await.unwrap();
+        let pl = translations.iter().find(|t| t.locale == "pl").unwrap();
+        assert_eq!(pl.data["title"], "Ai2");
+        assert_eq!(pl.published_data.as_ref().unwrap()["title"], "Ai");
+
+        let second = std::env::temp_dir().join(format!("seder-roundtrip-2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&second);
+        export_dir(
+            &service,
+            &registry,
+            &second,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let name = format!("{}.yaml", record.id);
+        assert_eq!(
+            fs::read_to_string(first.join("articles").join(&name)).unwrap(),
+            fs::read_to_string(second.join("articles").join(&name)).unwrap(),
+            "export, import, import must not drift"
+        );
+        let _ = fs::remove_dir_all(&first);
+        let _ = fs::remove_dir_all(&second);
     }
 
     #[tokio::test]
