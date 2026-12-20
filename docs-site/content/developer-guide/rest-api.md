@@ -445,8 +445,11 @@ API.
 ## Errors
 
 Every error body is a problem document, as described in RFC 9457, served with
-`Content-Type: application/problem+json`. The format and status codes are described in
-[Errors](@/reference/errors.md).
+`Content-Type: application/problem+json`. Every problem carries a `code`: the title in
+lower snake case (`invalid_limit`, `revision_conflict`, `not_found`). Titles are fixed per
+kind of error, so branch on `code`, not on `detail`. Errors raised by the server before a
+handler runs, such as a malformed query value, are converted to the same shape. The format
+and status codes are described in [Errors](@/reference/errors.md).
 
 ## OpenAPI
 
