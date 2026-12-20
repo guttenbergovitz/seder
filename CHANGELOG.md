@@ -15,6 +15,7 @@ to the product contract.
 
 ### Fixed
 
+- AI assistant endpoint is checked: `https://` (or `http://` for localhost only) with a host and no user information. A stored key is cleared when the host changes, so it is never sent to a new host. Redirects are not followed, and prompts longer than 8,000 characters are refused before any request.
 - Webhook deliveries refuse loopback, private, link-local, shared and unspecified targets, checked on each connection, so a webhook URL cannot reach internal services. Receivers on the same machine or network need `WEBHOOK_ALLOW_PRIVATE_HOSTS=1`.
 - Webhook deliveries no longer follow redirects. A redirect response is a delivery failure, so a receiver cannot send Seder to an address that was never checked.
 - REST problems carry a stable `code` (the title in lower snake case), and errors the server raises before a handler, such as a malformed query value, are returned as `application/problem+json` instead of text. MCP `update_draft` refuses a non-integer `expected_revision` such as `"3"` instead of ignoring it and writing unconditionally; MCP `search_records` refuses a non-integer or out-of-range `limit`.

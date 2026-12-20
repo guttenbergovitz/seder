@@ -284,6 +284,11 @@ pub fn generate_draft_fields(
     if prompt.is_empty() {
         return Err("Prompt must not be empty.".to_string());
     }
+    if prompt.chars().count() > MAX_PROMPT_CHARS {
+        return Err(format!(
+            "Prompt is longer than {MAX_PROMPT_CHARS} characters. Shorten it and try again."
+        ));
+    }
     let allowed_refs: Vec<&str> = allowed_fields.iter().map(String::as_str).collect();
     let system_prompt = build_schema_prompt(type_key, def, &allowed_refs);
     let raw_text = match settings.provider {
@@ -296,13 +301,59 @@ pub fn generate_draft_fields(
     Ok(normalise_generated_fields(def, &allowed_refs, parsed))
 }
 
+/// Longest prompt the assistant accepts, in characters. Longer prompts are refused, not cut.
+pub const MAX_PROMPT_CHARS: usize = 8_000;
+
+/// Checks an AI base URL: https, or plain http to this machine only (for example a local
+/// Ollama), with a host and no user information. Returns the host, which decides whether a
+/// stored key may be sent there.
+pub fn checked_endpoint(raw: &str) -> Result<String, String> {
+    let uri: ureq::http::Uri = raw
+        .parse()
+        .map_err(|_| "The AI base URL is not a valid URL.".to_string())?;
+    let authority = uri
+        .authority()
+        .ok_or_else(|| "The AI base URL needs a host.".to_string())?;
+    if authority.as_str().contains('@') {
+        return Err("The AI base URL must not contain user information.".to_string());
+    }
+    let host = authority.host().to_ascii_lowercase();
+    match uri.scheme_str() {
+        Some("https") => Ok(host),
+        Some("http") if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") => Ok(host),
+        _ => Err(
+            "The AI base URL must start with https:// (http:// is allowed only for localhost)."
+                .to_string(),
+        ),
+    }
+}
+
+/// Host of the endpoint a provider would use for `endpoint`, or `None` if it is not valid.
+pub fn endpoint_host(provider: AiProvider, endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let base = if trimmed.is_empty() {
+        provider.default_endpoint()
+    } else {
+        trimmed
+    };
+    checked_endpoint(base).ok()
+}
+
+fn endpoint_url(settings: &AiSettings, path: &str) -> Result<String, String> {
+    let base = settings.effective_endpoint();
+    checked_endpoint(&base)?;
+    Ok(format!("{base}{path}"))
+}
+
 fn http_agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
         .build();
+    // A redirect would send the key to a host that was never checked, so it is an error.
     ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(45)))
+        .max_redirects(0)
         .http_status_as_error(false)
         .build()
         .into()
@@ -313,7 +364,7 @@ fn call_openai_compatible(
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<String, String> {
-    let url = format!("{}/chat/completions", settings.effective_endpoint());
+    let url = endpoint_url(settings, "/chat/completions")?;
     let body = json!({
         "model": settings.model.trim(),
         "messages": [
@@ -359,7 +410,7 @@ fn call_anthropic(
     if api_key.is_empty() {
         return Err("Anthropic requires an API key.".to_string());
     }
-    let url = format!("{}/v1/messages", settings.effective_endpoint());
+    let url = endpoint_url(settings, "/v1/messages")?;
     let body = json!({
         "model": settings.model.trim(),
         "max_tokens": 2048,
@@ -400,11 +451,10 @@ fn call_gemini(
     if api_key.is_empty() {
         return Err("Google Gemini requires an API key.".to_string());
     }
-    let url = format!(
-        "{}/v1beta/models/{}:generateContent",
-        settings.effective_endpoint(),
-        settings.model.trim()
-    );
+    let url = endpoint_url(
+        settings,
+        &format!("/v1beta/models/{}:generateContent", settings.model.trim()),
+    )?;
     let body = json!({
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -518,6 +568,73 @@ pub fn text_to_prosemirror_doc(text: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn endpoints_must_be_https_with_a_host_and_no_user_info() {
+        assert_eq!(
+            checked_endpoint("https://API.example.test/v1").unwrap(),
+            "api.example.test"
+        );
+        assert!(checked_endpoint("http://api.example.test/v1").is_err());
+        assert_eq!(
+            checked_endpoint("http://127.0.0.1:11434/v1").unwrap(),
+            "127.0.0.1"
+        );
+        assert!(checked_endpoint("https://user:secret@api.example.test/v1").is_err());
+        assert!(checked_endpoint("not a url").is_err());
+        assert!(checked_endpoint("https:///v1").is_err());
+    }
+
+    /// The shared agent does not follow a redirect, so a key is never sent on to another host.
+    #[test]
+    fn the_ai_agent_returns_a_redirect_instead_of_following_it() {
+        use std::io::{Read, Write};
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let response = http_agent()
+            .post(&format!("http://127.0.0.1:{port}/chat/completions"))
+            .header("authorization", "Bearer test-key")
+            .send("{}")
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status().as_u16(), 302);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            matches!(target.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the redirect target was contacted"
+        );
+    }
+
+    #[test]
+    fn an_over_long_prompt_is_refused_before_any_request() {
+        let reg = Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap();
+        let def = reg.get_type("articles").unwrap();
+        let long = "x".repeat(MAX_PROMPT_CHARS + 1);
+        let settings = AiSettings {
+            provider: AiProvider::OpenAiCompatible,
+            endpoint: "https://api.example.test/v1".into(),
+            model: "m".into(),
+            api_key: "k".into(),
+        };
+        let error = generate_draft_fields(&settings, "articles", def, &long, &[])
+            .expect_err("over-long prompt must be refused");
+        assert!(error.contains("longer than"), "{error}");
+    }
+
     use super::*;
     use schema::Registry;
 
