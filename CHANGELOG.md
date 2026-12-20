@@ -49,6 +49,11 @@ to the product contract.
   write a file named `--forc`.
 ### Changed
 
+- The server checks its settings before it binds the port, opens the database, imports
+  `CONTENT_DIR` or bootstraps the admin. Bad `MEDIA_MAX_BYTES`, `TRASH_RETENTION_DAYS`,
+  `MEDIA_PRESETS`, `MEDIA_SCAN`, `MEDIA_PUBLIC_URL`, `COOKIE_SECURE`, `ENABLE_PUBLIC_HTML`,
+  OIDC or S3 settings, an unreadable schema, or a half-set or empty admin pair now stop startup
+  with no side effects.
 - Creating a record with a `locale` requires the schema to declare `locales` with that locale.
   Schemas without `locales` that sent a locale on create now get a validation error (422 in REST).
 
