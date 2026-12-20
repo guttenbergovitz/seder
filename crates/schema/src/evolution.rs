@@ -12,6 +12,9 @@ pub enum ChangeKind {
     Checked,
     /// A removed type or field; stored values would be orphaned.
     Removed,
+    /// Stored values may stay valid, but the change needs an operator's acknowledgement: a
+    /// record type moved between kinds, a locale removed, or a form changed.
+    Acknowledge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +49,65 @@ pub fn normalised(registry: &Registry) -> Result<String, serde_json::Error> {
     serde_json::to_string(&stored)
 }
 
+/// The form settings that stay in the stored schema comparison. Notification addresses and the
+/// webhook URL of a form are operator settings and can hold credentials, so they are left out;
+/// changing them does not ask for an acknowledgement.
+pub fn forms_projection(registry: &Registry) -> Result<String, serde_json::Error> {
+    let mut forms = serde_json::to_value(&registry.forms)?;
+    if let Some(map) = forms.as_object_mut() {
+        for form in map.values_mut() {
+            if let Some(object) = form.as_object_mut() {
+                object.remove("notify");
+                object.remove("webhook_url");
+            }
+        }
+    }
+    serde_json::to_string(&forms)
+}
+
+/// Which section declares a record type. A key that moves between sections changes its kind.
+fn kind_of(registry: &Registry, key: &str) -> Option<&'static str> {
+    if registry.collections.contains_key(key) {
+        Some("collection")
+    } else if registry.singletons.contains_key(key) {
+        Some("singleton")
+    } else if registry.taxonomies.contains_key(key) {
+        Some("taxonomy")
+    } else if registry.components.contains_key(key) {
+        Some("component")
+    } else {
+        None
+    }
+}
+
+fn compare_locales(old: &Registry, new: &Registry) -> Vec<Change> {
+    let Some(old_locales) = &old.locales else {
+        return Vec::new();
+    };
+    let mut changes = Vec::new();
+    for code in &old_locales.supported {
+        let kept = new
+            .locales
+            .as_ref()
+            .is_some_and(|locales| locales.is_supported(code));
+        if !kept {
+            changes.push(Change {
+                path: format!("locales.{code}"),
+                kind: ChangeKind::Acknowledge,
+                message: "locale removed",
+            });
+        }
+    }
+    if new.locales.as_ref().map(|locales| &locales.default) != Some(&old_locales.default) {
+        changes.push(Change {
+            path: "locales.default".to_string(),
+            kind: ChangeKind::Acknowledge,
+            message: "default locale changed",
+        });
+    }
+    changes
+}
+
 /// Lists the differences between `old` and `new`, by record type and field.
 pub fn compare(old: &Registry, new: &Registry) -> Vec<Change> {
     let mut changes = Vec::new();
@@ -57,6 +119,13 @@ pub fn compare(old: &Registry, new: &Registry) -> Vec<Change> {
                 message: "record type removed",
             }),
             Some(new_type) => {
+                if kind_of(old, key) != kind_of(new, key) {
+                    changes.push(Change {
+                        path: key.to_string(),
+                        kind: ChangeKind::Acknowledge,
+                        message: "record type kind changed",
+                    });
+                }
                 let (mut old_rest, mut new_rest) = (
                     serde_json::to_value(old_type).unwrap_or_default(),
                     serde_json::to_value(new_type).unwrap_or_default(),
@@ -86,6 +155,7 @@ pub fn compare(old: &Registry, new: &Registry) -> Vec<Change> {
             });
         }
     }
+    changes.extend(compare_locales(old, new));
     changes
 }
 

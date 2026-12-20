@@ -566,21 +566,33 @@ impl ContentService {
         Ok(assets)
     }
 
-    /// Labels for the records that `data` references, keyed by record ID.
+    /// Labels for the records that `data` references, keyed by record ID, as `role` may see
+    /// them: a target the role cannot read, or a label field it cannot read, is left out.
     /// Missing records are omitted.
-    pub async fn reference_labels(
+    pub async fn readable_reference_labels(
         &self,
         record_type: &str,
         data: &Value,
+        role: &Role,
+        actor_id: Option<&str>,
     ) -> Result<HashMap<String, String>, ApplicationError> {
         let mut labels = HashMap::new();
         for reference in record_references(&self.registry, record_type, data) {
             if labels.contains_key(&reference.target_id) {
                 continue;
             }
-            if let Some(record) = self.preview(&reference.target_id).await? {
-                labels.insert(reference.target_id, self.record_label(&record));
+            let Some(record) = self.preview(&reference.target_id).await? else {
+                continue;
+            };
+            if !self
+                .can_access_record(&record, role, actor_id, Action::Read)
+                .await
+            {
+                continue;
             }
+            let policy = self.resolve_policy(&record.record_type, role).await;
+            let visible = policy.filter_read_record(record);
+            labels.insert(reference.target_id, self.record_label(&visible));
         }
         Ok(labels)
     }

@@ -10,6 +10,8 @@ use storage::Repository;
 
 const HASH_KEY: &str = "schema_hash";
 const DEFINITION_KEY: &str = "schema_definition";
+/// The form settings as last checked. Changing them is not a schema hash change, so they have their own key.
+const FORMS_KEY: &str = "schema_forms";
 /// Problems listed in a report; the rest are counted.
 const LISTED_PROBLEMS: usize = 20;
 
@@ -49,6 +51,48 @@ pub struct Evaluation {
     pub decision: Decision,
     hash: String,
     definition: String,
+    forms: String,
+    /// The stored hash this evaluation was read against; recording only succeeds while it holds.
+    expected: Option<String>,
+}
+
+const CONFLICT: &str = "The stored schema changed while this change was being applied; another instance may have recorded a different schema. Reload Settings or restart, then try again.";
+
+/// Whether a plan needs an operator's acknowledgement before the schema is recorded.
+fn needs_acknowledgement(plan: &Plan) -> bool {
+    !plan.orphaned.is_empty()
+        || plan.without_previous
+        || plan
+            .changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::Acknowledge)
+}
+
+fn decide(plan: Plan) -> Decision {
+    if !plan.invalid.is_empty() {
+        Decision::Refuse(plan)
+    } else if needs_acknowledgement(&plan) {
+        Decision::NeedsAcknowledgement(plan)
+    } else {
+        Decision::Accept(plan)
+    }
+}
+
+/// A change to the form settings the schema comparison keeps, if the stored ones differ.
+/// Without a stored copy (installs from before this check) there is nothing to compare.
+async fn forms_change(
+    repository: &dyn Repository,
+    registry: &Registry,
+) -> Result<Option<Change>, BoxError> {
+    let current = evolution::forms_projection(registry)?;
+    Ok(match repository.get_metadata(FORMS_KEY).await? {
+        Some(stored) if stored != current => Some(Change {
+            path: "forms".to_string(),
+            kind: ChangeKind::Acknowledge,
+            message: "form settings changed",
+        }),
+        _ => None,
+    })
 }
 
 pub fn parse_registry(yaml: &str) -> Result<Registry, BoxError> {
@@ -66,17 +110,44 @@ pub fn parse_registry(yaml: &str) -> Result<Registry, BoxError> {
 
 impl Evaluation {
     pub async fn record(&self, repository: &dyn Repository) -> Result<(), BoxError> {
-        repository
-            .set_schema_checkpoint(&self.hash, &self.definition)
-            .await
+        if repository
+            .set_schema_checkpoint_if(
+                self.expected.as_deref(),
+                &self.hash,
+                &self.definition,
+                &self.forms,
+            )
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(CONFLICT.into())
+        }
     }
 }
 
-pub async fn checkpoint(repository: &dyn Repository, registry: &Registry) -> Result<(), BoxError> {
-    let definition = evolution::normalised(registry)?;
-    repository
-        .set_schema_checkpoint(&sha256(&definition), &definition)
-        .await
+/// Puts back the checkpoint of `previous` after `recorded` was written and the file could not be
+/// published. Only succeeds while `recorded` is still the stored checkpoint.
+pub async fn roll_back(
+    repository: &dyn Repository,
+    recorded: &Evaluation,
+    previous: &Registry,
+) -> Result<(), BoxError> {
+    let definition = evolution::normalised(previous)?;
+    let forms = evolution::forms_projection(previous)?;
+    if repository
+        .set_schema_checkpoint_if(
+            Some(&recorded.hash),
+            &sha256(&definition),
+            &definition,
+            &forms,
+        )
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(CONFLICT.into())
+    }
 }
 
 fn sha256(text: &str) -> String {
@@ -94,33 +165,45 @@ pub async fn evaluate(
     check_hierarchies(repository, registry).await?;
     let definition = evolution::normalised(registry)?;
     let hash = sha256(&definition);
-    let decision = match repository.get_metadata(HASH_KEY).await? {
+    let forms = evolution::forms_projection(registry)?;
+    let stored_hash = repository.get_metadata(HASH_KEY).await?;
+    let expected = stored_hash.clone();
+    let decision = match stored_hash {
         None => Decision::Record,
-        Some(stored) if stored == hash => Decision::Unchanged,
         // Earlier versions hashed the raw YAML text.
         Some(stored) if stored == sha256(schema_yaml) => Decision::Record,
-        Some(_) => {
-            let previous = repository
-                .get_metadata(DEFINITION_KEY)
-                .await?
-                .and_then(|json| serde_json::from_str::<Registry>(&json).ok());
-            let plan = plan(repository, registry, previous.as_ref()).await?;
-            // Without the stored definition, removed fields cannot be detected, so the
-            // change needs the same explicit acknowledgement as orphaned values.
-            if !plan.invalid.is_empty() {
-                Decision::Refuse(plan)
-            } else if !plan.orphaned.is_empty() || plan.without_previous {
-                Decision::NeedsAcknowledgement(plan)
-            } else {
-                Decision::Accept(plan)
+        Some(stored) if stored == hash => match forms_change(repository, registry).await? {
+            None => Decision::Unchanged,
+            Some(change) => {
+                let previous = stored_definition(repository).await?;
+                let mut plan = plan(repository, registry, previous.as_ref()).await?;
+                plan.changes.push(change);
+                decide(plan)
             }
+        },
+        Some(_) => {
+            let previous = stored_definition(repository).await?;
+            let mut plan = plan(repository, registry, previous.as_ref()).await?;
+            if let Some(change) = forms_change(repository, registry).await? {
+                plan.changes.push(change);
+            }
+            decide(plan)
         }
     };
     Ok(Evaluation {
         decision,
         hash,
         definition,
+        forms,
+        expected,
     })
+}
+
+async fn stored_definition(repository: &dyn Repository) -> Result<Option<Registry>, BoxError> {
+    Ok(repository
+        .get_metadata(DEFINITION_KEY)
+        .await?
+        .and_then(|json| serde_json::from_str::<Registry>(&json).ok()))
 }
 
 pub async fn evaluate_reload(
@@ -132,22 +215,28 @@ pub async fn evaluate_reload(
     check_hierarchies(repository, registry).await?;
     let definition = evolution::normalised(registry)?;
     let hash = sha256(&definition);
-    let decision = if definition == evolution::normalised(previous)? {
+    let forms = evolution::forms_projection(registry)?;
+    let forms_before = evolution::forms_projection(previous)?;
+    let expected = repository.get_metadata(HASH_KEY).await?;
+    let decision = if definition == evolution::normalised(previous)? && forms == forms_before {
         Decision::Unchanged
     } else {
-        let plan = plan(repository, registry, Some(previous)).await?;
-        if !plan.invalid.is_empty() {
-            Decision::Refuse(plan)
-        } else if !plan.orphaned.is_empty() {
-            Decision::NeedsAcknowledgement(plan)
-        } else {
-            Decision::Accept(plan)
+        let mut plan = plan(repository, registry, Some(previous)).await?;
+        if forms != forms_before {
+            plan.changes.push(Change {
+                path: "forms".to_string(),
+                kind: ChangeKind::Acknowledge,
+                message: "form settings changed",
+            });
         }
+        decide(plan)
     };
     Ok(Evaluation {
         decision,
         definition,
         hash,
+        forms,
+        expected,
     })
 }
 
@@ -194,6 +283,9 @@ pub async fn check(
                 repository
                     .set_metadata(DEFINITION_KEY, &evaluation.definition)
                     .await?;
+            }
+            if repository.get_metadata(FORMS_KEY).await?.is_none() {
+                repository.set_metadata(FORMS_KEY, &evaluation.forms).await?;
             }
             return Ok(None);
         }
@@ -312,6 +404,7 @@ pub fn report(plan: &Plan) -> String {
             ChangeKind::Safe => "safe",
             ChangeKind::Checked => "checked",
             ChangeKind::Removed => "removed",
+            ChangeKind::Acknowledge => "ack",
         };
         let _ = writeln!(out, "  {kind:<8} {}: {}", change.path, change.message);
     }
@@ -474,6 +567,94 @@ taxonomies:
         );
         assert!(start(&repository, &added, false).await.is_err());
         assert!(start(&repository, &added, true).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn form_locale_and_kind_changes_need_acknowledgement_but_secret_rotation_does_not() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        let schema = |form_fields: &str, supported: &str, notes_kind: &str, notify: &str| {
+            let notes = "  notes:\n    name: Notes\n    singular_name: Note\n    fields:\n      title: {type: text}\n";
+            let types = if notes_kind == "collections" {
+                format!("collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {{type: text}}\n{notes}")
+            } else {
+                format!("collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {{type: text}}\n{notes_kind}:\n{notes}")
+            };
+            format!(
+                "locales:\n  default: en\n  supported: [{supported}]\n{types}forms:\n  contact:\n    name: Contact\n    notify:\n      to: [{notify}]\n    fields:\n      name: {{type: text}}\n{form_fields}"
+            )
+        };
+        let base = schema("", "en, pl", "collections", "ops@example.test");
+        assert!(start(&repository, &base, false).await.unwrap().is_none());
+
+        // Rotating an operator setting (the notification address) is not a schema change.
+        let rotated = schema("", "en, pl", "collections", "new-ops@example.test");
+        assert!(start(&repository, &rotated, false).await.unwrap().is_none());
+
+        // A changed form needs an explicit acknowledgement.
+        let form_changed = schema(
+            "      email: {type: text}\n",
+            "en, pl",
+            "collections",
+            "new-ops@example.test",
+        );
+        assert!(start(&repository, &form_changed, false).await.is_err());
+        assert!(start(&repository, &form_changed, true)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Removing a locale needs one too.
+        let locale_removed = schema(
+            "      email: {type: text}\n",
+            "en",
+            "collections",
+            "new-ops@example.test",
+        );
+        assert!(start(&repository, &locale_removed, false).await.is_err());
+        assert!(start(&repository, &locale_removed, true).await.is_ok());
+
+        // Moving a record type between kinds, here collection to singleton, needs one too.
+        let kind_changed = schema(
+            "      email: {type: text}\n",
+            "en",
+            "singletons",
+            "new-ops@example.test",
+        );
+        assert!(start(&repository, &kind_changed, false).await.is_err());
+        assert!(start(&repository, &kind_changed, true).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_read_before_another_instance_recorded_is_not_written() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        assert!(start(&repository, BASE, false).await.unwrap().is_none());
+
+        // This instance reads the checkpoint and prepares a compatible change.
+        let ours = BASE.replace(
+            "      title: {type: text}\n",
+            "      title: {type: text}\n      summary: {type: textarea}\n",
+        );
+        let ours_registry = Registry::from_yaml(&ours).unwrap();
+        let prepared = evaluate(&repository, &ours_registry, &ours).await.unwrap();
+
+        // Another instance records a different schema first.
+        let theirs = BASE.replace(
+            "      title: {type: text}\n",
+            "      title: {type: text}\n      teaser: {type: textarea}\n",
+        );
+        assert!(start(&repository, &theirs, false).await.unwrap().is_some());
+
+        // Ours must not overwrite theirs.
+        let error = prepared.record(&repository).await.err().unwrap();
+        assert!(error
+            .to_string()
+            .contains("changed while this change was being applied"));
+        let stored = repository
+            .get_metadata("schema_definition")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.contains("teaser") && !stored.contains("summary"));
     }
 
     #[tokio::test]

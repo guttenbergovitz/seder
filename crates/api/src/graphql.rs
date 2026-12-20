@@ -754,10 +754,29 @@ impl MutationRoot {
         if publish.unwrap_or(false) {
             record_policy(ctx, service, &id, Action::Publish).await?;
         }
-        service
-            .save_translation(&id, &locale, data)
+        let existing = service
+            .preview(&id)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Record '{id}' was not found"))?;
+        if let Some(ref policy) = policy {
+            if let Err(fields) = policy.check_write_data(&data, Some(&existing.data)) {
+                return Err(format!(
+                    "Your role cannot modify restricted field(s): {}",
+                    fields.join(", ")
+                )
+                .into());
+            }
+        }
+        match &policy {
+            Some(policy) => {
+                service
+                    .save_translation_as(&id, &locale, data, policy)
+                    .await
+            }
+            None => service.save_translation(&id, &locale, data).await,
+        }
+        .map_err(|error| error.to_string())?;
         if publish.unwrap_or(false) {
             service
                 .publish_translation(&id, &locale)

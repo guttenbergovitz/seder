@@ -32,11 +32,17 @@ impl SchemaFiles {
 pub fn load(entry: &Path, replacement: Option<(&Path, &str)>) -> Result<SchemaFiles, BoxError> {
     let entry = fs::canonicalize(entry)
         .map_err(|error| format!("Cannot open schema {}: {error}", entry.display()))?;
+    // Imports stay inside the directory of the entry file, after symlinks are resolved.
+    let root = entry
+        .parent()
+        .ok_or("Schema path has no parent")?
+        .to_path_buf();
     let mut files = Vec::new();
     let mut merged = Mapping::new();
     let mut origins = HashMap::new();
     visit(
         &entry,
+        &root,
         replacement,
         &mut Vec::new(),
         &mut files,
@@ -50,6 +56,7 @@ pub fn load(entry: &Path, replacement: Option<(&Path, &str)>) -> Result<SchemaFi
 
 fn visit(
     path: &Path,
+    root: &Path,
     replacement: Option<(&Path, &str)>,
     stack: &mut Vec<PathBuf>,
     files: &mut Vec<(PathBuf, String)>,
@@ -85,7 +92,14 @@ fn visit(
         let parent = path.parent().ok_or("Schema path has no parent")?;
         let imported = fs::canonicalize(parent.join(relative))
             .map_err(|error| format!("{}: cannot import {import}: {error}", path.display()))?;
-        visit(&imported, replacement, stack, files, merged, origins)?;
+        if !imported.starts_with(root) {
+            return Err(format!(
+                "{}: import {import} is outside the schema directory",
+                path.display()
+            )
+            .into());
+        }
+        visit(&imported, root, replacement, stack, files, merged, origins)?;
     }
     stack.pop();
     for (section, values) in document {
@@ -207,6 +221,21 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("topics.yaml"));
+        // Imports outside the schema directory are refused, also through a symlink.
+        let outside_name = format!("outside-{}.yaml", std::process::id());
+        let outside = directory.parent().unwrap().join(&outside_name);
+        fs::write(&outside, "taxonomies: {}\n").unwrap();
+        fs::write(&entry, format!("imports: [../{outside_name}]\n")).unwrap();
+        let escape = load(&entry, None).err().unwrap().to_string();
+        assert!(escape.contains("outside the schema directory"), "{escape}");
+        fs::write(&entry, "imports: [models/link.yaml]\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, directory.join("models/link.yaml")).unwrap();
+            let linked = load(&entry, None).err().unwrap().to_string();
+            assert!(linked.contains("outside the schema directory"), "{linked}");
+        }
+        fs::remove_file(&outside).unwrap();
         // Locales are a single top-level mapping, defined once.
         fs::write(&topics, "locales: {default: en, supported: [en]}\n").unwrap();
         fs::write(&articles, "locales: {default: en, supported: [en]}\n").unwrap();

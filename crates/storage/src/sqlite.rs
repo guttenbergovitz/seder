@@ -725,6 +725,7 @@ fn rewrite_record_in(
     conn: &Connection,
     id: &str,
     expected_revision: i64,
+    expected_published: Option<Option<i64>>,
     draft_json: &str,
     published_json: Option<&str>,
     now: &str,
@@ -739,12 +740,21 @@ fn rewrite_record_in(
         // overwrite it, so nothing is changed.
         return Ok(false);
     }
-    // A rewrite is a new revision: approvals, review requests and schedules made for the old
-    // content no longer match, so they must be made again.
+    if expected_published.is_some_and(|expected| published_revision != expected) {
+        // Published or withdrawn since the migration read it.
+        return Ok(false);
+    }
+    // A rewrite is a new revision: approvals and review requests made for the old content no
+    // longer match, so they must be made again. A schedule pinned to the old revision follows
+    // the rewrite, so the due publish takes the migrated draft rather than the old one.
     let next = revision + 1;
     conn.execute(
         "UPDATE records SET data = ?1, updated_at = ?2, revision = ?3 WHERE id = ?4",
         params![draft_json, now, next, id],
+    )?;
+    conn.execute(
+        "UPDATE records SET scheduled_revision = ?1 WHERE id = ?2 AND scheduled_revision = ?3",
+        params![next, id, revision],
     )?;
     conn.execute(
         "INSERT INTO record_revisions (record_id, revision, data, created_at)
@@ -765,15 +775,28 @@ fn rewrite_record_in(
 /// Writes a translation snapshot inside an open transaction and bumps the record revision,
 /// since translation edits bump it too. `Ok(false)` when the translation is not at
 /// `expected_revision`; nothing is written then.
+#[allow(clippy::too_many_arguments)] // the migration check adds one expectation
 fn rewrite_translation_in(
     conn: &Connection,
     record_id: &str,
     locale: &str,
     expected_revision: i64,
+    expected_published: Option<Option<i64>>,
     draft_json: &str,
     published_json: Option<&str>,
     now: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let published_now: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT published_revision FROM record_translations WHERE record_id = ?1 AND locale = ?2",
+            params![record_id, locale],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if expected_published.is_some_and(|expected| published_now != Some(expected)) {
+        // Published or unpublished since the migration read it.
+        return Ok(false);
+    }
     let changed = conn.execute(
         "UPDATE record_translations
          SET data = ?1, published_data = COALESCE(?2, published_data), updated_at = ?3
@@ -1321,6 +1344,68 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn request_review_state(
+        &self,
+        review: &ReviewState,
+        expected: Option<&ReviewState>,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let review = review.clone();
+        let expected = expected.cloned();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let params = params![
+                review.record_id,
+                review.revision,
+                review.status.as_str(),
+                review.requested_by,
+                review.decided_by,
+                review.note,
+                review.updated_at,
+            ];
+            let changed = match expected {
+                None => transaction.execute(
+                    "INSERT INTO record_reviews
+                        (record_id, revision, status, requested_by, decided_by, note, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(record_id) DO NOTHING",
+                    params,
+                )?,
+                Some(expected) => transaction.execute(
+                    "UPDATE record_reviews SET
+                        revision = ?2, status = ?3, requested_by = ?4, decided_by = ?5,
+                        note = ?6, updated_at = ?7
+                     WHERE record_id = ?1 AND revision = ?8 AND status = ?9 AND updated_at = ?10",
+                    params![
+                        review.record_id,
+                        review.revision,
+                        review.status.as_str(),
+                        review.requested_by,
+                        review.decided_by,
+                        review.note,
+                        review.updated_at,
+                        expected.revision,
+                        expected.status.as_str(),
+                        expected.updated_at,
+                    ],
+                )?,
+            };
+            if changed == 1 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
+            }
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed == 1)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn set_review_state(
         &self,
         review: &ReviewState,
@@ -1407,6 +1492,7 @@ impl Repository for SqliteRepository {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let now = Self::now()?;
@@ -1417,6 +1503,20 @@ impl Repository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_relation_targets(&transaction, references)?;
+            if require_approval {
+                let approved = transaction
+                    .query_row(
+                        "SELECT 1 FROM record_reviews
+                         WHERE record_id = ?1 AND revision = ?2 AND status = 'approved'",
+                        params![&id, expected],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !approved {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                }
+            }
             let changed = transaction.execute(
                 &format!(
                     "UPDATE records SET published_revision = revision, last_published_at = ?2,
@@ -1483,6 +1583,13 @@ impl Repository for SqliteRepository {
                 "INSERT INTO slug_claims (record_type, scope, locale, field, value, source, record_id)
                  SELECT record_type, scope, locale, field, value, 'draft', record_id FROM slug_claims
                  WHERE record_id = ?1 AND scope = 'record' AND source = 'published'",
+                params![&id],
+            )?;
+            transaction.execute(
+                &format!(
+                    "UPDATE records SET {} WHERE id = ?1 AND publish_at IS NOT NULL",
+                    schedule::DROP_PUBLISH
+                ),
                 params![&id],
             )?;
             transaction.commit()?;
@@ -1635,8 +1742,10 @@ impl Repository for SqliteRepository {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let (id, version, expires) = (due.id.clone(), due.version, due.expires);
+        let scheduled_revision = due.revision;
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -1654,6 +1763,20 @@ impl Repository for SqliteRepository {
                 changed
             } else {
                 check_relation_targets(&transaction, references)?;
+                if require_approval {
+                    let approved = transaction
+                        .query_row(
+                            "SELECT 1 FROM record_reviews
+                             WHERE record_id = ?1 AND revision = ?2 AND status = 'approved'",
+                            params![&id, scheduled_revision],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    if !approved {
+                        return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                    }
+                }
                 let changed =
                     transaction.execute(schedule::PUBLISH, params![id, version, now.to_string()])?;
                 if let (true, Some(claims)) = (changed > 0, &claims) {
@@ -1792,23 +1915,43 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn set_schema_checkpoint(
+    async fn set_schema_checkpoint_if(
         &self,
+        expected: Option<&str>,
         hash: &str,
         definition: &str,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        forms: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.clone();
+        let expected = expected.map(str::to_owned);
         let hash = hash.to_owned();
         let definition = definition.to_owned();
+        let forms = forms.to_owned();
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            conn.execute(
-                "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', ?1), ('schema_definition', ?2)
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            // Immediate takes the write lock before the read, so no other writer slips in between.
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let stored: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM schema_metadata WHERE key = 'schema_hash'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if stored != expected {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+            }
+            transaction.execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', ?1), ('schema_definition', ?2), ('schema_forms', ?3)
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                params![hash, definition],
+                params![hash, definition, forms],
             )?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
-        }).await?
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await?
     }
 
     async fn set_metadata(
@@ -3097,8 +3240,12 @@ impl Repository for SqliteRepository {
             )?;
             let rows = stmt.query_map([&role_slug], |row| {
                 let rules_json: String = row.get(9)?;
-                let field_rules: BTreeMap<String, FieldAccess> =
-                    serde_json::from_str(&rules_json).unwrap_or_default();
+                // A stored rule set that does not parse must refuse the role, not drop its
+                // field rules: dropped rules would expose hidden fields.
+                let field_rules: BTreeMap<String, FieldAccess> = serde_json::from_str(&rules_json)
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(error))
+                    })?;
                 Ok(RolePermission {
                     role_slug: row.get(0)?,
                     record_type: row.get(1)?,
@@ -3139,7 +3286,10 @@ impl Repository for SqliteRepository {
                     |row| {
                         let rules_json: String = row.get(9)?;
                         let field_rules: BTreeMap<String, FieldAccess> =
-                            serde_json::from_str(&rules_json).unwrap_or_default();
+                            serde_json::from_str(&rules_json)
+                                .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(error))
+                    })?;
                         Ok(RolePermission {
                             role_slug: row.get(0)?,
                             record_type: row.get(1)?,
@@ -3949,6 +4099,7 @@ impl Repository for SqliteRepository {
                 &transaction,
                 &id,
                 expected_revision,
+                None,
                 &draft_json,
                 published_json.as_deref(),
                 &now,
@@ -3986,6 +4137,7 @@ impl Repository for SqliteRepository {
                 &record_id,
                 &locale,
                 expected_revision,
+                None,
                 &draft_json,
                 published_json.as_deref(),
                 &now,
@@ -4015,10 +4167,22 @@ impl Repository for SqliteRepository {
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for rewrite in &rewrites {
                 let written = match rewrite {
+                    MigrationRewrite::TypeCount {
+                        record_type,
+                        expected,
+                    } => {
+                        let count: i64 = transaction.query_row(
+                            "SELECT COUNT(*) FROM records WHERE type = ?1",
+                            params![record_type],
+                            |row| row.get(0),
+                        )?;
+                        count == *expected
+                    }
                     MigrationRewrite::Translation {
                         record_id,
                         locale,
                         expected_revision,
+                        expected_published,
                         draft,
                         published,
                     } => rewrite_translation_in(
@@ -4026,6 +4190,7 @@ impl Repository for SqliteRepository {
                         record_id,
                         locale,
                         *expected_revision,
+                        Some(*expected_published),
                         &serde_json::to_string(draft)?,
                         published
                             .as_ref()
@@ -4037,12 +4202,14 @@ impl Repository for SqliteRepository {
                     MigrationRewrite::Record {
                         id,
                         expected_revision,
+                        expected_published,
                         draft,
                         published,
                     } => rewrite_record_in(
                         &transaction,
                         id,
                         *expected_revision,
+                        Some(*expected_published),
                         &serde_json::to_string(draft)?,
                         published
                             .as_ref()
@@ -4137,6 +4304,61 @@ mod tests {
 
     async fn test_repo() -> SqliteRepository {
         SqliteRepository::connect(":memory:").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn corrupt_field_rules_refuse_the_role_instead_of_dropping_them() {
+        let repo = test_repo().await;
+        let now = SqliteRepository::now().unwrap();
+        repo.upsert_role(RoleDefinition {
+            slug: "editor-lite".into(),
+            name: "Editor lite".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        repo.upsert_role_permission(RolePermission {
+            role_slug: "editor-lite".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::All,
+            read_scope: AccessScope::All,
+            update_scope: AccessScope::All,
+            delete_scope: AccessScope::None,
+            publish_scope: AccessScope::None,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: BTreeMap::from([("salary".to_string(), FieldAccess::Hidden)]),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.get_role_permission("editor-lite", "articles")
+                .await
+                .unwrap()
+                .unwrap()
+                .field_rules
+                .get("salary"),
+            Some(&FieldAccess::Hidden)
+        );
+
+        // A value that no longer parses must not turn into "no field rules".
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE role_permissions SET field_rules = '{\"salary\": \"hiden\"}' WHERE role_slug = 'editor-lite'",
+                [],
+            )
+            .unwrap();
+        assert!(repo
+            .get_role_permission("editor-lite", "articles")
+            .await
+            .is_err());
+        assert!(repo.list_role_permissions("editor-lite").await.is_err());
     }
 
     #[tokio::test]
@@ -4308,8 +4530,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_checkpoint_is_compare_and_set() {
+        crate::verify_schema_checkpoint_compare_and_set(&test_repo().await).await;
+    }
+
+    #[tokio::test]
     async fn schedules_publish_pinned_revisions_and_expire_once() {
         crate::check_schedule_lifecycle(&test_repo().await).await;
+        crate::check_discard_drops_only_the_scheduled_publish(&test_repo().await).await;
+        crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
+        crate::check_publish_needs_approval_at_write(&test_repo().await).await;
+        crate::check_request_review_is_conditional(&test_repo().await).await;
     }
 
     #[tokio::test]

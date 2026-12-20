@@ -82,6 +82,343 @@ collections:
 }
 
 #[tokio::test]
+async fn scheduled_publish_and_expiry_keep_the_published_search_index_in_step() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft("articles", json!({"title": "Harbourlight"}))
+        .await
+        .unwrap();
+    service
+        .change_schedule(
+            &article.id,
+            ScheduleChange {
+                version: 0,
+                revision: article.revision,
+                publish_at: Some(200),
+                unpublish_at: None,
+            },
+            100,
+        )
+        .await
+        .unwrap();
+    let search = |scope| service.search("Harbourlight", Some("articles"), None, scope, false, 10);
+    assert!(search(storage::SearchScope::Published)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A scheduled publish puts the record in the published index, as a manual publish does.
+    service.apply_due_schedules(200).await.unwrap();
+    assert_eq!(
+        search(storage::SearchScope::Published).await.unwrap().len(),
+        1
+    );
+
+    // A scheduled expiry takes it out again; the draft index keeps it.
+    let version = service
+        .repository()
+        .publication(std::slice::from_ref(&article.id))
+        .await
+        .unwrap()
+        .remove(&article.id)
+        .unwrap()
+        .schedule
+        .version;
+    service
+        .change_schedule(
+            &article.id,
+            ScheduleChange {
+                version,
+                revision: article.revision,
+                publish_at: None,
+                unpublish_at: Some(300),
+            },
+            210,
+        )
+        .await
+        .unwrap();
+    service.apply_due_schedules(300).await.unwrap();
+    assert!(search(storage::SearchScope::Published)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(search(storage::SearchScope::Draft).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn restoring_a_revision_keeps_the_fields_the_role_cannot_write() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      featured: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let first = service
+        .create_draft("articles", json!({"title": "First", "featured": "gold"}))
+        .await
+        .unwrap();
+    service
+        .update_draft(&first.id, json!({"title": "Second", "featured": "silver"}))
+        .await
+        .unwrap();
+
+    // A role that cannot write `featured` restores only the title.
+    let mut restricted = TypePolicy::full_access();
+    restricted
+        .field_rules
+        .insert("featured".into(), storage::FieldAccess::ReadOnly);
+    service
+        .restore_revision(&first.id, first.revision, &restricted)
+        .await
+        .unwrap();
+    let draft = service.preview(&first.id).await.unwrap().unwrap();
+    assert_eq!(draft.data, json!({"title": "First", "featured": "silver"}));
+
+    // A role that can write everything restores the whole revision.
+    service
+        .restore_revision(&first.id, first.revision, &TypePolicy::full_access())
+        .await
+        .unwrap();
+    let draft = service.preview(&first.id).await.unwrap().unwrap();
+    assert_eq!(draft.data, json!({"title": "First", "featured": "gold"}));
+}
+
+#[tokio::test]
+async fn copied_data_drops_the_fields_the_role_cannot_write() {
+    let mut policy = TypePolicy::full_access();
+    policy
+        .field_rules
+        .insert("featured".into(), storage::FieldAccess::Hidden);
+    policy
+        .field_rules
+        .insert("slug".into(), storage::FieldAccess::ReadOnly);
+    let copied = policy.without_unwritable_fields(&json!({
+        "title": "Kept",
+        "slug": "source-slug",
+        "featured": "secret"
+    }));
+    assert_eq!(copied, json!({"title": "Kept"}));
+    assert!(policy.is_field_writable("title"));
+    assert!(!policy.is_field_writable("featured"));
+    assert!(!policy.is_field_writable("slug"));
+}
+
+#[tokio::test]
+async fn reference_labels_follow_the_read_rights_on_the_target_type() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    label: name
+    fields:
+      name: {type: text, required: true}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      author: {type: relation, to: authors}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let author = service
+        .create_draft("authors", json!({"name": "Secret Name"}))
+        .await
+        .unwrap();
+    let article = service
+        .create_draft("articles", json!({"title": "Story", "author": author.id}))
+        .await
+        .unwrap();
+    // A custom role that can read articles but has no grant on authors.
+    repository
+        .upsert_role(storage::RoleDefinition {
+            slug: "writer".into(),
+            name: "Writer".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+    repository
+        .upsert_role_permission(storage::RolePermission {
+            role_slug: "writer".into(),
+            record_type: "articles".into(),
+            create_scope: storage::AccessScope::None,
+            read_scope: storage::AccessScope::All,
+            update_scope: storage::AccessScope::None,
+            delete_scope: storage::AccessScope::None,
+            publish_scope: storage::AccessScope::None,
+            approve_scope: storage::AccessScope::None,
+            request_review_scope: storage::AccessScope::None,
+            field_rules: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let article_data = service.preview(&article.id).await.unwrap().unwrap().data;
+    let writer = Role::Custom("writer".into());
+    let hidden = service
+        .readable_reference_labels("articles", &article_data, &writer, None)
+        .await
+        .unwrap();
+    assert!(
+        hidden.is_empty(),
+        "label of an unreadable target leaked: {hidden:?}"
+    );
+
+    let visible = service
+        .readable_reference_labels("articles", &article_data, &Role::Editor, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible.get(&author.id).map(String::as_str),
+        Some("Secret Name")
+    );
+}
+
+#[tokio::test]
+async fn translations_need_a_supported_locale_and_a_base_of_the_same_type() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text, required: true}
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+    fields:
+      title: {type: text, required: true, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let base = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    let author = service
+        .create_draft("authors", json!({"name": "Ada"}))
+        .await
+        .unwrap();
+    let refused = |result: Result<Record, ApplicationError>| {
+        matches!(result, Err(ApplicationError::Validation(_)))
+    };
+
+    assert!(
+        refused(
+            service
+                .create_draft_localized_by(
+                    "articles",
+                    json!({"title": "Hallo"}),
+                    Some("de".into()),
+                    Some(base.id.clone()),
+                    None,
+                )
+                .await
+        ),
+        "unsupported locale was accepted"
+    );
+    assert!(
+        refused(
+            service
+                .create_draft_localized_by(
+                    "articles",
+                    json!({"title": "Hallo"}),
+                    Some("pl".into()),
+                    Some(author.id.clone()),
+                    None,
+                )
+                .await
+        ),
+        "base of another type was accepted"
+    );
+    assert!(
+        refused(
+            service
+                .create_draft_localized_by(
+                    "articles",
+                    json!({"title": "Hallo"}),
+                    Some("pl".into()),
+                    Some("missing-base".into()),
+                    None,
+                )
+                .await
+        ),
+        "unknown base was accepted"
+    );
+    let translation = service
+        .create_draft_localized_by(
+            "articles",
+            json!({"title": "Cześć"}),
+            Some("pl".into()),
+            Some(base.id.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(translation.base_id.as_deref(), Some(base.id.as_str()));
+}
+
+#[tokio::test]
 async fn stale_saved_revision_cannot_be_published() {
     let registry =
         Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());

@@ -190,8 +190,10 @@ pub(super) async fn apply(
     }
     match tokio::spawn(async move {
         let Some(editor) = &runtime.editor else { return StatusCode::FORBIDDEN.into_response(); };
-        let mut state = runtime.active.write().await;
-        let files = match editor.snapshot(&state.content_registry) {
+        // The lock covers only this snapshot. The reload check reads stored records, which can
+        // take a while, and it must not hold back readers such as /health.
+        let base = Arc::clone(&runtime.active.read().await.content_registry);
+        let files = match editor.snapshot(&base) {
             Ok(files) => files,
             Err(error) => return internal_error(error),
         };
@@ -202,12 +204,19 @@ pub(super) async fn apply(
         let edited = form.yaml.replace("\r\n", "\n");
         let candidate = match form.intent { Intent::Reload => disk.clone(), _ => edited };
         if matches!(form.intent, Intent::Save) && form.version != disk_version {
+            let state = runtime.active.read().await;
             return (StatusCode::CONFLICT, Html(render(
                 &state, &session, Some((&files, form.file, &candidate, &form.version)),
                 Some((false, "A schema file has changed since this form opened. Reload Settings to review it.")),
             ))).into_response();
         }
-        let result = evaluate(editor, &mut state, path, &candidate, &disk_version, &form.intent).await;
+        let result = match prepare(editor, &base, path, &candidate).await {
+            Ok(prepared) => {
+                commit(editor, &runtime.active, &base, path, &candidate, &disk_version, &form.intent, prepared).await
+            }
+            Err(error) => Err(error),
+        };
+        let state = runtime.active.read().await;
         let (status, success, message) = match result {
             Ok(message) => (StatusCode::OK, true, message),
             Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, false, error.to_string()),
@@ -228,18 +237,23 @@ pub(super) async fn apply(
     }
 }
 
-async fn evaluate(
+/// What a reload found. Computed without the state lock, so it can be stale by the time it is
+/// committed; `commit` checks that.
+struct Prepared {
+    registry: schema::Registry,
+    evaluation: schema_change::Evaluation,
+    report: String,
+}
+
+async fn prepare(
     editor: &Editor,
-    state: &mut AppState,
+    base: &schema::Registry,
     path: &Path,
     candidate: &str,
-    disk_version: &str,
-    intent: &Intent,
-) -> Result<String, BoxError> {
+) -> Result<Prepared, BoxError> {
     let registry = crate::schema_files::load(&editor.path, Some((path, candidate)))?.registry;
-    let repository = editor.repository.as_ref();
     let evaluation =
-        schema_change::evaluate_reload(repository, &state.content_registry, &registry).await?;
+        schema_change::evaluate_reload(editor.repository.as_ref(), base, &registry).await?;
     let report = match &evaluation.decision {
         Decision::Refuse(plan) | Decision::NeedsAcknowledgement(plan) => {
             return Err(schema_change::report(plan).into());
@@ -247,16 +261,46 @@ async fn evaluate(
         Decision::Accept(plan) => format!("\n{}", schema_change::report(plan)),
         Decision::Unchanged | Decision::Record => String::new(),
     };
+    Ok(Prepared {
+        registry,
+        evaluation,
+        report,
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // one call site; each argument is a distinct check input
+async fn commit(
+    editor: &Editor,
+    active: &RwLock<AppState>,
+    base: &Arc<schema::Registry>,
+    path: &Path,
+    candidate: &str,
+    disk_version: &str,
+    intent: &Intent,
+    prepared: Prepared,
+) -> Result<String, BoxError> {
+    let Prepared {
+        registry,
+        evaluation,
+        report,
+    } = prepared;
     if matches!(intent, Intent::Check) {
         return Ok(format!("Schema is valid.{report}"));
+    }
+    let mut state = active.write().await;
+    // Another reload committed while this one was being checked, so its check is stale.
+    if !Arc::ptr_eq(&state.content_registry, base) {
+        return Err(
+            "The schema changed while it was being checked. Reload Settings and try again.".into(),
+        );
     }
     if editor.snapshot(&state.content_registry)?.version() != disk_version {
         return Err("The file changed during validation. Reload Settings and try again.".into());
     }
     if matches!(intent, Intent::Save) {
-        save(editor, state, path, candidate, disk_version, &evaluation).await?;
+        save(editor, &state, path, candidate, disk_version, &evaluation).await?;
     } else {
-        evaluation.record(repository).await?;
+        evaluation.record(editor.repository.as_ref()).await?;
     }
     state.replace_schema(Arc::new(registry));
     Ok(format!("Schema reloaded.{report}"))
@@ -291,7 +335,13 @@ async fn save(
             Ok(())
         };
         if let Err(error) = publish_file() {
-            schema_change::checkpoint(repository, &state.content_registry).await?;
+            if let Err(rollback) =
+                schema_change::roll_back(repository, evaluation, &state.content_registry).await
+            {
+                return Err(
+                    format!("{error}; the schema checkpoint was not restored: {rollback}").into(),
+                );
+            }
             return Err(error);
         }
         Ok::<(), BoxError>(())
@@ -508,6 +558,50 @@ mod tests {
         assert_eq!(
             submit(&app, "expected", "save", "", YAML).await.0,
             StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reload_checked_against_an_older_schema_is_not_committed() {
+        let directory =
+            std::env::temp_dir().join(format!("seder-stale-reload-{}", random_token().unwrap()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("schema.yaml");
+        fs::write(&path, YAML).unwrap();
+        let repository = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let editor = Editor::new(path.clone(), repository.clone());
+        let active = RwLock::new(state(repository.clone()).await);
+        let stored_before = repository.get_metadata("schema_hash").await.unwrap();
+
+        // The check runs against the schema loaded now, without holding the state lock.
+        let base = Arc::clone(&active.read().await.content_registry);
+        let disk_version = editor.snapshot(&base).unwrap().version();
+        let edited = format!("{YAML}      subtitle: {{type: text}}\n");
+        let prepared = prepare(&editor, &base, &path, &edited).await.unwrap();
+
+        // Meanwhile another reload commits a different schema.
+        let other = Arc::new(schema_change::parse_registry(&edited).unwrap());
+        active.write().await.replace_schema(other);
+
+        let error = commit(
+            &editor,
+            &active,
+            &base,
+            &path,
+            &edited,
+            &disk_version,
+            &Intent::Reload,
+            prepared,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error
+            .to_string()
+            .contains("changed while it was being checked"));
+        assert_eq!(
+            repository.get_metadata("schema_hash").await.unwrap(),
+            stored_before
         );
     }
 

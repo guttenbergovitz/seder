@@ -141,7 +141,7 @@ pub enum RenderMode {
 }
 
 mod service;
-pub use service::ReviewDecision;
+pub use service::{is_portable_record_id, ReviewDecision};
 
 fn field_default(field: &Field, top_level: bool) -> Option<Value> {
     match field {
@@ -282,7 +282,7 @@ fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
     }
 }
 
-fn record_references(
+pub fn record_references(
     registry: &Registry,
     record_type: &str,
     data: &Value,

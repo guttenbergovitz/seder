@@ -44,6 +44,115 @@ const SUBCOMMANDS: &[&str] = &[
     "reindex-search",
 ];
 
+/// `MEDIA_MAX_BYTES`: one upload's byte cap, 1 byte to 100 MiB.
+fn parse_media_max_bytes(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|bytes| (1..=100 * 1024 * 1024).contains(bytes))
+        .ok_or_else(|| "MEDIA_MAX_BYTES must be a byte count between 1 and 104857600".to_string())
+}
+
+/// `TRASH_RETENTION_DAYS`: whole days, at least one.
+fn parse_trash_retention_days(value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|days| *days >= 1)
+        .ok_or_else(|| {
+            "TRASH_RETENTION_DAYS must be a whole number of days, at least 1".to_string()
+        })
+}
+
+/// The bootstrap administrator needs both values or neither, and neither may be empty.
+fn check_admin_pair(username: Option<&str>, password: Option<&str>) -> Result<(), String> {
+    match (username, password) {
+        (Some(username), Some(password)) => {
+            if username.trim().is_empty() || password.is_empty() {
+                Err("ADMIN_USERNAME and ADMIN_PASSWORD must not be empty".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        (None, None) => Ok(()),
+        _ => Err(
+            "ADMIN_USERNAME and ADMIN_PASSWORD must either both be set or both be absent"
+                .to_string(),
+        ),
+    }
+}
+
+/// Checks every setting the server reads at startup, without changing storage or files.
+/// Each value is parsed the same way startup parses it, so a bad one fails here.
+fn validate_server_env() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let username = env::var("ADMIN_USERNAME").ok();
+    let password = env::var("ADMIN_PASSWORD").ok();
+    check_admin_pair(username.as_deref(), password.as_deref())?;
+    let schema_path = env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
+    schema_files::load(std::path::Path::new(&schema_path), None)?;
+    if let Ok(value) = env::var("MEDIA_MAX_BYTES") {
+        parse_media_max_bytes(&value)?;
+    }
+    if let Ok(value) = env::var("TRASH_RETENTION_DAYS") {
+        parse_trash_retention_days(&value)?;
+    }
+    let presets = match env::var("MEDIA_PRESETS") {
+        Ok(path) => std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read MEDIA_PRESETS file {path}: {error}"))?,
+        Err(_) => application::media::DEFAULT_PRESETS.to_string(),
+    };
+    let mut media =
+        application::media::MediaStore::new(PathBuf::from("."), 1).with_derivatives(&presets)?;
+    application::s3::S3Config::from_env()?;
+    if let Ok(value) = env::var("MEDIA_SCAN") {
+        media = media.with_scanner(application::media::Scanner::parse(&value)?);
+    }
+    if let Ok(value) = env::var("MEDIA_PUBLIC_URL") {
+        media.with_public_base(&value)?;
+    }
+    switch_from_env("COOKIE_SECURE", true)?;
+    switch_from_env("ENABLE_PUBLIC_HTML", true)?;
+    oidc::OidcConfig::from_env()?;
+    Ok(())
+}
+
+/// `seder init [dir] [--force]`. An unknown flag is an error, not a directory name.
+fn parse_init_args(args: &[String]) -> Result<(PathBuf, bool), String> {
+    const USAGE: &str = "usage: seder init [dir] [--force]";
+    let mut dir: Option<PathBuf> = None;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}'; {USAGE}"));
+            }
+            _ if dir.is_none() => dir = Some(PathBuf::from(arg)),
+            _ => return Err(format!("unexpected argument '{arg}'; {USAGE}")),
+        }
+    }
+    Ok((dir.unwrap_or_else(|| PathBuf::from(".")), force))
+}
+
+/// `seder backup <output.db> [--force]`. An unknown flag is an error, never an output path.
+fn parse_backup_args(args: &[String]) -> Result<(PathBuf, bool), String> {
+    const USAGE: &str = "usage: seder backup <output.db> [--force]";
+    let mut dest: Option<PathBuf> = None;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}'; {USAGE}"));
+            }
+            _ if dest.is_none() => dest = Some(PathBuf::from(arg)),
+            _ => return Err(format!("unexpected argument '{arg}'; {USAGE}")),
+        }
+    }
+    dest.map(|dest| (dest, force))
+        .ok_or_else(|| USAGE.to_string())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
@@ -61,15 +170,8 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             return Ok(());
         }
         Some("init") => {
-            let mut dir = PathBuf::from(".");
-            let mut force = false;
-            for arg in args.iter().skip(2) {
-                if arg == "--force" || arg == "-f" {
-                    force = true;
-                } else {
-                    dir = PathBuf::from(arg);
-                }
-            }
+            // Parse everything before touching the filesystem: a bad flag changes nothing.
+            let (dir, force) = parse_init_args(&args[2..])?;
             init::scaffold(&dir, force)?;
             println!(
                 "Initialised Seder starter project in '{}'.\nNext steps:\n  1. Copy .env.example to .env and set ADMIN_PASSWORD\n  2. Run `seder` and open http://127.0.0.1:3000/admin",
@@ -82,18 +184,8 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             return Ok(());
         }
         Some("backup") => {
-            let mut dest: Option<PathBuf> = None;
-            let mut force = false;
-            for arg in args.iter().skip(2) {
-                if arg == "--force" || arg == "-f" {
-                    force = true;
-                } else if dest.is_none() {
-                    dest = Some(PathBuf::from(arg));
-                } else {
-                    return Err(format!("unexpected backup argument '{arg}'").into());
-                }
-            }
-            let dest = dest.ok_or("usage: seder backup <output.db> [--force]")?;
+            // Parse everything before touching the database or the output path.
+            let (dest, force) = parse_backup_args(&args[2..])?;
             let database_url =
                 env::var("DATABASE_URL").unwrap_or_else(|_| "./data/seder.db".to_string());
             let bytes = storage::sqlite::backup_database(&database_url, &dest, force)?;
@@ -116,14 +208,14 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     }
     let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    // A bad configuration stops the server before the listener, the database, the import,
+    // the bootstrap or the scheduler. Maintenance subcommands are not checked here.
+    if args.len() <= 1 {
+        validate_server_env()?;
+    }
     // Bind and check the bootstrap credentials before anything touches the database.
     // A second instance on a busy port, or with bad credentials, then fails without
     // running the schema check, the bootstrap, workers or the scheduler.
-    if let (Ok(username), Ok(password)) = (env::var("ADMIN_USERNAME"), env::var("ADMIN_PASSWORD")) {
-        if username.trim().is_empty() || password.is_empty() {
-            return Err("ADMIN_USERNAME and ADMIN_PASSWORD must not be empty".into());
-        }
-    }
     // Only the server binds here; maintenance subcommands (migrate, content, ...) run
     // alongside a live server and must not compete for its port.
     let early_listener = if args.len() <= 1 {
@@ -278,23 +370,13 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
 
     // Uploads are stored under MEDIA_PATH; MEDIA_MAX_BYTES caps one file (ADR 0049).
     let media_max_bytes = match env::var("MEDIA_MAX_BYTES") {
-        Ok(value) => value
-            .parse::<usize>()
-            .ok()
-            .filter(|bytes| (1..=100 * 1024 * 1024).contains(bytes))
-            .ok_or("MEDIA_MAX_BYTES must be a byte count between 1 and 104857600")?,
+        Ok(value) => parse_media_max_bytes(&value)?,
         Err(_) => 20 * 1024 * 1024,
     };
     let media_path = env::var("MEDIA_PATH").unwrap_or_else(|_| "./data/media".to_string());
     // Trash retention window in days (ADR 0083); unset disables automatic purging.
     let trash_retention_days = match env::var("TRASH_RETENTION_DAYS") {
-        Ok(value) => Some(
-            value
-                .parse::<u64>()
-                .ok()
-                .filter(|days| *days >= 1)
-                .ok_or("TRASH_RETENTION_DAYS must be a whole number of days, at least 1")?,
-        ),
+        Ok(value) => Some(parse_trash_retention_days(&value)?),
         Err(_) => None,
     };
     // Image derivatives through embedded Murklet; MEDIA_PRESETS names a
@@ -608,7 +690,9 @@ mod subcommand_tests {
     /// Every command word `main` handles is in SUBCOMMANDS, so none is refused as unknown.
     #[test]
     fn every_handled_subcommand_is_accepted() {
-        let source = include_str!("main.rs");
+        // Only the production code: the test modules hold literals that are not commands.
+        let whole = include_str!("main.rs");
+        let source = whole.split("#[cfg(test)]").next().unwrap_or(whole);
         let handled: std::collections::BTreeSet<&str> = source
             .split("Some(\"")
             .skip(1)
@@ -624,5 +708,69 @@ mod subcommand_tests {
             .filter(|word| !SUBCOMMANDS.contains(word))
             .collect();
         assert!(missing.is_empty(), "handled but not accepted: {missing:?}");
+    }
+}
+
+#[cfg(test)]
+mod cli_arg_tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn init_accepts_a_directory_and_force_and_refuses_anything_else() {
+        assert_eq!(
+            parse_init_args(&args(&[])).unwrap(),
+            (PathBuf::from("."), false)
+        );
+        assert_eq!(
+            parse_init_args(&args(&["site", "--force"])).unwrap(),
+            (PathBuf::from("site"), true)
+        );
+        // A mistyped flag must not become the directory name.
+        let typo = parse_init_args(&args(&["--forc"])).unwrap_err();
+        assert!(typo.contains("unknown option '--forc'"), "{typo}");
+        assert!(parse_init_args(&args(&["a", "b"])).is_err());
+    }
+
+    #[test]
+    fn backup_needs_one_output_and_refuses_unknown_flags() {
+        assert_eq!(
+            parse_backup_args(&args(&["out.db", "--force"])).unwrap(),
+            (PathBuf::from("out.db"), true)
+        );
+        // `--forc` must not be written as a file named `--forc`.
+        let typo = parse_backup_args(&args(&["--forc"])).unwrap_err();
+        assert!(typo.contains("unknown option '--forc'"), "{typo}");
+        assert!(parse_backup_args(&args(&[])).is_err());
+        assert!(parse_backup_args(&args(&["a.db", "b.db"])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod startup_env_tests {
+    use super::*;
+
+    #[test]
+    fn media_and_trash_settings_are_checked_before_startup() {
+        assert_eq!(parse_media_max_bytes("1").unwrap(), 1);
+        assert!(parse_media_max_bytes("0").is_err());
+        assert!(parse_media_max_bytes("104857601").is_err());
+        assert!(parse_media_max_bytes("20M").is_err());
+        assert_eq!(parse_trash_retention_days("30").unwrap(), 30);
+        assert!(parse_trash_retention_days("0").is_err());
+        assert!(parse_trash_retention_days("soon").is_err());
+    }
+
+    #[test]
+    fn bootstrap_admin_needs_both_values_and_non_empty_ones() {
+        assert!(check_admin_pair(None, None).is_ok());
+        assert!(check_admin_pair(Some("admin"), Some("secret")).is_ok());
+        assert!(check_admin_pair(Some("admin"), Some("")).is_err());
+        assert!(check_admin_pair(Some(" "), Some("secret")).is_err());
+        assert!(check_admin_pair(Some("admin"), None).is_err());
+        assert!(check_admin_pair(None, Some("secret")).is_err());
     }
 }

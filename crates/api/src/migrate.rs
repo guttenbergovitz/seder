@@ -12,7 +12,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use storage::{AppliedMigration, MigrationRewrite, Repository};
+use storage::{AppliedMigration, MigrationRewrite, Record, Repository};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -159,7 +159,7 @@ pub async fn run_migrations(
     // refused operation does not leave earlier migrations half applied.
     for migration in &pending {
         for op in &migration.spec.operations {
-            check_operation(registry, op)?;
+            check_operation_in(registry, op, &migration.spec.operations)?;
         }
     }
 
@@ -174,10 +174,19 @@ pub async fn run_migrations(
             .collect();
         let mut staged = Staged::load(repository, &types).await?;
         for op in &migration.spec.operations {
-            let (rec_count, trans_count) = apply_operation(&mut staged, op, dry_run)?;
+            let (rec_count, trans_count) = apply_operation(&mut staged, op)?;
             summary.records_updated += rec_count;
             summary.translations_updated += trans_count;
         }
+        // The schema did not change, so the startup check does not look at the stored data.
+        // Refuse the migration here if a rewritten record or translation no longer validates.
+        validate_staged(registry, &staged).map_err(|errors| {
+            format!(
+                "migration '{}' would leave invalid data, nothing was written: {}",
+                migration.id,
+                errors.join("; ")
+            )
+        })?;
         if !dry_run {
             let applied = AppliedMigration {
                 id: migration.id.clone(),
@@ -202,10 +211,66 @@ pub async fn run_migrations(
     Ok(summary)
 }
 
+/// Checks every changed record and translation as the write path would see it: a translation
+/// is validated merged over its base record, as the localisation service does.
+fn validate_staged(registry: &Registry, staged: &Staged) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for record in &staged.records {
+        if !record.changed {
+            continue;
+        }
+        if let Err(found) = schema::validate::validate(&record.record_type, &record.draft, registry)
+        {
+            errors.extend(
+                found
+                    .iter()
+                    .map(|e| format!("{} {}: {}", record.id, e.path, e.message)),
+            );
+        }
+        if let Some(published) = &record.published {
+            if let Err(found) = schema::validate::validate(&record.record_type, published, registry)
+            {
+                errors.extend(
+                    found
+                        .iter()
+                        .map(|e| format!("{} published {}: {}", record.id, e.path, e.message)),
+                );
+            }
+        }
+    }
+    for translation in staged.translations.iter().filter(|t| t.changed) {
+        let Some(record) = staged
+            .records
+            .iter()
+            .find(|r| r.id == translation.record_id)
+        else {
+            continue;
+        };
+        let mut merged = record.draft.as_object().cloned().unwrap_or_default();
+        if let Some(overlay) = translation.data.as_object() {
+            merged.extend(overlay.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if let Err(found) =
+            schema::validate::validate(&record.record_type, &Value::Object(merged), registry)
+        {
+            errors.extend(found.iter().map(|e| {
+                format!(
+                    "{} {} {}: {}",
+                    record.id, translation.locale, e.path, e.message
+                )
+            }));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 fn apply_operation(
     staged: &mut Staged,
     op: &MigrationOp,
-    dry_run: bool,
 ) -> Result<(usize, usize), Box<dyn Error + Send + Sync>> {
     let record_type = op.record_type();
 
@@ -240,9 +305,7 @@ fn apply_operation(
                     }
                     if t_changed {
                         translations_updated += 1;
-                        if !dry_run {
-                            staged.set_translation(translation.idx, t_draft, t_pub);
-                        }
+                        staged.set_translation(translation.idx, t_draft, t_pub);
                     }
                 }
             }
@@ -266,9 +329,7 @@ fn apply_operation(
                     }
                     if t_changed {
                         translations_updated += 1;
-                        if !dry_run {
-                            staged.set_translation(translation.idx, t_draft, t_pub);
-                        }
+                        staged.set_translation(translation.idx, t_draft, t_pub);
                     }
                 }
             }
@@ -321,9 +382,7 @@ fn apply_operation(
                         }
                         if t_changed {
                             translations_updated += 1;
-                            if !dry_run {
-                                staged.set_translation(translation.idx, t_draft, t_pub);
-                            }
+                            staged.set_translation(translation.idx, t_draft, t_pub);
                         }
                     }
                 }
@@ -334,9 +393,7 @@ fn apply_operation(
 
         if record_changed {
             records_updated += 1;
-            if !dry_run {
-                staged.set_record(ri, draft, published);
-            }
+            staged.set_record(ri, draft, published);
         }
     }
 
@@ -355,6 +412,8 @@ struct Staged {
     records: Vec<StagedRecord>,
     translations: Vec<StagedTranslation>,
     translations_by_record: HashMap<String, Vec<usize>>,
+    /// Every record type the migration reads; each keeps its record count checked at apply.
+    types: Vec<String>,
 }
 
 struct StagedRecord {
@@ -364,6 +423,8 @@ struct StagedRecord {
     revision: i64,
     draft: Value,
     published: Option<Value>,
+    /// Published revision as read; apply refuses if a publish or withdrawal happened since.
+    published_revision: Option<i64>,
     changed: bool,
 }
 
@@ -374,6 +435,7 @@ struct StagedTranslation {
     revision: i64,
     data: Value,
     published_data: Option<Value>,
+    published_revision: Option<i64>,
     changed: bool,
 }
 
@@ -395,6 +457,48 @@ impl MigrationOp {
     }
 }
 
+/// Adds one record and its translations to the staged state.
+async fn stage_record(
+    staged: &mut Staged,
+    repository: &dyn Repository,
+    record: Record,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let live = repository.read_published(&record.id).await?;
+    let published_revision = live.as_ref().map(|r| r.revision);
+    let published = live.map(|r| r.data);
+    let translations = repository.list_translations(&record.id).await?;
+    staged.records.push(StagedRecord {
+        id: record.id.clone(),
+        record_type: record.record_type.clone(),
+        revision: record.revision,
+        draft: record.data,
+        published,
+        published_revision,
+        changed: false,
+    });
+    for translation in translations {
+        let idx = staged.translations.len();
+        staged
+            .translations_by_record
+            .entry(record.id.clone())
+            .or_default()
+            .push(idx);
+        staged.translations.push(StagedTranslation {
+            record_id: translation.record_id,
+            locale: translation.locale,
+            revision: translation.revision,
+            data: translation.data,
+            published_data: translation.published_data,
+            published_revision: translation.published_revision,
+            changed: false,
+        });
+    }
+    Ok(())
+}
+
+/// Records read per page while staging a migration.
+const STAGE_PAGE: usize = 1000;
+
 impl Staged {
     async fn load(
         repository: &dyn Repository,
@@ -404,34 +508,39 @@ impl Staged {
             records: Vec::new(),
             translations: Vec::new(),
             translations_by_record: HashMap::new(),
+            types: types
+                .iter()
+                .map(|record_type| record_type.to_string())
+                .collect(),
         };
         for record_type in types {
-            for record in repository.list(record_type, 100_000, 0).await? {
-                let published = repository.read_published(&record.id).await?.map(|r| r.data);
-                let translations = repository.list_translations(&record.id).await?;
-                staged.records.push(StagedRecord {
-                    id: record.id.clone(),
-                    record_type: record.record_type.clone(),
-                    revision: record.revision,
-                    draft: record.data,
-                    published,
-                    changed: false,
-                });
-                for translation in translations {
-                    let idx = staged.translations.len();
-                    staged
-                        .translations_by_record
-                        .entry(record.id.clone())
-                        .or_default()
-                        .push(idx);
-                    staged.translations.push(StagedTranslation {
-                        record_id: translation.record_id,
-                        locale: translation.locale,
-                        revision: translation.revision,
-                        data: translation.data,
-                        published_data: translation.published_data,
-                        changed: false,
-                    });
+            // Page through the whole type: a single capped read would leave every record past the
+            // cap unmigrated while the migration is still recorded as applied. Trashed records
+            // are migrated too, so a restore brings back data in the new shape.
+            let mut offset = 0;
+            loop {
+                let page = repository.list(record_type, STAGE_PAGE, offset).await?;
+                let fetched = page.len();
+                offset += fetched;
+                for record in page {
+                    stage_record(&mut staged, repository, record).await?;
+                }
+                if fetched < STAGE_PAGE {
+                    break;
+                }
+            }
+            let mut offset = 0;
+            loop {
+                let page = repository
+                    .list_trashed(Some(record_type), STAGE_PAGE, offset)
+                    .await?;
+                let fetched = page.len();
+                offset += fetched;
+                for trashed in page {
+                    stage_record(&mut staged, repository, trashed.record).await?;
+                }
+                if fetched < STAGE_PAGE {
+                    break;
                 }
             }
         }
@@ -486,6 +595,7 @@ impl Staged {
                 record_id: translation.record_id.clone(),
                 locale: translation.locale.clone(),
                 expected_revision: translation.revision,
+                expected_published: translation.published_revision,
                 draft: translation.data.clone(),
                 published: translation.published_data.clone(),
             });
@@ -495,8 +605,22 @@ impl Staged {
                 id: record.id.clone(),
                 expected_revision: record.revision
                     + bumps.get(record.id.as_str()).copied().unwrap_or(0),
+                expected_published: record.published_revision,
                 draft: record.draft.clone(),
                 published: record.published.clone(),
+            });
+        }
+        // A record created or removed since the migration read the store would be missed, so
+        // the count of each type is part of the commit.
+        for record_type in &self.types {
+            let expected = self
+                .records
+                .iter()
+                .filter(|r| &r.record_type == record_type)
+                .count();
+            rewrites.push(MigrationRewrite::TypeCount {
+                record_type: record_type.clone(),
+                expected: i64::try_from(expected).unwrap_or(i64::MAX),
             });
         }
         rewrites
@@ -506,9 +630,20 @@ impl Staged {
 /// Rejects an operation that contradicts the schema it runs against. Disabling
 /// `localized` strips overlay values, which is only safe when the schema has
 /// already stopped localising that field.
+#[cfg(test)]
 fn check_operation(
     registry: &Registry,
     op: &MigrationOp,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    check_operation_in(registry, op, &[])
+}
+
+/// `siblings` are the other operations of the same migration. A rename may target a name that
+/// a later operation of the migration renames on, as in `summary -> blurb -> excerpt`.
+fn check_operation_in(
+    registry: &Registry,
+    op: &MigrationOp,
+    siblings: &[MigrationOp],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let record_type = match op {
         MigrationOp::RenameField { record_type, .. }
@@ -518,6 +653,58 @@ fn check_operation(
     let definition = registry
         .get_type(record_type)
         .ok_or_else(|| format!("migration targets unknown content type '{record_type}'"))?;
+    // A migration runs against the schema as it is now, so the field it writes to or converts
+    // must exist there. A misspelt name would otherwise match nothing and still be recorded.
+    match op {
+        MigrationOp::RenameField { from, to, .. } => {
+            if from == to {
+                return Err(
+                    format!("rename of '{record_type}.{from}' to itself does nothing").into(),
+                );
+            }
+            let renamed_on = siblings.iter().any(|other| {
+                matches!(other, MigrationOp::RenameField { from: next, record_type: rt, .. }
+                    if next == to && rt == record_type)
+            });
+            if !definition.fields.contains_key(to) && !renamed_on {
+                return Err(format!(
+                    "rename targets '{record_type}.{to}', which the schema does not define"
+                )
+                .into());
+            }
+            if definition.fields.contains_key(from) {
+                return Err(format!(
+                    "rename moves '{record_type}.{from}' away, but the schema still defines it; remove the field from the schema first"
+                )
+                .into());
+            }
+        }
+        MigrationOp::ConvertField { field, .. } => {
+            if !definition.fields.contains_key(field) {
+                return Err(format!(
+                    "convert targets '{record_type}.{field}', which the schema does not define"
+                )
+                .into());
+            }
+        }
+        MigrationOp::ToggleLocalized { .. } => {}
+    }
+    if let MigrationOp::ToggleLocalized {
+        prefer_locale: Some(locale),
+        ..
+    } = op
+    {
+        let known = registry
+            .locales
+            .as_ref()
+            .is_some_and(|config| config.is_supported(locale));
+        if !known {
+            return Err(format!(
+                "prefer_locale '{locale}' is not a supported locale; nothing was written"
+            )
+            .into());
+        }
+    }
     if let MigrationOp::ToggleLocalized {
         field, localized, ..
     } = op
@@ -714,7 +901,8 @@ collections:
             .unwrap();
         assert!(service.publish_translation(&record.id, "pl").await.unwrap());
 
-        let dir = std::env::temp_dir().join(format!("seder-migrate-chain-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("seder-migrate-chain-rerun-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -763,6 +951,368 @@ operations:
             .unwrap();
         assert_eq!(translation.data["excerpt"], "Stary");
         assert!(translation.data.get("summary").is_none());
+    }
+
+    /// A dry run applies the same chain as a real run, so a conflict that appears only in a later
+    /// operation of the migration is reported by the dry run too.
+    #[tokio::test]
+    async fn dry_run_reports_a_conflict_that_appears_later_in_the_chain() {
+        let v1_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      headline: {type: text}
+"#;
+        let v2_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      subtitle: {type: text}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
+            .await
+            .unwrap();
+        let service = ContentService::new(reg_v1, repo.clone());
+        service
+            .create_draft("articles", json!({"title": "Hello", "headline": "Lead"}))
+            .await
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("seder-migrate-chain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("0001_chain.yaml"),
+            "description: headline to subtitle, then subtitle onto title\noperations:\n  - op: rename_field\n    record_type: articles\n    from: headline\n    to: subtitle\n  - op: rename_field\n    record_type: articles\n    from: subtitle\n    to: title\n",
+        )
+        .unwrap();
+        let migrations = load_migrations(&dir).unwrap();
+        let registry_v2 = Registry::from_yaml(v2_yaml).unwrap();
+
+        assert!(
+            run_migrations(repo.as_ref(), &migrations, &registry_v2, v2_yaml, true)
+                .await
+                .is_err(),
+            "the dry run missed the conflict"
+        );
+        assert!(
+            run_migrations(repo.as_ref(), &migrations, &registry_v2, v2_yaml, false)
+                .await
+                .is_err(),
+            "the real run must refuse the same chain"
+        );
+    }
+
+    /// Staging reads every record of the type, not just the first page of it.
+    #[tokio::test]
+    async fn migration_commit_refuses_a_publish_or_a_create_since_the_read() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let service = ContentService::new(registry, repo.clone());
+        let record = service
+            .create_draft("articles", json!({"title": "Old"}))
+            .await
+            .unwrap();
+        assert!(service.publish(&record.id).await.unwrap());
+        let draft = repo.read(&record.id).await.unwrap().unwrap();
+        let live = repo.read_published(&record.id).await.unwrap().unwrap();
+        let count = repo.list("articles", 100, 0).await.unwrap().len() as i64;
+        let applied = |id: &str| AppliedMigration {
+            id: id.to_string(),
+            checksum: "checksum".to_string(),
+            applied_at: "0".to_string(),
+        };
+        let rewrite = |expected_published| MigrationRewrite::Record {
+            id: record.id.clone(),
+            expected_revision: draft.revision,
+            expected_published,
+            draft: json!({"title": "New"}),
+            published: None,
+        };
+
+        // Unpublished between the read and the commit: refused, nothing recorded.
+        service.unpublish(&record.id).await.unwrap();
+        let refused = repo
+            .apply_migration(&applied("0001_a.yaml"), &[rewrite(Some(live.revision))])
+            .await
+            .unwrap();
+        assert!(
+            !refused,
+            "an unpublish since the read must refuse the migration"
+        );
+        assert!(repo.list_applied_migrations().await.unwrap().is_empty());
+        assert_eq!(
+            repo.read(&record.id).await.unwrap().unwrap().data["title"],
+            "Old"
+        );
+
+        // A record created since the read: the type count no longer matches.
+        service
+            .create_draft("articles", json!({"title": "Late"}))
+            .await
+            .unwrap();
+        let refused = repo
+            .apply_migration(
+                &applied("0002_b.yaml"),
+                &[MigrationRewrite::TypeCount {
+                    record_type: "articles".to_string(),
+                    expected: count,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            !refused,
+            "a create since the read must refuse the migration"
+        );
+
+        // With the state as read, the same commit goes through.
+        let current = repo.list("articles", 100, 0).await.unwrap().len() as i64;
+        let now = repo.read(&record.id).await.unwrap().unwrap();
+        let accepted = repo
+            .apply_migration(
+                &applied("0003_c.yaml"),
+                &[
+                    MigrationRewrite::TypeCount {
+                        record_type: "articles".to_string(),
+                        expected: current,
+                    },
+                    MigrationRewrite::Record {
+                        id: record.id.clone(),
+                        expected_revision: now.revision,
+                        expected_published: None,
+                        draft: json!({"title": "New"}),
+                        published: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(accepted);
+    }
+
+    #[tokio::test]
+    async fn migration_reaches_trashed_and_scheduled_records() {
+        let v1_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      summary: {type: text}
+"#;
+        let v2_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      excerpt: {type: text}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
+            .await
+            .unwrap();
+        let service_v1 = ContentService::new(reg_v1, repo.clone());
+
+        let scheduled = service_v1
+            .create_draft("articles", json!({"title": "Later", "summary": "Old"}))
+            .await
+            .unwrap();
+        let now = application::publication_clock().unwrap();
+        service_v1
+            .change_schedule(
+                &scheduled.id,
+                application::ScheduleChange {
+                    version: 0,
+                    revision: scheduled.revision,
+                    publish_at: Some(now + 3600),
+                    unpublish_at: None,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let trashed = service_v1
+            .create_draft("articles", json!({"title": "Gone", "summary": "Kept"}))
+            .await
+            .unwrap();
+        service_v1.delete_draft(&trashed.id).await.unwrap();
+
+        let dir = std::env::temp_dir().join(format!("seder-migrate-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("0001_rename.yaml"),
+            "description: summary -> excerpt\noperations:\n  - op: rename_field\n    record_type: articles\n    from: summary\n    to: excerpt\n",
+        )
+        .unwrap();
+        let reg_v2 = Arc::new(Registry::from_yaml(v2_yaml).unwrap());
+        let migrations = load_migrations(&dir).unwrap();
+        run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let service = ContentService::new(reg_v2, repo.clone());
+        let trashed_now = repo.read_trashed(&trashed.id).await.unwrap().unwrap();
+        assert_eq!(
+            trashed_now.record.data["excerpt"], "Kept",
+            "the trashed record is migrated"
+        );
+        service.restore_record(&trashed.id).await.unwrap();
+        let restored = repo.read(&trashed.id).await.unwrap().unwrap();
+        assert_eq!(
+            restored.data["excerpt"], "Kept",
+            "restore brings back the migrated data"
+        );
+        assert!(restored.data.get("summary").is_none());
+
+        service.apply_due_schedules(now + 7200).await.unwrap();
+        let live = repo.read_published(&scheduled.id).await.unwrap().unwrap();
+        assert_eq!(
+            live.data["excerpt"], "Old",
+            "the due publish publishes the migrated draft, not the old one"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_rewrites_every_record_past_the_first_page() {
+        let v1_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      headline: {type: text}
+"#;
+        let v2_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      subtitle: {type: text}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
+            .await
+            .unwrap();
+        let service = ContentService::new(reg_v1, repo.clone());
+        let total = STAGE_PAGE + 200;
+        for index in 0..total {
+            service
+                .create_draft(
+                    "articles",
+                    json!({"title": format!("Article {index}"), "headline": format!("H{index}")}),
+                )
+                .await
+                .unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("seder-migrate-pages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("0001_headline_to_subtitle.yaml"),
+            "description: Rename headline to subtitle\noperations:\n  - op: rename_field\n    record_type: articles\n    from: headline\n    to: subtitle\n",
+        )
+        .unwrap();
+        let migrations = load_migrations(&dir).unwrap();
+        let registry_v2 = Registry::from_yaml(v2_yaml).unwrap();
+        let summary = run_migrations(repo.as_ref(), &migrations, &registry_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            summary.records_updated, total,
+            "records past the first page were skipped"
+        );
+        assert!(
+            schema_change::check(repo.as_ref(), &Arc::new(registry_v2), v2_yaml, true)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// A migration whose result does not match the unchanged schema is refused before anything is
+    /// recorded as applied. The startup check does not read the stored data, so only this does.
+    #[tokio::test]
+    async fn migration_that_leaves_invalid_data_is_refused_and_not_recorded() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      views: {type: text}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        schema_change::check(repo.as_ref(), &registry, yaml, false)
+            .await
+            .unwrap();
+        let service = ContentService::new(registry.clone(), repo.clone());
+        let record = service
+            .create_draft("articles", json!({"title": "Hello", "views": "42"}))
+            .await
+            .unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("seder-migrate-invalid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("0001_views_to_integer.yaml"),
+            "description: Convert views to integer\noperations:\n  - op: convert_field\n    record_type: articles\n    field: views\n    to: integer\n",
+        )
+        .unwrap();
+        let migrations = load_migrations(&dir).unwrap();
+
+        let error = run_migrations(repo.as_ref(), &migrations, &registry, yaml, false)
+            .await
+            .expect_err("a text field converted to integer must be refused");
+        assert!(
+            error.to_string().contains("would leave invalid data"),
+            "{error}"
+        );
+        assert!(
+            repo.list_applied_migrations().await.unwrap().is_empty(),
+            "a refused migration was recorded as applied"
+        );
+        let stored = service.preview(&record.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.data["views"],
+            json!("42"),
+            "data changed by a refused migration"
+        );
     }
 
     #[tokio::test]
@@ -976,5 +1526,53 @@ collections:
             prefer_locale: None,
         };
         assert!(check_operation(&registry, &enable).is_ok());
+    }
+
+    #[test]
+    fn operations_naming_unknown_fields_or_locales_are_refused() {
+        let registry = Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      headline: {type: text}
+      price: {type: text}
+"#,
+        )
+        .unwrap();
+        let rename = |from: &str, to: &str| MigrationOp::RenameField {
+            record_type: "articles".into(),
+            from: from.into(),
+            to: to.into(),
+        };
+        // The schema already has `headline`; a rename from `title` to it is valid.
+        assert!(check_operation(&registry, &rename("title", "headline")).is_ok());
+        // A misspelt target matches nothing and must not be recorded as applied.
+        assert!(check_operation(&registry, &rename("title", "headlnie")).is_err());
+        // The source still defined by the schema would lose its data.
+        assert!(check_operation(&registry, &rename("price", "headline")).is_err());
+        assert!(check_operation(&registry, &rename("title", "title")).is_err());
+
+        let convert = |field: &str| MigrationOp::ConvertField {
+            record_type: "articles".into(),
+            field: field.into(),
+            to: super::ConvertTarget::Integer,
+        };
+        assert!(check_operation(&registry, &convert("price")).is_ok());
+        assert!(check_operation(&registry, &convert("pirce")).is_err());
+
+        let locale = |prefer: &str| MigrationOp::ToggleLocalized {
+            record_type: "articles".into(),
+            field: "headline".into(),
+            localized: false,
+            prefer_locale: Some(prefer.into()),
+        };
+        assert!(check_operation(&registry, &locale("pl")).is_ok());
+        assert!(check_operation(&registry, &locale("de")).is_err());
     }
 }

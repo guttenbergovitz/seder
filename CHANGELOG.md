@@ -6,10 +6,81 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.50.0] - 2026-12-20
+
+### Fixed
+
+- A schema reload from Settings checks the stored records without holding the state lock. Before, the lock was held for the whole check, and /health and every other request waited behind it. The lock is taken only to commit, and a reload checked against a schema that another reload has since replaced is refused.
+- The schema checkpoint is written only if the stored hash is still the one the change was read against. Two instances starting or reloading with different schemas no longer overwrite each other silently; the later one is refused and asked to reload or restart. A failed save restores the checkpoint only if it is still the one that was written.
+- Startup and reload need an explicit `ACCEPT_SCHEMA_CHANGE=1` for a changed form, a removed locale or a changed default locale, and for a record type that moved between kinds. Before, these passed silently. Rotating a form's notification address or webhook URL is not a schema change and does not ask.
+- A migration is refused, and nothing is recorded, when a record or translation was published,
+  withdrawn, or a record of its type was created or removed between the read and the commit. Before,
+  a record created in that window kept its old shape while the migration was recorded as applied.
+- A migration is refused, and nothing is recorded as applied, when an operation names a field the
+  schema does not define, a locale that is not supported, or leaves a stored record or translation
+  invalid. The schema check at startup does not read stored data, so this was not caught before.
+- A migration reads every record of a type, not only the first page of 1000. Records past the
+  first page were skipped while the migration was recorded as applied.
+- A dry run applies the whole chain of operations, so a conflict that appears only in a later
+  operation is reported by the dry run as it is by a real run.
+- Discarding a draft clears a scheduled publish of that draft, so it no longer goes live after the
+  discard. A scheduled unpublish of the live revision is kept.
+- A scheduled publish that needs review applies only while its revision is still approved. An
+  approval withdrawn after the due list was read no longer lets the revision go live.
+- Scheduled publishes and expiries update the search index, so a scheduled publish is found by
+  search and a scheduled expiry is no longer found in the published index. The mirror follows only
+  changes that actually applied.
+- A manual publish that needs review applies only while the review of the published revision is
+  approved, checked in the same write. An approval withdrawn during the publish no longer lets an
+  unapproved revision go live.
+- Requesting a review writes only if the review it read is still stored. A decision made while
+  the request was being written is no longer overwritten by a stale request.
+- A role whose stored field rules cannot be parsed is refused instead of losing its field rules,
+  which had exposed hidden fields to that role.
+- Duplicating a record does not copy its hidden or read-only values into the copy; a restricted
+  slug gets a fresh value. Restoring a revision keeps the current values of fields the role may not
+  write, in the admin and the REST API.
+- The editor shows a reference label only for a target the role may read, and lists a "used in"
+  record only if the role may read it, with the fields it may read.
+- A translation save keeps the stored value of each localised field the role may not write, and
+  a write to such a field is refused in GraphQL. The admin editor and REST already refused or
+  ignored these writes, but a save of other fields used to drop the stored value.
+- Creating a localised record checks the locale against the schema's supported locales and the
+  base record against the same type. An unknown locale or a foreign base is refused.
+
+- Schema imports must stay inside the directory of the entry file, after symlinks are resolved.
+  An import such as `../x.yaml` or a symlink pointing outside is refused, so the schema editor
+  cannot list or write files outside the schema tree.
+
+- `seder init` and `seder backup` refuse an unknown option such as `--forc` with a usage error and
+  change nothing. Before, `init --forc` used it as the directory name, and `backup --forc` could
+  write a file named `--forc`.
+### Changed
+
+- The server checks its settings before it binds the port, opens the database, imports
+  `CONTENT_DIR` or bootstraps the admin. Bad `MEDIA_MAX_BYTES`, `TRASH_RETENTION_DAYS`,
+  `MEDIA_PRESETS`, `MEDIA_SCAN`, `MEDIA_PUBLIC_URL`, `COOKIE_SECURE`, `ENABLE_PUBLIC_HTML`,
+  OIDC or S3 settings, an unreadable schema, or a half-set or empty admin pair now stop startup
+  with no side effects.
+- Creating a record with a `locale` requires the schema to declare `locales` with that locale.
+  Schemas without `locales` that sent a locale on create now get a validation error (422 in REST).
+
+- Content import checks identity before writing anything. A bundle item whose ID is not portable,
+  whose ID is held by a record of another type, or whose ID is held by a trashed record is refused
+  in the dry run and in a real import, and the store stays unchanged. Before, such an item could fail
+  partway through the write and leave earlier items behind.
 ## [0.49.0] - 2026-12-20
 
+- Content import validates against the record the write will update. A singleton's bundle item is
+  checked against the stored singleton, so the dry run no longer rejects a slug the real import
+  accepts. A bundle that publishes an item of an approval-workflow type is refused before anything is
+  written, since the import cannot grant the approval.
 ### Added
 
+- Content import checks translation overlays the way saving them does. A fields-mode overlay is
+  validated merged over its base, so a required shared field no longer makes a valid bundle fail.
+  An overlay that sets a shared field, an unsupported or default locale, or a translation of a
+  shared-mode type is refused in the dry run and in a real import.
 - Administrators can see recent webhook and form-notification deliveries at Settings → Webhook
   deliveries: status, attempts and the last error. Payloads, signatures and target URLs are not
   shown (ADR 0091).
@@ -17,8 +88,27 @@ to the product contract.
   or sending webhooks. Search index write failures are now reported by the rebuild, which lists
   every failed row.
 
+- Canonical content files are format version 2. An operator export keeps a record's draft and its
+  live snapshot apart in `data` and `published_data` (and the same for translations), so a draft that
+  has moved past its published version survives export and import. Import still reads version 1 files,
+  where `data` was the only value.
 ### Fixed
 
+- Content import withdraws what the bundle does not publish: `published: false` on a record or
+  translation takes a live version down and keeps the draft. The import summary counts only
+  publications that succeeded.
+- `seder content import --prune` moves live records the bundle does not name to the trash, reports
+  them in a dry run, and refuses when a bundle record still points at one of them. The startup
+  import never prunes.
+- Importing content the store already holds writes nothing: no new revisions and no webhook
+  deliveries. Boot with an unchanged `CONTENT_DIR` no longer republishes every record.
+- A migration rewrites trashed records as well as live ones, so a restore brings back data in the new
+  shape. A schedule follows a migrated record: its due publish publishes the migrated draft, not the
+  revision the migration replaced.
+- Content import writes relations between records of the same bundle. A relation to a record
+  written later (forward, self, cyclic, or to a singleton) is left out of the first write and
+  restored once every record exists. A required relation to such a record is refused before
+  anything is written, because a record cannot be created without it.
 - The singleton editor needs read rights on the singleton, like the collection editor. The design-system
   page needs a signed-in user (it is enabled only with `ENABLE_COMPONENT_CATALOGUE=1`).
 - Relation options in an editor list only the records the signed-in role may read. Before, a
@@ -1478,6 +1568,7 @@ to the product contract.
   for this release.
 
 [Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.47.0...HEAD
+[0.50.0]: https://github.com/guttenbergovitz/seder/compare/v0.49.0...v0.50.0
 [0.47.0]: https://github.com/guttenbergovitz/seder/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/guttenbergovitz/seder/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/guttenbergovitz/seder/compare/v0.44.0...v0.45.0

@@ -254,20 +254,27 @@ pub struct AppliedMigration {
 #[derive(Debug, Clone)]
 pub enum MigrationRewrite {
     /// A translation's draft and, when present, published data. The record's revision moves.
+    /// Refused unless the translation still has `expected_revision` and `expected_published`.
     Translation {
         record_id: String,
         locale: String,
         expected_revision: i64,
+        expected_published: Option<i64>,
         draft: Value,
         published: Option<Value>,
     },
-    /// A record's draft and, when present, published snapshot.
+    /// A record's draft and, when present, published snapshot. Refused unless the record still
+    /// has `expected_revision` and `expected_published`.
     Record {
         id: String,
         expected_revision: i64,
+        expected_published: Option<i64>,
         draft: Value,
         published: Option<Value>,
     },
+    /// Every stored record of a type, trashed ones included, as the migration read them. A record
+    /// created or removed since then would be missed by the migration, so it is refused.
+    TypeCount { record_type: String, expected: i64 },
 }
 
 /// An append-only editorial or administrative audit event (ADR 0072).
@@ -662,6 +669,14 @@ pub trait Repository: Send + Sync {
         review: &ReviewState,
         outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Writes a new request only while the stored review still equals `expected` (`None`: no
+    /// review stored). Returns `false` when the stored review changed since it was read.
+    async fn request_review_state(
+        &self,
+        review: &ReviewState,
+        expected: Option<&ReviewState>,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Writes a decision only while the stored review is still waiting at the same
     /// revision. Returns `false` when another decision or a new request got there first.
     async fn decide_review_state(
@@ -680,11 +695,13 @@ pub trait Repository: Send + Sync {
         id: &str,
         expected: Option<i64>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        self.publish_checked(id, expected, Vec::new(), None, Vec::new())
+        self.publish_checked(id, expected, Vec::new(), None, Vec::new(), false)
             .await
     }
     /// Publishes the revision `expected` names, and stores `outbox` in the same
-    /// transaction. Nothing is stored when the publish is refused.
+    /// transaction. Nothing is stored when the publish is refused. With `require_approval`,
+    /// the publish applies only while the review of `expected` is approved, checked in the
+    /// same transaction; without an `expected` revision that check always refuses.
     async fn publish_checked(
         &self,
         id: &str,
@@ -692,6 +709,7 @@ pub trait Repository: Send + Sync {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Replaces one unit of claims: a record's (`locale` of `None`) or a translation's
     /// for `locale`, in one source. Used by the startup backfill.
@@ -740,7 +758,9 @@ pub trait Repository: Send + Sync {
         limit: i64,
     ) -> Result<Vec<DuePublication>, Box<dyn Error + Send + Sync>>;
     /// Applies one due publish or expiry, and stores `outbox` in the same transaction
-    /// when the change applies.
+    /// when the change applies. With `require_approval`, a publish applies only while the
+    /// review of the scheduled revision is approved, checked in that same transaction.
+    /// Returns `false` when nothing applied.
     async fn apply_due_publication(
         &self,
         due: &DuePublication,
@@ -748,6 +768,7 @@ pub trait Repository: Send + Sync {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn fail_due_publication(
         &self,
@@ -788,11 +809,16 @@ pub trait Repository: Send + Sync {
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
     async fn get_metadata(&self, key: &str)
         -> Result<Option<String>, Box<dyn Error + Send + Sync>>;
-    async fn set_schema_checkpoint(
+    /// Writes the schema checkpoint (hash, definition and form settings) only if the stored
+    /// hash is still `expected` (`None` means no hash is stored). Returns `false`, and writes
+    /// nothing, when another instance has recorded a different schema since it was read.
+    async fn set_schema_checkpoint_if(
         &self,
+        expected: Option<&str>,
         hash: &str,
         definition: &str,
-    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+        forms: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn set_metadata(
         &self,
         key: &str,
@@ -1502,6 +1528,319 @@ pub(crate) async fn check_publication_lifecycle(repo: &dyn Repository) {
         .is_empty());
 }
 
+/// A review-gated scheduled publish applies only while the scheduled revision is approved at the
+/// moment of the write, so a revoked approval between the check and the apply is not published.
+#[cfg(test)]
+pub(crate) async fn check_scheduled_publish_needs_approval_at_apply(repo: &dyn Repository) {
+    use serde_json::json;
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Live"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let id = record.id.as_str();
+    assert!(repo.publish(id).await.unwrap());
+    let edited = repo
+        .update(
+            id,
+            &UpdateRecord {
+                data: json!({"title": "Pending"}),
+            },
+        )
+        .await
+        .unwrap();
+    let state = repo
+        .publication(&[id.to_string()])
+        .await
+        .unwrap()
+        .remove(id)
+        .unwrap();
+    assert!(repo
+        .change_schedule(
+            id,
+            ScheduleChange {
+                version: state.schedule.version,
+                revision: edited.revision,
+                publish_at: Some(500),
+                unpublish_at: None,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap());
+    let review = |status| ReviewState {
+        record_id: id.to_string(),
+        revision: edited.revision,
+        status,
+        requested_by: Some("author".into()),
+        decided_by: None,
+        note: None,
+        updated_at: "1".into(),
+    };
+    repo.set_review_state(&review(ReviewStatus::Approved), Vec::new())
+        .await
+        .unwrap();
+    let due = repo.due_publications(500, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+
+    // Approval is withdrawn after the due list was read: the apply must refuse.
+    repo.set_review_state(&review(ReviewStatus::InReview), Vec::new())
+        .await
+        .unwrap();
+    assert!(!repo
+        .apply_due_publication(&due[0], 500, Vec::new(), None, Vec::new(), true)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.read_published(id).await.unwrap().unwrap().data,
+        json!({"title": "Live"})
+    );
+    assert!(repo.publication(&[id.to_string()]).await.unwrap()[id]
+        .schedule
+        .is_active());
+
+    // Approved again: the same schedule applies.
+    repo.set_review_state(&review(ReviewStatus::Approved), Vec::new())
+        .await
+        .unwrap();
+    assert!(repo
+        .apply_due_publication(&due[0], 500, Vec::new(), None, Vec::new(), true)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.read_published(id).await.unwrap().unwrap().data,
+        json!({"title": "Pending"})
+    );
+}
+
+/// A review-gated publish applies only while the review of the revision it names is approved,
+/// checked in the same write, so an approval withdrawn after the application's check is not used.
+#[cfg(test)]
+pub(crate) async fn check_publish_needs_approval_at_write(repo: &dyn Repository) {
+    use serde_json::json;
+    let created = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "First"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let id = created.id.as_str();
+    let review = |revision, status| ReviewState {
+        record_id: id.to_string(),
+        revision,
+        status,
+        requested_by: Some("author".into()),
+        decided_by: None,
+        note: None,
+        updated_at: "1".into(),
+    };
+    repo.set_review_state(
+        &review(created.revision, ReviewStatus::Approved),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert!(repo
+        .publish_checked(
+            id,
+            Some(created.revision),
+            Vec::new(),
+            None,
+            Vec::new(),
+            true
+        )
+        .await
+        .unwrap());
+
+    let edited = repo
+        .update(
+            id,
+            &UpdateRecord {
+                data: json!({"title": "Second"}),
+            },
+        )
+        .await
+        .unwrap();
+    repo.set_review_state(&review(edited.revision, ReviewStatus::InReview), Vec::new())
+        .await
+        .unwrap();
+    assert!(!repo
+        .publish_checked(
+            id,
+            Some(edited.revision),
+            Vec::new(),
+            None,
+            Vec::new(),
+            true
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.read_published(id).await.unwrap().unwrap().data,
+        json!({"title": "First"}),
+        "an unapproved revision went live"
+    );
+
+    // Without a named revision the approval cannot be established, so the publish is refused.
+    repo.set_review_state(&review(edited.revision, ReviewStatus::Approved), Vec::new())
+        .await
+        .unwrap();
+    assert!(!repo
+        .publish_checked(id, None, Vec::new(), None, Vec::new(), true)
+        .await
+        .unwrap());
+    assert!(repo
+        .publish_checked(
+            id,
+            Some(edited.revision),
+            Vec::new(),
+            None,
+            Vec::new(),
+            true
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.read_published(id).await.unwrap().unwrap().data,
+        json!({"title": "Second"})
+    );
+}
+
+/// A request is written only while the review it was based on is still stored, so a decision
+/// made after the request read the review is not overwritten by it.
+#[cfg(test)]
+pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
+    let waiting = ReviewState {
+        record_id: "rec-request".into(),
+        revision: 3,
+        status: ReviewStatus::InReview,
+        requested_by: Some("author".into()),
+        decided_by: None,
+        note: None,
+        updated_at: "10".into(),
+    };
+    // No review stored yet: the first request lands, a second one that also expected none does not.
+    assert!(repo
+        .request_review_state(&waiting, None, Vec::new())
+        .await
+        .unwrap());
+    assert!(!repo
+        .request_review_state(&waiting, None, Vec::new())
+        .await
+        .unwrap());
+
+    // A request that read `waiting` and an approval that lands before the request writes:
+    // the stale request is refused and the approval stands.
+    let mut approved = waiting.clone();
+    approved.status = ReviewStatus::Approved;
+    approved.decided_by = Some("editor".into());
+    approved.updated_at = "11".into();
+    assert!(repo
+        .decide_review_state(&approved, Vec::new())
+        .await
+        .unwrap());
+    let mut again = waiting.clone();
+    again.updated_at = "12".into();
+    assert!(!repo
+        .request_review_state(&again, Some(&waiting), Vec::new())
+        .await
+        .unwrap());
+    let stored = repo.review_state("rec-request").await.unwrap().unwrap();
+    assert_eq!(stored.status, ReviewStatus::Approved);
+    assert_eq!(stored.decided_by.as_deref(), Some("editor"));
+
+    // Read again after the decision: the request lands and replaces it.
+    assert!(repo
+        .request_review_state(&again, Some(&approved), Vec::new())
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.review_state("rec-request")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ReviewStatus::InReview
+    );
+}
+
+/// Discarding the draft drops a scheduled publish of the discarded revision, and keeps a scheduled
+/// unpublish of the live revision.
+#[cfg(test)]
+pub(crate) async fn check_discard_drops_only_the_scheduled_publish(repo: &dyn Repository) {
+    use serde_json::json;
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Live"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let id = record.id.as_str();
+    assert!(repo.publish(id).await.unwrap());
+    let edited = repo
+        .update(
+            id,
+            &UpdateRecord {
+                data: json!({"title": "Pending"}),
+            },
+        )
+        .await
+        .unwrap();
+    let state = repo
+        .publication(&[id.to_string()])
+        .await
+        .unwrap()
+        .remove(id)
+        .unwrap();
+    assert!(repo
+        .change_schedule(
+            id,
+            ScheduleChange {
+                version: state.schedule.version,
+                revision: edited.revision,
+                publish_at: Some(500),
+                unpublish_at: Some(900),
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap());
+    assert!(repo.discard_draft(id).await.unwrap());
+    let after = repo
+        .publication(&[id.to_string()])
+        .await
+        .unwrap()
+        .remove(id)
+        .unwrap();
+    assert_eq!(
+        after.schedule.publish_at, None,
+        "discard left the scheduled publish"
+    );
+    assert_eq!(
+        after.schedule.revision, None,
+        "discard left the scheduled revision"
+    );
+    assert_eq!(
+        after.schedule.unpublish_at,
+        Some(900),
+        "discard dropped the live unpublish"
+    );
+    assert!(repo.due_publications(500, 10).await.unwrap().is_empty());
+}
+
 /// Shared scheduling check for both backends (ADR 0047).
 #[cfg(test)]
 pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
@@ -1559,12 +1898,12 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     assert!(!due[0].expires);
     assert_eq!(due[0].data, Some(json!({"title": "Pinned"})));
     assert!(repo
-        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new())
+        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new(), false)
         .await
         .unwrap());
     // Applying the same action twice does nothing.
     assert!(!repo
-        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new())
+        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new(), false)
         .await
         .unwrap());
     let published = repo.read_published(id).await.unwrap().unwrap();
@@ -1578,7 +1917,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     let due = repo.due_publications(200, 10).await.unwrap();
     assert!(due[0].expires);
     assert!(repo
-        .apply_due_publication(&due[0], 200, Vec::new(), None, Vec::new())
+        .apply_due_publication(&due[0], 200, Vec::new(), None, Vec::new(), false)
         .await
         .unwrap());
     assert!(repo.read_published(id).await.unwrap().is_none());
@@ -1593,7 +1932,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     let due = repo.due_publications(500, 10).await.unwrap();
     assert_eq!(due.len(), 1);
     assert!(due[0].expires);
-    repo.apply_due_publication(&due[0], 500, Vec::new(), None, Vec::new())
+    repo.apply_due_publication(&due[0], 500, Vec::new(), None, Vec::new(), false)
         .await
         .unwrap();
     let after = state(repo, &late.id).await;
@@ -2028,6 +2367,58 @@ pub(crate) async fn verify_reset_link_and_recovery_end_api_tokens(repo: &dyn Rep
 }
 
 #[cfg(test)]
+pub(crate) async fn verify_schema_checkpoint_compare_and_set(repo: &dyn Repository) {
+    // Starts from whatever the store holds, so it works on a shared database too.
+    let stored = repo.get_metadata("schema_hash").await.unwrap();
+    assert!(repo
+        .set_schema_checkpoint_if(stored.as_deref(), "h1", "{\"v\":1}", "[]")
+        .await
+        .unwrap());
+    // A checkpoint read from a state that is no longer stored is refused and writes nothing.
+    assert!(!repo
+        .set_schema_checkpoint_if(Some("never-stored"), "h2", "{\"v\":2}", "[\"x\"]")
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get_metadata("schema_hash").await.unwrap().as_deref(),
+        Some("h1")
+    );
+    assert_eq!(
+        repo.get_metadata("schema_forms").await.unwrap().as_deref(),
+        Some("[]")
+    );
+
+    assert!(repo
+        .set_schema_checkpoint_if(Some("h1"), "h2", "{\"v\":2}", "[\"x\"]")
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get_metadata("schema_hash").await.unwrap().as_deref(),
+        Some("h2")
+    );
+    assert_eq!(
+        repo.get_metadata("schema_definition")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("{\"v\":2}")
+    );
+    assert_eq!(
+        repo.get_metadata("schema_forms").await.unwrap().as_deref(),
+        Some("[\"x\"]")
+    );
+
+    assert!(!repo
+        .set_schema_checkpoint_if(Some("h1"), "h3", "{}", "[]")
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get_metadata("schema_hash").await.unwrap().as_deref(),
+        Some("h2")
+    );
+}
+
+#[cfg(test)]
 pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository) {
     use crate::WebhookDelivery;
     use serde_json::json;
@@ -2062,7 +2453,8 @@ pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository)
             Some(created.revision + 1),
             Vec::new(),
             None,
-            vec![row("stale")]
+            vec![row("stale")],
+            false
         )
         .await
         .unwrap());
@@ -2078,7 +2470,8 @@ pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository)
             Some(created.revision),
             Vec::new(),
             None,
-            vec![row("applied")]
+            vec![row("applied")],
+            false
         )
         .await
         .unwrap());
@@ -2114,12 +2507,14 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
         MigrationRewrite::Record {
             id: ids[0].0.clone(),
             expected_revision: ids[0].1,
+            expected_published: None,
             draft: json!({"title": "Renamed"}),
             published: None,
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
             expected_revision: ids[1].1 + 7,
+            expected_published: None,
             draft: json!({"title": "Stale"}),
             published: None,
         },
@@ -2135,12 +2530,14 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
         MigrationRewrite::Record {
             id: ids[0].0.clone(),
             expected_revision: ids[0].1,
+            expected_published: None,
             draft: json!({"title": "Renamed"}),
             published: None,
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
             expected_revision: ids[1].1,
+            expected_published: None,
             draft: json!({"title": "Also renamed"}),
             published: None,
         },

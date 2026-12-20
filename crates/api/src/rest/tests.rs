@@ -15,6 +15,9 @@ async fn setup() -> (Router, Arc<dyn Repository>, String, String, String) {
     let registry = Arc::new(
         Registry::from_yaml(
             r#"
+locales:
+  default: en
+  supported: [en, pl]
 collections:
   articles:
     name: Articles

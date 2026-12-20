@@ -8,6 +8,7 @@ mod media;
 mod publication;
 mod read;
 mod review;
+pub use drafts::is_portable_record_id;
 pub use review::ReviewDecision;
 mod search;
 mod trash;

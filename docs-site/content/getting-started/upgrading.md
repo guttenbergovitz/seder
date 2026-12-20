@@ -35,7 +35,7 @@ with the content in the database. The outcome is one of four:
 | --- | --- | --- |
 | Unchanged | The schema matches. | Starts. |
 | Accepted | Only compatible changes: new optional fields or types, labels, layout, help text. | Starts, and prints a report of the changes. |
-| Needs acknowledgement | A field or type that holds values has been removed. The values stay in storage but are no longer editable. | Stops, unless `ACCEPT_SCHEMA_CHANGE=1` is set. |
+| Needs acknowledgement | A field or type that holds values has been removed; a record type moved between collection, singleton, taxonomy and component; a locale was removed or the default locale changed; or a form changed. Removed values stay in storage but are no longer editable. | Stops, unless `ACCEPT_SCHEMA_CHANGE=1` is set. |
 | Refused | Stored values do not fit the new rules, for example a field became required and some records are blank. | Stops. `ACCEPT_SCHEMA_CHANGE` does not override this. |
 
 A first start, or a schema recorded before the current checking rules, is recorded
@@ -89,6 +89,17 @@ seder migrate --dir ./migrations
 
 The `toggle_localized` operation depends on localisation, which is currently blocked by
 the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
+
+## Upgrading to 0.50.0
+
+Minor release. No new environment variable. Check these before you upgrade:
+
+- **Schema changes ask for acknowledgement more often.** A changed form, a removed locale, a changed default locale, or a record type that moved between collection, singleton, taxonomy and component now stops startup unless `ACCEPT_SCHEMA_CHANGE=1` is set. Rotating a form's notification address or webhook URL does not.
+- **Two instances, one schema.** The schema checkpoint is written only if the stored one is the one the change was read against. An instance that starts or reloads a different schema after another instance recorded one stops with a message to reload or restart.
+- **Command-line options.** `seder init` and `seder backup` refuse an unknown option with a usage error. A script that passed a misspelled option now fails.
+- **Startup checks.** Bad settings, an unreadable schema or a half-set admin pair stop the server before it binds the port.
+- **Content import.** Export format 2 keeps drafts and live snapshots apart. Format 1 files still import. `seder content import --prune` moves records absent from the bundle to the trash, and an unpublished bundle item is withdrawn. Run `--dry-run` first.
+- **Migrations.** A migration is refused, and records nothing, if content was published, withdrawn, created or removed while it ran. Run it again.
 
 ## Upgrading to 0.49.0
 

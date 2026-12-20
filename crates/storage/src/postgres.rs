@@ -820,6 +820,7 @@ async fn rewrite_record_in(
     transaction: &Transaction<'_>,
     id: &str,
     expected_revision: i64,
+    expected_published: Option<Option<i64>>,
     draft_json: &str,
     published_json: Option<&str>,
     now: &str,
@@ -836,13 +837,24 @@ async fn rewrite_record_in(
         // A newer edit landed after the migration read the record; leave it alone.
         return Ok(false);
     }
-    // A rewrite is a new revision: approvals, review requests and schedules made for the old
-    // content no longer match, so they must be made again.
+    if expected_published.is_some_and(|expected| published_revision.map(i64::from) != expected) {
+        // Published or withdrawn since the migration read it.
+        return Ok(false);
+    }
+    // A rewrite is a new revision: approvals and review requests made for the old content no
+    // longer match, so they must be made again. A schedule pinned to the old revision follows
+    // the rewrite, so the due publish takes the migrated draft rather than the old one.
     let next = revision + 1;
     transaction
         .execute(
             "UPDATE records SET data = $1, updated_at = $2, revision = $3 WHERE id = $4",
             &[&draft_json, &now, &next, &id],
+        )
+        .await?;
+    transaction
+        .execute(
+            "UPDATE records SET scheduled_revision = $1 WHERE id = $2 AND scheduled_revision = $3",
+            &[&next, &id, &revision],
         )
         .await?;
     transaction
@@ -870,15 +882,30 @@ async fn rewrite_record_in(
 /// Writes a translation snapshot inside an open transaction and bumps the record revision,
 /// since translation edits bump it too. `Ok(false)` when the translation is not at
 /// `expected_revision`; nothing is written then.
+#[allow(clippy::too_many_arguments)] // the migration check adds one expectation
 async fn rewrite_translation_in(
     transaction: &Transaction<'_>,
     record_id: &str,
     locale: &str,
     expected_revision: i64,
+    expected_published: Option<Option<i64>>,
     draft_json: &str,
     published_json: Option<&str>,
     now: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let published_now: Option<Option<i32>> = transaction
+        .query_opt(
+            "SELECT published_revision FROM record_translations WHERE record_id = $1 AND locale = $2 FOR UPDATE",
+            &[&record_id, &locale],
+        )
+        .await?
+        .map(|row| row.get(0));
+    if expected_published
+        .is_some_and(|expected| published_now.map(|rev| rev.map(i64::from)) != Some(expected))
+    {
+        // Published or withdrawn since the migration read it.
+        return Ok(false);
+    }
     let changed = transaction
         .execute(
             "UPDATE record_translations
@@ -1423,6 +1450,74 @@ impl Repository for PostgresRepository {
         Ok(changed == 1)
     }
 
+    async fn request_review_state(
+        &self,
+        review: &ReviewState,
+        expected: Option<&ReviewState>,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let revision = review.revision as i32;
+        let status = review.status.as_str();
+        let changed = match expected {
+            None => {
+                transaction
+                    .execute(
+                        "INSERT INTO record_reviews
+                            (record_id, revision, status, requested_by, decided_by, note, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7)
+                         ON CONFLICT (record_id) DO NOTHING",
+                        &[
+                            &review.record_id,
+                            &revision,
+                            &status,
+                            &review.requested_by,
+                            &review.decided_by,
+                            &review.note,
+                            &review.updated_at,
+                        ],
+                    )
+                    .await?
+            }
+            Some(expected) => {
+                let expected_revision = expected.revision as i32;
+                let expected_status = expected.status.as_str();
+                transaction
+                    .execute(
+                        "UPDATE record_reviews SET
+                            revision = $2, status = $3, requested_by = $4, decided_by = $5,
+                            note = $6, updated_at = $7
+                         WHERE record_id = $1 AND revision = $8 AND status = $9 AND updated_at = $10",
+                        &[
+                            &review.record_id,
+                            &revision,
+                            &status,
+                            &review.requested_by,
+                            &review.decided_by,
+                            &review.note,
+                            &review.updated_at,
+                            &expected_revision,
+                            &expected_status,
+                            &expected.updated_at,
+                        ],
+                    )
+                    .await?
+            }
+        };
+        if changed == 1 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(changed == 1)
+    }
+
     async fn set_review_state(
         &self,
         review: &ReviewState,
@@ -1512,6 +1607,7 @@ impl Repository for PostgresRepository {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut conn = self.pool.get().await;
@@ -1521,6 +1617,21 @@ impl Repository for PostgresRepository {
             .start()
             .await?;
         check_relation_targets(&transaction, references).await?;
+        if require_approval {
+            // FOR SHARE keeps a concurrent decision from moving the review off `approved`
+            // until this transaction commits.
+            let approved = transaction
+                .query_opt(
+                    "SELECT 1 FROM record_reviews
+                     WHERE record_id = $1 AND revision = $2::BIGINT AND status = 'approved' FOR SHARE",
+                    &[&id, &expected],
+                )
+                .await?
+                .is_some();
+            if !approved {
+                return Ok(false);
+            }
+        }
         let changed = transaction
             .execute(
                 &format!(
@@ -1590,6 +1701,15 @@ impl Repository for PostgresRepository {
                 "INSERT INTO slug_claims (record_type, scope, locale, field, value, source, record_id)
                  SELECT record_type, scope, locale, field, value, 'draft', record_id FROM slug_claims
                  WHERE record_id = $1 AND scope = 'record' AND source = 'published'",
+                &[&id],
+            )
+            .await?;
+        transaction
+            .execute(
+                &format!(
+                    "UPDATE records SET {} WHERE id = $1 AND publish_at IS NOT NULL",
+                    schedule::DROP_PUBLISH
+                ),
                 &[&id],
             )
             .await?;
@@ -1726,6 +1846,7 @@ impl Repository for PostgresRepository {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let mut conn = self.pool.get().await;
         let transaction = conn
@@ -1751,6 +1872,25 @@ impl Repository for PostgresRepository {
             changed
         } else {
             check_relation_targets(&transaction, references).await?;
+            if require_approval {
+                // FOR SHARE keeps a concurrent decision from moving the review off `approved`
+                // until this transaction commits.
+                let approved = transaction
+                    .query_opt(
+                        "SELECT 1 FROM record_reviews
+                         WHERE record_id = $1 AND revision = $2 AND status = 'approved' FOR SHARE",
+                        &[
+                            &due.id,
+                            &due.revision
+                                .and_then(|revision| i32::try_from(revision).ok()),
+                        ],
+                    )
+                    .await?
+                    .is_some();
+                if !approved {
+                    return Ok(false);
+                }
+            }
             let changed = transaction
                 .execute(
                     &schedule::PUBLISH.replace('?', "$"),
@@ -1898,18 +2038,46 @@ impl Repository for PostgresRepository {
         }
     }
 
-    async fn set_schema_checkpoint(
+    async fn set_schema_checkpoint_if(
         &self,
+        expected: Option<&str>,
         hash: &str,
         definition: &str,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.pool.get().await;
-        conn.execute(
-            "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', $1), ('schema_definition', $2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            &[&hash, &definition],
-        ).await?;
-        Ok(())
+        forms: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        // Serialises checkpoint writers; the row may not exist yet, so a row lock cannot.
+        transaction
+            .query_one(
+                "SELECT pg_advisory_xact_lock(hashtext('seder.schema_checkpoint'))",
+                &[],
+            )
+            .await?;
+        let stored: Option<String> = transaction
+            .query_opt(
+                "SELECT value FROM schema_metadata WHERE key = 'schema_hash'",
+                &[],
+            )
+            .await?
+            .map(|row| row.get(0));
+        if stored.as_deref() != expected {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        transaction
+            .execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', $1), ('schema_definition', $2), ('schema_forms', $3)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                &[&hash, &definition, &forms],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
     }
 
     async fn set_metadata(
@@ -3004,27 +3172,26 @@ impl Repository for PostgresRepository {
                 &[&role_slug],
             )
             .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let rules_json: String = row.get(9);
-                let field_rules: BTreeMap<String, FieldAccess> =
-                    serde_json::from_str(&rules_json).unwrap_or_default();
-                RolePermission {
-                    role_slug: row.get(0),
-                    record_type: row.get(1),
-                    create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
-                    read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
-                    update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
-                    delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
-                    publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
-                    approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
-                    request_review_scope: AccessScope::parse(&row.get::<_, String>(8))
-                        .unwrap_or_default(),
-                    field_rules,
-                }
-            })
-            .collect())
+        let mut permissions = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rules_json: String = row.get(9);
+            // A stored rule set that does not parse must refuse the role, not drop its field rules.
+            let field_rules: BTreeMap<String, FieldAccess> = serde_json::from_str(&rules_json)?;
+            permissions.push(RolePermission {
+                role_slug: row.get(0),
+                record_type: row.get(1),
+                create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
+                read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
+                update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
+                delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
+                publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
+                approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
+                request_review_scope: AccessScope::parse(&row.get::<_, String>(8))
+                    .unwrap_or_default(),
+                field_rules,
+            });
+        }
+        Ok(permissions)
     }
 
     async fn get_role_permission(
@@ -3042,23 +3209,23 @@ impl Repository for PostgresRepository {
                 &[&role_slug, &record_type],
             )
             .await?;
-        Ok(row.map(|row| {
-            let rules_json: String = row.get(9);
-            let field_rules: BTreeMap<String, FieldAccess> =
-                serde_json::from_str(&rules_json).unwrap_or_default();
-            RolePermission {
-                role_slug: row.get(0),
-                record_type: row.get(1),
-                create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
-                read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
-                update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
-                delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
-                publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
-                approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
-                request_review_scope: AccessScope::parse(&row.get::<_, String>(8))
-                    .unwrap_or_default(),
-                field_rules,
-            }
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let rules_json: String = row.get(9);
+        // A stored rule set that does not parse must refuse the role, not drop its field rules.
+        let field_rules: BTreeMap<String, FieldAccess> = serde_json::from_str(&rules_json)?;
+        Ok(Some(RolePermission {
+            role_slug: row.get(0),
+            record_type: row.get(1),
+            create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
+            read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
+            update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
+            delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
+            publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
+            approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
+            request_review_scope: AccessScope::parse(&row.get::<_, String>(8)).unwrap_or_default(),
+            field_rules,
         }))
     }
 
@@ -3705,6 +3872,7 @@ impl Repository for PostgresRepository {
             &transaction,
             id,
             expected_revision,
+            None,
             &draft_json,
             published_json.as_deref(),
             &now,
@@ -3738,6 +3906,7 @@ impl Repository for PostgresRepository {
             record_id,
             locale,
             expected_revision,
+            None,
             &draft_json,
             published_json.as_deref(),
             &now,
@@ -3763,10 +3932,24 @@ impl Repository for PostgresRepository {
             .await?;
         for rewrite in rewrites {
             let written = match rewrite {
+                MigrationRewrite::TypeCount {
+                    record_type,
+                    expected,
+                } => {
+                    let count: i64 = transaction
+                        .query_one(
+                            "SELECT COUNT(*) FROM records WHERE type = $1",
+                            &[record_type],
+                        )
+                        .await?
+                        .get(0);
+                    count == *expected
+                }
                 MigrationRewrite::Translation {
                     record_id,
                     locale,
                     expected_revision,
+                    expected_published,
                     draft,
                     published,
                 } => {
@@ -3775,6 +3958,7 @@ impl Repository for PostgresRepository {
                         record_id,
                         locale,
                         *expected_revision,
+                        Some(*expected_published),
                         &serde_json::to_string(draft)?,
                         published
                             .as_ref()
@@ -3788,6 +3972,7 @@ impl Repository for PostgresRepository {
                 MigrationRewrite::Record {
                     id,
                     expected_revision,
+                    expected_published,
                     draft,
                     published,
                 } => {
@@ -3795,6 +3980,7 @@ impl Repository for PostgresRepository {
                         &transaction,
                         id,
                         *expected_revision,
+                        Some(*expected_published),
                         &serde_json::to_string(draft)?,
                         published
                             .as_ref()
@@ -4125,7 +4311,8 @@ mod tests {
                 Some(source.revision),
                 references(),
                 None,
-                Vec::new()
+                Vec::new(),
+                false
             )
             .await
             .unwrap());
@@ -4145,6 +4332,7 @@ mod tests {
                 references(),
                 None,
                 Vec::new(),
+                false,
             )
             .await
             .unwrap_err();
@@ -4173,8 +4361,58 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn corrupt_field_rules_refuse_the_role_instead_of_dropping_them() {
+        let repo = test_repo().await;
+        let now = PostgresRepository::now().unwrap();
+        repo.upsert_role(RoleDefinition {
+            slug: "editor-lite".into(),
+            name: "Editor lite".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        repo.upsert_role_permission(RolePermission {
+            role_slug: "editor-lite".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::All,
+            read_scope: AccessScope::All,
+            update_scope: AccessScope::All,
+            delete_scope: AccessScope::None,
+            publish_scope: AccessScope::None,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: BTreeMap::from([("salary".to_string(), FieldAccess::Hidden)]),
+        })
+        .await
+        .unwrap();
+        repo.pool
+            .get()
+            .await
+            .execute(
+                "UPDATE role_permissions SET field_rules = '{\"salary\": \"hiden\"}' WHERE role_slug = 'editor-lite'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(repo
+            .get_role_permission("editor-lite", "articles")
+            .await
+            .is_err());
+        assert!(repo.list_role_permissions("editor-lite").await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn schedules_publish_pinned_revisions_and_expire_once() {
         crate::check_schedule_lifecycle(&test_repo().await).await;
+        crate::check_discard_drops_only_the_scheduled_publish(&test_repo().await).await;
+        crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
+        crate::check_publish_needs_approval_at_write(&test_repo().await).await;
+        crate::check_request_review_is_conditional(&test_repo().await).await;
     }
 
     #[tokio::test]
@@ -4275,11 +4513,15 @@ mod tests {
         let result = repo.get_metadata("schema_hash").await.unwrap();
         assert_eq!(result, Some("abc123".to_string()));
 
-        repo.set_schema_checkpoint("def456", "{}").await.unwrap();
+        assert!(repo
+            .set_schema_checkpoint_if(Some("abc123"), "def456", "{}", "[]")
+            .await
+            .unwrap());
         let hash = repo.get_metadata("schema_hash").await.unwrap();
         let definition = repo.get_metadata("schema_definition").await.unwrap();
         assert_eq!(hash.as_deref(), Some("def456"));
         assert_eq!(definition.as_deref(), Some("{}"));
+        crate::verify_schema_checkpoint_compare_and_set(&repo).await;
     }
 
     #[tokio::test]
