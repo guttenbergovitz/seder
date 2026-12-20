@@ -12,6 +12,8 @@ to the product contract.
 
 ### Fixed
 
+- The development compose file no longer starts with the administrator password `admin`. `docker compose up` now requires `ADMIN_PASSWORD` in the environment or in `docker/.env`.
+
 - Import dry run models the write for slugs. A bundle without a slug over an existing record keeps the stored slug, and a generated slug is disambiguated, so a dry run no longer refuses what the import accepts.
 
 - Delivered and failed webhook deliveries are removed 30 days after their last update, so the queue no longer grows without limit. Pending deliveries are kept.
