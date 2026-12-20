@@ -2113,6 +2113,60 @@ collections:
 }
 
 #[tokio::test]
+async fn withdrawal_webhooks_carry_the_published_revision_not_the_draft() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+webhooks:
+  - name: hook
+    url: "https://hooks.example.test/hook"
+    events: [record.unpublished, record.deleted]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let article = service
+        .create_draft("articles", json!({"title": "Published title"}))
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    // The draft moves on; the withdrawal event must still describe what was live.
+    service
+        .update_draft(&article.id, json!({"title": "Unpublished draft title"}))
+        .await
+        .unwrap();
+
+    assert!(service.unpublish(&article.id).await.unwrap());
+    let due = repository
+        .due_webhook_deliveries(crate::webhooks::unix_now() + 3_600, 10)
+        .await
+        .unwrap();
+    let unpublished: Vec<_> = due
+        .iter()
+        .filter(|delivery| delivery.event == "record.unpublished")
+        .collect();
+    assert_eq!(unpublished.len(), 1);
+    assert!(
+        unpublished[0].body.contains("Published title"),
+        "{}",
+        unpublished[0].body
+    );
+    assert!(!unpublished[0].body.contains("Unpublished draft title"));
+}
+
+#[tokio::test]
 async fn form_webhook_is_queued_durably_with_its_submission() {
     let repository = Arc::new(
         storage::sqlite::SqliteRepository::connect(":memory:")

@@ -87,7 +87,12 @@ impl ContentService {
     // ponytail: published hosts that embed an unpublished component omit it;
     // a guard like ADR 0040's deletion check is the upgrade if that matters.
     pub async fn unpublish(&self, id: &str) -> Result<bool, ApplicationError> {
-        let record_snapshot = self.repository.read(id).await.ok().flatten();
+        // The event carries the revision being withdrawn. A failed read fails the withdrawal.
+        let record_snapshot = self
+            .repository
+            .read_published(id)
+            .await
+            .map_err(ApplicationError::Storage)?;
         let outbox = match &record_snapshot {
             Some(record) => self.outbox(schema::WebhookEvent::RecordUnpublished, record)?,
             None => Vec::new(),
@@ -286,9 +291,16 @@ impl ContentService {
                     } else {
                         schema::WebhookEvent::RecordPublished
                     };
-                    match self.repository.read(&action.id).await.ok().flatten() {
-                        Some(before) => self.outbox(event, &before),
-                        None => Ok(Vec::new()),
+                    // An expiry withdraws the published revision; a publish sends the draft it publishes.
+                    let snapshot = if action.expires {
+                        self.repository.read_published(&action.id).await
+                    } else {
+                        self.repository.read(&action.id).await
+                    };
+                    match snapshot.map_err(ApplicationError::Storage) {
+                        Ok(Some(before)) => self.outbox(event, &before),
+                        Ok(None) => Ok(Vec::new()),
+                        Err(error) => Err(error),
                     }
                 };
                 let result = match (prepared, outbox) {
