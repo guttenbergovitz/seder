@@ -6,6 +6,9 @@ mod core;
 mod drafts;
 mod media;
 mod publication;
+#[cfg(test)]
+pub(crate) mod read;
+#[cfg(not(test))]
 mod read;
 mod review;
 pub use drafts::is_portable_record_id;
