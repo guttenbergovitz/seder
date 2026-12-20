@@ -984,6 +984,25 @@ impl Document {
             .and_then(|state| state.last_published_at)
             .and_then(|time| schema::value::rfc3339_from_unix(&time)))
     }
+
+    /// `draft`, `published` or `changed`. Only callers who can read the draft get it: `changed`
+    /// reveals unpublished work, so everyone else gets `null`.
+    async fn status(&self, ctx: &Context<'_>) -> Result<Option<&'static str>> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        if record_policy(ctx, service, &self.id, Action::Read)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(publication(ctx, &self.id)
+            .await?
+            .map(|state| match state.status {
+                storage::PublicationStatus::Draft => "draft",
+                storage::PublicationStatus::Published => "published",
+                storage::PublicationStatus::Changed => "changed",
+            }))
+    }
 }
 
 // ponytail: one lookup per document and field; batch with a DataLoader if
