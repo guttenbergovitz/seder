@@ -12,6 +12,8 @@ to the product contract.
 
 ### Fixed
 
+- A login challenge does not survive deactivation, a password reset, or an administrator's reset, and reactivating an account does not revive it. An administrator's reset also cancels an unused reset link. Both backends.
+
 - Revisions, translations, reviews and slug claims must belong to an existing record. PostgreSQL enforces this with foreign keys that cascade on delete; SQLite refuses such writes with triggers, which also apply to existing files. Rows left behind by earlier versions are removed when the database starts.
 
 - On PostgreSQL, a role deleted while a user was being assigned to it can no longer leave that user on a missing role. One of the two operations is refused, and the assignment names the missing role.

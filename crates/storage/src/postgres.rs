@@ -2543,6 +2543,8 @@ impl Repository for PostgresRepository {
         )
         .await?;
         if !active {
+            tx.execute("DELETE FROM login_challenges WHERE user_id = $1", &[&id])
+                .await?;
             tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
                 .await?;
             // Deactivation ends API tokens too, so reactivating the account does not
@@ -2582,6 +2584,13 @@ impl Repository for PostgresRepository {
         if changed == 0 {
             return Err(Box::new(AuthError::NotFound(id.to_string())));
         }
+        tx.execute("DELETE FROM login_challenges WHERE user_id = $1", &[&id])
+            .await?;
+        tx.execute(
+            "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
+            &[&id],
+        )
+        .await?;
         tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
             .await?;
         // API tokens are credentials too: a reset ends them, not only the sessions.
@@ -2617,6 +2626,16 @@ impl Repository for PostgresRepository {
             tx.execute(
                 "UPDATE users SET password_hash = $1, role = 'admin', active = TRUE, updated_at = $2 WHERE id = $3",
                 &[&password_hash, &now, &existing.id],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM login_challenges WHERE user_id = $1",
+                &[&existing.id],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
+                &[&existing.id],
             )
             .await?;
             tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&existing.id])
@@ -2995,6 +3014,11 @@ impl Repository for PostgresRepository {
         tx.execute(
             "UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3",
             &[&password_hash, &updated_at, &user_id],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM login_challenges WHERE user_id = $1",
+            &[&user_id],
         )
         .await?;
         tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&user_id])
@@ -4643,6 +4667,13 @@ mod tests {
             refused.is_err(),
             "a revision for a missing record must be refused"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn credential_changes_end_login_challenges_and_unused_resets() {
+        let repo = test_repo().await;
+        crate::verify_credential_changes_end_login_challenges(&repo).await;
     }
 
     #[tokio::test]

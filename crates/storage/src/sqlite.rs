@@ -2466,6 +2466,7 @@ impl Repository for SqliteRepository {
                 params![role.as_str(), i64::from(active), updated_at, id],
             )?;
             if !active {
+                tx.execute("DELETE FROM login_challenges WHERE user_id = ?1", [&id])?;
                 tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
                 // Deactivation ends API tokens too, so reactivating the account does not
                 // bring them back.
@@ -2507,6 +2508,11 @@ impl Repository for SqliteRepository {
             if changed == 0 {
                 return Err(Box::new(AuthError::NotFound(id)) as Box<dyn Error + Send + Sync>);
             }
+            tx.execute("DELETE FROM login_challenges WHERE user_id = ?1", [&id])?;
+            tx.execute(
+                "DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL",
+                [&id],
+            )?;
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
             // API tokens are credentials too: a reset ends them, not only the sessions.
             tx.execute(
@@ -2548,6 +2554,8 @@ impl Repository for SqliteRepository {
                     "UPDATE users SET password_hash = ?1, role = 'admin', active = 1, updated_at = ?2 WHERE id = ?3",
                     params![password_hash, now, existing.id],
                 )?;
+                tx.execute("DELETE FROM login_challenges WHERE user_id = ?1", [&existing.id])?;
+                tx.execute("DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL", [&existing.id])?;
                 tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&existing.id])?;
                 // Recovery replaces the credential, so tokens issued under the old one end too.
                 tx.execute(
@@ -2990,6 +2998,7 @@ impl Repository for SqliteRepository {
                 "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
                 params![password_hash, updated_at, user_id],
             )?;
+            tx.execute("DELETE FROM login_challenges WHERE user_id = ?1", [&user_id])?;
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&user_id])?;
             // API tokens are credentials too: a reset ends them, not only the sessions.
             tx.execute(
@@ -5428,6 +5437,12 @@ mod slug_claims_tests {
         );
         crate::verify_concurrent_slug_create(first, second).await;
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn credential_changes_end_login_challenges_and_unused_resets() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_credential_changes_end_login_challenges(&repo).await;
     }
 
     #[tokio::test]
