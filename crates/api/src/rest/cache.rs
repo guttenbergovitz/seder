@@ -71,7 +71,10 @@ pub(super) async fn public_record_response(
     let expand_specs = if is_markdown {
         Vec::new()
     } else {
-        parse_expand_param(expand_param)
+        match expand_specs_for(state, &resolved.record.record_type, expand_param) {
+            Ok(specs) => specs,
+            Err(detail) => return problem(StatusCode::BAD_REQUEST, "Invalid expand", detail, None),
+        }
     };
 
     if expand_specs.is_empty() {
@@ -102,13 +105,14 @@ pub(super) async fn public_record_response(
     // Expanded output depends on other records, which can change while this record's
     // revision stays the same. The tag therefore covers the exact body that is sent.
     let mut rest_record = RestRecord::from(resolved);
-    expand_rest_record(state, &mut rest_record, locale, &expand_specs).await;
+    let budget = ExpandBudget::default();
+    expand_rest_record(state, &mut rest_record, locale, &expand_specs, &budget).await;
     let body = serde_json::to_vec(&rest_record).unwrap_or_default();
     let etag = body_etag(&body);
     if if_none_match_matches(headers, &etag) {
         return not_modified_response(cache_control, &etag);
     }
-    let response = (
+    let mut response = (
         StatusCode::OK,
         [(
             header::CONTENT_TYPE,
@@ -117,6 +121,7 @@ pub(super) async fn public_record_response(
         body,
     )
         .into_response();
+    budget.mark(&mut response);
     with_cache_headers(response, cache_control, &etag)
 }
 

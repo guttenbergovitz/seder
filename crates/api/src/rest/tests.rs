@@ -4440,3 +4440,87 @@ async fn list_at_the_maximum_page_size_reports_has_next() {
         "101 records, first page of 100"
     );
 }
+
+#[tokio::test]
+async fn expand_refuses_unknown_non_relation_and_too_deep_specs() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"One"},"publish":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap();
+
+    for expand in ["nope", "title", "title.heading", "a.b.c", "a..b"] {
+        let (status, _, body) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{id}?expand={expand}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "expand={expand}: {body}");
+        let (status, _, body) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles?expand={expand}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "list expand={expand}: {body}"
+        );
+    }
+
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "no expand is accepted: {body}");
+}

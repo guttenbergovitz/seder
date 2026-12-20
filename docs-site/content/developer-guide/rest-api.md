@@ -193,9 +193,15 @@ curl "http://127.0.0.1:3000/api/v1/content/articles/by-slug/harbour-notes?expand
 | Expansion specifications per request | 16 |
 | Items expanded per field | 50 |
 | Depth of a dotted path | 2 |
+| Target resolves per request, across all records in a list | 200 |
 
 Expansion is cycle-protected and resolves published targets only. Relations to
 drafts are not included.
+
+An unknown field, a field that is not a relation, media or file field (for dotted
+paths), a path deeper than two segments, or an empty segment is refused with `400`
+`Invalid expand`. When the resolve budget runs out, the response is still `200`, with
+`x-expand-truncated: true` and the remaining relations left out of `_expanded`.
 
 ## Caching
 
