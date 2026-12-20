@@ -6,6 +6,10 @@ to the product contract.
 
 ## [Unreleased]
 
+### Fixed
+
+- A migration that converts a number to an integer refuses a fraction and a value outside the 64-bit integer range. Before, `1.5` became `1` and a huge value saturated, and the migration was recorded as applied.
+
 ## [0.50.0] - 2026-12-20
 
 ### Fixed
