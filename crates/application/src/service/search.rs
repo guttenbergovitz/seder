@@ -243,6 +243,64 @@ impl ContentService {
         prefix: bool,
         limit: usize,
     ) -> Result<Vec<SearchResult>, ApplicationError> {
+        Ok(self
+            .search_page(query, record_type, locale, scope, prefix, limit, 0)
+            .await?
+            .results)
+    }
+
+    /// One page of search results, starting at `offset`. `has_next` is true when results
+    /// follow this page. A query over `MAX_SEARCH_TOKENS` terms or an offset over
+    /// `MAX_SEARCH_OFFSET` is refused rather than cut short.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_page(
+        &self,
+        query: &str,
+        record_type: Option<&str>,
+        locale: Option<&str>,
+        scope: SearchScope,
+        prefix: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SearchPage, ApplicationError> {
+        let terms = storage::search_tokens(query).len();
+        if terms > storage::MAX_SEARCH_TOKENS {
+            return Err(ApplicationError::InvalidQuery(format!(
+                "A search takes at most {} terms; this one has {terms}.",
+                storage::MAX_SEARCH_TOKENS
+            )));
+        }
+        if offset > MAX_SEARCH_OFFSET {
+            return Err(ApplicationError::InvalidQuery(format!(
+                "offset must be at most {MAX_SEARCH_OFFSET}."
+            )));
+        }
+        // One row beyond the page tells whether another page exists.
+        let mut results = self
+            .search_hits(
+                query,
+                record_type,
+                locale,
+                scope,
+                prefix,
+                offset + limit + 1,
+            )
+            .await?;
+        let has_next = results.len() > offset + limit;
+        results.drain(..offset.min(results.len()));
+        results.truncate(limit);
+        Ok(SearchPage { results, has_next })
+    }
+
+    async fn search_hits(
+        &self,
+        query: &str,
+        record_type: Option<&str>,
+        locale: Option<&str>,
+        scope: SearchScope,
+        prefix: bool,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, ApplicationError> {
         let locale = locale.map(str::trim).filter(|value| !value.is_empty());
         let hits = self
             .repository

@@ -65,6 +65,8 @@ impl QueryRoot {
     /// Full-text search across published documents, with optional locale filter and prefix autocomplete (ADR 0019).
     /// Costs its effective limit times the selection, so a wide page is priced as the rows it returns.
     #[graphql(complexity = "limit.unwrap_or(20).clamp(1, 50) as usize * child_complexity")]
+    // GraphQL arguments map one to one onto the fields of the query, so there are many.
+    #[allow(clippy::too_many_arguments)]
     async fn search_documents(
         &self,
         ctx: &Context<'_>,
@@ -72,21 +74,31 @@ impl QueryRoot {
         #[graphql(name = "type")] type_key: Option<String>,
         locale: Option<String>,
         limit: Option<i32>,
+        offset: Option<i32>,
         autocomplete: Option<bool>,
     ) -> Result<Vec<SearchDocumentHit>> {
         let service = ctx.data::<Arc<ContentService>>()?;
-        let limit = limit.unwrap_or(20).clamp(1, 50) as usize;
+        let limit = limit.unwrap_or(20);
+        if !(1..=50).contains(&limit) {
+            return Err("limit must be between 1 and 50.".into());
+        }
+        let offset = offset.unwrap_or(0);
+        if offset < 0 {
+            return Err("offset must be 0 or more.".into());
+        }
         let prefix = autocomplete.unwrap_or(false);
-        let hits = service
-            .search(
+        let page = service
+            .search_page(
                 query.trim(),
                 type_key.as_deref(),
                 locale.as_deref(),
                 application::SearchScope::Published,
                 prefix,
-                limit,
+                limit as usize,
+                offset as usize,
             )
             .await?;
+        let hits = page.results;
         Ok(hits
             .into_iter()
             .map(|hit| SearchDocumentHit {

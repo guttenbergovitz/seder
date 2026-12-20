@@ -399,10 +399,13 @@ when you run more than one instance.
 | `q` | required | Query text. Diacritics are ignored. |
 | `type` | all types | Restrict to one type. |
 | `locale` | any | Restrict to one locale. |
-| `limit` | `20` | Results, from 1 to 50. |
+| `limit` | `20` | Results per page, from 1 to 50. Other values are refused with `400`. |
+| `offset` | `0` | Results to skip. Up to 1000. Other values are refused with `400`. |
 
-Each result has `id`, `type`, `locale`, `title`, `slug`, `rank` and `snippet`. Only
-published records are indexed. Search reads only fields marked `searchable`.
+Each result has `id`, `type`, `locale`, `title`, `slug`, `rank` and `snippet`. The
+response's `meta` gives `limit`, `offset` and `has_next`, which is true when another
+page follows. Only published records are indexed. Search reads only fields marked
+`searchable`. A query with more than 12 terms is refused with `400`; it is not cut short.
 
 ## Forms
 
