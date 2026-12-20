@@ -712,6 +712,25 @@ impl SqliteRepository {
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL",
             )?;
 
+            // Databases written before foreign keys were enforced can hold sessions for users
+            // that no longer exist. Report and remove them at startup.
+            let orphaned = conn.execute(
+                "DELETE FROM sessions WHERE user_id NOT IN (SELECT id FROM users)",
+                [],
+            )?;
+            if orphaned > 0 {
+                eprintln!("Removed {orphaned} session(s) whose user no longer exists.");
+            }
+
+            // WAL lets readers run beside the single writer. A file that refuses it is an error,
+            // not a silent fallback to the rollback journal. In-memory databases report "memory".
+            if path != ":memory:" {
+                let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+                if mode != "wal" {
+                    return Err(format!("SQLite refused WAL journal mode, got '{mode}'").into());
+                }
+            }
+
             Ok::<_, Box<dyn Error + Send + Sync>>(Self {
                 conn: Arc::new(Mutex::new(conn)),
             })
@@ -5353,6 +5372,50 @@ mod slug_claims_tests {
 #[cfg(test)]
 mod foreign_key_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_removes_orphaned_sessions_and_enables_wal() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-startup-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let path_text = path.to_str().unwrap().to_string();
+        drop(SqliteRepository::connect(&path_text).await.unwrap());
+
+        // A legacy file: a session whose user is gone, written with enforcement off.
+        {
+            let legacy = Connection::open(&path_text).unwrap();
+            legacy.pragma_update(None, "foreign_keys", false).unwrap();
+            legacy
+                .execute(
+                    "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at)
+                     VALUES ('orphan', 'gone', 'c', 1, 1)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let repo = SqliteRepository::connect(&path_text).await.unwrap();
+        {
+            let conn = repo.conn.lock().unwrap();
+            let left: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE token_hash = 'orphan'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "startup removes the orphaned session");
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+        }
+        drop(repo);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
+        }
+    }
 
     #[tokio::test]
     async fn foreign_keys_are_enforced_and_cascade_on_user_delete() {
