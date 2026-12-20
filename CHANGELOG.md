@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-20
+
 ### Added
 
 - `seder restore <backup.db> [--force]` restores a backup over `DATABASE_URL`. The backup is checked first: a damaged or non-SQLite file is refused and nothing is written. An existing database is replaced only with `--force`, and its WAL and shared-memory files are removed so they cannot corrupt the restored file. Stop the server first.
@@ -1639,7 +1641,8 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
-[Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.47.0...HEAD
+[Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.51.0...HEAD
+[0.51.0]: https://github.com/guttenbergovitz/seder/compare/v0.50.0...v0.51.0
 [0.50.0]: https://github.com/guttenbergovitz/seder/compare/v0.49.0...v0.50.0
 [0.47.0]: https://github.com/guttenbergovitz/seder/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/guttenbergovitz/seder/compare/v0.45.0...v0.46.0

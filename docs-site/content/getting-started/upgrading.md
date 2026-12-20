@@ -90,6 +90,16 @@ seder migrate --dir ./migrations
 The `toggle_localized` operation depends on localisation, which is currently blocked by
 the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
 
+## Upgrading to 0.51.0
+
+Minor release. No new environment variable. Check these before you upgrade:
+
+- **First start indexes relation references.** Revisions written before this release get their reference index filled once, at startup. A large store takes a little longer to start the first time. If the fill fails, startup stops with a message rather than serve partial results. The schema adds a `record_revision_references` table on its own.
+- **Roles see fewer collections.** The sidebar and command search list only the collections a role may read. Roles with read access to a collection see no change.
+- **Custom roles can upload media.** A custom role granted create on the media type may upload. Before, every custom role was refused.
+- **New `seder restore` command.** `seder restore <backup.db> [--force]` restores a backup over `DATABASE_URL`. It checks the backup first, refuses to replace an existing database without `--force`, and clears the old database's WAL files. Stop the server before restoring.
+- **Git mirror timeouts.** Each git command in the mirror is stopped after 120 seconds, and credential prompts are disabled. After a schema reload the mirror exports the new schema.
+
 ## Upgrading to 0.50.0
 
 Minor release. No new environment variable. Check these before you upgrade:
