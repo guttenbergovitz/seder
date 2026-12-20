@@ -309,6 +309,8 @@ pub enum AuthError {
     RoleSlugInvalid(String),
     SystemRoleImmutable(String),
     RoleInUse(String),
+    /// The role does not exist, or was deleted while the assignment waited.
+    UnknownRole(String),
 }
 
 impl fmt::Display for AuthError {
@@ -328,6 +330,7 @@ impl fmt::Display for AuthError {
                 "cannot disable or demote the last active administrator"
             ),
             Self::NotFound(id) => write!(formatter, "user '{id}' was not found"),
+            Self::UnknownRole(slug) => write!(formatter, "role '{slug}' does not exist"),
             Self::RoleSlugInvalid(slug) => write!(
                 formatter,
                 "role slug '{slug}' must be 2–40 lowercase letters, digits, hyphens, or underscores"

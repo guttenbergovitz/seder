@@ -994,6 +994,23 @@ async fn rewrite_translation_in(
     Ok(true)
 }
 
+/// Refuses an assignment to a role that is missing. The shared row lock makes a concurrent
+/// role delete wait for the assignment to commit; the delete then refuses because a user holds
+/// the role. Either order leaves no user pointing at a deleted role.
+async fn require_assignable_role(
+    tx: &tokio_postgres::Transaction<'_>,
+    slug: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if tx
+        .query_opt("SELECT slug FROM roles WHERE slug = $1 FOR SHARE", &[&slug])
+        .await?
+        .is_none()
+    {
+        return Err(Box::new(AuthError::UnknownRole(slug.to_string())));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Repository for PostgresRepository {
     async fn replace_slug_claims(
@@ -2401,9 +2418,11 @@ impl Repository for PostgresRepository {
     }
 
     async fn create_user(&self, user: &User) -> Result<User, Box<dyn Error + Send + Sync>> {
-        let client = self.pool.get().await;
+        let mut client = self.pool.get().await;
+        let tx = client.transaction().await?;
         let role = user.role.as_str();
-        match client
+        require_assignable_role(&tx, role).await?;
+        match tx
             .execute(
                 "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at, email)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -2420,7 +2439,10 @@ impl Repository for PostgresRepository {
             )
             .await
         {
-            Ok(_) => Ok(user.clone()),
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(user.clone())
+            }
             Err(error)
                 if error
                     .as_db_error()
@@ -2482,6 +2504,7 @@ impl Repository for PostgresRepository {
             }
         }
         let role_str = role.as_str();
+        require_assignable_role(&tx, role_str).await?;
         tx.execute(
             "UPDATE users SET role = $1, active = $2, updated_at = $3 WHERE id = $4",
             &[&role_str, &active, &updated_at, &id],
@@ -3194,8 +3217,13 @@ impl Repository for PostgresRepository {
         let mut client = self.pool.get().await;
         let slug = slug.trim().to_ascii_lowercase();
         let tx = client.transaction().await?;
+        // Locks the role row against assignments, which take it shared. The count below then
+        // sees every assignment that committed before this delete got the lock.
         let Some(row) = tx
-            .query_opt("SELECT is_system FROM roles WHERE slug = $1", &[&slug])
+            .query_opt(
+                "SELECT is_system FROM roles WHERE slug = $1 FOR UPDATE",
+                &[&slug],
+            )
             .await?
         else {
             return Ok(false);
@@ -4438,6 +4466,74 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(unused, 1, "concurrent resets must leave one usable token");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn racing_role_delete_and_assignment_never_leave_a_dangling_role() {
+        let (first, second) = test_repo_pair().await;
+        let (first, second) = (std::sync::Arc::new(first), std::sync::Arc::new(second));
+        for round in 0..20 {
+            let slug = format!("race-role-{round}");
+            first
+                .upsert_role(RoleDefinition {
+                    slug: slug.clone(),
+                    name: slug.clone(),
+                    description: String::new(),
+                    is_system: false,
+                    is_admin: false,
+                    created_at: "1".into(),
+                    updated_at: "1".into(),
+                })
+                .await
+                .unwrap();
+            let assigner = second.clone();
+            let assign_slug = slug.clone();
+            let assign = tokio::spawn(async move {
+                assigner
+                    .create_user(&User {
+                        id: format!("u-race-{round}"),
+                        username: format!("racer-{round}"),
+                        email: None,
+                        password_hash: "hash".into(),
+                        role: Role::Custom(assign_slug),
+                        active: true,
+                        created_at: "1".into(),
+                        updated_at: "1".into(),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+            let deleter = first.clone();
+            let delete_slug = slug.clone();
+            let delete = tokio::spawn(async move {
+                deleter
+                    .delete_role(&delete_slug)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+            let assigned = assign.await.unwrap();
+            let deleted = delete.await.unwrap();
+            let assigned_ok = assigned.is_ok();
+            let deleted_ok = matches!(deleted, Ok(true));
+            // Exactly one of the two wins: the assignment is kept and the delete refused, or
+            // the delete goes first and the assignment is refused. Both succeeding leaves a
+            // user on a deleted role.
+            assert!(
+                assigned_ok ^ deleted_ok,
+                "round {round}: assigned={assigned:?} deleted={deleted:?}"
+            );
+            if !assigned_ok {
+                assert!(
+                    assigned.unwrap_err().contains("does not exist"),
+                    "round {round}: refused assignment names the missing role"
+                );
+            }
+            // Clean up the round's role (kept by the assignment, so refused for deletion).
+            if assigned_ok {
+                assert!(first.get_role(&slug).await.unwrap().is_some());
+            }
+        }
     }
 
     #[tokio::test]
