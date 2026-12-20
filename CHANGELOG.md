@@ -63,6 +63,10 @@ to the product contract.
   partway through the write and leave earlier items behind.
 ## [0.49.0] - 2026-12-20
 
+- Content import validates against the record the write will update. A singleton's bundle item is
+  checked against the stored singleton, so the dry run no longer rejects a slug the real import
+  accepts. A bundle that publishes an item of an approval-workflow type is refused before anything is
+  written, since the import cannot grant the approval.
 ### Added
 
 - Administrators can see recent webhook and form-notification deliveries at Settings → Webhook
