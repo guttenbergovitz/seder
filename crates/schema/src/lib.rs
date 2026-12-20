@@ -154,9 +154,20 @@ pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 /// bounded, so a file that grows during the read cannot exceed the limit either.
 pub fn read_document(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    // Refuse from the file's size before reading a byte of it.
+    if file.metadata()?.len() > MAX_DOCUMENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is larger than the {} MiB limit",
+                path.display(),
+                MAX_DOCUMENT_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
     let mut text = String::new();
-    std::fs::File::open(path)?
-        .take(MAX_DOCUMENT_BYTES + 1)
+    file.take(MAX_DOCUMENT_BYTES + 1)
         .read_to_string(&mut text)?;
     if text.len() as u64 > MAX_DOCUMENT_BYTES {
         return Err(std::io::Error::new(
