@@ -2916,6 +2916,90 @@ pub(crate) async fn verify_concurrent_slug_create(
     assert_eq!(winners, 1, "exactly one racing create keeps the slug");
 }
 
+/// A login challenge does not survive deactivation, a password reset, or a consumed reset,
+/// and an unused reset does not survive an administrator's password reset.
+#[cfg(test)]
+pub(crate) async fn verify_credential_changes_end_login_challenges(repo: &dyn Repository) {
+    let user = User {
+        id: "u-chal".into(),
+        username: "challenger".into(),
+        email: None,
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    };
+    repo.create_user(&user).await.unwrap();
+
+    // Deactivation, then reactivation before the challenge expires: the challenge stays dead.
+    repo.create_login_challenge("chal-deactivated", "u-chal", 4_000_000_000)
+        .await
+        .unwrap();
+    repo.update_user("u-chal", Role::Editor, false, "2")
+        .await
+        .unwrap();
+    repo.update_user("u-chal", Role::Editor, true, "3")
+        .await
+        .unwrap();
+    assert!(repo
+        .get_login_challenge("chal-deactivated", 2)
+        .await
+        .unwrap()
+        .is_none());
+
+    // An administrator's reset ends a live challenge and cancels an unused reset link.
+    repo.create_login_challenge("chal-reset", "u-chal", 4_000_000_000)
+        .await
+        .unwrap();
+    repo.create_password_reset(&PasswordReset {
+        token_hash: "unused-reset".into(),
+        user_id: "u-chal".into(),
+        expires_at: 4_000_000_000,
+        created_at: 1,
+    })
+    .await
+    .unwrap();
+    repo.reset_user_password("u-chal", "new-hash", "4")
+        .await
+        .unwrap();
+    assert!(repo
+        .get_login_challenge("chal-reset", 2)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(repo
+        .consume_password_reset("unused-reset", 2, "x", "5")
+        .await
+        .unwrap()
+        .is_none());
+
+    // A consumed reset ends the challenges that were open for the account.
+    repo.create_login_challenge("chal-consumed", "u-chal", 4_000_000_000)
+        .await
+        .unwrap();
+    repo.create_password_reset(&PasswordReset {
+        token_hash: "live-reset".into(),
+        user_id: "u-chal".into(),
+        expires_at: 4_000_000_000,
+        created_at: 1,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.consume_password_reset("live-reset", 2, "y", "6")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("u-chal")
+    );
+    assert!(repo
+        .get_login_challenge("chal-consumed", 2)
+        .await
+        .unwrap()
+        .is_none());
+}
+
 /// Unpublishing a record releases the slug it published, as expiry does.
 #[cfg(test)]
 pub(crate) async fn verify_unpublish_releases_published_slug(repo: &dyn Repository) {
