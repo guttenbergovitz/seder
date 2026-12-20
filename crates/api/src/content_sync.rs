@@ -1251,6 +1251,105 @@ collections:
     }
 
     #[tokio::test]
+    async fn import_without_a_slug_keeps_the_stored_one_in_dry_run_and_for_real() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      slug: {type: slug, uses: title}
+"#,
+            )
+            .unwrap(),
+        );
+        // The bundle renames the record to a title another record already generates a slug from.
+        // The write keeps the stored slug, so the dry run must accept it too.
+        let (dir, id) = exported_article(&registry, "preserved-slug").await;
+        let file = fs::read_dir(dir.join("articles"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .next()
+            .unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let edited: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("slug:"))
+            .map(|line| {
+                if line.contains("Kept") {
+                    line.replace("Kept", "Other")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&file, edited).unwrap();
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        service
+            .create_draft_with_id(&id, "articles", json!({"title": "Hello", "slug": "hello"}))
+            .await
+            .unwrap();
+        service
+            .create_draft("articles", json!({"title": "Other"}))
+            .await
+            .unwrap();
+        import_dir(&service, &registry, &dir, true)
+            .await
+            .expect("a dry run must accept what the write accepts");
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+        let record = target.read(&id).await.unwrap().unwrap();
+        assert_eq!(record.data["title"], "Other");
+        assert_eq!(record.data["slug"], "hello", "the stored slug is kept");
+        let _ = fs::remove_dir_all(&dir);
+
+        // A new record without a slug takes a generated one: the write disambiguates it, so the
+        // dry run must not refuse the title that another record already generated.
+        let (dir, id) = exported_article(&registry, "generated-slug").await;
+        let file = fs::read_dir(dir.join("articles"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .next()
+            .unwrap();
+        let edited: String = fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("slug:"))
+            .map(|line| {
+                if line.contains("Kept") {
+                    line.replace("Kept", "Other")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&file, edited).unwrap();
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        service
+            .create_draft("articles", json!({"title": "Other"}))
+            .await
+            .unwrap();
+        import_dir(&service, &registry, &dir, true)
+            .await
+            .expect("a dry run must accept a generated slug the write disambiguates");
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+        let record = target.read(&id).await.unwrap().unwrap();
+        assert_eq!(record.data["slug"], "other-2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn import_refuses_identity_clashes_in_dry_run_and_for_real() {
         let registry = Arc::new(
             Registry::from_yaml(

@@ -188,7 +188,33 @@ impl ContentService {
                 "unknown content type '{record_type}'"
             )));
         }
+        // Mirror the write: an update keeps the stored slugs, then generated ones are
+        // disambiguated. Base records only; translations take a different write path.
+        if locale.is_none() {
+            if let Some(id) = exclude_id {
+                if let Some(current) = self
+                    .repository
+                    .read(id)
+                    .await
+                    .map_err(ApplicationError::Storage)?
+                    .filter(|current| current.record_type == record_type)
+                {
+                    self.preserve_existing_slugs(record_type, &current.data, &mut data);
+                }
+            }
+        }
+        let generated_slugs = self.missing_slug_fields(record_type, &data);
         self.prepare_record(record_type, &mut data);
+        if locale.is_none() {
+            self.disambiguate_generated_slugs(
+                record_type,
+                &mut data,
+                None,
+                exclude_id,
+                &generated_slugs,
+            )
+            .await?;
+        }
         let references = self.validate_shape(record_type, &data)?;
         self.check_media_references(record_type, &data).await?;
         self.check_slug_uniqueness(record_type, &data, locale, exclude_id)
