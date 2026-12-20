@@ -5373,3 +5373,146 @@ collections:
         String::from_utf8_lossy(&reply)
     );
 }
+
+/// Command search lists only the types the role may read: a role without read rights on a
+/// collection gets neither its name nor its "New" entry.
+#[tokio::test]
+async fn command_search_hides_types_the_role_cannot_read() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+  press:
+    name: Press releases
+    singular_name: Press release
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-reader".to_string(),
+        username: "reader".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("reader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    // The role may read and create articles only.
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reader".to_string(),
+        name: "Reader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "reader".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::All,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=reader&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("reader signs in")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/search?q=press")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(
+        !reply.contains("Press releases") && !reply.contains("New Press release"),
+        "unreadable type offered in command search: {reply}"
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/search?q=article")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let reply = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&reply).contains("Articles"),
+        "a readable type must still be offered"
+    );
+}
