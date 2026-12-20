@@ -236,6 +236,91 @@ async fn copied_data_drops_the_fields_the_role_cannot_write() {
 }
 
 #[tokio::test]
+async fn reference_labels_follow_the_read_rights_on_the_target_type() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    label: name
+    fields:
+      name: {type: text, required: true}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      author: {type: relation, to: authors}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let author = service
+        .create_draft("authors", json!({"name": "Secret Name"}))
+        .await
+        .unwrap();
+    let article = service
+        .create_draft("articles", json!({"title": "Story", "author": author.id}))
+        .await
+        .unwrap();
+    // A custom role that can read articles but has no grant on authors.
+    repository
+        .upsert_role(storage::RoleDefinition {
+            slug: "writer".into(),
+            name: "Writer".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+    repository
+        .upsert_role_permission(storage::RolePermission {
+            role_slug: "writer".into(),
+            record_type: "articles".into(),
+            create_scope: storage::AccessScope::None,
+            read_scope: storage::AccessScope::All,
+            update_scope: storage::AccessScope::None,
+            delete_scope: storage::AccessScope::None,
+            publish_scope: storage::AccessScope::None,
+            approve_scope: storage::AccessScope::None,
+            request_review_scope: storage::AccessScope::None,
+            field_rules: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let article_data = service.preview(&article.id).await.unwrap().unwrap().data;
+    let writer = Role::Custom("writer".into());
+    let hidden = service
+        .readable_reference_labels("articles", &article_data, &writer, None)
+        .await
+        .unwrap();
+    assert!(
+        hidden.is_empty(),
+        "label of an unreadable target leaked: {hidden:?}"
+    );
+
+    let visible = service
+        .readable_reference_labels("articles", &article_data, &Role::Editor, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible.get(&author.id).map(String::as_str),
+        Some("Secret Name")
+    );
+}
+
+#[tokio::test]
 async fn stale_saved_revision_cannot_be_published() {
     let registry =
         Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());

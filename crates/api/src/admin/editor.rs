@@ -142,7 +142,11 @@ async fn editor_response_inner(
     });
     let data = data.as_ref();
     if let Some(data) = data {
-        match state.service.reference_labels(record_type, data).await {
+        match state
+            .service
+            .readable_reference_labels(record_type, data, role, viewer)
+            .await
+        {
             Ok(labels) if !labels.is_empty() => {
                 // Escape `<` so record text cannot close the script element.
                 let json = serde_json::to_string(&labels)
@@ -191,19 +195,30 @@ async fn editor_response_inner(
             };
         }
     }
-    let used_in = if let Some(id) = record_id {
+    let mut used_in = Vec::new();
+    if let Some(id) = record_id {
         if record_type == MEDIA_TYPE || state.registry.components.contains_key(record_type) {
-            state
+            let referencing = state
                 .service
                 .referencing_records(record_type, id)
                 .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
+                .unwrap_or_default();
+            // Only the referencing records this role may read are listed, with their visible fields.
+            for (record, field_path) in referencing {
+                if state
+                    .service
+                    .can_access_record(&record, role, viewer, application::Action::Read)
+                    .await
+                {
+                    let policy = state
+                        .service
+                        .resolve_policy(&record.record_type, role)
+                        .await;
+                    used_in.push((policy.filter_read_record(record), field_path));
+                }
+            }
         }
-    } else {
-        Vec::new()
-    };
+    }
     let status = if errors.is_empty() {
         StatusCode::OK
     } else {
