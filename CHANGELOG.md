@@ -16,7 +16,7 @@ to the product contract.
 
 ### Changed
 
-- A published list filtered, sorted or paged by plain fields is answered by storage: one page is read, not the whole type. On 100,000 published records, one page of 101 sorted, filtered rows took 83 ms in storage and 56 s in memory (release build, SQLite). Lists that use fallback fields, fields hidden from the public view, `references_id`, or a localisation policy still read the type into memory.
+- A published list filtered, sorted or paged by plain fields is answered by storage: one page is read, not the whole type. On 100,000 published records, one page of 101 sorted, filtered rows took 83 ms in storage and 56 s in memory (release build, SQLite). A condition on a field hidden from the public view matches nothing, and a sort on one orders by id, both without reading the type. Lists that use fallback fields, `references_id`, or a localisation policy still read the type into memory.
 
 ### Fixed
 
