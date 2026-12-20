@@ -784,6 +784,25 @@ impl SqliteRepository {
                 eprintln!("Removed {orphaned} session(s) whose user no longer exists.");
             }
 
+            // Content rows must belong to a record. SQLite cannot add a foreign key to an existing
+            // table, so triggers refuse orphaned writes, and leftover rows are removed first.
+            for table in ["record_revisions", "record_translations", "record_reviews", "slug_claims"] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE record_id NOT IN (SELECT id FROM records)"),
+                    [],
+                )?;
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER IF NOT EXISTS {table}_requires_record_insert
+                       BEFORE INSERT ON {table}
+                       WHEN NOT EXISTS (SELECT 1 FROM records WHERE id = NEW.record_id)
+                     BEGIN SELECT RAISE(ABORT, 'content row refers to a missing record'); END;
+                     CREATE TRIGGER IF NOT EXISTS {table}_requires_record_update
+                       BEFORE UPDATE OF record_id ON {table}
+                       WHEN NOT EXISTS (SELECT 1 FROM records WHERE id = NEW.record_id)
+                     BEGIN SELECT RAISE(ABORT, 'content row refers to a missing record'); END;"
+                ))?;
+            }
+
             conn.execute_batch("COMMIT")?;
 
             Ok::<_, Box<dyn Error + Send + Sync>>(Self {
@@ -5546,6 +5565,58 @@ mod foreign_key_tests {
             .err()
             .expect("start must report the missing published revision");
         assert!(error.to_string().contains("not stored"), "{error}");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn content_rows_refuse_a_missing_record_and_startup_removes_leftovers() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-content-fk-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let path_text = path.to_str().unwrap().to_string();
+        let repo = SqliteRepository::connect(&path_text).await.unwrap();
+        {
+            let conn = repo.conn.lock().unwrap();
+            let refused = conn.execute(
+                "INSERT INTO record_translations (record_id, locale, data, revision, updated_at)
+                 VALUES ('no-such-record', 'pl', '{}', 1, '1')",
+                [],
+            );
+            assert!(
+                refused.is_err(),
+                "a translation for a missing record must be refused"
+            );
+        }
+        drop(repo);
+
+        // A legacy file, written before the triggers, holding a leftover translation.
+        {
+            let legacy = Connection::open(&path_text).unwrap();
+            legacy
+                .execute_batch(
+                    "DROP TRIGGER IF EXISTS record_translations_requires_record_insert;
+                     DROP TRIGGER IF EXISTS record_translations_requires_record_update;
+                     INSERT INTO record_translations (record_id, locale, data, revision, updated_at)
+                     VALUES ('gone', 'pl', '{}', 1, '1');",
+                )
+                .unwrap();
+        }
+        let reopened = SqliteRepository::connect(&path_text).await.unwrap();
+        {
+            let conn = reopened.conn.lock().unwrap();
+            let left: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM record_translations WHERE record_id = 'gone'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "startup removes the leftover");
+        }
+        drop(reopened);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
         }
