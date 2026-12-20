@@ -100,7 +100,7 @@ Returns published records of one type. Drafts are never listed here.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `limit` | `10` | Records to return. Maximum `100`. |
+| `limit` | `10` | Records to return, from `1` to `100`. Other values are refused with `400`. |
 | `offset` | `0` | Records to skip. |
 | `sort` | unset | Field to sort by. Prefix with `-` for descending order. The field must exist on the type. |
 | `filter` | unset | A JSON object. Each key must be a field of the type, and each value is matched exactly. |
