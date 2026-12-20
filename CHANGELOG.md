@@ -44,6 +44,9 @@ to the product contract.
   An import such as `../x.yaml` or a symlink pointing outside is refused, so the schema editor
   cannot list or write files outside the schema tree.
 
+- `seder init` and `seder backup` refuse an unknown option such as `--forc` with a usage error and
+  change nothing. Before, `init --forc` used it as the directory name, and `backup --forc` could
+  write a file named `--forc`.
 ### Changed
 
 - Creating a record with a `locale` requires the schema to declare `locales` with that locale.
