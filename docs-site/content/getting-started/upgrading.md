@@ -35,7 +35,7 @@ with the content in the database. The outcome is one of four:
 | --- | --- | --- |
 | Unchanged | The schema matches. | Starts. |
 | Accepted | Only compatible changes: new optional fields or types, labels, layout, help text. | Starts, and prints a report of the changes. |
-| Needs acknowledgement | A field or type that holds values has been removed. The values stay in storage but are no longer editable. | Stops, unless `ACCEPT_SCHEMA_CHANGE=1` is set. |
+| Needs acknowledgement | A field or type that holds values has been removed; a record type moved between collection, singleton, taxonomy and component; a locale was removed or the default locale changed; or a form changed. Removed values stay in storage but are no longer editable. | Stops, unless `ACCEPT_SCHEMA_CHANGE=1` is set. |
 | Refused | Stored values do not fit the new rules, for example a field became required and some records are blank. | Stops. `ACCEPT_SCHEMA_CHANGE` does not override this. |
 
 A first start, or a schema recorded before the current checking rules, is recorded
