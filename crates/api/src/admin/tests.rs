@@ -5551,3 +5551,167 @@ collections:
         "an unreadable type is named in the sidebar"
     );
 }
+
+/// The used-in list on a media item names only the records the viewer may read. A role that
+/// reads media but not the referencing type does not see the article, while the administrator
+/// does.
+#[tokio::test]
+async fn used_in_hides_referencing_records_the_role_cannot_read() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      hero: {type: image}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-owner".to_string(),
+        username: "owner".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Admin,
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-reader".to_string(),
+        username: "reader".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("reader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reader".to_string(),
+        name: "Reader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    // Reads media, nothing else.
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "reader".to_string(),
+        record_type: schema::MEDIA_TYPE.to_string(),
+        create_scope: storage::AccessScope::None,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    let root = std::env::temp_dir().join(format!("seder-used-in-{}", std::process::id()));
+    let service = Arc::new(
+        application::ContentService::new(Arc::clone(&registry), Arc::clone(&repo))
+            .with_media_store(
+                application::media::MediaStore::new(&root, 1024)
+                    .with_derivatives(application::media::DEFAULT_PRESETS)
+                    .unwrap(),
+            ),
+    );
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let media = service.upload_media("logo.png", png).await.unwrap();
+    service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Used Hero Title", "hero": media.id}),
+        )
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+
+    async fn signed_in_page(router: &axum::Router, user: &str, uri: &str) -> (StatusCode, String) {
+        let login = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("username={user}&password=secret")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let login_status = login.status();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap_or_else(|| panic!("{user} sign-in returned {login_status}"))
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    let uri = format!("/admin/records/{}/edit", media.id);
+    let (status, page) = signed_in_page(&router, "owner", &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page.contains("Used Hero Title"),
+        "control: the administrator must see the referencing article"
+    );
+    let (status, page) = signed_in_page(&router, "reader", &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !page.contains("Used Hero Title"),
+        "a role without read rights on articles sees the used-in entry"
+    );
+}
