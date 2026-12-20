@@ -2956,6 +2956,141 @@ collections:
 }
 
 #[tokio::test]
+async fn responses_carry_revision_and_status_and_the_revision_chains_writes() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+
+    // Create: the response carries the revision and the draft status.
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"One"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let revision = created["revision"]
+        .as_i64()
+        .expect("create returns a revision");
+    assert_eq!(created["status"], "draft");
+
+    // Update with the revision from the previous response: accepted, and the new revision is returned.
+    let uri = format!("/api/v1/content/articles/{id}");
+    let (status, _, updated) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"data":{{"title":"Two"}},"expected_revision":{revision}}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    let next = updated["revision"].as_i64().unwrap();
+    assert!(next > revision);
+
+    // Reusing the stale revision conflicts.
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"data":{{"title":"Three"}},"expected_revision":{revision}}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Status follows publication: published, then changed by a newer draft.
+    let record_id = id.clone();
+    repo.publish(&record_id).await.unwrap();
+    let (status, _, got) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("{uri}?draft=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {got}");
+    assert_eq!(got["status"], "published");
+    assert_eq!(got["revision"].as_i64(), Some(next));
+    let (status, _, changed) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"data":{{"title":"Four"}},"expected_revision":{next}}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {changed}");
+    assert_eq!(changed["status"], "changed");
+
+    // A public read keeps the revision but does not say whether a newer draft exists.
+    repo.publish(&record_id).await.unwrap();
+    let (status, _, public) = send_json(
+        &app,
+        Request::builder().uri(&uri).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {public}");
+    assert!(
+        public.get("status").is_none(),
+        "public response has no status: {public}"
+    );
+    assert!(public["revision"].as_i64().is_some());
+}
+
+#[tokio::test]
 async fn if_match_is_exact_and_must_agree_with_the_body() {
     let registry = Arc::new(
         Registry::from_yaml(
