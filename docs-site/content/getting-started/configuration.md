@@ -126,7 +126,7 @@ settings panel is locked to the environment.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `AI_PROVIDER` | database setting (`disabled`) | `openai_compatible` (also OpenAI, OpenRouter, Ollama), `anthropic` or `gemini`. |
-| `AI_ENDPOINT` | provider default | Base URL override, for example `http://127.0.0.1:11434/v1` for Ollama. |
+| `AI_ENDPOINT` | provider default | Base URL override, for example `http://127.0.0.1:11434/v1` for Ollama. The URL must use `https://`; plain `http://` is accepted only for `localhost`, `127.0.0.1` and `[::1]`. Redirects are not followed. |
 | `AI_MODEL` | provider default | Model name. |
 | `AI_API_KEY` | unset | Provider key. Optional for a local Ollama. It is never sent to the browser. |
 
