@@ -90,6 +90,33 @@ seder migrate --dir ./migrations
 The `toggle_localized` operation depends on localisation, which is currently blocked by
 the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
 
+## Upgrading to 0.49.0
+
+Minor release. No schema change and no new environment variable. Some access rules are now
+stricter, so check these if your roles, scripts or integrations depend on them:
+
+- **Editor lookups.** The video, embed and map lookups need a role that may read content.
+  Roles without read rights get 403.
+- **Relation fields.** The options in a relation picker and datalist list only records the
+  signed-in role may read.
+- **New-record drawer.** Opening the new-record drawer needs create rights on the type.
+- **SEO preview.** Passing a record id needs read rights on that record, and the record must
+  belong to the type in the URL.
+- **Singleton editor.** Needs read rights on the singleton.
+- **Design-system page.** When `ENABLE_COMPONENT_CATALOGUE=1`, it needs a signed-in user.
+- **MCP schema.** Only listed keys are returned at every depth. A key added to the schema later
+  is withheld until it is listed, so agents may see less of the schema than before.
+- **Form menu and inbox.** The admin menu and command search show a form only to roles that may
+  read its inbox (see `inbox_roles`). `inbox_roles` values must be valid role slugs; startup
+  warns about a listed role that does not exist.
+
+New features:
+
+- Administrators can see recent webhook and form-notification deliveries at Settings → Webhook
+  deliveries (ADR 0091). Payloads, signatures and target URLs are not shown.
+- `seder reindex-search` rebuilds the search index from stored data. It lists every row that
+  fails to index and sends no webhooks.
+
 ## Upgrading to 0.48.2
 
 Patch release with three fixes:
