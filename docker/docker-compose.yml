@@ -14,7 +14,8 @@ services:
       - HOST=0.0.0.0
       - PORT=3000
       - ADMIN_USERNAME=admin
-      - ADMIN_PASSWORD=admin
+      # Required: compose refuses to start without it, so no default password is shipped.
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?set ADMIN_PASSWORD in the environment or docker/.env}
       - COOKIE_SECURE=0
       - ENABLE_COMPONENT_CATALOGUE=1
       - ENABLE_SCHEMA_EDITOR=${ENABLE_SCHEMA_EDITOR:-0}

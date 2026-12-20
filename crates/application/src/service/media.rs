@@ -19,6 +19,19 @@ impl ContentService {
         filename: &str,
         bytes: &[u8],
     ) -> Result<Record, ApplicationError> {
+        self.upload_media_checked(folder, filename, bytes, false)
+            .await
+    }
+
+    /// Stores an upload. With `images_only`, a file that is not an image is refused before
+    /// anything is stored: no record and no original, not even a trashed one.
+    pub async fn upload_media_checked(
+        &self,
+        folder: Option<&str>,
+        filename: &str,
+        bytes: &[u8],
+        images_only: bool,
+    ) -> Result<Record, ApplicationError> {
         if folder.is_some_and(|folder| !schema::is_valid_folder(folder)) {
             return Err(upload_error(
                 "Folders use up to three lowercase segments of letters, digits, '-' or '_', separated by '/'."
@@ -40,9 +53,22 @@ impl ContentService {
         let kind = MediaKind::sniff(bytes).ok_or_else(|| {
             upload_error("This file type is not accepted. Upload an image, PDF, Word, Excel, PowerPoint, CSV or plain text file.".to_string())
         })?;
+        if images_only && !kind.mime.starts_with("image/") {
+            return Err(upload_error(
+                "Choose an image file (JPEG, PNG, GIF, WebP, AVIF or SVG).".to_string(),
+            ));
+        }
         // Refuse decompression bombs before anything is decoded or stored: the header
         // states the pixel count, and a huge canvas exhausts memory on every crop.
-        if let Some((width, height)) = media::dimensions(kind, bytes) {
+        // A raster whose header cannot be read has no size to check, so it is refused rather
+        // than stored unchecked.
+        let dimensions = media::dimensions(kind, bytes);
+        if kind.is_raster() && dimensions.is_none() {
+            return Err(upload_error(
+                "The image header could not be read, so its size cannot be checked. Upload a valid image.".to_string(),
+            ));
+        }
+        if let Some((width, height)) = dimensions {
             if width.saturating_mul(height) > media::MAX_IMAGE_PIXELS {
                 return Err(upload_error(format!(
                     "The image is too large to process ({width} x {height} pixels; the limit is {} megapixels).",
@@ -81,6 +107,8 @@ impl ContentService {
         if let Some(folder) = folder {
             data["folder"] = folder.into();
         }
+        // The checksum lets a later read refuse an original whose content has changed.
+        data["sha256"] = crate::s3::sha256_hex(bytes).into();
         let record = self
             .insert_draft(MEDIA_TYPE, data, None, None, None, None)
             .await?;
@@ -123,7 +151,15 @@ impl ContentService {
         };
         let framing = media::Framing::from_data(&record.data);
         Ok(store
-            .variant(&record.id, kind, preset, extension, framing, headers)
+            .variant(
+                &record.id,
+                kind,
+                preset,
+                extension,
+                framing,
+                headers,
+                record.data["sha256"].as_str(),
+            )
             .await)
     }
 
@@ -148,7 +184,10 @@ impl ContentService {
         let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
             return Ok(None);
         };
-        match store.read(&record.id, kind).await {
+        match store
+            .read(&record.id, kind, record.data["sha256"].as_str())
+            .await
+        {
             Ok(bytes) => Ok(Some(MediaOriginal {
                 bytes,
                 kind,

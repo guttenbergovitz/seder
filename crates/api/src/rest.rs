@@ -114,6 +114,58 @@ async fn get_openapi_spec(Extension(state): Extension<AppState>) -> Response {
     response
 }
 
+/// Stable machine-readable code for a problem: the title in lower snake case. Titles are
+/// fixed per kind of error, so clients can branch on `code` without parsing `detail`.
+pub(crate) fn problem_code(title: &str) -> String {
+    title
+        .to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// Turns a plain-text error from the API into `application/problem+json`. Axum's own
+/// rejections (a malformed query value, a missing body) answer in text; clients should not
+/// have to handle two shapes.
+pub(crate) async fn problem_json_errors(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let is_api = request.uri().path().starts_with("/api/");
+    let response = next.run(request).await;
+    let status = response.status();
+    if !is_api || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/"));
+    if is_json {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    let title = status.canonical_reason().unwrap_or("Error");
+    let detail = if text.is_empty() {
+        title.to_string()
+    } else {
+        text
+    };
+    let mut converted = problem(status, title, detail, None);
+    for (name, value) in parts.headers.iter() {
+        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+            converted.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    converted
+}
+
 fn problem(
     status: StatusCode,
     title: &str,
@@ -124,6 +176,7 @@ fn problem(
         "type": "about:blank",
         "title": title,
         "status": status.as_u16(),
+        "code": problem_code(title),
         "detail": detail.into(),
     });
     if let (Some(errors), Some(object)) = (errors, body.as_object_mut()) {

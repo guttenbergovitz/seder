@@ -86,7 +86,26 @@ pub(super) async fn update(
         .await;
     };
     let (existing, _) = ai::current_settings(state.service.repository().as_ref()).await;
-    let api_key = next_api_key(&existing, provider, &form.api_key, form.clear_key.is_some());
+    let endpoint = form.endpoint.trim().to_string();
+    if provider != AiProvider::Disabled && !endpoint.is_empty() {
+        if let Err(message) = ai::checked_endpoint(&endpoint) {
+            return render_page(
+                &state,
+                &session,
+                None,
+                Some(&[message.as_str()]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await;
+        }
+    }
+    let api_key = next_api_key(
+        &existing,
+        provider,
+        &form.api_key,
+        form.clear_key.is_some(),
+        &endpoint,
+    );
     let model = if form.model.trim().is_empty() && provider != AiProvider::Disabled {
         provider.default_model().to_string()
     } else {
@@ -94,7 +113,7 @@ pub(super) async fn update(
     };
     let next = AiSettings {
         provider,
-        endpoint: form.endpoint.trim().to_string(),
+        endpoint,
         model,
         api_key,
     };
@@ -300,6 +319,8 @@ async fn render_page(
         Html(admin_page(
             &state.content_registry,
             &session.role,
+            &super::ui::readable_types(&state.service, &state.content_registry, &session.role)
+                .await,
             Some("/settings/ai"),
             "AI assistant",
             &body,
@@ -310,19 +331,23 @@ async fn render_page(
 }
 
 /// The key to store after a save. A typed key replaces the stored one. A blank field keeps
-/// the stored key only for the same provider: a key for one provider is never sent to
-/// another one's endpoint.
+/// the stored key only for the same provider and the same host: a key is never sent to
+/// another provider's endpoint, nor to a different host under the same provider.
 fn next_api_key(
     existing: &ai::AiSettings,
     provider: AiProvider,
     typed: &str,
     clear: bool,
+    new_endpoint: &str,
 ) -> String {
+    let stored_host = ai::endpoint_host(existing.provider, &existing.endpoint);
+    let same_host =
+        stored_host.is_some() && stored_host == ai::endpoint_host(provider, new_endpoint);
     if clear || provider == AiProvider::Disabled {
         String::new()
     } else if !typed.trim().is_empty() {
         typed.trim().to_string()
-    } else if existing.provider == provider {
+    } else if existing.provider == provider && same_host {
         existing.api_key.clone()
     } else {
         String::new()
@@ -346,14 +371,58 @@ mod key_carry_tests {
     fn a_stored_key_is_not_carried_to_another_provider() {
         let existing = stored(AiProvider::Anthropic);
         assert_eq!(
-            next_api_key(&existing, AiProvider::Anthropic, "", false),
+            next_api_key(&existing, AiProvider::Anthropic, "", false, ""),
             "stored-key"
         );
-        assert_eq!(next_api_key(&existing, AiProvider::Gemini, "", false), "");
         assert_eq!(
-            next_api_key(&existing, AiProvider::Gemini, "new-key", false),
+            next_api_key(&existing, AiProvider::Gemini, "", false, ""),
+            ""
+        );
+        assert_eq!(
+            next_api_key(&existing, AiProvider::Gemini, "new-key", false, ""),
             "new-key"
         );
-        assert_eq!(next_api_key(&existing, AiProvider::Anthropic, "", true), "");
+        assert_eq!(
+            next_api_key(&existing, AiProvider::Anthropic, "", true, ""),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_stored_key_stays_with_its_host_and_is_cleared_when_the_host_changes() {
+        let mut existing = stored(AiProvider::OpenAiCompatible);
+        existing.endpoint = "https://llm.example.test/v1".into();
+        assert_eq!(
+            next_api_key(
+                &existing,
+                AiProvider::OpenAiCompatible,
+                "",
+                false,
+                "https://llm.example.test/v1/"
+            ),
+            "stored-key"
+        );
+        assert_eq!(
+            next_api_key(
+                &existing,
+                AiProvider::OpenAiCompatible,
+                "",
+                false,
+                "https://attacker.example.test/v1"
+            ),
+            "",
+            "a changed host must not receive the stored key"
+        );
+        assert_eq!(
+            next_api_key(
+                &existing,
+                AiProvider::OpenAiCompatible,
+                "typed",
+                false,
+                "https://attacker.example.test/v1"
+            ),
+            "typed",
+            "a key typed in the same save is the operator's own choice"
+        );
     }
 }

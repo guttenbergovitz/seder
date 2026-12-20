@@ -15,10 +15,41 @@ pub use auth::{
 pub use hierarchy::{HierarchyCycle, HierarchyParent};
 pub use schedule::{DuePublication, Schedule, ScheduleChange};
 
+/// Criteria a published list is filtered, ordered and paged by inside storage, so the
+/// application never loads a whole type to answer one page of it. Fields named here must be
+/// plain: stored as written, not filled by a fallback and not hidden from the public view.
+#[derive(Debug, Clone, Default)]
+pub struct PublishedSelect {
+    /// Scalar values the field must equal. Values are typed by the schema.
+    pub equals: Vec<(String, Value)>,
+    /// Strings a multi-value field must contain.
+    pub contains: Vec<(String, Value)>,
+    /// Locale the record must have, compared with the record's locale column.
+    pub locale: Option<String>,
+    /// `(target type, target id)`: the published revision must hold a relation to it.
+    pub references_to: Option<(String, String)>,
+    pub sort: Option<PublishedSort>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// One stored revision of a record, as the reference index backfill reads it.
 #[derive(Debug, Clone)]
-pub struct SortOptions {
+pub struct RevisionRow {
+    pub record_id: String,
+    pub record_type: String,
+    pub revision: i64,
+    pub data: Value,
+}
+
+/// Sort on one stored field. A record without the field sorts first when ascending, last when
+/// descending; ties keep ascending id order.
+#[derive(Debug, Clone)]
+pub struct PublishedSort {
     pub field: String,
     pub ascending: bool,
+    /// Numbers compare as numbers; everything else compares as text in byte order.
+    pub numeric: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,12 +220,15 @@ pub struct SearchHit {
     pub snippet: Option<String>,
 }
 
-/// Extracts safe Unicode alphanumeric tokens from a raw user search string.
+/// Most terms one search may use. A longer query is refused, not cut short.
+pub const MAX_SEARCH_TOKENS: usize = 12;
+
+/// Extracts safe Unicode alphanumeric tokens from a raw user search string. Every token is
+/// returned; callers that accept user input check the count against `MAX_SEARCH_TOKENS`.
 pub fn search_tokens(raw: &str) -> Vec<String> {
     raw.split(|ch: char| !ch.is_alphanumeric())
         .map(str::trim)
         .filter(|token| !token.is_empty())
-        .take(12)
         .map(str::to_lowercase)
         .collect()
 }
@@ -271,6 +305,10 @@ pub enum MigrationRewrite {
         expected_published: Option<i64>,
         draft: Value,
         published: Option<Value>,
+        /// Relation references of the rewritten draft and published data, as the application
+        /// reads them from those values.
+        draft_references: Vec<RelationReference>,
+        published_references: Vec<RelationReference>,
     },
     /// Every stored record of a type, trashed ones included, as the migration read them. A record
     /// created or removed since then would be missed by the migration, so it is refused.
@@ -290,7 +328,7 @@ pub struct AuditEvent {
     pub details: Value,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationReference {
     pub path: String,
     pub target_type: String,
@@ -512,12 +550,19 @@ pub struct ReviewState {
 /// a restart. `signature` is computed at enqueue time, so the secret is not stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookDelivery {
+    /// The form submission this delivery carries. Deleting the submission deletes it.
+    pub subject: Option<String>,
     pub id: i64,
     pub webhook: String,
     pub url: String,
     pub event: String,
     pub body: String,
     pub signature: Option<String>,
+    /// `X-Seder-Signature-V2`: HMAC over `signed_at` and the body, so a receiver can reject a
+    /// replayed delivery. Set together with `signed_at` when the delivery is queued.
+    pub signature_v2: Option<String>,
+    /// Unix seconds at which `signature_v2` was made.
+    pub signed_at: Option<i64>,
     /// `pending`, `delivered` or `failed`.
     pub status: String,
     pub attempts: i64,
@@ -785,6 +830,12 @@ pub trait Repository: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
+    /// The published records of a type that match `select`, in its order, one page of them.
+    async fn list_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
     /// IDs of the live records of a type whose draft, published revision or any
     /// translation text contains `needle` as a plain substring. A superset filter for
     /// slug lookups: callers still check the resolved value.
@@ -796,14 +847,6 @@ pub trait Repository: Send + Sync {
     async fn list(
         &self,
         record_type: &str,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
-    async fn list_filtered(
-        &self,
-        record_type: &str,
-        filter: Option<&Value>,
-        sort: Option<&SortOptions>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
@@ -824,6 +867,20 @@ pub trait Repository: Send + Sync {
         key: &str,
         value: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Replaces the relation references stored for one revision of a record, in one transaction.
+    async fn replace_revision_references(
+        &self,
+        record_id: &str,
+        revision: i64,
+        references: &[RelationReference],
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Up to `limit` stored revisions of every record, trashed ones included, after `after`
+    /// (record id, revision), in that order.
+    async fn revision_rows_after(
+        &self,
+        after: Option<(&str, i64)>,
+        limit: usize,
+    ) -> Result<Vec<RevisionRow>, Box<dyn Error + Send + Sync>>;
     async fn count_users(&self) -> Result<i64, Box<dyn Error + Send + Sync>>;
     async fn list_users(&self) -> Result<Vec<User>, Box<dyn Error + Send + Sync>>;
     async fn get_user_by_id(&self, id: &str) -> Result<Option<User>, Box<dyn Error + Send + Sync>>;
@@ -1024,17 +1081,23 @@ pub trait Repository: Send + Sync {
     /// Publishes the stored translation draft. With `expected_revision`, publication
     /// is refused (`false`) unless the draft still has that revision. Trashed records
     /// are never published.
+    /// Publishes the translation draft and queues `outbox` in the same transaction, only when
+    /// the publish happened.
     async fn publish_translation(
         &self,
         record_id: &str,
         locale: &str,
         references: Vec<RelationReference>,
         expected_revision: Option<i64>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Withdraws the live translation and queues `outbox` in the same transaction, only when
+    /// something was withdrawn.
     async fn unpublish_translation(
         &self,
         record_id: &str,
         locale: &str,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn delete_translation(
         &self,
@@ -1107,11 +1170,18 @@ pub trait Repository: Send + Sync {
         status: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Deletes a submission, only when it belongs to `form_key`.
+    /// Deletes the submission together with every delivery that carries it, pending ones included.
     async fn delete_form_submission(
         &self,
         form_key: &str,
         id: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Deletes delivered and failed deliveries last updated before `updated_before`. Pending
+    /// deliveries are never purged. Returns how many rows were removed.
+    async fn purge_webhook_deliveries(
+        &self,
+        updated_before: i64,
+    ) -> Result<usize, Box<dyn Error + Send + Sync>>;
     async fn list_applied_migrations(
         &self,
     ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>>;
@@ -1136,6 +1206,8 @@ pub trait Repository: Send + Sync {
         expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
+        draft_references: &[RelationReference],
+        published_references: &[RelationReference],
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Rewrites a translation row's draft and published overlay snapshots in place
     /// during an explicit schema data migration (ADR 0016).
@@ -1718,9 +1790,76 @@ pub(crate) async fn check_publish_needs_approval_at_write(repo: &dyn Repository)
 /// A request is written only while the review it was based on is still stored, so a decision
 /// made after the request read the review is not overwritten by it.
 #[cfg(test)]
-pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
+pub(crate) async fn check_trash_clears_review(repo: &dyn Repository) {
+    use serde_json::json;
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Reviewed"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
     let waiting = ReviewState {
-        record_id: "rec-request".into(),
+        record_id: record.id.clone(),
+        revision: record.revision,
+        status: ReviewStatus::InReview,
+        requested_by: Some("author".into()),
+        decided_by: None,
+        note: None,
+        updated_at: "10".into(),
+    };
+    assert!(repo
+        .request_review_state(&waiting, None, Vec::new())
+        .await
+        .unwrap());
+    let mut approved = waiting.clone();
+    approved.status = ReviewStatus::Approved;
+    approved.decided_by = Some("editor".into());
+    approved.updated_at = "11".into();
+
+    assert!(repo
+        .trash_checked(&record.id, None, None, Vec::new())
+        .await
+        .unwrap());
+    // The trash takes the review with it, so nothing is left to approve.
+    assert!(repo.review_state(&record.id).await.unwrap().is_none());
+    // A decision that reads the review before the trash and writes after it is refused.
+    assert!(!repo
+        .decide_review_state(&approved, Vec::new())
+        .await
+        .unwrap());
+    assert!(repo.review_state(&record.id).await.unwrap().is_none());
+
+    // After a restore the approval does not come back; the record must be requested again.
+    assert!(repo
+        .restore_checked(&record.id, Vec::new(), false, None)
+        .await
+        .unwrap());
+    assert!(repo.review_state(&record.id).await.unwrap().is_none());
+    assert!(!repo
+        .decide_review_state(&approved, Vec::new())
+        .await
+        .unwrap());
+}
+
+#[cfg(test)]
+pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
+    // A review needs a live record to attach to.
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: serde_json::json!({"title": "Requested"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let waiting = ReviewState {
+        record_id: record.id.clone(),
         revision: 3,
         status: ReviewStatus::InReview,
         requested_by: Some("author".into()),
@@ -1754,7 +1893,7 @@ pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
         .request_review_state(&again, Some(&waiting), Vec::new())
         .await
         .unwrap());
-    let stored = repo.review_state("rec-request").await.unwrap().unwrap();
+    let stored = repo.review_state(&record.id).await.unwrap().unwrap();
     assert_eq!(stored.status, ReviewStatus::Approved);
     assert_eq!(stored.decided_by.as_deref(), Some("editor"));
 
@@ -1764,11 +1903,7 @@ pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
         .await
         .unwrap());
     assert_eq!(
-        repo.review_state("rec-request")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        repo.review_state(&record.id).await.unwrap().unwrap().status,
         ReviewStatus::InReview
     );
 }
@@ -2102,12 +2237,15 @@ pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
     // Webhook deliveries: queued, due, written back, and kept in history.
     let now = 1_000;
     let delivery = WebhookDelivery {
+        subject: None,
         id: 0,
         webhook: "rebuild".into(),
         url: "https://hooks.example.com/x".into(),
         event: "record.published".into(),
         body: "{}".into(),
         signature: Some("abc".into()),
+        signature_v2: None,
+        signed_at: None,
         status: "pending".into(),
         attempts: 0,
         last_error: None,
@@ -2140,8 +2278,19 @@ pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
     assert_eq!(history[0].attempts, 1);
 
     // Conditional review decision: only the first writer from `in_review` wins.
+    // The review needs a live record to attach to.
+    let reviewed = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: serde_json::json!({"title": "Review"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
     let waiting = ReviewState {
-        record_id: "rec-review".into(),
+        record_id: reviewed.id.clone(),
         revision: 1,
         status: ReviewStatus::InReview,
         requested_by: Some("author".into()),
@@ -2158,7 +2307,7 @@ pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
     late.status = ReviewStatus::Rejected;
     late.decided_by = Some("second".into());
     assert!(!repo.decide_review_state(&late, Vec::new()).await.unwrap());
-    let stored = repo.review_state("rec-review").await.unwrap().unwrap();
+    let stored = repo.review_state(&reviewed.id).await.unwrap().unwrap();
     assert_eq!(stored.status, ReviewStatus::Approved);
     assert_eq!(stored.decided_by.as_deref(), Some("editor"));
 }
@@ -2198,7 +2347,7 @@ pub(crate) async fn verify_record_ids_mentioning(repo: &dyn Repository) {
     .await
     .unwrap();
     assert!(repo
-        .publish_translation(&translated.id, "pl", Vec::new(), None)
+        .publish_translation(&translated.id, "pl", Vec::new(), None, Vec::new())
         .await
         .unwrap());
     let unrelated = repo
@@ -2419,6 +2568,77 @@ pub(crate) async fn verify_schema_checkpoint_compare_and_set(repo: &dyn Reposito
 }
 
 #[cfg(test)]
+pub(crate) async fn verify_webhook_retention_and_submission_deletes(repo: &dyn Repository) {
+    fn delivery(status: &str, updated_at: i64, subject: Option<&str>) -> WebhookDelivery {
+        WebhookDelivery {
+            subject: subject.map(str::to_owned),
+            id: 0,
+            webhook: "hook".into(),
+            url: "https://hooks.example.test/x".into(),
+            event: "record.published".into(),
+            body: "{}".into(),
+            signature: None,
+            signature_v2: None,
+            signed_at: None,
+            status: status.into(),
+            attempts: 1,
+            last_error: None,
+            next_attempt_at: 0,
+            created_at: updated_at,
+            updated_at,
+        }
+    }
+    // Purge removes only terminal rows last updated before the cutoff.
+    for row in [
+        delivery("delivered", 10, None),
+        delivery("failed", 20, None),
+        delivery("pending", 30, None),
+        delivery("delivered", 500, None),
+    ] {
+        repo.enqueue_webhook_delivery(&row).await.unwrap();
+    }
+    assert_eq!(repo.purge_webhook_deliveries(100).await.unwrap(), 2);
+    let left = repo.recent_webhook_deliveries(50).await.unwrap();
+    assert!(left
+        .iter()
+        .any(|d| d.status == "pending" && d.updated_at == 30));
+    assert!(left
+        .iter()
+        .any(|d| d.status == "delivered" && d.updated_at == 500));
+    assert!(!left
+        .iter()
+        .any(|d| d.updated_at == 10 || d.updated_at == 20));
+
+    // Deleting a form submission deletes the deliveries that carry it, pending ones included.
+    let submission = FormSubmission {
+        id: "sub-retention".into(),
+        form_key: "contact".into(),
+        data: serde_json::json!({"email": "a@example.test"}),
+        status: "unread".into(),
+        submitted_at: "1".into(),
+        ip_hash: None,
+    };
+    repo.create_form_submission(
+        &submission,
+        vec![delivery("pending", 40, Some("sub-retention"))],
+    )
+    .await
+    .unwrap();
+    assert!(repo
+        .delete_form_submission("contact", "sub-retention")
+        .await
+        .unwrap());
+    let after = repo.recent_webhook_deliveries(50).await.unwrap();
+    assert!(!after
+        .iter()
+        .any(|d| d.subject.as_deref() == Some("sub-retention")));
+    // The unrelated pending delivery is still there.
+    assert!(after
+        .iter()
+        .any(|d| d.updated_at == 30 && d.status == "pending"));
+}
+
+#[cfg(test)]
 pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository) {
     use crate::WebhookDelivery;
     use serde_json::json;
@@ -2433,12 +2653,15 @@ pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository)
         .await
         .unwrap();
     let row = |webhook: &str| WebhookDelivery {
+        subject: None,
         id: 0,
         webhook: webhook.into(),
         url: "http://127.0.0.1:9/hook".into(),
         event: "record.published".into(),
         body: "{}".into(),
         signature: None,
+        signature_v2: None,
+        signed_at: None,
         status: "pending".into(),
         attempts: 0,
         last_error: None,
@@ -2510,6 +2733,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             expected_published: None,
             draft: json!({"title": "Renamed"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
@@ -2517,6 +2742,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             expected_published: None,
             draft: json!({"title": "Stale"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         },
     ];
     assert!(!repo.apply_migration(&applied, &stale).await.unwrap());
@@ -2533,6 +2760,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             expected_published: None,
             draft: json!({"title": "Renamed"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
@@ -2540,6 +2769,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             expected_published: None,
             draft: json!({"title": "Also renamed"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         },
     ];
     assert!(repo.apply_migration(&applied, &current).await.unwrap());
@@ -2653,6 +2884,264 @@ pub(crate) async fn verify_slug_claims(repo: &dyn Repository) {
 /// its slug against other records in the same locale, publish and unpublish move the
 /// published source, and trash keeps the draft claim.
 #[cfg(test)]
+pub(crate) async fn verify_translation_writes_refuse_trashed_records(repo: &dyn Repository) {
+    use serde_json::json;
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Base"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    repo.upsert_translation(
+        &record.id,
+        "pl",
+        &json!({"title": "Tytul"}),
+        Vec::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(repo
+        .publish_translation(&record.id, "pl", Vec::new(), None, Vec::new())
+        .await
+        .unwrap());
+    assert!(repo
+        .trash_checked(&record.id, None, None, Vec::new())
+        .await
+        .unwrap());
+
+    // A write that was read before the trash is refused, and the trashed translation keeps its text.
+    assert!(repo
+        .upsert_translation(
+            &record.id,
+            "pl",
+            &json!({"title": "Zmienione"}),
+            Vec::new(),
+            None
+        )
+        .await
+        .is_err());
+    assert!(!repo
+        .unpublish_translation(&record.id, "pl", Vec::new())
+        .await
+        .unwrap());
+    assert!(!repo.delete_translation(&record.id, "pl").await.unwrap());
+    let kept = repo
+        .get_translation(&record.id, "pl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.data["title"], "Tytul");
+}
+
+/// Racing creates of one slug across two connections admit exactly one winner. Each connection
+/// is a separate instance of the server sharing the database.
+#[cfg(test)]
+pub(crate) async fn verify_concurrent_slug_create(
+    first: std::sync::Arc<dyn Repository>,
+    second: std::sync::Arc<dyn Repository>,
+) {
+    use serde_json::json;
+    let mut tasks = Vec::new();
+    for attempt in 0..8 {
+        let repo = if attempt % 2 == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        tasks.push(tokio::spawn(async move {
+            repo.create_checked(
+                &CreateRecord {
+                    record_type: "pages".into(),
+                    data: json!({"title": "Contested", "slug": "contested"}),
+                    locale: None,
+                    base_id: None,
+                    created_by: None,
+                },
+                Vec::new(),
+                false,
+                Some(vec![SlugClaim {
+                    scope: ClaimScope::Record,
+                    field: "slug".into(),
+                    locale: String::new(),
+                    value: "contested".into(),
+                    source: ClaimSource::Draft,
+                }]),
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }));
+    }
+    let mut winners = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(_) => winners += 1,
+            Err(error) => assert!(error.contains("already in use"), "{error}"),
+        }
+    }
+    assert_eq!(winners, 1, "exactly one racing create keeps the slug");
+}
+
+/// A login challenge does not survive deactivation, a password reset, or a consumed reset,
+/// and an unused reset does not survive an administrator's password reset.
+#[cfg(test)]
+pub(crate) async fn verify_credential_changes_end_login_challenges(repo: &dyn Repository) {
+    let user = User {
+        id: "u-chal".into(),
+        username: "challenger".into(),
+        email: None,
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    };
+    repo.create_user(&user).await.unwrap();
+
+    // Deactivation, then reactivation before the challenge expires: the challenge stays dead.
+    repo.create_login_challenge("chal-deactivated", "u-chal", 4_000_000_000)
+        .await
+        .unwrap();
+    repo.update_user("u-chal", Role::Editor, false, "2")
+        .await
+        .unwrap();
+    repo.update_user("u-chal", Role::Editor, true, "3")
+        .await
+        .unwrap();
+    assert!(repo
+        .get_login_challenge("chal-deactivated", 2)
+        .await
+        .unwrap()
+        .is_none());
+
+    // An administrator's reset ends a live challenge and cancels an unused reset link.
+    repo.create_login_challenge("chal-reset", "u-chal", 4_000_000_000)
+        .await
+        .unwrap();
+    repo.create_password_reset(&PasswordReset {
+        token_hash: "unused-reset".into(),
+        user_id: "u-chal".into(),
+        expires_at: 4_000_000_000,
+        created_at: 1,
+    })
+    .await
+    .unwrap();
+    repo.reset_user_password("u-chal", "new-hash", "4")
+        .await
+        .unwrap();
+    assert!(repo
+        .get_login_challenge("chal-reset", 2)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(repo
+        .consume_password_reset("unused-reset", 2, "x", "5")
+        .await
+        .unwrap()
+        .is_none());
+
+    // A consumed reset ends the challenges that were open for the account.
+    repo.create_login_challenge("chal-consumed", "u-chal", 4_000_000_000)
+        .await
+        .unwrap();
+    repo.create_password_reset(&PasswordReset {
+        token_hash: "live-reset".into(),
+        user_id: "u-chal".into(),
+        expires_at: 4_000_000_000,
+        created_at: 1,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.consume_password_reset("live-reset", 2, "y", "6")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("u-chal")
+    );
+    assert!(repo
+        .get_login_challenge("chal-consumed", 2)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Unpublishing a record releases the slug it published, as expiry does.
+#[cfg(test)]
+pub(crate) async fn verify_unpublish_releases_published_slug(repo: &dyn Repository) {
+    use serde_json::json;
+    fn claim(source: ClaimSource, value: &str) -> Vec<SlugClaim> {
+        vec![SlugClaim {
+            scope: ClaimScope::Record,
+            field: "slug".into(),
+            locale: String::new(),
+            value: value.into(),
+            source,
+        }]
+    }
+    fn draft(value: &str) -> CreateRecord {
+        CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": value, "slug": value}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        }
+    }
+    let live = repo
+        .create_checked(
+            &draft("draft-only"),
+            Vec::new(),
+            false,
+            Some(claim(ClaimSource::Draft, "draft-only")),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(repo
+        .publish_checked(
+            &live.id,
+            None,
+            Vec::new(),
+            Some(claim(ClaimSource::Published, "live")),
+            Vec::new(),
+            false,
+        )
+        .await
+        .unwrap());
+    let blocked = repo
+        .create_checked(
+            &draft("live"),
+            Vec::new(),
+            false,
+            Some(claim(ClaimSource::Draft, "live")),
+            None,
+        )
+        .await
+        .expect_err("a published slug is held while the record is live");
+    assert!(
+        blocked.downcast_ref::<SlugConflict>().is_some(),
+        "{blocked}"
+    );
+
+    assert!(repo.unpublish(&live.id).await.unwrap());
+    repo.create_checked(
+        &draft("live"),
+        Vec::new(),
+        false,
+        Some(claim(ClaimSource::Draft, "live")),
+        None,
+    )
+    .await
+    .expect("unpublishing releases the published slug");
+}
+
+#[cfg(test)]
 pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
     use serde_json::json;
     fn claim(value: &str) -> Vec<SlugClaim> {
@@ -2700,10 +3189,13 @@ pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
 
     // Publishing and unpublishing leave the draft claim in place.
     assert!(repo
-        .publish_translation(&a.id, "pl", Vec::new(), None)
+        .publish_translation(&a.id, "pl", Vec::new(), None, Vec::new())
         .await
         .unwrap());
-    assert!(repo.unpublish_translation(&a.id, "pl").await.unwrap());
+    assert!(repo
+        .unpublish_translation(&a.id, "pl", Vec::new())
+        .await
+        .unwrap());
     assert!(repo
         .upsert_translation(
             &b.id,
@@ -2753,7 +3245,24 @@ pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
         .expect_err("trashed record keeps its translation slug");
     assert!(held.downcast_ref::<SlugConflict>().is_some(), "{held}");
 
-    // Deleting the translation releases it.
+    // A trashed record's translation is not deleted, so its slug stays held.
+    assert!(!repo.delete_translation(&a.id, "pl").await.unwrap());
+    assert!(repo
+        .upsert_translation(
+            &c.id,
+            "pl",
+            &json!({"slug": "y"}),
+            Vec::new(),
+            Some(claim("y")),
+        )
+        .await
+        .is_err());
+
+    // Restoring the record and deleting the translation releases it.
+    assert!(repo
+        .restore_checked(&a.id, Vec::new(), false, None)
+        .await
+        .unwrap());
     assert!(repo.delete_translation(&a.id, "pl").await.unwrap());
     repo.upsert_translation(
         &c.id,

@@ -1530,7 +1530,14 @@ async fn accept_lists_limit_which_media_a_field_may_reference() {
     let service =
         ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 4096));
     let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
-    let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0";
+    // A real JPEG: a bare JFIF stub has no frame header, so its size cannot be read.
+    let mut jpeg = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(3, 2))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
     let pdf = service
         .upload_media("brief.pdf", b"%PDF-1.7\n")
         .await
@@ -1544,7 +1551,7 @@ async fn accept_lists_limit_which_media_a_field_may_reference() {
         .await
         .unwrap();
     let photo = service.upload_media("photo.png", png).await.unwrap();
-    let other_photo = service.upload_media("other.jpg", jpeg).await.unwrap();
+    let other_photo = service.upload_media("other.jpg", &jpeg).await.unwrap();
     for id in [&pdf.id, &csv.id, &text.id, &photo.id, &other_photo.id] {
         service.publish(id).await.unwrap();
     }
@@ -1700,6 +1707,8 @@ async fn a_decision_is_refused_when_the_review_already_moved_on() {
 
 #[tokio::test]
 async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers() {
+    // Their receivers listen on loopback; deliveries to private targets need this opt-in.
+    std::env::set_var("WEBHOOK_ALLOW_PRIVATE_HOSTS", "1");
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1707,9 +1716,33 @@ async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers
     let seen_clone = std::sync::Arc::clone(&seen);
     std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = vec![0u8; 16384];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            *seen_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            // Read until the headers and the full Content-Length body have arrived: the client
+            // may send them in separate writes, and one read can return the headers alone.
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n]);
+                if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length:")?
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            *seen_clone.lock().unwrap() = String::from_utf8_lossy(&data).to_string();
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
@@ -1734,6 +1767,14 @@ async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].status, "pending");
     assert!(queued[0].signature.is_some(), "signature stored at enqueue");
+    assert!(
+        queued[0].signature_v2.is_some(),
+        "timestamped signature stored at enqueue"
+    );
+    assert!(
+        queued[0].signed_at.is_some(),
+        "signing time stored at enqueue"
+    );
 
     let attempted = crate::webhooks::process_due(repository.as_ref(), 10)
         .await
@@ -1746,6 +1787,29 @@ async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers
     // HTTP header names are case-insensitive; the client may send them lowercased.
     let lower = request.to_ascii_lowercase();
     assert!(lower.contains("x-seder-signature:"), "request: {request}");
+    // The V2 signature covers the signing time and the body, and the time is sent too.
+    let header = |name: &str| -> Option<String> {
+        lower.lines().find_map(|line| {
+            line.strip_prefix(&format!("{name}:"))
+                .map(|v| v.trim().to_string())
+        })
+    };
+    let timestamp = header("x-seder-timestamp").expect("timestamp header");
+    let v2 = header("x-seder-signature-v2").expect("v2 signature header");
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert_eq!(
+        Some(timestamp.clone()),
+        queued[0].signed_at.map(|t| t.to_string())
+    );
+    assert_eq!(
+        v2,
+        crate::webhooks::sign_payload("test-secret", format!("{timestamp}.{body}").as_bytes())
+    );
+    assert_ne!(
+        v2,
+        crate::webhooks::sign_payload("test-secret", body.as_bytes()),
+        "the V2 signature must bind the time, not only the body"
+    );
     assert!(
         lower.contains("x-seder-event: record.published"),
         "request: {request}"
@@ -1927,6 +1991,8 @@ async fn webhook_payloads_leave_out_fields_hidden_from_the_public() {
 
 #[tokio::test]
 async fn an_unreachable_receiver_is_retried_with_backoff_and_survives_restart() {
+    // Their receivers listen on loopback; deliveries to private targets need this opt-in.
+    std::env::set_var("WEBHOOK_ALLOW_PRIVATE_HOSTS", "1");
     // Bind and drop to obtain a port that nothing listens on.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -2110,6 +2176,147 @@ collections:
         .await
         .unwrap());
     assert!(service.public_record(&draft.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn withdrawal_webhooks_carry_the_published_revision_not_the_draft() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+webhooks:
+  - name: hook
+    url: "https://hooks.example.test/hook"
+    events: [record.unpublished, record.deleted]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let article = service
+        .create_draft("articles", json!({"title": "Published title"}))
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    // The draft moves on; the withdrawal event must still describe what was live.
+    service
+        .update_draft(&article.id, json!({"title": "Unpublished draft title"}))
+        .await
+        .unwrap();
+
+    assert!(service.unpublish(&article.id).await.unwrap());
+    let due = repository
+        .due_webhook_deliveries(crate::webhooks::unix_now() + 3_600, 10)
+        .await
+        .unwrap();
+    let unpublished: Vec<_> = due
+        .iter()
+        .filter(|delivery| delivery.event == "record.unpublished")
+        .collect();
+    assert_eq!(unpublished.len(), 1);
+    assert!(
+        unpublished[0].body.contains("Published title"),
+        "{}",
+        unpublished[0].body
+    );
+    assert!(!unpublished[0].body.contains("Unpublished draft title"));
+}
+
+#[tokio::test]
+async fn translation_publication_queues_one_event_per_change_with_the_locale() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true}
+webhooks:
+  - name: hook
+    url: "https://hooks.example.test/hook"
+    events: [translation.published, translation.unpublished]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let article = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    service
+        .save_translation(&article.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    let due = |event: &'static str| {
+        let repository = repository.clone();
+        async move {
+            repository
+                .due_webhook_deliveries(crate::webhooks::unix_now() + 3_600, 50)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|delivery| delivery.event == event)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    assert!(service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap());
+    let published = due("translation.published").await;
+    assert_eq!(published.len(), 1, "one delivery per publish");
+    assert!(
+        published[0].body.contains("Cześć") && published[0].body.contains("\"locale\":\"pl\""),
+        "{}",
+        published[0].body
+    );
+
+    // Withdrawing carries the live text, even after the draft moves on.
+    service
+        .save_translation(&article.id, "pl", json!({"title": "Nowy szkic"}))
+        .await
+        .unwrap();
+    assert!(service
+        .unpublish_translation(&article.id, "pl")
+        .await
+        .unwrap());
+    let withdrawn = due("translation.unpublished").await;
+    assert_eq!(withdrawn.len(), 1);
+    assert!(withdrawn[0].body.contains("Cześć"), "{}", withdrawn[0].body);
+    assert!(!withdrawn[0].body.contains("Nowy szkic"));
+
+    // Withdrawing nothing queues nothing.
+    assert!(!service
+        .unpublish_translation(&article.id, "pl")
+        .await
+        .unwrap());
+    assert_eq!(due("translation.unpublished").await.len(), 1);
 }
 
 #[tokio::test]
@@ -2351,6 +2558,83 @@ collections:
         .await
         .unwrap();
     assert_eq!(drafts.len(), 1, "drafts still find the edit");
+}
+
+#[tokio::test]
+async fn translation_search_rows_follow_base_publish_unpublish_and_restore() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true, searchable: true}
+      shared_code: {type: text, searchable: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft(
+            "articles",
+            json!({"title": "Hello", "shared_code": "old-code"}),
+        )
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    service
+        .save_translation(&article.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap();
+    let find = |query: &'static str, scope| {
+        let service = &service;
+        async move {
+            service
+                .search(query, Some("articles"), Some("pl"), scope, false, 10)
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+
+    // A Fields-mode translation merges the base, so a base publish reaches its published row.
+    service
+        .update_draft(&article.id, json!({"shared_code": "fresh-code"}))
+        .await
+        .unwrap();
+    assert_eq!(find("fresh", storage::SearchScope::Published).await, 0);
+    service.publish(&article.id).await.unwrap();
+    assert_eq!(find("fresh", storage::SearchScope::Published).await, 1);
+    assert_eq!(find("fresh", storage::SearchScope::Draft).await, 1);
+
+    // Unpublishing the base takes its translation rows out of the published index too.
+    assert!(service.unpublish(&article.id).await.unwrap());
+    assert_eq!(find("Cześć", storage::SearchScope::Published).await, 0);
+    assert_eq!(find("fresh", storage::SearchScope::Published).await, 0);
+
+    // Trash removes every row; restoring brings back the draft translation rows.
+    service.delete_draft(&article.id).await.unwrap();
+    assert_eq!(find("Cześć", storage::SearchScope::Draft).await, 0);
+    service.restore_record(&article.id).await.unwrap();
+    assert_eq!(find("Cześć", storage::SearchScope::Draft).await, 1);
 }
 
 #[tokio::test]
@@ -3234,4 +3518,877 @@ async fn pixel_bomb_headers_are_refused_at_upload() {
     let stored = repository.list(MEDIA_TYPE, 10, 0).await.unwrap();
     assert!(stored.is_empty(), "nothing is stored for a refused upload");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A stand-in S3 on loopback for media tests: PUT stores, GET returns or 404s, and DELETE
+/// can be made to fail with a 500.
+struct FakeS3 {
+    port: u16,
+    objects: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    fail_delete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn spawn_fake_s3() -> FakeS3 {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let objects = Arc::new(Mutex::new(
+        std::collections::HashMap::<String, Vec<u8>>::new(),
+    ));
+    let fail_delete = Arc::new(AtomicBool::new(false));
+    let (objects_for_server, fail_for_server) = (objects.clone(), fail_delete.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let objects = objects_for_server.clone();
+            let fail = fail_for_server.clone();
+            std::thread::spawn(move || {
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => data.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+                let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")?
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                while data.len() < head_end + 4 + length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => data.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = data[head_end + 4..].to_vec();
+                // Path style: /<bucket>/<key>
+                let key = path
+                    .trim_start_matches('/')
+                    .split_once('/')
+                    .map(|(_, key)| key.to_string())
+                    .unwrap_or_default();
+                let (status, payload) = match method.as_str() {
+                    "PUT" => {
+                        objects.lock().unwrap().insert(key, body);
+                        ("200 OK", Vec::new())
+                    }
+                    "GET" => match objects.lock().unwrap().get(&key) {
+                        Some(bytes) => ("200 OK", bytes.clone()),
+                        None => ("404 Not Found", Vec::new()),
+                    },
+                    "DELETE" if fail.load(Ordering::SeqCst) => {
+                        ("500 Internal Server Error", Vec::new())
+                    }
+                    "DELETE" => {
+                        objects.lock().unwrap().remove(&key);
+                        ("204 No Content", Vec::new())
+                    }
+                    _ => ("405 Method Not Allowed", Vec::new()),
+                };
+                let mut out = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .into_bytes();
+                out.extend(payload);
+                let _ = stream.write_all(&out);
+            });
+        }
+    });
+    FakeS3 {
+        port,
+        objects,
+        fail_delete,
+    }
+}
+
+fn fake_s3_config(port: u16) -> crate::s3::S3Config {
+    crate::s3::S3Config {
+        endpoint: format!("http://127.0.0.1:{port}"),
+        bucket: "b".into(),
+        region: "us-east-1".into(),
+        access_key_id: "AKIATEST".into(),
+        secret_access_key: "secret".into(),
+        prefix: String::new(),
+        force_path_style: true,
+    }
+}
+
+fn png_of(width: u32, height: u32, colour: [u8; 4]) -> Vec<u8> {
+    let picture = image::RgbaImage::from_fn(width, height, |_, _| image::Rgba(colour));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(picture)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png
+}
+
+async fn fake_s3_media_service(s3: &FakeS3, root: &std::path::Path) -> ContentService {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let store = MediaStore::new(root, 1024 * 1024).with_s3(fake_s3_config(s3.port));
+    ContentService::new(registry, repository).with_media_store(store)
+}
+
+/// The stored original is replaced in S3 by another image of the same type. Serving it
+/// would hand out content the record never had, so the original must not be hydrated.
+#[tokio::test]
+async fn an_original_with_other_content_is_not_hydrated() {
+    let s3 = spawn_fake_s3();
+    let root = std::env::temp_dir().join(format!("seder-hydrate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let service = fake_s3_media_service(&s3, &root).await;
+    let media = service
+        .upload_media("first.png", &png_of(200, 100, [220, 20, 20, 255]))
+        .await
+        .unwrap();
+    let other = png_of(10, 10, [20, 220, 20, 255]);
+    s3.objects
+        .lock()
+        .unwrap()
+        .insert(format!("originals/{}.png", media.id), other.clone());
+    // Force the next read to go to S3: the local copy is gone.
+    let _ = std::fs::remove_dir_all(root.join("originals"));
+
+    let served = service.media_original(&media.id, false).await.unwrap();
+    assert!(
+        served.is_none(),
+        "an original whose content no longer matches the record must not be served"
+    );
+    assert!(
+        !root
+            .join("originals")
+            .join(format!("{}.png", media.id))
+            .exists(),
+        "a mismatched original must not be cached locally"
+    );
+}
+
+/// A failed S3 delete must reach the caller and keep the trashed record, so the purge can
+/// be retried. Reporting success while the original remains is the bug this guards.
+#[tokio::test]
+async fn a_failed_original_delete_keeps_the_trashed_media() {
+    let s3 = spawn_fake_s3();
+    let root = std::env::temp_dir().join(format!("seder-delete-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let service = fake_s3_media_service(&s3, &root).await;
+    let media = service
+        .upload_media("gone.png", &png_of(20, 20, [1, 2, 3, 255]))
+        .await
+        .unwrap();
+    service.delete_draft(&media.id).await.unwrap();
+    s3.fail_delete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let result = service.purge_record(&media.id).await;
+    assert!(
+        result.is_err(),
+        "a failed S3 delete must be reported, got {result:?}"
+    );
+    assert!(
+        service.read_trashed(&media.id).await.unwrap().is_some(),
+        "the record must stay in the trash so the purge can be retried"
+    );
+}
+
+/// A PNG whose signature is valid but whose header cannot be read. Upload must refuse it:
+/// with no readable size there is no way to apply the pixel budget.
+#[tokio::test]
+async fn an_image_whose_header_cannot_be_read_is_refused_at_upload() {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-header-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let service = ContentService::new(registry, repository)
+        .with_media_store(MediaStore::new(&root, 1024 * 1024));
+    let mut broken = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    broken.extend_from_slice(&[0, 0, 0, 13]);
+    broken.extend_from_slice(b"IHD");
+    let result = service.upload_media("broken.png", &broken).await;
+    assert!(
+        result.is_err(),
+        "an unreadable image header must be refused, got {result:?}"
+    );
+}
+
+/// The storage path and the in-memory path must return the same page in the same order, with
+/// the same resolved data. Records are published and then edited in the draft, so the storage
+/// path must read the published revision. Hidden and fallback fields must keep the in-memory path.
+async fn assert_pushdown_matches_memory(repository: Arc<dyn storage::Repository>) {
+    use crate::query::{Direction, Operator, Predicate, PublishedQuery, Sort};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  items:
+    name: Items
+    singular_name: Item
+    fields:
+      title: {type: text}
+      rank: {type: integer}
+      score: {type: number}
+      active: {type: boolean}
+      tags: {type: select, multiple: true, options: {red: Red, green: Green, blue: Blue}}
+      headline: {type: text}
+      label: {type: text, fallback: headline}
+      secret: {type: text}
+    permissions:
+      hidden_from_public: [secret]
+"#,
+        )
+        .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let colours = ["red", "green", "blue"];
+    let mut seed: u64 = 42;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    for index in 0..300u64 {
+        let data = json!({
+            "title": format!("Title {}", next() % 25),
+            "rank": (next() % 40) as i64,
+            "score": (next() % 1000) as f64 / 8.0,
+            "active": next() % 2 == 0,
+            "tags": colours.iter().copied().filter(|_| next() % 3 == 0).collect::<Vec<_>>(),
+            "headline": format!("Headline {}", index % 7),
+            "label": if index % 4 == 0 { "" } else { "Label" },
+            "secret": format!("s{}", next() % 5),
+        });
+        let draft = service.create_draft("items", data.clone()).await.unwrap();
+        if index % 10 != 9 {
+            assert!(service.publish(&draft.id).await.unwrap());
+        }
+        if index % 5 == 0 {
+            // The draft now differs from the published revision; public queries must not see it.
+            let mut edited = data;
+            edited["title"] = json!("Draft only");
+            service.update_draft(&draft.id, edited).await.unwrap();
+        }
+    }
+
+    struct Case {
+        predicates: Vec<Predicate>,
+        legacy: Option<Value>,
+        sort: Option<(&'static str, Direction)>,
+        limit: usize,
+        offset: usize,
+        pushable: bool,
+    }
+    let equal = |field: &str, value: Value| Predicate {
+        field: field.to_string(),
+        operator: Operator::Equal,
+        value,
+    };
+    let cases = vec![
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: None,
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![equal("title", json!("Title 3"))],
+            legacy: None,
+            sort: None,
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![equal("active", json!(true))],
+            legacy: None,
+            sort: Some(("rank", Direction::Descending)),
+            limit: 20,
+            offset: 5,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: Some(json!({"rank": 7})),
+            sort: Some(("title", Direction::Ascending)),
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![Predicate {
+                field: "tags".to_string(),
+                operator: Operator::Contains,
+                value: json!("red"),
+            }],
+            legacy: None,
+            sort: Some(("score", Direction::Descending)),
+            limit: 50,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("rank", Direction::Ascending)),
+            limit: 101,
+            offset: 100,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("score", Direction::Descending)),
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("active", Direction::Ascending)),
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: Some(json!({"rank": "7"})),
+            sort: None,
+            limit: 101,
+            offset: 0,
+            pushable: false,
+        },
+        Case {
+            predicates: vec![equal("secret", json!("s1"))],
+            legacy: None,
+            sort: None,
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("secret", Direction::Descending)),
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("label", Direction::Ascending)),
+            limit: 101,
+            offset: 0,
+            pushable: false,
+        },
+    ];
+    let items = service.registry.get_type("items").unwrap().clone();
+    for (number, case) in cases.iter().enumerate() {
+        let legacy_map = case
+            .legacy
+            .as_ref()
+            .and_then(|value| value.as_object().cloned());
+        let sort = case.sort.as_ref().map(|(field, direction)| Sort {
+            field,
+            direction: *direction,
+        });
+        let query = || PublishedQuery {
+            legacy_filter: case.legacy.as_ref(),
+            predicates: &case.predicates,
+            locale: None,
+            references_id: None,
+            sort: sort.as_ref().map(|s| Sort {
+                field: s.field,
+                direction: s.direction,
+            }),
+            limit: case.limit,
+            offset: case.offset,
+        };
+        let chosen =
+            crate::service::read::plain_select(&items, &query(), legacy_map.as_ref(), None);
+        assert_eq!(
+            chosen.is_some(),
+            case.pushable,
+            "case {number}: wrong choice of storage path"
+        );
+        let pushed = service
+            .query_published_with("items", query(), true)
+            .await
+            .unwrap();
+        let in_memory = service
+            .query_published_with("items", query(), false)
+            .await
+            .unwrap();
+        let pushed: Vec<_> = pushed
+            .into_iter()
+            .map(|r| (r.record.id, r.record.data))
+            .collect();
+        let in_memory: Vec<_> = in_memory
+            .into_iter()
+            .map(|r| (r.record.id, r.record.data))
+            .collect();
+        assert_eq!(pushed, in_memory, "case {number}: pages differ");
+        // A condition on a hidden field matches nothing by design, so only other cases must have rows.
+        let hidden_condition = case.predicates.iter().any(|p| p.field == "secret");
+        if case.pushable && !hidden_condition {
+            assert!(
+                !pushed.is_empty(),
+                "case {number} matched nothing; the comparison is empty"
+            );
+        }
+    }
+    // Drafts edited after publication are not public: the title only the draft has matches nothing.
+    let draft_only = PublishedQuery {
+        legacy_filter: None,
+        predicates: &[equal("title", json!("Draft only"))],
+        locale: None,
+        references_id: None,
+        sort: None,
+        limit: 101,
+        offset: 0,
+    };
+    let seen = service
+        .query_published_with("items", draft_only, true)
+        .await
+        .unwrap();
+    assert!(
+        seen.is_empty(),
+        "an unpublished draft edit leaked into public queries"
+    );
+}
+
+#[tokio::test]
+async fn pushed_down_published_queries_match_the_in_memory_path() {
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    assert_pushdown_matches_memory(repository).await;
+}
+
+/// The same comparison against PostgreSQL, whose SQL differs from SQLite's. Runs with
+/// `DATABASE_URL` set, as the storage PostgreSQL tests do.
+#[tokio::test]
+#[ignore = "requires PostgreSQL; run DATABASE_URL=... cargo test -p application -- --ignored"]
+async fn pushed_down_published_queries_match_the_in_memory_path_on_postgres() {
+    let connection = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        "host=localhost user=postgres password=postgres dbname=seder_test".to_string()
+    });
+    let repository = Arc::new(
+        storage::postgres::PostgresRepository::connect(&connection)
+            .await
+            .unwrap(),
+    );
+    assert_pushdown_matches_memory(repository).await;
+}
+
+/// Benchmark, not a gate: one page of a filtered, sorted list over 100,000 published records.
+/// The storage path returns only the page; the in-memory path loads every record of the type.
+#[tokio::test]
+#[ignore = "benchmark: creates 100,000 records; run cargo test -p application -- --ignored --nocapture one_hundred_thousand"]
+async fn one_hundred_thousand_published_records_page_without_loading_the_type() {
+    use crate::query::{Direction, Operator, Predicate, PublishedQuery, Sort};
+    use std::time::Instant;
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  items:
+    name: Items
+    singular_name: Item
+    fields:
+      title: {type: text}
+      rank: {type: integer}
+      active: {type: boolean}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    // Seeded through the repository: the service's per-write work is not what this measures.
+    let started = Instant::now();
+    for index in 0..100_000i64 {
+        let created = storage::Repository::create(
+            &*repository,
+            &storage::CreateRecord {
+                record_type: "items".to_string(),
+                data: json!({"title": format!("Item {index}"), "rank": (index * 7919) % 100_003, "active": index % 3 != 0}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(storage::Repository::publish(&*repository, &created.id)
+            .await
+            .unwrap());
+        if index % 10_000 == 9_999 {
+            println!("{} records in {:?}", index + 1, started.elapsed());
+        }
+    }
+    let service = ContentService::new(registry, repository);
+    println!(
+        "created 100,000 published records in {:?}",
+        started.elapsed()
+    );
+
+    let predicates = [Predicate {
+        field: "active".to_string(),
+        operator: Operator::Equal,
+        value: json!(true),
+    }];
+    let sort = Sort {
+        field: "rank",
+        direction: Direction::Descending,
+    };
+    let query = || PublishedQuery {
+        legacy_filter: None,
+        predicates: &predicates,
+        locale: None,
+        references_id: None,
+        sort: Some(Sort {
+            field: sort.field,
+            direction: Direction::Descending,
+        }),
+        limit: 101,
+        offset: 0,
+    };
+    let mut pushed_best = std::time::Duration::MAX;
+    let mut pushed = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        pushed = service
+            .query_published_with("items", query(), true)
+            .await
+            .unwrap();
+        pushed_best = pushed_best.min(started.elapsed());
+    }
+    let started = Instant::now();
+    let in_memory = service
+        .query_published_with("items", query(), false)
+        .await
+        .unwrap();
+    let in_memory_time = started.elapsed();
+    println!("storage path, one page of 101: best of 5 = {pushed_best:?}");
+    println!("in-memory path, same page: {in_memory_time:?}");
+    assert_eq!(
+        pushed.len(),
+        101,
+        "the storage path must return one page only"
+    );
+    let ids =
+        |rows: &[ResolvedRecord]| rows.iter().map(|r| r.record.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(&pushed),
+        ids(&in_memory),
+        "pages differ at 100,000 records"
+    );
+}
+
+/// Every published record of a type is returned, not only the first query page.
+#[tokio::test]
+async fn all_published_lists_every_record_past_the_query_page() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  items:
+    name: Items
+    singular_name: Item
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    for index in 0..250 {
+        let draft = service
+            .create_draft("items", json!({"title": format!("Item {index}")}))
+            .await
+            .unwrap();
+        assert!(service.publish(&draft.id).await.unwrap());
+    }
+    let all = service.all_published("items").await.unwrap();
+    assert_eq!(all.len(), 250, "records past the first page were dropped");
+    let mut ids: Vec<_> = all.iter().map(|r| r.record.id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 250, "a record was listed twice");
+}
+
+/// A reference from a draft past the first 200 drafts of its type is still listed as a use.
+#[tokio::test]
+async fn references_from_records_beyond_the_first_page_are_listed() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      author: {type: relation, to: authors}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let author = service
+        .create_draft("authors", json!({"name": "Ada"}))
+        .await
+        .unwrap();
+    for index in 0..250 {
+        let mut data = json!({"title": format!("Article {index}")});
+        if index == 230 {
+            data["author"] = json!(author.id);
+        }
+        service.create_draft("articles", data).await.unwrap();
+    }
+    let found = service
+        .referencing_records("authors", &author.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.len(),
+        1,
+        "the reference from article 231 was not listed"
+    );
+    assert_eq!(found[0].1, "author");
+}
+
+/// Published ids that reference `target`, from the pushed-down path or the in-memory path.
+async fn referencing_published(
+    service: &ContentService,
+    target: &str,
+    pushdown: bool,
+) -> Vec<String> {
+    let mut ids: Vec<String> = service
+        .query_published_with(
+            "articles",
+            crate::query::PublishedQuery {
+                legacy_filter: None,
+                predicates: &[],
+                locale: None,
+                references_id: Some(target),
+                sort: None,
+                limit: 100,
+                offset: 0,
+            },
+            pushdown,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|resolved| resolved.record.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The reference filter answered from the index lists what the in-memory path lists, and it
+/// follows publication: a draft edit counts only once published.
+#[tokio::test]
+async fn reference_filter_is_pushed_down_and_follows_publication() {
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    reference_filter_follows_publication(repository).await;
+}
+
+/// The same check on PostgreSQL, where the reference index is read through its own query.
+#[tokio::test]
+#[ignore = "requires PostgreSQL; run DATABASE_URL=... cargo test -p application -- --ignored"]
+async fn reference_filter_is_pushed_down_and_follows_publication_on_postgres() {
+    let connection = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        "host=localhost user=postgres password=postgres dbname=seder_test".to_string()
+    });
+    let repository = Arc::new(
+        storage::postgres::PostgresRepository::connect(&connection)
+            .await
+            .unwrap(),
+    );
+    reference_filter_follows_publication(repository).await;
+}
+
+async fn reference_filter_follows_publication(repository: Arc<dyn storage::Repository>) {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      author: {type: relation, to: authors}
+"#,
+        )
+        .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let ada = service
+        .create_draft("authors", json!({"name": "Ada"}))
+        .await
+        .unwrap();
+    let bob = service
+        .create_draft("authors", json!({"name": "Bob"}))
+        .await
+        .unwrap();
+    let first = service
+        .create_draft("articles", json!({"title": "First", "author": ada.id}))
+        .await
+        .unwrap();
+    let second = service
+        .create_draft("articles", json!({"title": "Second", "author": bob.id}))
+        .await
+        .unwrap();
+    // Left as a draft: must not be listed for anyone.
+    service
+        .create_draft("articles", json!({"title": "Third", "author": ada.id}))
+        .await
+        .unwrap();
+    for id in [&ada.id, &bob.id, &first.id, &second.id] {
+        assert!(service.publish(id).await.unwrap());
+    }
+
+    assert_eq!(
+        referencing_published(&service, &ada.id, true).await,
+        vec![first.id.clone()]
+    );
+    assert_eq!(
+        referencing_published(&service, &ada.id, true).await,
+        referencing_published(&service, &ada.id, false).await,
+    );
+
+    // A draft edit moves the reference, but the published list keeps the old answer.
+    service
+        .update_draft(&first.id, json!({"title": "First", "author": bob.id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        referencing_published(&service, &ada.id, true).await,
+        vec![first.id.clone()],
+        "an unpublished edit must not change the published answer"
+    );
+
+    assert!(service.publish(&first.id).await.unwrap());
+    assert!(referencing_published(&service, &ada.id, true)
+        .await
+        .is_empty());
+    let mut both = vec![first.id.clone(), second.id.clone()];
+    both.sort();
+    assert_eq!(referencing_published(&service, &bob.id, true).await, both);
+    assert_eq!(
+        referencing_published(&service, &bob.id, true).await,
+        referencing_published(&service, &bob.id, false).await,
+    );
+}
+
+/// A relation in a hidden field is not visible to the public, so no published record is listed
+/// for it, whichever path answers.
+#[tokio::test]
+async fn reference_filter_ignores_relations_in_hidden_fields() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      editor: {type: relation, to: authors}
+    permissions:
+      hidden_from_public: [editor]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let ada = service
+        .create_draft("authors", json!({"name": "Ada"}))
+        .await
+        .unwrap();
+    let article = service
+        .create_draft("articles", json!({"title": "Hidden", "editor": ada.id}))
+        .await
+        .unwrap();
+    assert!(service.publish(&ada.id).await.unwrap());
+    assert!(service.publish(&article.id).await.unwrap());
+
+    assert!(referencing_published(&service, &ada.id, true)
+        .await
+        .is_empty());
+    assert!(referencing_published(&service, &ada.id, false)
+        .await
+        .is_empty());
 }

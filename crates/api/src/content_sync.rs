@@ -1030,6 +1030,9 @@ impl GitMirrorConfig {
 #[derive(Clone)]
 pub struct GitMirror {
     tx: mpsc::UnboundedSender<String>,
+    /// The service and registry the next export reads. A schema reload replaces both, so the
+    /// mirror follows the live schema rather than the one it started with.
+    current: Arc<std::sync::RwLock<(Arc<ContentService>, Arc<Registry>)>>,
 }
 
 impl GitMirror {
@@ -1041,11 +1044,30 @@ impl GitMirror {
         }
     }
 
+    /// Points the mirror at the service and registry after a schema reload.
+    pub fn follow_schema(&self, service: Arc<ContentService>, registry: Arc<Registry>) {
+        if let Ok(mut current) = self.current.write() {
+            *current = (service, registry);
+        }
+        let _ = self.tx.send("schema: reloaded".to_string());
+    }
+
+    /// The registry the next export uses.
+    #[cfg(test)]
+    pub fn current_registry(&self) -> Arc<Registry> {
+        self.current
+            .read()
+            .map(|current| Arc::clone(&current.1))
+            .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner().1))
+    }
+
     pub fn spawn(
         config: GitMirrorConfig,
         service: Arc<ContentService>,
         registry: Arc<Registry>,
     ) -> Self {
+        let current = Arc::new(std::sync::RwLock::new((service, registry)));
+        let worker_current = Arc::clone(&current);
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         // Initial sync: export the whole store once at startup, so content that was
         // never published through a notifying path (imported, or before the mirror
@@ -1055,6 +1077,13 @@ impl GitMirror {
             while let Some(reason) = rx.recv().await {
                 // Coalesce bursty events into one clean snapshot commit.
                 while rx.try_recv().is_ok() {}
+                let (service, registry) = match worker_current.read() {
+                    Ok(current) => (Arc::clone(&current.0), Arc::clone(&current.1)),
+                    Err(poisoned) => {
+                        let current = poisoned.into_inner();
+                        (Arc::clone(&current.0), Arc::clone(&current.1))
+                    }
+                };
                 if let Err(error) = export_dir(
                     &service,
                     &registry,
@@ -1079,36 +1108,70 @@ impl GitMirror {
                 }
             }
         });
-        Self { tx }
+        Self { tx, current }
+    }
+}
+
+/// How long one git command may run before it is killed. A push that hangs on the network must
+/// not hold the worker, or no later change would be exported.
+const GIT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs `command` to completion or until `timeout`. A child still running at the deadline is
+/// killed. Prompts are disabled, so a credential request fails instead of waiting for input.
+fn run_git_with_timeout(
+    command: &mut Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let mut child = command.env("GIT_TERMINAL_PROMPT", "0").spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
 fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&str>) {
     // Pathspec `.` keeps staging and the commit inside the mirror directory, even when
     // it sits in a larger repository with unrelated changes or secrets.
-    let add = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["add", "-A", "--", "."])
-        .status();
-    if !matches!(add, Ok(s) if s.success()) {
+    let add = run_git_with_timeout(
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["add", "-A", "--", "."]),
+        GIT_COMMAND_TIMEOUT,
+    );
+    if !matches!(add, Some(s) if s.success()) {
         eprintln!("Git mirror: `git add -A` failed in {}", dir.display());
         return;
     }
-    let has_diff = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["diff", "--cached", "--quiet", "--", "."])
-        .status();
-    if matches!(has_diff, Ok(s) if s.success()) {
+    let has_diff = run_git_with_timeout(
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["diff", "--cached", "--quiet", "--", "."]),
+        GIT_COMMAND_TIMEOUT,
+    );
+    if matches!(has_diff, Some(s) if s.success()) {
         return;
     }
-    let commit = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["commit", "-m", message, "--", "."])
-        .status();
-    if !matches!(commit, Ok(s) if s.success()) {
+    // Hooks run inside the commit, so the commit has the same deadline as the push.
+    let commit = run_git_with_timeout(
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["commit", "-m", message, "--", "."]),
+        GIT_COMMAND_TIMEOUT,
+    );
+    if !matches!(commit, Some(s) if s.success()) {
         eprintln!("Git mirror: `git commit` failed in {}", dir.display());
         return;
     }
@@ -1122,7 +1185,10 @@ fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&st
         // push that finally succeeds carries every earlier commit too.
         let attempts = 4;
         for attempt in 1..=attempts {
-            let pushed = matches!(cmd.status(), Ok(s) if s.success());
+            let pushed = matches!(
+                run_git_with_timeout(&mut cmd, GIT_COMMAND_TIMEOUT),
+                Some(status) if status.success()
+            );
             if pushed {
                 break;
             }
@@ -1143,6 +1209,53 @@ mod tests {
     use super::*;
     use serde_json::json;
     use storage::{sqlite::SqliteRepository, Repository};
+
+    #[test]
+    fn a_git_command_that_hangs_is_killed_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let mut hanging = Command::new("sleep");
+        hanging.arg("30");
+        let status = run_git_with_timeout(&mut hanging, std::time::Duration::from_millis(300));
+        assert!(status.is_none(), "a hung command reported a status");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the deadline did not stop the command: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// After a schema reload the mirror exports with the new registry, not the one it started
+    /// with.
+    #[tokio::test]
+    async fn the_mirror_follows_a_schema_reload() {
+        let before = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+            )
+            .unwrap(),
+        );
+        let after = Arc::new(
+            Registry::from_yaml(
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n      summary: {type: text}\n",
+            )
+            .unwrap(),
+        );
+        let repository: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = Arc::new(ContentService::new(before.clone(), repository.clone()));
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        let mirror = GitMirror {
+            tx,
+            current: Arc::new(std::sync::RwLock::new((service, before.clone()))),
+        };
+        assert!(Arc::ptr_eq(&mirror.current_registry(), &before));
+        let reloaded = Arc::new(ContentService::new(after.clone(), repository));
+        mirror.follow_schema(reloaded, after.clone());
+        assert!(
+            Arc::ptr_eq(&mirror.current_registry(), &after),
+            "the mirror kept the schema it started with"
+        );
+    }
 
     #[tokio::test]
     async fn import_keeps_record_ids_from_the_export() {
@@ -1248,6 +1361,105 @@ collections:
             .await
             .unwrap();
         (dir, record.id)
+    }
+
+    #[tokio::test]
+    async fn import_without_a_slug_keeps_the_stored_one_in_dry_run_and_for_real() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      slug: {type: slug, uses: title}
+"#,
+            )
+            .unwrap(),
+        );
+        // The bundle renames the record to a title another record already generates a slug from.
+        // The write keeps the stored slug, so the dry run must accept it too.
+        let (dir, id) = exported_article(&registry, "preserved-slug").await;
+        let file = fs::read_dir(dir.join("articles"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .next()
+            .unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let edited: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("slug:"))
+            .map(|line| {
+                if line.contains("Kept") {
+                    line.replace("Kept", "Other")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&file, edited).unwrap();
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        service
+            .create_draft_with_id(&id, "articles", json!({"title": "Hello", "slug": "hello"}))
+            .await
+            .unwrap();
+        service
+            .create_draft("articles", json!({"title": "Other"}))
+            .await
+            .unwrap();
+        import_dir(&service, &registry, &dir, true)
+            .await
+            .expect("a dry run must accept what the write accepts");
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+        let record = target.read(&id).await.unwrap().unwrap();
+        assert_eq!(record.data["title"], "Other");
+        assert_eq!(record.data["slug"], "hello", "the stored slug is kept");
+        let _ = fs::remove_dir_all(&dir);
+
+        // A new record without a slug takes a generated one: the write disambiguates it, so the
+        // dry run must not refuse the title that another record already generated.
+        let (dir, id) = exported_article(&registry, "generated-slug").await;
+        let file = fs::read_dir(dir.join("articles"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .next()
+            .unwrap();
+        let edited: String = fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("slug:"))
+            .map(|line| {
+                if line.contains("Kept") {
+                    line.replace("Kept", "Other")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&file, edited).unwrap();
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        service
+            .create_draft("articles", json!({"title": "Other"}))
+            .await
+            .unwrap();
+        import_dir(&service, &registry, &dir, true)
+            .await
+            .expect("a dry run must accept a generated slug the write disambiguates");
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+        let record = target.read(&id).await.unwrap().unwrap();
+        assert_eq!(record.data["slug"], "other-2");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

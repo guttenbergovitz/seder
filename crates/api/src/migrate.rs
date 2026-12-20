@@ -194,7 +194,7 @@ pub async fn run_migrations(
                 applied_at: publication_clock()?.to_string(),
             };
             if !repository
-                .apply_migration(&applied, &staged.rewrites())
+                .apply_migration(&applied, &staged.rewrites(registry))
                 .await?
             {
                 return Err(changed_during_migration(&migration.id).into());
@@ -586,7 +586,7 @@ impl Staged {
 
     /// The writes that make the staged state real. Each translation rewrite bumps its record's
     /// revision, so a record rewrite expects the revision its translations leave behind.
-    fn rewrites(&self) -> Vec<MigrationRewrite> {
+    fn rewrites(&self, registry: &Registry) -> Vec<MigrationRewrite> {
         let mut rewrites = Vec::new();
         let mut bumps: HashMap<&str, i64> = HashMap::new();
         for translation in self.translations.iter().filter(|t| t.changed) {
@@ -601,6 +601,8 @@ impl Staged {
             });
         }
         for record in self.records.iter().filter(|r| r.changed) {
+            // The reference index follows the rewritten data, so each revision's references are
+            // read from the values being written.
             rewrites.push(MigrationRewrite::Record {
                 id: record.id.clone(),
                 expected_revision: record.revision
@@ -608,6 +610,18 @@ impl Staged {
                 expected_published: record.published_revision,
                 draft: record.draft.clone(),
                 published: record.published.clone(),
+                draft_references: application::record_references(
+                    registry,
+                    &record.record_type,
+                    &record.draft,
+                ),
+                published_references: record
+                    .published
+                    .as_ref()
+                    .map(|published| {
+                        application::record_references(registry, &record.record_type, published)
+                    })
+                    .unwrap_or_default(),
             });
         }
         // A record created or removed since the migration read the store would be missed, so
@@ -783,10 +797,18 @@ fn convert_value(value: &Value, target: ConvertTarget) -> Result<Value, String> 
         },
         ConvertTarget::Integer => match value {
             Value::Number(n) if n.is_i64() => Ok(value.clone()),
+            // A fraction would be cut off, and a value past i64 would saturate: both are refused.
             Value::Number(n) => n
                 .as_f64()
+                .filter(|f| {
+                    f.fract() == 0.0
+                        && *f >= -9_223_372_036_854_775_808.0
+                        && *f < 9_223_372_036_854_775_808.0
+                })
                 .map(|f| Value::from(f as i64))
-                .ok_or_else(|| format!("number {n} is not representable as integer")),
+                .ok_or_else(|| {
+                    format!("number {n} is not a whole number within the integer range")
+                }),
             Value::String(s) => s
                 .trim()
                 .parse::<i64>()
@@ -846,6 +868,21 @@ mod tests {
 
     /// Two operations in one migration: the second renames the field the first produced. Both
     /// run against one staged state and commit together, and a rerun skips the migration.
+    #[test]
+    fn integer_conversion_refuses_fractions_and_values_past_i64() {
+        assert!(convert_value(&json!(1.5), ConvertTarget::Integer).is_err());
+        assert!(convert_value(&json!(1e30), ConvertTarget::Integer).is_err());
+        assert!(convert_value(&json!(u64::MAX), ConvertTarget::Integer).is_err());
+        assert_eq!(
+            convert_value(&json!(3.0), ConvertTarget::Integer).unwrap(),
+            json!(3)
+        );
+        assert_eq!(
+            convert_value(&json!(-7), ConvertTarget::Integer).unwrap(),
+            json!(-7)
+        );
+    }
+
     #[tokio::test]
     async fn chained_operations_in_one_migration_see_each_other_and_commit_together() {
         let v1_yaml = r#"
@@ -1046,6 +1083,8 @@ collections:
             expected_published,
             draft: json!({"title": "New"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         };
 
         // Unpublished between the read and the commit: refused, nothing recorded.
@@ -1101,6 +1140,8 @@ collections:
                         expected_published: None,
                         draft: json!({"title": "New"}),
                         published: None,
+                        draft_references: Vec::new(),
+                        published_references: Vec::new(),
                     },
                 ],
             )

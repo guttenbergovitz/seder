@@ -2029,6 +2029,53 @@ collections:
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 6. The issuer's role is reduced to one that cannot read the draft: the link stops showing it.
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "no-read".into(),
+        name: "No read".into(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    repo.update_user("u-editor", Role::Custom("no-read".into()), true, "1")
+        .await
+        .unwrap();
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/preview/{token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a downgraded issuer must not see the draft"
+    );
+
+    // 7. The issuer is deactivated: the link is refused.
+    repo.update_user("u-editor", Role::Editor, true, "2")
+        .await
+        .unwrap();
+    repo.update_user("u-editor", Role::Editor, false, "3")
+        .await
+        .unwrap();
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/preview/{token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Reactivation makes the issuer valid again, so the same link is checked against them again.
 }
 
 #[tokio::test]
@@ -2575,6 +2622,7 @@ async fn publication_schedule_rest_contract() {
     assert_eq!(status, StatusCode::OK, "body: {current}");
     assert!(current["publish_at"].is_null());
     let version = current["version"].as_i64().unwrap();
+    assert_eq!(current["draft_revision"].as_i64(), Some(revision));
 
     let future = schema::value::rfc3339_from_unix(
         &(std::time::SystemTime::now()
@@ -2645,6 +2693,8 @@ async fn publication_schedule_rest_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "stale version: {stale}");
+    assert_eq!(stale["errors"]["draft_revision"].as_i64(), Some(revision));
+    assert_eq!(stale["errors"]["version"].as_i64(), Some(next_version));
 
     let (status, _, cleared) = send_json(
         &app,
@@ -2906,6 +2956,141 @@ collections:
     .await;
     assert_eq!(status, StatusCode::OK, "body: {fresh}");
     assert_eq!(fresh["_expanded"]["author"]["data"]["name"], "Grace");
+}
+
+#[tokio::test]
+async fn responses_carry_revision_and_status_and_the_revision_chains_writes() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+
+    // Create: the response carries the revision and the draft status.
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"One"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let revision = created["revision"]
+        .as_i64()
+        .expect("create returns a revision");
+    assert_eq!(created["status"], "draft");
+
+    // Update with the revision from the previous response: accepted, and the new revision is returned.
+    let uri = format!("/api/v1/content/articles/{id}");
+    let (status, _, updated) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"data":{{"title":"Two"}},"expected_revision":{revision}}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {updated}");
+    let next = updated["revision"].as_i64().unwrap();
+    assert!(next > revision);
+
+    // Reusing the stale revision conflicts.
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"data":{{"title":"Three"}},"expected_revision":{revision}}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Status follows publication: published, then changed by a newer draft.
+    let record_id = id.clone();
+    repo.publish(&record_id).await.unwrap();
+    let (status, _, got) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("{uri}?draft=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {got}");
+    assert_eq!(got["status"], "published");
+    assert_eq!(got["revision"].as_i64(), Some(next));
+    let (status, _, changed) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"data":{{"title":"Four"}},"expected_revision":{next}}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {changed}");
+    assert_eq!(changed["status"], "changed");
+
+    // A public read keeps the revision but does not say whether a newer draft exists.
+    repo.publish(&record_id).await.unwrap();
+    let (status, _, public) = send_json(
+        &app,
+        Request::builder().uri(&uri).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {public}");
+    assert!(
+        public.get("status").is_none(),
+        "public response has no status: {public}"
+    );
+    assert!(public["revision"].as_i64().is_some());
 }
 
 #[tokio::test]
@@ -3266,6 +3451,32 @@ collections:
         .await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
     bodies.push(("graphql list".into(), response.data.to_string()));
+
+    // GraphQL single record by id and by slug. Each must answer with the record, so the
+    // check below cannot pass on an empty reply.
+    let response = gql
+        .execute(&format!(
+            "{{ getDocument(id: \"{}\") {{ id data }} }}",
+            article.id
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert!(
+        !response.data.to_string().contains("null"),
+        "{}",
+        response.data
+    );
+    bodies.push(("graphql by id".into(), response.data.to_string()));
+    let response = gql
+        .execute("{ getDocumentBySlug(type: \"articles\", slug: \"matrix-title\") { id data } }")
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert!(
+        !response.data.to_string().contains("null"),
+        "{}",
+        response.data
+    );
+    bodies.push(("graphql by slug".into(), response.data.to_string()));
 
     for (surface, text) in &bodies {
         assert!(
@@ -4254,4 +4465,341 @@ async fn list_at_the_maximum_page_size_reports_has_next() {
         page["meta"]["has_next"], true,
         "101 records, first page of 100"
     );
+}
+
+#[tokio::test]
+async fn expand_refuses_unknown_non_relation_and_too_deep_specs() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"One"},"publish":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap();
+
+    for expand in ["nope", "title", "title.heading", "a.b.c", "a..b"] {
+        let (status, _, body) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles/{id}?expand={expand}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "expand={expand}: {body}");
+        let (status, _, body) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles?expand={expand}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "list expand={expand}: {body}"
+        );
+    }
+
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "no expand is accepted: {body}");
+}
+
+#[tokio::test]
+async fn list_bounds_are_identical_over_rest_and_graphql() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql.clone(),
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"One"},"publish":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+
+    for (limit, offset) in [("0", "0"), ("-1", "0"), ("101", "0"), ("10", "-1")] {
+        let (status, _, body) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/content/articles?limit={limit}&offset={offset}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "REST limit={limit} offset={offset}: {body}"
+        );
+        let response = gql
+            .execute(format!(
+                r#"{{ listDocuments(type: "articles", options: {{limit: {limit}, offset: {offset}}}) {{ id }} }}"#
+            ))
+            .await;
+        assert!(
+            !response.errors.is_empty(),
+            "GraphQL limit={limit} offset={offset} must be refused"
+        );
+    }
+
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=100")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let response = gql
+        .execute(r#"{ listDocuments(type: "articles", options: {limit: 100}) { id } }"#)
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+}
+
+#[tokio::test]
+async fn search_pages_with_has_next_and_refuses_long_queries_and_bad_bounds() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+    for name in ["alpha", "bravo", "charlie", "delta", "echo"] {
+        let (status, _, body) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"data":{{"title":"Harbour {name}"}},"publish":true}}"#
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    }
+
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            send_json(
+                &app,
+                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            )
+            .await
+        }
+    };
+    let mut seen = Vec::new();
+    for (offset, expect_more) in [(0, true), (2, true), (4, false)] {
+        let (status, _, body) =
+            get(format!("/api/v1/search?q=harbour&limit=2&offset={offset}")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(
+            body["meta"]["has_next"], expect_more,
+            "offset {offset}: {body}"
+        );
+        seen.extend(
+            body["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit["id"].as_str().unwrap().to_string()),
+        );
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 5, "pages cover every hit once");
+
+    let thirteen = (1..=13)
+        .map(|n| format!("term{n}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    for uri in [
+        format!("/api/v1/search?q={thirteen}"),
+        "/api/v1/search?q=harbour&limit=0".to_string(),
+        "/api/v1/search?q=harbour&limit=51".to_string(),
+        "/api/v1/search?q=harbour&offset=-1".to_string(),
+        "/api/v1/search?q=harbour&offset=1001".to_string(),
+    ] {
+        let (status, _, body) = get(uri.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn api_errors_are_problem_json_with_a_stable_code() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+
+    let cases = [
+        (
+            "/api/v1/content/articles?limit=0",
+            StatusCode::BAD_REQUEST,
+            "invalid_limit",
+        ),
+        (
+            "/api/v1/content/articles?limit=abc",
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "/api/v1/content/articles/no-such-id",
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+    ];
+    for (uri, expected_status, expected_code) in cases {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "{uri}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json",
+            "{uri}"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], expected_code, "{uri}: {body}");
+        assert_eq!(body["status"], expected_status.as_u16(), "{uri}: {body}");
+    }
 }

@@ -184,6 +184,12 @@ stores those two overrides. Other SEO properties follow their sources.
 A blank or null override clears that key. See the
 [SEO preset reference](contenttypes-yaml.md#seo-preset).
 
+## Publication status
+
+`status` is `draft`, `published` or `changed` for a caller who can read the
+draft, and `null` for everyone else. `changed` reveals unpublished work, so
+public reads never receive it. The REST API follows the same rule.
+
 ## Publication times
 
 Documents expose `firstPublishedAt` and `lastPublishedAt` as RFC 3339 UTC
@@ -197,8 +203,9 @@ remain Unix-second strings for now.
 
 `publicationSchedule(id)` requires the write bearer token and returns the
 pending `publishAt` and `unpublishAt` times in RFC 3339 UTC, the scheduled
-`revision` and any `error` from a failed scheduled publication. It also
-reports schedules for records that are not public yet
+`revision`, the current `draftRevision` and `version`, and any `error` from a failed
+scheduled publication. Pass `draftRevision` and `version` back when changing the schedule.
+It also reports schedules for records that are not public yet
 ([ADR 0047](../adr/0047-scheduled-publication.md)).
 
 ## Media

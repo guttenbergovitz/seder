@@ -34,6 +34,16 @@ pub use storage::{
     RolePermission, Schedule, ScheduleChange, SearchHit, SearchScope, Session, User,
 };
 
+/// Deepest offset a search page may start at. Bounds the rows one page can make the store scan.
+pub const MAX_SEARCH_OFFSET: usize = 1000;
+
+/// One page of search results and whether another page follows.
+#[derive(Debug, Clone)]
+pub struct SearchPage {
+    pub results: Vec<SearchResult>,
+    pub has_next: bool,
+}
+
 /// Enriched full-text search hit returned by `ContentService::search` (ADR 0019).
 #[derive(Debug, Clone)]
 pub struct SearchResult {

@@ -161,6 +161,9 @@ impl AppState {
         let service = Arc::new(self.service.with_registry(registry.clone()));
         self.graphql_schema = crate::build_schema(registry.clone(), service.clone());
         self.registry = Arc::new(editor_registry(&registry));
+        if let Some(mirror) = &self.git_mirror {
+            mirror.follow_schema(service.clone(), registry.clone());
+        }
         self.content_registry = registry;
         self.service = service;
     }
@@ -476,6 +479,11 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .layer(middleware::from_fn_with_state(runtime, settings::snapshot))
         .merge(settings)
         .layer(middleware::from_fn(crate::cors::layer))
+        .layer(middleware::from_fn(crate::rest::problem_json_errors))
+        .layer(middleware::from_fn_with_state(
+            crate::limits::Limits::from_env(),
+            crate::limits::enforce,
+        ))
 }
 
 async fn actor_name(state: &AppState, session: &AuthenticatedSession) -> String {

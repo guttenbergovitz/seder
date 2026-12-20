@@ -6,6 +6,80 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-20
+
+### Added
+
+- `seder restore <backup.db> [--force]` restores a backup over `DATABASE_URL`. The backup is checked first: a damaged or non-SQLite file is refused and nothing is written. An existing database is replaced only with `--force`, and its WAL and shared-memory files are removed so they cannot corrupt the restored file. Stop the server first.
+- Webhook deliveries carry `X-Seder-Timestamp` and `X-Seder-Signature-V2`, an HMAC over the time and the body, so a receiver can reject a replayed delivery. The receiver guide shows the check and the window. `X-Seder-Signature` is kept for existing receivers and will be removed in a later release.
+- `REQUEST_TIMEOUT_SECS` (default 30) bounds each request; a request over budget gets `503` with `Retry-After`. `MAX_CONCURRENT_READS` (default 256) bounds in-flight reads; reads beyond it get `429` with `Retry-After`.
+- GraphQL documents expose `status` (`draft`, `published` or `changed`) to callers who can read the draft, and `null` to everyone else, so public reads cannot see that unpublished changes exist.
+- REST record responses (create, update, authenticated read) include `revision` and `status` (`draft`, `published` or `changed`), so an update can send back the `expected_revision` it was given. Public responses keep `revision` and omit `status`.
+- Webhook events `translation.published` and `translation.unpublished`. Each publish or withdrawal of a translation queues one delivery per matching endpoint, in the same transaction as the change, and carries the `locale`. A withdrawal of a translation that is not live queues nothing.
+
+### Changed
+
+- A published list filtered by `references_id` is answered by storage too, from a relation reference index kept with each revision. The index is filled once at startup for revisions written before it existed; if that fails, startup stops rather than serve a partial answer. Types with hidden fields or fallbacks keep this filter in memory, as the public view can differ from the stored data there.
+- A published list filtered, sorted or paged by plain fields is answered by storage: one page is read, not the whole type. On 100,000 published records, one page of 101 sorted, filtered rows took 83 ms in storage and 56 s in memory (release build, SQLite). A condition on a field hidden from the public view matches nothing, and a sort on one orders by id, both without reading the type. Lists that use fallback fields, `references_id`, or a localisation policy still read the type into memory.
+
+### Fixed
+
+- The git mirror gives each git command a deadline (120 seconds, then the process is killed) and disables credential prompts, so a hung push no longer stops later exports. After a schema reload the mirror exports the new schema, not the one it started with.
+- `seder backup` syncs the backup directory after the rename, so a completed backup survives a crash right after it.
+- A custom role granted create on the media type can upload. The upload gate used the built-in role rule, which refused every custom role.
+- The admin sidebar names only the collections the role may read.
+- Command search no longer offers a collection, its "New" entry or its records to a role without read access to it.
+- `llms.txt` and `llms-full.txt` list every published record of each type. They used to stop at 101 records per type without saying so, although the code named a cap of 500.
+- The "used in" list of a media file or component counts references from every draft of the type, not from the first 200.
+- The unused storage query `list_filtered` is removed. Its SQLite version put filter keys into the SQL text, which is unsafe for any key that is not a plain name. Nothing called it.
+- CI actions are pinned to commit SHAs. The docs workflow checks the Zola 0.22.1 archive against its SHA-256 before it unpacks it. Pages and OIDC permissions now belong only to the deploy job, so pull requests no longer receive them. Pull request runs no longer save the Rust cache over the one main uses.
+- A schema document whose YAML aliases expand past 2,000,000 nodes is refused before the copies are built. One large anchor referenced a thousand times used to expand to millions of nodes. Ordinary aliases and tags still parse.
+- A schema import chain deeper than 64 files, or a schema loading more than 512 files, is refused with an error. A chain of a thousand imports used to overflow the stack and stop the server process. A file over 16 MiB is refused from its size, before it is read.
+- Office uploads with a macro project are refused whatever the letter case of `vbaProject.bin` or the content type. Packages that list one entry name twice are refused too, since a reader could take either copy.
+- An upload from an image picker that is not an image (for example a PDF) is refused before anything is stored. It used to be stored and then moved to the trash, leaving the original on disk.
+- A raster image whose header cannot be read is refused at upload, instead of being stored with its size unchecked. The 50-megapixel budget now applies to crops and to Murklet derivatives as well as uploads. Previously a crop was refused above 20,000 pixels on one side, even for images that uploads accept.
+- Media originals in S3 are checked against a SHA-256 recorded at upload before they are served or cached, so an object replaced with another image of the same type is refused. Media uploaded before this release has no recorded checksum and is served as before.
+- A permanent delete of a media item deletes the S3 original first. If S3 refuses, the error is returned and the item stays in the trash for a retry, instead of being removed with its original left behind.
+- AI assistant endpoint is checked: `https://` (or `http://` for localhost only) with a host and no user information. A stored key is cleared when the host changes, so it is never sent to a new host. Redirects are not followed, and prompts longer than 8,000 characters are refused before any request.
+- Webhook deliveries refuse loopback, private, link-local, shared and unspecified targets, checked on each connection, so a webhook URL cannot reach internal services. Receivers on the same machine or network need `WEBHOOK_ALLOW_PRIVATE_HOSTS=1`.
+- Webhook deliveries no longer follow redirects. A redirect response is a delivery failure, so a receiver cannot send Seder to an address that was never checked.
+- REST problems carry a stable `code` (the title in lower snake case), and errors the server raises before a handler, such as a malformed query value, are returned as `application/problem+json` instead of text. MCP `update_draft` refuses a non-integer `expected_revision` such as `"3"` instead of ignoring it and writing unconditionally; MCP `search_records` refuses a non-integer or out-of-range `limit`.
+- Search pages: REST `GET /api/v1/search` and GraphQL `searchDocuments` take `offset`, and REST returns `meta.has_next`. A query with more than 12 terms returns `400` instead of silently searching the first 12, and `limit` outside 1 to 50 or an `offset` over 1000 is refused rather than clamped.
+- List `limit` and `offset` are checked the same way over REST and GraphQL: `limit` must be 1 to 100 and `offset` 0 or more, otherwise `400`. Before, REST accepted `limit=0` with an empty page that reported `has_next`, and GraphQL silently clamped out-of-range values.
+- GraphQL `listDocuments` and `searchDocuments` cost their effective `limit` times the selection, and `assets` costs 10 per document, so a wide page is refused by the complexity limit before it runs. Before, a page of 100 cost the same as a page of 1.
+- `?expand=` is checked against the schema: unknown fields, non-relation fields, paths deeper than two segments and empty segments return `400`, where they were skipped before. Expansion has a budget of 200 target resolves per request, shared across a list; when it runs out the response sets `x-expand-truncated: true`.
+- The publication schedule reports `draft_revision` (REST and GraphQL) and returns the current `draft_revision` and `version` in the `409` body when they are stale, so a client can retry from a schedule read. Before, the schedule reported the scheduled revision, which clients could not pass back as the draft revision.
+- A signed preview link is checked against its issuer as they are now. A deactivated or deleted issuer ends the link, and a reduced role limits what the link shows; before, the role recorded at minting applied for the link's whole lifetime.
+
+- A login challenge does not survive deactivation, a password reset, or an administrator's reset, and reactivating an account does not revive it. An administrator's reset also cancels an unused reset link. Both backends.
+
+- Revisions, translations, reviews and slug claims must belong to an existing record. PostgreSQL enforces this with foreign keys that cascade on delete; SQLite refuses such writes with triggers, which also apply to existing files. Rows left behind by earlier versions are removed when the database starts.
+
+- On PostgreSQL, a role deleted while a user was being assigned to it can no longer leave that user on a missing role. One of the two operations is refused, and the assignment names the missing role.
+
+- Concurrent password reset requests on PostgreSQL leave one usable token. Before, racing requests each kept a token, so several reset links worked at once.
+
+- Startup no longer recreates a deleted published revision from the current draft. The revision-row backfill runs once, on both backends. A record that points at a published revision with no stored row stops startup with a message, instead of being served with the draft in its place.
+
+- Starting several processes on one SQLite file, fresh or upgraded from an older version, no longer fails with `duplicate column name`. The schema bootstrap runs in one immediate transaction.
+
+- SQLite databases open in WAL journal mode, so readers no longer wait for the writer. Startup removes sessions left behind for users that no longer exist, and reports how many.
+
+- Unpublishing a record releases the slug it published, as expiry already did. Another record can take that slug at once, on SQLite and PostgreSQL.
+
+- The development compose file no longer starts with the administrator password `admin`. `docker compose up` now requires `ADMIN_PASSWORD` in the environment or in `docker/.env`.
+
+- Import dry run models the write for slugs. A bundle without a slug over an existing record keeps the stored slug, and a generated slug is disambiguated, so a dry run no longer refuses what the import accepts.
+
+- Delivered and failed webhook deliveries are removed 30 days after their last update, so the queue no longer grows without limit. Pending deliveries are kept.
+- Deleting a form submission also deletes its queued form webhook and e-mail deliveries, so a removed submission is not sent later.
+
+- `record.unpublished` and `record.deleted` webhooks carry the published revision that is withdrawn, not the draft. A scheduled expiry does the same. A failed read now fails the withdrawal, so no event is lost to a silent read error.
+- Translation search rows follow their base. A base publish, edit, discard, restore or scheduled publish rebuilds them, and an unpublish or scheduled expiry removes all published rows of the record. Before, a Fields-mode translation kept the base text it was indexed with until a manual reindex.
+- Trashing a record clears its review. Restoring it needs a new review request, so an approval given before the trash does not carry over. A decision that races with the trash is refused and writes no decision or webhook.
+- A translation save, publish, unpublish or delete that races with a trash of its record is refused, so a trashed record's translations are no longer edited or deleted. The check is in the storage write, in the same transaction, on both SQLite and PostgreSQL.
+- A migration that converts a number to an integer refuses a fraction and a value outside the 64-bit integer range. Before, `1.5` became `1` and a huge value saturated, and the migration was recorded as applied.
+
 ## [0.50.0] - 2026-12-20
 
 ### Fixed
@@ -1567,7 +1641,8 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
-[Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.47.0...HEAD
+[Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.51.0...HEAD
+[0.51.0]: https://github.com/guttenbergovitz/seder/compare/v0.50.0...v0.51.0
 [0.50.0]: https://github.com/guttenbergovitz/seder/compare/v0.49.0...v0.50.0
 [0.47.0]: https://github.com/guttenbergovitz/seder/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/guttenbergovitz/seder/compare/v0.45.0...v0.46.0

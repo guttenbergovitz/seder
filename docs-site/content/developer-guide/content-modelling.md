@@ -24,6 +24,12 @@ Seder reads one root file, `SCHEMA_PATH` (default `./contenttypes.yaml`). A root
 file can pull in other files with `imports:`. Paths are relative to the file that
 declares them.
 
+Limits: each file is at most 16 MiB, and a file over that size is refused before it is read.
+An import chain may nest at most 64 files deep, and one schema may load at most 512 files
+in total. Each limit is refused with an error that names the file. A document may expand
+to at most 2,000,000 nodes once its YAML aliases are copied in, so a fan-out of one large
+anchor is refused.
+
 ```yaml
 imports:
   - ./schema/taxonomies.yaml

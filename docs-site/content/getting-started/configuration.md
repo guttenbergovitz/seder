@@ -35,7 +35,10 @@ switched on. Everything else has a sensible default.
 | `ENABLE_COMPONENT_CATALOGUE` | `0` | Set `1` to serve the component catalogue at `/design-system`. |
 | `ENABLE_SCHEMA_EDITOR` | `0` | Set `1` to enable the development-only YAML editor under **Settings**. Do not enable it in production. |
 | `ACCEPT_SCHEMA_CHANGE` | `0` | Set `1` to start despite a schema change that leaves removed fields or types in storage. Run `seder schema-plan` first. |
+| `WEBHOOK_ALLOW_PRIVATE_HOSTS` | `0` | Set `1` to let webhooks reach loopback and private addresses, such as a receiver on the same machine. Off by default, so a webhook URL cannot reach internal services. |
 | `TRASH_RETENTION_DAYS` | unset | Whole number of days, at least 1. An hourly sweep purges trashed records older than this. Unset keeps them until someone purges them by hand. |
+| `REQUEST_TIMEOUT_SECS` | `30` | Time budget for one request. A request that runs longer gets `503` with `Retry-After`. Covers media uploads too, so raise it when large files arrive over slow links. |
+| `MAX_CONCURRENT_READS` | `256` | Reads (`GET`, `HEAD`) in flight at once. Reads beyond this get `429` with `Retry-After`. Writes are not counted. |
 
 ## Accounts and sign-in
 
@@ -65,7 +68,7 @@ The complete variable reference is in
 | `MEDIA_SCAN` | unset | `clamd://host:port` of a ClamAV daemon. Every upload is scanned before it is stored. If the daemon cannot be reached, uploads are refused. |
 | `MEDIA_PUBLIC_URL` | unset | Origin, such as `https://files.example.org`, from which published documents are linked. Images stay on this server's origin. The same instance must answer on that origin. |
 | `MEDIA_PRESETS` | unset | TOML file of `[presets.<name>]` tables. Replaces the built-in `thumb`, `card`, `large` and `lqip` presets. |
-| `MEDIA_S3_BUCKET` | unset | Turns on S3-compatible storage for originals. The other `MEDIA_S3_*` variables apply once it is set. |
+| `MEDIA_S3_BUCKET` | unset | Turns on S3-compatible storage for originals. The other `MEDIA_S3_*` variables apply once it is set. An original fetched from S3 is served only if it matches the checksum recorded at upload. A permanent delete of a media item fails, and the item stays in the trash, if S3 refuses the delete. |
 | `MEDIA_S3_ENDPOINT` | **required** with a bucket | API endpoint, for example `https://<account>.r2.cloudflarestorage.com`. Must use `https://`; `http://` is accepted for `localhost` only. No credentials, query or fragment. Signed requests are never redirected. |
 | `MEDIA_S3_ACCESS_KEY_ID`, `MEDIA_S3_SECRET_ACCESS_KEY` | **required** with a bucket | Credentials for the bucket. |
 | `MEDIA_S3_REGION` | `auto` | Signing region. `auto` suits Cloudflare R2. |
@@ -123,7 +126,7 @@ settings panel is locked to the environment.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `AI_PROVIDER` | database setting (`disabled`) | `openai_compatible` (also OpenAI, OpenRouter, Ollama), `anthropic` or `gemini`. |
-| `AI_ENDPOINT` | provider default | Base URL override, for example `http://127.0.0.1:11434/v1` for Ollama. |
+| `AI_ENDPOINT` | provider default | Base URL override, for example `http://127.0.0.1:11434/v1` for Ollama. The URL must use `https://`; plain `http://` is accepted only for `localhost`, `127.0.0.1` and `[::1]`. Redirects are not followed. |
 | `AI_MODEL` | provider default | Model name. |
 | `AI_API_KEY` | unset | Provider key. Optional for a local Ollama. It is never sent to the browser. |
 

@@ -392,6 +392,7 @@ async fn render_roles_index(
         Html(admin_page(
             &state.registry,
             &session.role,
+            &super::ui::readable_types(&state.service, &state.registry, &session.role).await,
             Some("/settings/roles"),
             "Roles & permissions",
             &content,
@@ -564,6 +565,7 @@ async fn render_role_detail(
         Html(admin_page(
             &state.registry,
             &session.role,
+            &super::ui::readable_types(&state.service, &state.registry, &session.role).await,
             Some("/settings/roles"),
             &format!("{} · Roles", role.name),
             &content,

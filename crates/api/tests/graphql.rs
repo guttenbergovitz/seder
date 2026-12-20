@@ -1872,6 +1872,7 @@ collections:
     ))
     .await;
     let doc = &result["getDocument"];
+    assert!(doc["status"].is_null(), "public read has no status");
     let timestamp = doc["firstPublishedAt"].as_str().unwrap();
     assert_eq!(doc["data"]["publication_date"], &timestamp[..10]);
     assert_eq!(
@@ -3133,4 +3134,129 @@ collections:
     let stored = service.preview(id).await.unwrap().unwrap();
     assert_eq!(stored.data["title"], "Secret Title", "the draft changed");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn document_status_is_shown_only_to_callers_who_can_read_the_draft() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap(),
+    );
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let authorised = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry.clone())
+        .data(service.clone())
+        .data(MutationAccess(true))
+        .finish();
+    let anonymous = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(service.clone())
+        .finish();
+    let execute = |schema: Schema<QueryRoot, MutationRoot, EmptySubscription>, query: String| async move {
+        let response = schema.execute(query).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        response.data.into_json().unwrap()
+    };
+
+    // A draft: the authorised mutation response shows it, the public read has no status.
+    let draft = execute(
+        authorised.clone(),
+        r#"mutation { createDocument(type: "articles", publish: false, data: {title: "One"}) { id status } }"#
+            .to_string(),
+    )
+    .await;
+    let draft_id = draft["createDocument"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        draft["createDocument"]["status"],
+        serde_json::json!("draft")
+    );
+    let public_draft = execute(
+        anonymous.clone(),
+        format!(r#"{{ getDocument(id: "{draft_id}") {{ status }} }}"#),
+    )
+    .await;
+    assert!(public_draft["getDocument"].is_null());
+
+    // Published with newer draft changes: the authorised update reports `changed`.
+    let published = execute(
+        authorised.clone(),
+        r#"mutation { createDocument(type: "articles", publish: true, data: {title: "Two"}) { id status } }"#
+            .to_string(),
+    )
+    .await;
+    let id = published["createDocument"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        published["createDocument"]["status"],
+        serde_json::json!("published")
+    );
+    let changed = execute(
+        authorised.clone(),
+        format!(
+            r#"mutation {{ updateDocument(id: "{id}", data: {{title: "Three"}}) {{ status }} }}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        changed["updateDocument"]["status"],
+        serde_json::json!("changed")
+    );
+
+    // Anonymous readers of the published record still never get the status.
+    let public = execute(
+        anonymous,
+        format!(r#"{{ getDocument(id: "{id}") {{ status }} }}"#),
+    )
+    .await;
+    assert!(public["getDocument"]["status"].is_null());
+}
+
+#[tokio::test]
+async fn list_and_search_cost_follows_their_limit() {
+    let schema = graphql::limited_schema_builder()
+        .data(Arc::new(
+            Registry::from_yaml(
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+            )
+            .unwrap(),
+        ))
+        .finish();
+    let complex = |errors: &[async_graphql::ServerError]| {
+        errors
+            .iter()
+            .any(|e| e.message.to_lowercase().contains("complex"))
+    };
+
+    // Sixty aliases of a 100-row page are 6000 rows of work: refused before any resolver runs.
+    let wide = format!(
+        "{{ {} }}",
+        (0..60)
+            .map(|n| format!(
+                "a{n}: listDocuments(type: \"articles\", options: {{limit: 100}}) {{ id }}"
+            ))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let response = schema.execute(wide).await;
+    assert!(complex(&response.errors), "{:?}", response.errors);
+
+    // One 100-row page is within budget, and so is a page with a nested asset list.
+    let one = schema
+        .execute(r#"{ listDocuments(type: "articles", options: {limit: 100}) { id } }"#)
+        .await;
+    assert!(!complex(&one.errors), "{:?}", one.errors);
+    let nested = schema
+        .execute(r#"{ listDocuments(type: "articles", options: {limit: 50}) { id assets } }"#)
+        .await;
+    assert!(!complex(&nested.errors), "{:?}", nested.errors);
+    let search = schema
+        .execute(r#"{ searchDocuments(query: "x", limit: 50) { id } }"#)
+        .await;
+    assert!(!complex(&search.errors), "{:?}", search.errors);
 }

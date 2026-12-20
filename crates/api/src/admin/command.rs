@@ -37,6 +37,11 @@ pub(super) async fn command_search(
 
     let mut type_items = Vec::new();
     for (key, def) in &state.registry.collections {
+        // A type the role cannot read is not offered, not even its "New" entry.
+        let read = state.service.resolve_policy(key, &session.role).await;
+        if !read.scope_for(Action::Read).allows_any() {
+            continue;
+        }
         let kind = if key == MEDIA_TYPE {
             "Library"
         } else {

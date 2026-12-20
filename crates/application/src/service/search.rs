@@ -23,6 +23,33 @@ impl ContentService {
         if let Err(error) = self.index_record_checked(record, scope).await {
             eprintln!("search index update failed for {}: {error}", record.id);
         }
+        // A translation row depends on its base: Fields-mode rows merge the base, and the
+        // published rows follow the base snapshot. Rebuild them with the base they depend on.
+        self.reindex_translations(record, scope).await;
+    }
+
+    async fn reindex_translations(&self, record: &Record, scope: SearchScope) {
+        let translations = match self.repository.list_translations(&record.id).await {
+            Ok(translations) => translations,
+            Err(error) => {
+                eprintln!("search index update failed for {}: {error}", record.id);
+                return;
+            }
+        };
+        for translation in &translations {
+            match scope {
+                SearchScope::Published => {
+                    if let Some(published) = &translation.published_data {
+                        self.index_translation(record, &translation.locale, published, scope)
+                            .await;
+                    }
+                }
+                SearchScope::Draft => {
+                    self.index_translation(record, &translation.locale, &translation.data, scope)
+                        .await;
+                }
+            }
+        }
     }
 
     pub(crate) async fn index_record_checked(
@@ -208,6 +235,64 @@ impl ContentService {
     /// Executes full-text search (or prefix autocomplete when `prefix` is true),
     /// optionally scoped to a `record_type` and/or `locale` (ADR 0019).
     pub async fn search(
+        &self,
+        query: &str,
+        record_type: Option<&str>,
+        locale: Option<&str>,
+        scope: SearchScope,
+        prefix: bool,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>, ApplicationError> {
+        Ok(self
+            .search_page(query, record_type, locale, scope, prefix, limit, 0)
+            .await?
+            .results)
+    }
+
+    /// One page of search results, starting at `offset`. `has_next` is true when results
+    /// follow this page. A query over `MAX_SEARCH_TOKENS` terms or an offset over
+    /// `MAX_SEARCH_OFFSET` is refused rather than cut short.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_page(
+        &self,
+        query: &str,
+        record_type: Option<&str>,
+        locale: Option<&str>,
+        scope: SearchScope,
+        prefix: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SearchPage, ApplicationError> {
+        let terms = storage::search_tokens(query).len();
+        if terms > storage::MAX_SEARCH_TOKENS {
+            return Err(ApplicationError::InvalidQuery(format!(
+                "A search takes at most {} terms; this one has {terms}.",
+                storage::MAX_SEARCH_TOKENS
+            )));
+        }
+        if offset > MAX_SEARCH_OFFSET {
+            return Err(ApplicationError::InvalidQuery(format!(
+                "offset must be at most {MAX_SEARCH_OFFSET}."
+            )));
+        }
+        // One row beyond the page tells whether another page exists.
+        let mut results = self
+            .search_hits(
+                query,
+                record_type,
+                locale,
+                scope,
+                prefix,
+                offset + limit + 1,
+            )
+            .await?;
+        let has_next = results.len() > offset + limit;
+        results.drain(..offset.min(results.len()));
+        results.truncate(limit);
+        Ok(SearchPage { results, has_next })
+    }
+
+    async fn search_hits(
         &self,
         query: &str,
         record_type: Option<&str>,

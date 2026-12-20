@@ -100,7 +100,7 @@ Returns published records of one type. Drafts are never listed here.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `limit` | `10` | Records to return. Maximum `100`. |
+| `limit` | `10` | Records to return, from `1` to `100`. Other values are refused with `400`. |
 | `offset` | `0` | Records to skip. |
 | `sort` | unset | Field to sort by. Prefix with `-` for descending order. The field must exist on the type. |
 | `filter` | unset | A JSON object. Each key must be a field of the type, and each value is matched exactly. |
@@ -193,9 +193,15 @@ curl "http://127.0.0.1:3000/api/v1/content/articles/by-slug/harbour-notes?expand
 | Expansion specifications per request | 16 |
 | Items expanded per field | 50 |
 | Depth of a dotted path | 2 |
+| Target resolves per request, across all records in a list | 200 |
 
 Expansion is cycle-protected and resolves published targets only. Relations to
 drafts are not included.
+
+An unknown field, a field that is not a relation, media or file field (for dotted
+paths), a path deeper than two segments, or an empty segment is refused with `400`
+`Invalid expand`. When the resolve budget runs out, the response is still `200`, with
+`x-expand-truncated: true` and the remaining relations left out of `_expanded`.
 
 ## Caching
 
@@ -293,8 +299,8 @@ A record that another live record still references cannot be trashed, and return
 
 | Request | Effect | Returns |
 | --- | --- | --- |
-| `GET /api/v1/content/{type}/{id}/schedule` | Reads the schedule of a draft. | `200` with `{"publish_at", "unpublish_at", "revision", "version", "error"}` |
-| `PUT /api/v1/content/{type}/{id}/schedule` | Sets or clears the schedule. Body `{"revision", "version", "publish_at", "unpublish_at"}`. | `200` with the new schedule |
+| `GET /api/v1/content/{type}/{id}/schedule` | Reads the schedule of a draft. | `200` with `{"publish_at", "unpublish_at", "revision", "draft_revision", "version", "error"}` |
+| `PUT /api/v1/content/{type}/{id}/schedule` | Sets or clears the schedule. Body `{"revision", "version", "publish_at", "unpublish_at"}`; `revision` takes the `draft_revision` read from GET. | `200` with the new schedule. `409` on a stale revision or version, with the current `draft_revision` and `version` in `errors` |
 
 Send the `revision` and `version` you read. A stale pair returns `409` with the title
 `Schedule conflict`. Times are RFC 3339 in UTC, for example `2026-12-18T09:00:00Z`; `null`
@@ -393,10 +399,13 @@ when you run more than one instance.
 | `q` | required | Query text. Diacritics are ignored. |
 | `type` | all types | Restrict to one type. |
 | `locale` | any | Restrict to one locale. |
-| `limit` | `20` | Results, from 1 to 50. |
+| `limit` | `20` | Results per page, from 1 to 50. Other values are refused with `400`. |
+| `offset` | `0` | Results to skip. Up to 1000. Other values are refused with `400`. |
 
-Each result has `id`, `type`, `locale`, `title`, `slug`, `rank` and `snippet`. Only
-published records are indexed. Search reads only fields marked `searchable`.
+Each result has `id`, `type`, `locale`, `title`, `slug`, `rank` and `snippet`. The
+response's `meta` gives `limit`, `offset` and `has_next`, which is true when another
+page follows. Only published records are indexed. Search reads only fields marked
+`searchable`. A query with more than 12 terms is refused with `400`; it is not cut short.
 
 ## Forms
 
@@ -436,8 +445,11 @@ API.
 ## Errors
 
 Every error body is a problem document, as described in RFC 9457, served with
-`Content-Type: application/problem+json`. The format and status codes are described in
-[Errors](@/reference/errors.md).
+`Content-Type: application/problem+json`. Every problem carries a `code`: the title in
+lower snake case (`invalid_limit`, `revision_conflict`, `not_found`). Titles are fixed per
+kind of error, so branch on `code`, not on `detail`. Errors raised by the server before a
+handler runs, such as a malformed query value, are converted to the same shape. The format
+and status codes are described in [Errors](@/reference/errors.md).
 
 ## OpenAPI
 

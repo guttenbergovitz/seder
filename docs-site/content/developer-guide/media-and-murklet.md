@@ -30,7 +30,7 @@ ignored.
 | TXT | UTF-8 text without control characters other than tab, newline and carriage return | `text/plain` |
 
 Refused: empty files, markup that starts with `<` (apart from SVG), legacy `DOC`, `XLS` and
-`PPT`, and Office packages that contain a macro project or a macro-enabled content type.
+`PPT`, and Office packages that contain a macro project (`vbaProject.bin`, in any letter case) or a macro-enabled content type (in any letter case), or that list the same entry name twice.
 
 Office packages are checked from their index only. Seder reads the list of entries and
 `[Content_Types].xml`, and never extracts the package. Limits on what a package may
@@ -73,7 +73,7 @@ Seder does not provision the second origin. Point a second host name at the same
 or at a reverse proxy in front of it, and make sure `/media/…` answers on that host. The
 admin interface still shows the path on this server.
 
-- **Dimensions:** raster image pixel dimensions (`width`, `height`) are read from the file header on upload and stored as read-only metadata on the `media` record.
+- **Dimensions:** raster image pixel dimensions (`width`, `height`) are read from the file header on upload and stored as read-only metadata on the `media` record. A raster whose header cannot be read is refused at upload. One budget applies everywhere: at most 50 megapixels, checked at upload, before a crop is decoded, and as Murklet's `max_decoded_pixels`.
 
 ## Publication visibility and URL structure
 

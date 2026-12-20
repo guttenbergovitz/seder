@@ -4,11 +4,12 @@ use crate::{
     InvalidReference, PasswordReset, Publication, Record, RecordRevision, RecordTranslation,
     ReferenceInspector, RelationReference, Repository, ReviewState, ReviewStatus, RevisionConflict,
     Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
-    SortOptions, TrashedRecord, UpdateRecord, User,
+    TrashedRecord, UpdateRecord, User,
 };
 use crate::{
     ClaimScope, ClaimSource, MigrationRewrite, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery,
 };
+use crate::{PublishedSelect, RevisionRow};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -84,11 +85,111 @@ pub fn backup_database(
     let partial = destination_parent.join(partial_name);
     let result = write_verified_snapshot(source, &partial)
         .and_then(|()| std::fs::rename(&partial, destination).map_err(Into::into))
+        // The rename is durable only once the directory entry is synced.
+        .and_then(|()| sync_directory(destination_parent).map_err(Into::into))
         .and_then(|()| Ok(std::fs::metadata(destination)?.len()));
     if result.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
     result
+}
+
+/// Restores a backup over the SQLite database at `database_url`. The backup is checked first: a
+/// damaged or non-SQLite file is refused and nothing is written. An existing database is replaced
+/// only with `force`. Stop the server first, so no connection writes during the swap.
+pub fn restore_database(
+    backup: &std::path::Path,
+    database_url: &str,
+    force: bool,
+) -> Result<u64, Box<dyn Error + Send + Sync>> {
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        return Err("seder restore supports SQLite databases only.".into());
+    }
+    let target_text = database_url
+        .strip_prefix("sqlite://")
+        .unwrap_or(database_url);
+    if target_text == ":memory:" {
+        return Err("cannot restore into an in-memory SQLite database".into());
+    }
+    if !backup.is_file() || std::fs::metadata(backup)?.len() == 0 {
+        return Err(format!("backup '{}' does not exist or is empty", backup.display()).into());
+    }
+    let verify = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let verdict: String = verify
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("backup is not a readable SQLite database: {error}"))?;
+    if verdict != "ok" {
+        return Err(format!("backup failed integrity check, nothing restored: {verdict}").into());
+    }
+    drop(verify);
+
+    let target = std::path::Path::new(target_text);
+    if target.exists() {
+        if !force {
+            return Err(format!(
+                "database '{}' already exists (pass --force to replace it)",
+                target.display()
+            )
+            .into());
+        }
+        if std::fs::canonicalize(target)? == std::fs::canonicalize(backup)? {
+            return Err("the backup is the live database".into());
+        }
+    }
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = target
+        .file_name()
+        .ok_or("restore target must name a file")?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let mut partial_name = name.to_owned();
+    partial_name.push(format!(".{}-{nonce}.restore-partial", std::process::id()));
+    let partial = parent.join(partial_name);
+
+    let copy = || -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(&partial)?;
+        std::io::copy(&mut std::fs::File::open(backup)?, &mut output)?;
+        output.sync_all()?;
+        // A stale WAL or shared-memory file belongs to the old database: applied to the restored
+        // file it would corrupt it. Removed before the swap; a crash here loses only the old
+        // database's un-checkpointed writes, which the restore replaces anyway.
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = target.as_os_str().to_owned();
+            sidecar.push(suffix);
+            match std::fs::remove_file(std::path::PathBuf::from(sidecar)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        std::fs::rename(&partial, target)?;
+        sync_directory(parent)?;
+        Ok(())
+    };
+    match copy() {
+        Ok(()) => Ok(std::fs::metadata(target)?.len()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(error)
+        }
+    }
+}
+
+/// Makes a rename or create in `dir` durable.
+fn sync_directory(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }
 
 fn write_verified_snapshot(
@@ -169,6 +270,35 @@ fn ensure_record_column(
     Ok(())
 }
 
+fn ensure_webhook_subject_column(
+    connection: &Connection,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut statement = connection.prepare("PRAGMA table_info(webhook_deliveries)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|name| name == "subject") {
+        connection.execute("ALTER TABLE webhook_deliveries ADD COLUMN subject TEXT", [])?;
+    }
+    if !columns.iter().any(|name| name == "signature_v2") {
+        connection.execute(
+            "ALTER TABLE webhook_deliveries ADD COLUMN signature_v2 TEXT",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|name| name == "signed_at") {
+        connection.execute(
+            "ALTER TABLE webhook_deliveries ADD COLUMN signed_at INTEGER",
+            [],
+        )?;
+    }
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject ON webhook_deliveries(subject)",
+        [],
+    )?;
+    Ok(())
+}
+
 fn ensure_role_permission_column(
     connection: &Connection,
     column: &str,
@@ -235,8 +365,8 @@ fn insert_webhook_delivery(
     transaction.execute(
         "INSERT INTO webhook_deliveries
             (webhook, url, event, body, signature, status, attempts, last_error,
-             next_attempt_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             delivery.webhook,
             delivery.url,
@@ -248,7 +378,10 @@ fn insert_webhook_delivery(
             delivery.last_error,
             delivery.next_attempt_at,
             delivery.created_at,
-            delivery.updated_at
+            delivery.updated_at,
+            delivery.subject,
+            delivery.signature_v2,
+            delivery.signed_at
         ],
     )?;
     Ok(())
@@ -403,6 +536,37 @@ impl SqliteRepository {
             // PostgreSQL enforces the same references, so the backends stay in step.
             conn.pragma_update(None, "foreign_keys", true)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            // WAL lets readers run beside the single writer. A file that refuses it is an error,
+            // not a silent fallback to the rollback journal. In-memory databases report "memory".
+            if path != ":memory:" {
+                // Switching the mode is not covered by the busy timeout, so a switch that finds
+                // another starting process retries here.
+                let mut attempts = 0;
+                let mode: String = loop {
+                    match conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)) {
+                        Ok(mode) => break mode,
+                        Err(error)
+                            if attempts < 200
+                                && matches!(
+                                    error.sqlite_error_code(),
+                                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                                        | Some(rusqlite::ErrorCode::DatabaseLocked)
+                                ) =>
+                        {
+                            attempts += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                if mode != "wal" {
+                    return Err(format!("SQLite refused WAL journal mode, got '{mode}'").into());
+                }
+            }
+
+            // The whole bootstrap runs in one immediate transaction. Two processes starting on
+            // the same file would otherwise both see a column missing and both add it.
+            conn.execute_batch("BEGIN IMMEDIATE")?;
             conn.execute(
                 r#"
                 CREATE TABLE IF NOT EXISTS records (
@@ -451,6 +615,17 @@ impl SqliteRepository {
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (record_id, revision)
                 );
+                CREATE TABLE IF NOT EXISTS record_revision_references (
+                    record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    target_type TEXT NOT NULL,
+                    target_id TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS record_revision_references_target
+                    ON record_revision_references (target_type, target_id, record_id, revision);
+                CREATE INDEX IF NOT EXISTS record_revision_references_revision
+                    ON record_revision_references (record_id, revision);
                 CREATE TABLE IF NOT EXISTS record_reviews (
                     record_id TEXT PRIMARY KEY,
                     revision INTEGER NOT NULL,
@@ -537,11 +712,42 @@ impl SqliteRepository {
                     ('editor', 'Editor', 'Creates, edits, and publishes content records.', 1, 0, '0', '0'),
                     ('viewer', 'Viewer', 'Read-only access to drafts and the editorial workspace.', 1, 0, '0', '0');",
             )?;
-            conn.execute(
-                "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
-                 SELECT id, revision, data, updated_at FROM records",
+            // Once only. Run on every start, it would recreate a deleted revision row from the
+            // current draft, and the draft would then be served as the published snapshot.
+            let revisions_backfilled: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM schema_metadata WHERE key = 'revision_rows_v1')",
+                    [],
+                    |row| row.get(0),
+                )?;
+            if !revisions_backfilled {
+                conn.execute(
+                    "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
+                     SELECT id, revision, data, updated_at FROM records",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO schema_metadata (key, value) VALUES ('revision_rows_v1', 'done')",
+                    [],
+                )?;
+            }
+
+            // A record that points at a published revision with no stored row is corrupt. Start
+            // stops rather than serve some other revision in its place.
+            let missing: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM records r
+                 WHERE r.published_revision IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM record_revisions v
+                                   WHERE v.record_id = r.id AND v.revision = r.published_revision)",
                 [],
+                |row| row.get(0),
             )?;
+            if missing > 0 {
+                return Err(format!(
+                    "{missing} record(s) point at a published revision that is not stored; restore the database from a backup"
+                )
+                .into());
+            }
 
             // Ensure `records_fts` includes the `locale` column (ADR 0019 + locale-aware search).
             // Since `records_fts` is a derived index rebuilt on startup, recreate if upgrading.
@@ -664,7 +870,10 @@ impl SqliteRepository {
                     last_error TEXT,
                     next_attempt_at INTEGER NOT NULL,
                     created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    subject TEXT,
+                    signature_v2 TEXT,
+                    signed_at INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
                     ON webhook_deliveries(status, next_attempt_at);
@@ -686,11 +895,43 @@ impl SqliteRepository {
                 CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id);",
             )?;
             ensure_user_column(&conn, "email", "email TEXT")?;
+            ensure_webhook_subject_column(&conn)?;
             ensure_role_permission_column(&conn, "approve_scope", "approve_scope TEXT NOT NULL DEFAULT 'none'")?;
             ensure_role_permission_column(&conn, "request_review_scope", "request_review_scope TEXT NOT NULL DEFAULT 'none'")?;
             conn.execute_batch(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL",
             )?;
+
+            // Databases written before foreign keys were enforced can hold sessions for users
+            // that no longer exist. Report and remove them at startup.
+            let orphaned = conn.execute(
+                "DELETE FROM sessions WHERE user_id NOT IN (SELECT id FROM users)",
+                [],
+            )?;
+            if orphaned > 0 {
+                eprintln!("Removed {orphaned} session(s) whose user no longer exists.");
+            }
+
+            // Content rows must belong to a record. SQLite cannot add a foreign key to an existing
+            // table, so triggers refuse orphaned writes, and leftover rows are removed first.
+            for table in ["record_revisions", "record_translations", "record_reviews", "slug_claims"] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE record_id NOT IN (SELECT id FROM records)"),
+                    [],
+                )?;
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER IF NOT EXISTS {table}_requires_record_insert
+                       BEFORE INSERT ON {table}
+                       WHEN NOT EXISTS (SELECT 1 FROM records WHERE id = NEW.record_id)
+                     BEGIN SELECT RAISE(ABORT, 'content row refers to a missing record'); END;
+                     CREATE TRIGGER IF NOT EXISTS {table}_requires_record_update
+                       BEFORE UPDATE OF record_id ON {table}
+                       WHEN NOT EXISTS (SELECT 1 FROM records WHERE id = NEW.record_id)
+                     BEGIN SELECT RAISE(ABORT, 'content row refers to a missing record'); END;"
+                ))?;
+            }
+
+            conn.execute_batch("COMMIT")?;
 
             Ok::<_, Box<dyn Error + Send + Sync>>(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -719,6 +960,30 @@ impl SqliteRepository {
     }
 }
 
+/// Stores the relation references of one revision. Written in the same transaction as the
+/// revision, so the index never describes a revision that is not stored.
+fn write_revision_references(
+    conn: &Connection,
+    record_id: &str,
+    revision: i64,
+    references: &[RelationReference],
+) -> rusqlite::Result<()> {
+    for reference in references {
+        conn.execute(
+            "INSERT INTO record_revision_references (record_id, revision, path, target_type, target_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                record_id,
+                revision,
+                reference.path,
+                reference.target_type,
+                reference.target_id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Writes a record snapshot inside an open transaction. `Ok(false)` when the record is no
 /// longer at `expected_revision`; nothing is written then.
 fn rewrite_record_in(
@@ -726,10 +991,11 @@ fn rewrite_record_in(
     id: &str,
     expected_revision: i64,
     expected_published: Option<Option<i64>>,
-    draft_json: &str,
-    published_json: Option<&str>,
+    draft: (&str, &[RelationReference]),
+    published: Option<(&str, &[RelationReference])>,
     now: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let (draft_json, draft_references) = draft;
     let (revision, published_revision): (i64, Option<i64>) = conn.query_row(
         "SELECT revision, published_revision FROM records WHERE id = ?1",
         params![id],
@@ -761,13 +1027,20 @@ fn rewrite_record_in(
          VALUES (?1, ?2, ?3, ?4)",
         params![id, next, draft_json, now],
     )?;
+    write_revision_references(conn, id, next, draft_references)?;
     // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
     conn.execute("DELETE FROM slug_claims WHERE record_id = ?1", params![id])?;
-    if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+    if let (Some(pub_rev), Some((pub_json, published_references))) = (published_revision, published)
+    {
         conn.execute(
             "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
             params![pub_json, id, pub_rev],
         )?;
+        conn.execute(
+            "DELETE FROM record_revision_references WHERE record_id = ?1 AND revision = ?2",
+            params![id, pub_rev],
+        )?;
+        write_revision_references(conn, id, pub_rev, published_references)?;
     }
     Ok(true)
 }
@@ -937,7 +1210,7 @@ impl Repository for SqliteRepository {
                 }
             }
             if !references.is_empty() {
-                check_relation_targets(&transaction, references)?;
+                check_relation_targets(&transaction, references.clone())?;
             }
             transaction.execute(
                 "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -947,6 +1220,7 @@ impl Repository for SqliteRepository {
                 "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES (?1, 1, ?2, ?3)",
                 params![&id_clone, &data_json_clone, &now_clone],
             )?;
+            write_revision_references(&transaction, &id_clone, 1, &references)?;
                         if let Some(claims) = &claims {
                 write_slug_claims(&transaction, &id_clone, "record", None, "draft", claims)?;
             }
@@ -1018,7 +1292,7 @@ impl Repository for SqliteRepository {
                 hierarchy::check_cycle(&graph, &id_clone, &parent.target_id)?;
             }
             if !references.is_empty() {
-                check_relation_targets(&transaction, references)?;
+                check_relation_targets(&transaction, references.clone())?;
             }
             let (record_type, current_revision, next_revision): (String, i64, i64) = transaction.query_row(
                 "SELECT type, revision, (SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = ?1)
@@ -1043,6 +1317,7 @@ impl Repository for SqliteRepository {
                 "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![&id_clone, next_revision, &data_json_clone, &now_clone],
             )?;
+            write_revision_references(&transaction, &id_clone, next_revision, &references)?;
                         if let Some(claims) = &claims {
                 write_slug_claims(&transaction, &id_clone, "record", None, "draft", claims)?;
             }
@@ -1105,6 +1380,10 @@ impl Repository for SqliteRepository {
                 params![&id],
             )?;
             transaction.execute(
+                "DELETE FROM record_revision_references WHERE record_id = ?1",
+                params![&id],
+            )?;
+            transaction.execute(
                 "DELETE FROM record_revisions WHERE record_id = ?1",
                 params![&id],
             )?;
@@ -1157,7 +1436,9 @@ impl Repository for SqliteRepository {
                     params![&id],
                 )?;
             }
-                        if changed > 0 {
+            if changed > 0 {
+                // A restored record needs a new review request: the approval does not carry over.
+                transaction.execute("DELETE FROM record_reviews WHERE record_id = ?1", params![&id])?;
                 transaction.execute(
                     "DELETE FROM slug_claims WHERE record_id = ?1 AND (scope = 'record' OR source = 'published')",
                     params![&id],
@@ -1322,7 +1603,9 @@ impl Repository for SqliteRepository {
             let changed = transaction.execute(
                 "UPDATE record_reviews
                     SET status = ?1, decided_by = ?2, note = ?3, updated_at = ?4
-                  WHERE record_id = ?5 AND revision = ?6 AND status = 'in_review'",
+                  WHERE record_id = ?5 AND revision = ?6 AND status = 'in_review'
+                    AND EXISTS (SELECT 1 FROM records r
+                                WHERE r.id = record_reviews.record_id AND r.deleted_at IS NULL)",
                 params![
                     review.status.as_str(),
                     review.decided_by,
@@ -1467,6 +1750,10 @@ impl Repository for SqliteRepository {
             }
             transaction.execute(
                 "DELETE FROM record_translations WHERE record_id = ?1",
+                params![&id],
+            )?;
+            transaction.execute(
+                "DELETE FROM record_revision_references WHERE record_id = ?1",
                 params![&id],
             )?;
             transaction.execute(
@@ -1663,6 +1950,10 @@ impl Repository for SqliteRepository {
                 params![id],
             )?;
             if changed > 0 {
+                transaction.execute(
+                    "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'record' AND source = 'published'",
+                    params![&id],
+                )?;
                 for delivery in &outbox {
                     insert_webhook_delivery(&transaction, delivery)?;
                 }
@@ -1863,6 +2154,74 @@ impl Repository for SqliteRepository {
         .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn list_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+        use rusqlite::types::Value as Sql;
+        let mut sql = String::from(
+            "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
+             FROM records r JOIN record_revisions v
+               ON v.record_id = r.id AND v.revision = r.published_revision
+             WHERE r.type = ? AND r.deleted_at IS NULL",
+        );
+        let mut args = vec![Sql::Text(record_type.to_string())];
+        for (field, value) in &select.equals {
+            sql.push_str(" AND json_extract(v.data, ?) = ?");
+            args.push(sqlite_path(field)?);
+            args.push(sqlite_scalar(value)?);
+        }
+        for (field, value) in &select.contains {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(v.data, ?) WHERE json_each.value = ?)",
+            );
+            args.push(sqlite_path(field)?);
+            args.push(sqlite_scalar(value)?);
+        }
+        if let Some(locale) = &select.locale {
+            sql.push_str(" AND r.locale = ?");
+            args.push(Sql::Text(locale.clone()));
+        }
+        if let Some((target_type, target_id)) = &select.references_to {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM record_revision_references ref
+                   WHERE ref.record_id = r.id AND ref.revision = r.published_revision
+                     AND ref.target_type = ? AND ref.target_id = ?)",
+            );
+            args.push(Sql::Text(target_type.clone()));
+            args.push(Sql::Text(target_id.clone()));
+        }
+        match &select.sort {
+            None => sql.push_str(" ORDER BY r.id ASC"),
+            Some(sort) => {
+                // Missing values sort first when ascending and last when descending, as the
+                // in-memory order does. The id tie-break always ascends.
+                let direction = if sort.ascending { "ASC" } else { "DESC" };
+                sql.push_str(&format!(
+                    " ORDER BY (json_extract(v.data, ?) IS NOT NULL) {direction}, json_extract(v.data, ?) {direction}, r.id ASC"
+                ));
+                args.push(sqlite_path(&sort.field)?);
+                args.push(sqlite_path(&sort.field)?);
+            }
+        }
+        sql.push_str(" LIMIT ? OFFSET ?");
+        args.push(Sql::Integer(select.limit as i64));
+        args.push(Sql::Integer(select.offset as i64));
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(&sql)?;
+            let rows =
+                statement.query_map(rusqlite::params_from_iter(args.iter()), record_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn list(
         &self,
         record_type: &str,
@@ -1954,6 +2313,78 @@ impl Repository for SqliteRepository {
         .await?
     }
 
+    async fn replace_revision_references(
+        &self,
+        record_id: &str,
+        revision: i64,
+        references: &[RelationReference],
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let references = references.to_vec();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM record_revision_references WHERE record_id = ?1 AND revision = ?2",
+                params![&record_id, revision],
+            )?;
+            write_revision_references(&transaction, &record_id, revision, &references)?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn revision_rows_after(
+        &self,
+        after: Option<(&str, i64)>,
+        limit: usize,
+    ) -> Result<Vec<RevisionRow>, Box<dyn Error + Send + Sync>> {
+        let (after_id, after_revision) = match after {
+            Some((id, revision)) => (id.to_string(), revision),
+            None => (String::new(), -1),
+        };
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(
+                "SELECT v.record_id, r.type, v.revision, v.data FROM record_revisions v
+                 JOIN records r ON r.id = v.record_id
+                 WHERE (v.record_id, v.revision) > (?1, ?2)
+                 ORDER BY v.record_id, v.revision LIMIT ?3",
+            )?;
+            let rows =
+                statement.query_map(params![after_id, after_revision, limit as i64], |row| {
+                    let data: String = row.get(3)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        data,
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (record_id, record_type, revision, data) = row?;
+                out.push(RevisionRow {
+                    record_id,
+                    record_type,
+                    revision,
+                    data: serde_json::from_str(&data)?,
+                });
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(out)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn set_metadata(
         &self,
         key: &str,
@@ -1972,86 +2403,6 @@ impl Repository for SqliteRepository {
                 params![&key, &value],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
-        })
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
-    }
-
-    async fn list_filtered(
-        &self,
-        record_type: &str,
-        filter: Option<&Value>,
-        sort: Option<&SortOptions>,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
-        let record_type = record_type.to_string();
-        let conn = self.conn.clone();
-
-        // Build WHERE clause from filter
-        let (where_clause, filter_json) = if let Some(f) = filter {
-            let obj = f.as_object().ok_or("Filter must be JSON object")?;
-            let conditions: Vec<String> = obj
-                .keys()
-                .map(|k| {
-                    format!(
-                        "json_extract(data, '$.{}') = json_extract(?2, '$.{}')",
-                        k, k
-                    )
-                })
-                .collect();
-            if conditions.is_empty() {
-                (String::new(), None)
-            } else {
-                (
-                    format!(" AND {}", conditions.join(" AND ")),
-                    Some(serde_json::to_string(f)?),
-                )
-            }
-        } else {
-            (String::new(), None)
-        };
-
-        // Build ORDER BY clause
-        let order_clause = if let Some(s) = sort {
-            format!(
-                " ORDER BY json_extract(data, '$.{}') {}",
-                s.field,
-                if s.ascending { "ASC" } else { "DESC" }
-            )
-        } else {
-            String::new()
-        };
-
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-
-            let mut records = Vec::new();
-
-            if let Some(fj) = filter_json {
-                let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1 AND deleted_at IS NULL{}{} LIMIT ?3 OFFSET ?4",
-                    where_clause,
-                    order_clause
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params![&record_type, &fj, limit, offset], record_from_row)?;
-                for record in rows {
-                    records.push(record?);
-                }
-            } else {
-                let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1 AND deleted_at IS NULL{} LIMIT ?2 OFFSET ?3",
-                    order_clause
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params![&record_type, limit, offset], record_from_row)?;
-                for record in rows {
-                    records.push(record?);
-                }
-            }
-
-            Ok::<_, Box<dyn Error + Send + Sync>>(records)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -2345,6 +2696,7 @@ impl Repository for SqliteRepository {
                 params![role.as_str(), i64::from(active), updated_at, id],
             )?;
             if !active {
+                tx.execute("DELETE FROM login_challenges WHERE user_id = ?1", [&id])?;
                 tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
                 // Deactivation ends API tokens too, so reactivating the account does not
                 // bring them back.
@@ -2386,6 +2738,11 @@ impl Repository for SqliteRepository {
             if changed == 0 {
                 return Err(Box::new(AuthError::NotFound(id)) as Box<dyn Error + Send + Sync>);
             }
+            tx.execute("DELETE FROM login_challenges WHERE user_id = ?1", [&id])?;
+            tx.execute(
+                "DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL",
+                [&id],
+            )?;
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
             // API tokens are credentials too: a reset ends them, not only the sessions.
             tx.execute(
@@ -2427,6 +2784,8 @@ impl Repository for SqliteRepository {
                     "UPDATE users SET password_hash = ?1, role = 'admin', active = 1, updated_at = ?2 WHERE id = ?3",
                     params![password_hash, now, existing.id],
                 )?;
+                tx.execute("DELETE FROM login_challenges WHERE user_id = ?1", [&existing.id])?;
+                tx.execute("DELETE FROM password_resets WHERE user_id = ?1 AND used_at IS NULL", [&existing.id])?;
                 tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&existing.id])?;
                 // Recovery replaces the credential, so tokens issued under the old one end too.
                 tx.execute(
@@ -2648,8 +3007,8 @@ impl Repository for SqliteRepository {
             conn.execute(
                 "INSERT INTO webhook_deliveries
                     (webhook, url, event, body, signature, status, attempts, last_error,
-                     next_attempt_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                     next_attempt_at, created_at, updated_at, signature_v2, signed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     d.webhook,
                     d.url,
@@ -2661,7 +3020,9 @@ impl Repository for SqliteRepository {
                     d.last_error,
                     d.next_attempt_at,
                     d.created_at,
-                    d.updated_at
+                    d.updated_at,
+                    d.signature_v2,
+                    d.signed_at
                 ],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(conn.last_insert_rowid())
@@ -2680,7 +3041,7 @@ impl Repository for SqliteRepository {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at
+                        next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at
                    FROM webhook_deliveries
                   WHERE status = 'pending' AND next_attempt_at <= ?1
                   ORDER BY next_attempt_at, id
@@ -2752,7 +3113,7 @@ impl Repository for SqliteRepository {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at
+                        next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at
                    FROM webhook_deliveries ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = stmt
@@ -2869,6 +3230,7 @@ impl Repository for SqliteRepository {
                 "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
                 params![password_hash, updated_at, user_id],
             )?;
+            tx.execute("DELETE FROM login_challenges WHERE user_id = ?1", [&user_id])?;
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&user_id])?;
             // API tokens are credentials too: a reset ends them, not only the sessions.
             tx.execute(
@@ -3455,9 +3817,10 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A trashed record is not editable: its translations stay as they were in the trash.
             let exists: bool = transaction
                 .query_row(
-                    "SELECT 1 FROM records WHERE id = ?1",
+                    "SELECT 1 FROM records WHERE id = ?1 AND deleted_at IS NULL",
                     [&record_id],
                     |_| Ok(true),
                 )
@@ -3499,6 +3862,7 @@ impl Repository for SqliteRepository {
         locale: &str,
         references: Vec<RelationReference>,
         expected_revision: Option<i64>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
@@ -3523,6 +3887,9 @@ impl Repository for SqliteRepository {
             )?;
             if affected > 0 {
                 copy_translation_claims(&transaction, &record_id, &locale)?;
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
@@ -3535,6 +3902,7 @@ impl Repository for SqliteRepository {
         &self,
         record_id: &str,
         locale: &str,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
@@ -3550,14 +3918,21 @@ impl Repository for SqliteRepository {
                  SET published_revision = NULL,
                      published_data = NULL,
                      updated_at = ?3
-                 WHERE record_id = ?1 AND locale = ?2",
+                 WHERE record_id = ?1 AND locale = ?2 AND published_revision IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM records r
+                               WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
                 params![&record_id, &locale, &now],
             )?;
-            transaction.execute(
-                "DELETE FROM slug_claims
-                 WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2 AND source = 'published'",
-                params![&record_id, &locale],
-            )?;
+            if affected > 0 {
+                transaction.execute(
+                    "DELETE FROM slug_claims
+                     WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2 AND source = 'published'",
+                    params![&record_id, &locale],
+                )?;
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
+            }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
         })
@@ -3578,14 +3953,20 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A trashed record keeps its translations and their claims for a restore.
             let affected = transaction.execute(
-                "DELETE FROM record_translations WHERE record_id = ?1 AND locale = ?2",
+                "DELETE FROM record_translations
+                 WHERE record_id = ?1 AND locale = ?2
+                   AND EXISTS (SELECT 1 FROM records r
+                               WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
                 params![&record_id, &locale],
             )?;
-            transaction.execute(
-                "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
-                params![&record_id, &locale],
-            )?;
+            if affected > 0 {
+                transaction.execute(
+                    "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
+                    params![&record_id, &locale],
+                )?;
+            }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
         })
@@ -4019,14 +4400,40 @@ impl Repository for SqliteRepository {
         let id = id.to_string();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM webhook_deliveries WHERE subject = ?1",
+                params![&id],
+            )?;
+            let deleted = transaction.execute(
+                "DELETE FROM form_submissions WHERE id = ?1 AND form_key = ?2",
+                params![&id, &form_key],
+            )?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn purge_webhook_deliveries(
+        &self,
+        updated_before: i64,
+    ) -> Result<usize, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let deleted = conn.execute(
-                "DELETE FROM form_submissions WHERE id = ?1 AND form_key = ?2",
-                params![&id, &form_key],
+                "DELETE FROM webhook_deliveries
+                 WHERE status IN ('delivered', 'failed') AND updated_at < ?1",
+                params![updated_before],
             )?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -4084,11 +4491,15 @@ impl Repository for SqliteRepository {
         expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
+        draft_references: &[RelationReference],
+        published_references: &[RelationReference],
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
+        let draft_references = draft_references.to_vec();
+        let published_references = published_references.to_vec();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -4100,8 +4511,10 @@ impl Repository for SqliteRepository {
                 &id,
                 expected_revision,
                 None,
-                &draft_json,
-                published_json.as_deref(),
+                (draft_json.as_str(), draft_references.as_slice()),
+                published_json
+                    .as_deref()
+                    .map(|json| (json, published_references.as_slice())),
                 &now,
             )?;
             if written {
@@ -4205,17 +4618,23 @@ impl Repository for SqliteRepository {
                         expected_published,
                         draft,
                         published,
+                        draft_references,
+                        published_references,
                     } => rewrite_record_in(
                         &transaction,
                         id,
                         *expected_revision,
                         Some(*expected_published),
-                        &serde_json::to_string(draft)?,
+                        (
+                            serde_json::to_string(draft)?.as_str(),
+                            draft_references.as_slice(),
+                        ),
                         published
                             .as_ref()
                             .map(serde_json::to_string)
                             .transpose()?
-                            .as_deref(),
+                            .as_deref()
+                            .map(|json| (json, published_references.as_slice())),
                         &now,
                     )?,
                 };
@@ -4530,6 +4949,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn translation_writes_refuse_trashed_records() {
+        crate::verify_translation_writes_refuse_trashed_records(&test_repo().await).await;
+    }
+
+    #[tokio::test]
+    async fn webhook_retention_and_submission_deletes() {
+        crate::verify_webhook_retention_and_submission_deletes(&test_repo().await).await;
+    }
+
+    #[tokio::test]
     async fn schema_checkpoint_is_compare_and_set() {
         crate::verify_schema_checkpoint_compare_and_set(&test_repo().await).await;
     }
@@ -4541,6 +4970,7 @@ mod tests {
         crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
         crate::check_publish_needs_approval_at_write(&test_repo().await).await;
         crate::check_request_review_is_conditional(&test_repo().await).await;
+        crate::check_trash_clears_review(&test_repo().await).await;
     }
 
     #[tokio::test]
@@ -4703,7 +5133,7 @@ mod tests {
         assert!(pl.published_data.is_none());
 
         assert!(repo
-            .publish_translation(&base.id, "pl", Vec::new(), None)
+            .publish_translation(&base.id, "pl", Vec::new(), None, Vec::new())
             .await
             .unwrap());
         let pl_pub = repo.get_translation(&base.id, "pl").await.unwrap().unwrap();
@@ -4724,7 +5154,10 @@ mod tests {
         );
         assert_eq!(pl_v2.published_data.unwrap()["title"], "Cześć");
 
-        assert!(repo.unpublish_translation(&base.id, "pl").await.unwrap());
+        assert!(repo
+            .unpublish_translation(&base.id, "pl", Vec::new())
+            .await
+            .unwrap());
         let pl_unpub = repo.get_translation(&base.id, "pl").await.unwrap().unwrap();
         assert_eq!(
             pl_unpub.publication_status(),
@@ -5004,12 +5437,15 @@ fn webhook_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeli
         event: row.get(3)?,
         body: row.get(4)?,
         signature: row.get(5)?,
+        signature_v2: row.get(13)?,
+        signed_at: row.get(14)?,
         status: row.get(6)?,
         attempts: row.get(7)?,
         last_error: row.get(8)?,
         next_attempt_at: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        subject: row.get(12)?,
     })
 }
 
@@ -5054,7 +5490,14 @@ mod migration_rewrite_tests {
             .unwrap();
         let before = created.revision;
         assert!(repo
-            .rewrite_record_snapshots(&created.id, before, &json!({"title": "After"}), None)
+            .rewrite_record_snapshots(
+                &created.id,
+                before,
+                &json!({"title": "After"}),
+                None,
+                &[],
+                &[]
+            )
             .await
             .unwrap());
         let after = repo.read(&created.id).await.unwrap().unwrap();
@@ -5062,7 +5505,14 @@ mod migration_rewrite_tests {
         assert_eq!(after.data["title"], "After");
         // A second rewrite that still names the old revision is refused.
         assert!(!repo
-            .rewrite_record_snapshots(&created.id, before, &json!({"title": "Stale"}), None)
+            .rewrite_record_snapshots(
+                &created.id,
+                before,
+                &json!({"title": "Stale"}),
+                None,
+                &[],
+                &[]
+            )
             .await
             .unwrap());
     }
@@ -5099,7 +5549,9 @@ mod migration_rewrite_tests {
                 &created.id,
                 created.revision,
                 &json!({"title": "Migrated"}),
-                None
+                None,
+                &[],
+                &[],
             )
             .await
             .unwrap());
@@ -5110,7 +5562,9 @@ mod migration_rewrite_tests {
                 &created.id,
                 newer.revision,
                 &json!({"title": "Migrated"}),
-                None
+                None,
+                &[],
+                &[],
             )
             .await
             .unwrap());
@@ -5146,11 +5600,11 @@ mod trash_translation_tests {
         .unwrap();
         // A stale revision is refused, so a concurrent save cannot be published unchecked.
         assert!(!repo
-            .publish_translation(&created.id, "pl", Vec::new(), Some(99))
+            .publish_translation(&created.id, "pl", Vec::new(), Some(99), Vec::new())
             .await
             .unwrap());
         assert!(repo
-            .publish_translation(&created.id, "pl", Vec::new(), Some(1))
+            .publish_translation(&created.id, "pl", Vec::new(), Some(1), Vec::new())
             .await
             .unwrap());
         assert!(repo
@@ -5159,7 +5613,7 @@ mod trash_translation_tests {
             .unwrap());
         // Trashed records are not published, even by a direct call.
         assert!(!repo
-            .publish_translation(&created.id, "pl", Vec::new(), None)
+            .publish_translation(&created.id, "pl", Vec::new(), None, Vec::new())
             .await
             .unwrap());
         assert!(repo
@@ -5186,12 +5640,15 @@ mod webhook_claim_tests {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         let id = repo
             .enqueue_webhook_delivery(&WebhookDelivery {
+                subject: None,
                 id: 0,
                 webhook: "hook".into(),
                 url: "http://127.0.0.1:1/".into(),
                 event: "record.published".into(),
                 body: "{}".into(),
                 signature: None,
+                signature_v2: None,
+                signed_at: None,
                 status: "pending".into(),
                 attempts: 0,
                 last_error: None,
@@ -5229,6 +5686,38 @@ mod slug_claims_tests {
     }
 
     #[tokio::test]
+    async fn concurrent_slug_creates_admit_one_winner_across_connections() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-slug-race-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let first: Arc<dyn Repository> = Arc::new(
+            SqliteRepository::connect(path.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let second: Arc<dyn Repository> = Arc::new(
+            SqliteRepository::connect(path.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        crate::verify_concurrent_slug_create(first, second).await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn credential_changes_end_login_challenges_and_unused_resets() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_credential_changes_end_login_challenges(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn unpublish_releases_the_published_slug() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_unpublish_releases_published_slug(&repo).await;
+    }
+
+    #[tokio::test]
     async fn translation_slug_claims_follow_draft_published_and_trash() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_translation_slug_claims(&repo).await;
@@ -5238,6 +5727,225 @@ mod slug_claims_tests {
 #[cfg(test)]
 mod foreign_key_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_bootstrap_succeeds_on_fresh_and_legacy_files() {
+        for legacy in [false, true] {
+            let path = std::env::temp_dir().join(format!(
+                "seder-bootstrap-{}.db",
+                SqliteRepository::generate_id().unwrap()
+            ));
+            let path_text = path.to_str().unwrap().to_string();
+            if legacy {
+                // A file from before the column additions the bootstrap backfills.
+                drop(SqliteRepository::connect(&path_text).await.unwrap());
+                let old = Connection::open(&path_text).unwrap();
+                old.execute_batch(
+                    "DROP INDEX IF EXISTS idx_users_email;
+                     ALTER TABLE users DROP COLUMN email;
+                     ALTER TABLE role_permissions DROP COLUMN approve_scope;
+                     ALTER TABLE role_permissions DROP COLUMN request_review_scope;",
+                )
+                .unwrap();
+                drop(old);
+            }
+            let connects: Vec<_> = (0..8)
+                .map(|_| {
+                    let path = path_text.clone();
+                    tokio::spawn(async move {
+                        SqliteRepository::connect(&path)
+                            .await
+                            .map(drop)
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .collect();
+            for connect in connects {
+                connect
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("legacy={legacy}: {error}"));
+            }
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_missing_published_revision_and_never_republishes_drafts() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-revision-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let path_text = path.to_str().unwrap().to_string();
+        let repo = SqliteRepository::connect(&path_text).await.unwrap();
+        let live = repo
+            .create(&CreateRecord {
+                record_type: "pages".into(),
+                data: serde_json::json!({"title": "Live"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.publish(&live.id).await.unwrap();
+        let withdrawn = repo
+            .create(&CreateRecord {
+                record_type: "pages".into(),
+                data: serde_json::json!({"title": "Withdrawn"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.publish(&withdrawn.id).await.unwrap();
+        repo.unpublish(&withdrawn.id).await.unwrap();
+        let revision: i64 = {
+            let conn = repo.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT revision FROM records WHERE id = ?1",
+                [&withdrawn.id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        drop(repo);
+
+        // The withdrawn record's stored revision is deleted. Startup must not bring it back as
+        // a published copy of the draft.
+        {
+            let conn = Connection::open(&path_text).unwrap();
+            conn.execute(
+                "DELETE FROM record_revisions WHERE record_id = ?1 AND revision = ?2",
+                params![&withdrawn.id, revision],
+            )
+            .unwrap();
+        }
+        let reopened = SqliteRepository::connect(&path_text).await.unwrap();
+        assert!(reopened
+            .read_published(&withdrawn.id)
+            .await
+            .unwrap()
+            .is_none());
+        drop(reopened);
+
+        // A live record whose published revision row is gone is corruption: start refuses.
+        {
+            let conn = Connection::open(&path_text).unwrap();
+            conn.execute(
+                "DELETE FROM record_revisions WHERE record_id = ?1 AND revision = (SELECT published_revision FROM records WHERE id = ?1)",
+                params![&live.id],
+            )
+            .unwrap();
+        }
+        let refused = SqliteRepository::connect(&path_text).await;
+        let error = refused
+            .err()
+            .expect("start must report the missing published revision");
+        assert!(error.to_string().contains("not stored"), "{error}");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn content_rows_refuse_a_missing_record_and_startup_removes_leftovers() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-content-fk-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let path_text = path.to_str().unwrap().to_string();
+        let repo = SqliteRepository::connect(&path_text).await.unwrap();
+        {
+            let conn = repo.conn.lock().unwrap();
+            let refused = conn.execute(
+                "INSERT INTO record_translations (record_id, locale, data, revision, updated_at)
+                 VALUES ('no-such-record', 'pl', '{}', 1, '1')",
+                [],
+            );
+            assert!(
+                refused.is_err(),
+                "a translation for a missing record must be refused"
+            );
+        }
+        drop(repo);
+
+        // A legacy file, written before the triggers, holding a leftover translation.
+        {
+            let legacy = Connection::open(&path_text).unwrap();
+            legacy
+                .execute_batch(
+                    "DROP TRIGGER IF EXISTS record_translations_requires_record_insert;
+                     DROP TRIGGER IF EXISTS record_translations_requires_record_update;
+                     INSERT INTO record_translations (record_id, locale, data, revision, updated_at)
+                     VALUES ('gone', 'pl', '{}', 1, '1');",
+                )
+                .unwrap();
+        }
+        let reopened = SqliteRepository::connect(&path_text).await.unwrap();
+        {
+            let conn = reopened.conn.lock().unwrap();
+            let left: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM record_translations WHERE record_id = 'gone'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "startup removes the leftover");
+        }
+        drop(reopened);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_removes_orphaned_sessions_and_enables_wal() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-startup-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let path_text = path.to_str().unwrap().to_string();
+        drop(SqliteRepository::connect(&path_text).await.unwrap());
+
+        // A legacy file: a session whose user is gone, written with enforcement off.
+        {
+            let legacy = Connection::open(&path_text).unwrap();
+            legacy.pragma_update(None, "foreign_keys", false).unwrap();
+            legacy
+                .execute(
+                    "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at)
+                     VALUES ('orphan', 'gone', 'c', 1, 1)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let repo = SqliteRepository::connect(&path_text).await.unwrap();
+        {
+            let conn = repo.conn.lock().unwrap();
+            let left: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE token_hash = 'orphan'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "startup removes the orphaned session");
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+        }
+        drop(repo);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
+        }
+    }
 
     #[tokio::test]
     async fn foreign_keys_are_enforced_and_cascade_on_user_delete() {
@@ -5300,5 +6008,129 @@ mod backup_permission_tests {
             & 0o777;
         assert_eq!(mode, 0o600, "backup must not be readable by others");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// JSON path of one top-level key, quoted so any key name is read as one label.
+fn sqlite_path(field: &str) -> Result<rusqlite::types::Value, Box<dyn Error + Send + Sync>> {
+    if field.contains(['"', '\\']) {
+        return Err(format!("field name {field:?} cannot be used in a query").into());
+    }
+    Ok(rusqlite::types::Value::Text(format!("$.\"{field}\"")))
+}
+
+/// A scalar as SQLite holds it in JSON: booleans are 1 and 0, numbers keep their kind.
+fn sqlite_scalar(value: &Value) -> Result<rusqlite::types::Value, Box<dyn Error + Send + Sync>> {
+    use rusqlite::types::Value as Sql;
+    Ok(match value {
+        Value::Bool(flag) => Sql::Integer(i64::from(*flag)),
+        Value::Number(number) => match number.as_i64() {
+            Some(integer) => Sql::Integer(integer),
+            None => Sql::Real(number.as_f64().ok_or("number cannot be used in a query")?),
+        },
+        Value::String(text) => Sql::Text(text.clone()),
+        other => return Err(format!("{other} cannot be compared in a query").into()),
+    })
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{backup_database, restore_database};
+    use rusqlite::Connection;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "seder-restore-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn database_with(path: &Path, value: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS t (x TEXT);")
+            .unwrap();
+        conn.execute("DELETE FROM t", []).unwrap();
+        conn.execute("INSERT INTO t (x) VALUES (?1)", [value])
+            .unwrap();
+    }
+
+    fn value_in(path: &Path) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT x FROM t", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_backup_restores_to_a_new_database() {
+        let dir = scratch("round");
+        let live = dir.join("live.db");
+        database_with(&live, "kept");
+        let backup = dir.join("backup.db");
+        backup_database(live.to_str().unwrap(), &backup, false).unwrap();
+
+        let target = dir.join("restored.db");
+        restore_database(&backup, target.to_str().unwrap(), false).unwrap();
+        assert_eq!(value_in(&target), "kept");
+    }
+
+    #[test]
+    fn a_damaged_backup_is_refused_and_nothing_is_written() {
+        let dir = scratch("damaged");
+        let backup = dir.join("backup.db");
+        std::fs::write(
+            &backup,
+            b"this is not a database, just bytes padding it out",
+        )
+        .unwrap();
+        let target = dir.join("target.db");
+
+        assert!(restore_database(&backup, target.to_str().unwrap(), false).is_err());
+        assert!(
+            !target.exists(),
+            "a refused restore must not create the target"
+        );
+    }
+
+    #[test]
+    fn an_existing_database_is_replaced_only_with_force() {
+        let dir = scratch("force");
+        let backup = dir.join("backup.db");
+        database_with(&backup, "from-backup");
+        let target = dir.join("target.db");
+        database_with(&target, "current");
+
+        let refused = restore_database(&backup, target.to_str().unwrap(), false).unwrap_err();
+        assert!(refused.to_string().contains("--force"), "{refused}");
+        assert_eq!(
+            value_in(&target),
+            "current",
+            "a refused restore changed the target"
+        );
+
+        restore_database(&backup, target.to_str().unwrap(), true).unwrap();
+        assert_eq!(value_in(&target), "from-backup");
+    }
+
+    #[test]
+    fn a_stale_wal_of_the_old_database_is_removed_before_the_swap() {
+        let dir = scratch("wal");
+        let backup = dir.join("backup.db");
+        database_with(&backup, "restored");
+        let target = dir.join("target.db");
+        database_with(&target, "old");
+        let wal = dir.join("target.db-wal");
+        std::fs::write(&wal, b"stale write-ahead log").unwrap();
+
+        restore_database(&backup, target.to_str().unwrap(), true).unwrap();
+        assert!(!wal.exists(), "the old database's WAL survived the restore");
+        assert_eq!(value_in(&target), "restored");
     }
 }

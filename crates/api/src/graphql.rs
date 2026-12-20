@@ -63,6 +63,10 @@ struct SearchDocumentHit {
 #[Object]
 impl QueryRoot {
     /// Full-text search across published documents, with optional locale filter and prefix autocomplete (ADR 0019).
+    /// Costs its effective limit times the selection, so a wide page is priced as the rows it returns.
+    #[graphql(complexity = "limit.unwrap_or(20).clamp(1, 50) as usize * child_complexity")]
+    // GraphQL arguments map one to one onto the fields of the query, so there are many.
+    #[allow(clippy::too_many_arguments)]
     async fn search_documents(
         &self,
         ctx: &Context<'_>,
@@ -70,21 +74,31 @@ impl QueryRoot {
         #[graphql(name = "type")] type_key: Option<String>,
         locale: Option<String>,
         limit: Option<i32>,
+        offset: Option<i32>,
         autocomplete: Option<bool>,
     ) -> Result<Vec<SearchDocumentHit>> {
         let service = ctx.data::<Arc<ContentService>>()?;
-        let limit = limit.unwrap_or(20).clamp(1, 50) as usize;
+        let limit = limit.unwrap_or(20);
+        if !(1..=50).contains(&limit) {
+            return Err("limit must be between 1 and 50.".into());
+        }
+        let offset = offset.unwrap_or(0);
+        if offset < 0 {
+            return Err("offset must be 0 or more.".into());
+        }
         let prefix = autocomplete.unwrap_or(false);
-        let hits = service
-            .search(
+        let page = service
+            .search_page(
                 query.trim(),
                 type_key.as_deref(),
                 locale.as_deref(),
                 application::SearchScope::Published,
                 prefix,
-                limit,
+                limit as usize,
+                offset as usize,
             )
             .await?;
+        let hits = page.results;
         Ok(hits
             .into_iter()
             .map(|hit| SearchDocumentHit {
@@ -259,6 +273,10 @@ impl QueryRoot {
         }
     }
 
+    /// Costs its effective limit times the selection, so a wide page is priced as the rows it returns.
+    #[graphql(
+        complexity = "options.as_ref().and_then(|o| o.limit).unwrap_or(10).clamp(1, 100) as usize * child_complexity"
+    )]
     async fn list_documents(
         &self,
         ctx: &Context<'_>,
@@ -277,6 +295,14 @@ impl QueryRoot {
             order,
             references_id,
         } = options.unwrap_or_default();
+        let limit = limit.unwrap_or(10);
+        if !(1..=100).contains(&limit) {
+            return Err("limit must be between 1 and 100.".into());
+        }
+        let offset = offset.unwrap_or(0);
+        if offset < 0 {
+            return Err("offset must be 0 or more.".into());
+        }
 
         let filter_value = filter
             .map(|f| serde_json::from_str::<Value>(&f))
@@ -330,8 +356,8 @@ impl QueryRoot {
                     locale: locale.as_deref(),
                     references_id: references_id.as_deref(),
                     sort,
-                    limit: limit.unwrap_or(10).clamp(0, 100) as usize,
-                    offset: offset.unwrap_or(0).max(0) as usize,
+                    limit: limit as usize,
+                    offset: offset as usize,
                 },
             )
             .await
@@ -853,6 +879,8 @@ struct PublicationSchedule {
     publish_at: Option<String>,
     unpublish_at: Option<String>,
     revision: Option<String>,
+    /// Current draft revision. Pass it back as the input `revision` when changing the schedule.
+    draft_revision: String,
     /// Pass back as `version` when changing the schedule.
     version: String,
     error: Option<String>,
@@ -861,7 +889,7 @@ struct PublicationSchedule {
 /// Input for `setPublicationSchedule`. Times are RFC 3339 in UTC; omit both to clear.
 #[derive(InputObject)]
 struct PublicationScheduleInput {
-    /// Draft revision read from `publicationSchedule`.
+    /// Draft revision read from `publicationSchedule.draftRevision`.
     revision: String,
     /// Schedule version read from `publicationSchedule`; a stale value is refused.
     version: String,
@@ -874,6 +902,7 @@ fn schedule_view(state: &application::Publication) -> PublicationSchedule {
         publish_at: schedule_timestamp(state.schedule.publish_at),
         unpublish_at: schedule_timestamp(state.schedule.unpublish_at),
         revision: state.schedule.revision.map(|revision| revision.to_string()),
+        draft_revision: state.draft_revision.to_string(),
         version: state.schedule.version.to_string(),
         error: state.schedule.error.clone(),
     }
@@ -944,6 +973,8 @@ pub struct Document {
 impl Document {
     /// Published media that this document references, with delivery URLs
     /// and alternative text (ADR 0050).
+    /// Each document resolves its media separately, so it costs more than a scalar field.
+    #[graphql(complexity = "10 + child_complexity")]
     async fn assets(&self, ctx: &Context<'_>) -> Result<Vec<Value>> {
         let service = ctx.data::<Arc<ContentService>>()?;
         Ok(service
@@ -983,6 +1014,25 @@ impl Document {
             .await?
             .and_then(|state| state.last_published_at)
             .and_then(|time| schema::value::rfc3339_from_unix(&time)))
+    }
+
+    /// `draft`, `published` or `changed`. Only callers who can read the draft get it: `changed`
+    /// reveals unpublished work, so everyone else gets `null`.
+    async fn status(&self, ctx: &Context<'_>) -> Result<Option<&'static str>> {
+        let service = ctx.data::<Arc<ContentService>>()?;
+        if record_policy(ctx, service, &self.id, Action::Read)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(publication(ctx, &self.id)
+            .await?
+            .map(|state| match state.status {
+                storage::PublicationStatus::Draft => "draft",
+                storage::PublicationStatus::Published => "published",
+                storage::PublicationStatus::Changed => "changed",
+            }))
     }
 }
 

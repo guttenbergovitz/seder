@@ -1722,6 +1722,42 @@ collections:
         .await
         .unwrap();
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    // A refused file leaves no record and no original behind, not even a trashed one.
+    let originals = media_dir.join("originals");
+    let stored = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let before_refusal = stored(&originals);
+    let refused_again = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/media/upload")
+                .header(header::COOKIE, &cookie)
+                .header(header::ACCEPT, "application/json")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart_body(
+                    "image",
+                    "other.pdf",
+                    "application/pdf",
+                    b"%PDF-1.4\n%%EOF",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused_again.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        stored(&originals),
+        before_refusal,
+        "a refused PDF must not leave an original on disk"
+    );
 
     let _ = std::fs::remove_dir_all(media_dir);
 }
@@ -3772,7 +3808,10 @@ forms:
 "#,
     )
     .unwrap();
-    let page = |role: &Role| super::ui::admin_page(&registry, role, None, "t", "", "csrf");
+    let no_collections = std::collections::HashSet::new();
+    let page = |role: &Role| {
+        super::ui::admin_page(&registry, role, &no_collections, None, "t", "", "csrf")
+    };
 
     let editor = page(&Role::Editor);
     assert!(editor.contains("/admin/forms/contact"));
@@ -3820,12 +3859,15 @@ async fn delivery_history_is_for_administrators_and_hides_payloads_and_urls() {
         .unwrap();
     }
     repo.enqueue_webhook_delivery(&storage::WebhookDelivery {
+        subject: None,
         id: 0,
         webhook: "deploy".to_string(),
         url: "https://hooks.example/?token=planted-token".to_string(),
         event: "record.published".to_string(),
         body: r#"{"data":{"title":"planted-body"}}"#.to_string(),
         signature: Some("planted-signature".to_string()),
+        signature_v2: None,
+        signed_at: None,
         status: "failed".to_string(),
         attempts: 3,
         last_error: Some(
@@ -5228,4 +5270,682 @@ singletons:
         .await
         .unwrap();
     assert_eq!(outsider.status(), StatusCode::FORBIDDEN, "media file");
+}
+
+/// A role without create rights cannot upload media, whatever the form carries: the role is
+/// checked before the multipart body is read, so the request has no CSRF token here.
+#[tokio::test]
+async fn custom_role_without_grants_cannot_upload_media() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-reader".to_string(),
+        username: "reader".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("reader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=reader&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("reader signs in")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let body = "--b\r\ncontent-disposition: form-data; name=\"kind\"\r\n\r\nimage\r\n\
+        --b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\
+        content-type: image/png\r\n\r\nnot really a png\r\n--b--\r\n";
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/media/upload")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+                .header(header::ACCEPT, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let reply = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    // The role's message, not a CSRF refusal: only the permission check says this.
+    assert!(
+        String::from_utf8_lossy(&reply).contains("Insufficient permissions to upload media."),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+}
+
+/// Command search lists only the types the role may read: a role without read rights on a
+/// collection gets neither its name nor its "New" entry.
+#[tokio::test]
+async fn command_search_hides_types_the_role_cannot_read() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+  press:
+    name: Press releases
+    singular_name: Press release
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-reader".to_string(),
+        username: "reader".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("reader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    // The role may read and create articles only.
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reader".to_string(),
+        name: "Reader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "reader".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::All,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=reader&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("reader signs in")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/search?q=press")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(
+        !reply.contains("Press releases") && !reply.contains("New Press release"),
+        "unreadable type offered in command search: {reply}"
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/search?q=article")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let reply = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&reply).contains("Articles"),
+        "a readable type must still be offered"
+    );
+}
+
+/// The sidebar names only the collections the role may read.
+#[test]
+fn sidebar_lists_only_collections_the_role_may_read() {
+    let registry = Registry::from_yaml(
+        r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+  press:
+    name: Press releases
+    singular_name: Press release
+    fields:
+      title: {type: text}
+"#,
+    )
+    .unwrap();
+    let readable: std::collections::HashSet<String> =
+        std::iter::once("articles".to_string()).collect();
+    let page = super::ui::admin_page(&registry, &Role::Editor, &readable, None, "t", "", "csrf");
+    assert!(
+        page.contains("/admin/articles"),
+        "a readable type is missing"
+    );
+    assert!(
+        !page.contains("Press releases") && !page.contains("/admin/press"),
+        "an unreadable type is named in the sidebar"
+    );
+}
+
+/// The used-in list on a media item names only the records the viewer may read. A role that
+/// reads media but not the referencing type does not see the article, while the administrator
+/// does.
+#[tokio::test]
+async fn used_in_hides_referencing_records_the_role_cannot_read() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      hero: {type: image}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-owner".to_string(),
+        username: "owner".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Admin,
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-reader".to_string(),
+        username: "reader".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("reader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reader".to_string(),
+        name: "Reader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    // Reads media, nothing else.
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "reader".to_string(),
+        record_type: schema::MEDIA_TYPE.to_string(),
+        create_scope: storage::AccessScope::None,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    let root = std::env::temp_dir().join(format!("seder-used-in-{}", std::process::id()));
+    let service = Arc::new(
+        application::ContentService::new(Arc::clone(&registry), Arc::clone(&repo))
+            .with_media_store(
+                application::media::MediaStore::new(&root, 1024)
+                    .with_derivatives(application::media::DEFAULT_PRESETS)
+                    .unwrap(),
+            ),
+    );
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let media = service.upload_media("logo.png", png).await.unwrap();
+    service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Used Hero Title", "hero": media.id}),
+        )
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+
+    async fn signed_in_page(router: &axum::Router, user: &str, uri: &str) -> (StatusCode, String) {
+        let login = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("username={user}&password=secret")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let login_status = login.status();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap_or_else(|| panic!("{user} sign-in returned {login_status}"))
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    let uri = format!("/admin/records/{}/edit", media.id);
+    let (status, page) = signed_in_page(&router, "owner", &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page.contains("Used Hero Title"),
+        "control: the administrator must see the referencing article"
+    );
+    let (status, page) = signed_in_page(&router, "reader", &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !page.contains("Used Hero Title"),
+        "a role without read rights on articles sees the used-in entry"
+    );
+}
+
+/// The editor form renders the values it is given through the role's field policy. A role
+/// without access to a hidden field gets the rest of the record, never the hidden value, even
+/// when the caller hands the value in (as a re-rendered save does).
+#[test]
+fn editor_form_keeps_hidden_values_out_for_a_role_without_the_field() {
+    const SECRET: &str = "render-hidden-secret";
+    let registry = Registry::from_yaml(
+        r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      internal_notes: {type: text}
+"#,
+    )
+    .unwrap();
+    let policy = application::TypePolicy::from_permission(storage::RolePermission {
+        role_slug: "limited".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::All,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::All,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::from([(
+            "internal_notes".to_string(),
+            storage::FieldAccess::Hidden,
+        )]),
+    });
+    let readable: std::collections::HashSet<String> =
+        std::iter::once("articles".to_string()).collect();
+    let data = serde_json::json!({"title": "Shown", "internal_notes": SECRET});
+    let html = super::editor::render_editor_with_policy(
+        &registry,
+        &Role::Custom("limited".to_string()),
+        &readable,
+        "articles",
+        Some(&data),
+        None,
+        "csrf",
+        &[],
+        "",
+        &policy,
+        false,
+        None,
+    );
+    assert!(html.contains("Shown"), "the readable field is missing");
+    assert!(!html.contains(SECRET), "the form leaked a hidden value");
+}
+
+/// A custom role granted create on the media type may upload. The gate used the built-in role
+/// rule, which refuses every custom role, so the grant was ignored.
+#[tokio::test]
+async fn custom_role_with_media_create_grant_can_upload() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-uploader".to_string(),
+        username: "uploader".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("uploader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "uploader".to_string(),
+        name: "Uploader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "uploader".to_string(),
+        record_type: schema::MEDIA_TYPE.to_string(),
+        create_scope: storage::AccessScope::All,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    let root = std::env::temp_dir().join(format!("seder-uploader-{}", std::process::id()));
+    let service = Arc::new(
+        application::ContentService::new(Arc::clone(&registry), Arc::clone(&repo))
+            .with_media_store(
+                application::media::MediaStore::new(&root, 1024)
+                    .with_derivatives(application::media::DEFAULT_PRESETS)
+                    .unwrap(),
+            ),
+    );
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=uploader&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("uploader signs in")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // The media library page carries the CSRF token for the upload form.
+    let page = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/media")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let csrf = page
+        .split_once("name='csrf_token' value='")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .unwrap()
+        .0
+        .to_string();
+    let boundary = "b";
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let mut body = format!(
+        "--{boundary}\r\ncontent-disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n\
+         --{boundary}\r\ncontent-disposition: form-data; name=\"kind\"\r\n\r\nimage\r\n\
+         --{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\
+         content-type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(png);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/media/upload")
+                .header(header::COOKIE, &cookie)
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header(header::ACCEPT, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let reply = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_ne!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the media create grant was ignored: {}",
+        String::from_utf8_lossy(&reply)
+    );
+    let stored = service
+        .draft_records(schema::MEDIA_TYPE, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.len(),
+        1,
+        "the upload was not stored: {}",
+        String::from_utf8_lossy(&reply)
+    );
 }

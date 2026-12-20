@@ -13,6 +13,12 @@ pub(super) struct RestAlternate {
 #[derive(Serialize)]
 pub(super) struct RestRecord {
     pub(super) id: String,
+    /// Draft revision. Send it back as `expected_revision` (or `If-Match`) to refuse a stale write.
+    pub(super) revision: i64,
+    /// `draft`, `published` or `changed`. Set on authenticated responses only: a public
+    /// response does not reveal whether a newer draft exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) status: Option<&'static str>,
     #[serde(rename = "type")]
     pub(super) record_type: String,
     pub(super) data: Value,
@@ -41,10 +47,31 @@ pub(super) struct RestRecord {
     pub(super) expanded: std::collections::BTreeMap<String, Value>,
 }
 
+/// The response for an authenticated caller: the record with its publication status.
+async fn authored_record(state: &AppState, resolved: ResolvedRecord) -> RestRecord {
+    let id = resolved.record.id.clone();
+    let mut rest = RestRecord::from(resolved);
+    rest.status = state
+        .service
+        .publication(std::slice::from_ref(&id))
+        .await
+        .ok()
+        .and_then(|map| {
+            map.get(&id).map(|publication| match publication.status {
+                storage::PublicationStatus::Draft => "draft",
+                storage::PublicationStatus::Published => "published",
+                storage::PublicationStatus::Changed => "changed",
+            })
+        });
+    rest
+}
+
 impl From<ResolvedRecord> for RestRecord {
     fn from(view: ResolvedRecord) -> Self {
         Self {
             id: view.record.id,
+            revision: view.record.revision,
+            status: None,
             record_type: view.record.record_type,
             data: view.record.data,
             derived_fields: view.derived_fields,
@@ -73,8 +100,8 @@ impl From<ResolvedRecord> for RestRecord {
 
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
-    pub(super) limit: Option<usize>,
-    pub(super) offset: Option<usize>,
+    pub(super) limit: Option<i64>,
+    pub(super) offset: Option<i64>,
     pub(super) locale: Option<String>,
     pub(super) sort: Option<String>,
     pub(super) references_id: Option<String>,
@@ -129,6 +156,10 @@ pub(super) async fn list_content(
             None,
         );
     }
+    let expand_specs = match expand_specs_for(&state, &record_type, query.expand.as_deref()) {
+        Ok(specs) => specs,
+        Err(detail) => return problem(StatusCode::BAD_REQUEST, "Invalid expand", detail, None),
+    };
     let filter_value = match query.filter.as_deref() {
         Some(raw) => match serde_json::from_str::<Value>(raw) {
             Ok(value) => Some(value),
@@ -196,8 +227,26 @@ pub(super) async fn list_content(
             })
         }
     });
-    let limit = query.limit.unwrap_or(10).min(100);
+    let limit = query.limit.unwrap_or(10);
+    if !(1..=100).contains(&limit) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid limit",
+            "limit must be between 1 and 100.",
+            None,
+        );
+    }
     let offset = query.offset.unwrap_or(0);
+    if offset < 0 {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid offset",
+            "offset must be 0 or more.",
+            None,
+        );
+    }
+    let limit = limit as usize;
+    let offset = offset as usize;
     match state
         .service
         .query_published(
@@ -223,10 +272,17 @@ pub(super) async fn list_content(
             let has_next = records.len() > limit;
             records.truncate(limit);
             let mut items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
-            let expand_specs = parse_expand_param(query.expand.as_deref());
+            let budget = ExpandBudget::default();
             if !expand_specs.is_empty() {
                 for item in &mut items {
-                    expand_rest_record(&state, item, query.locale.as_deref(), &expand_specs).await;
+                    expand_rest_record(
+                        &state,
+                        item,
+                        query.locale.as_deref(),
+                        &expand_specs,
+                        &budget,
+                    )
+                    .await;
                 }
             }
             let count = items.len();
@@ -247,6 +303,7 @@ pub(super) async fn list_content(
                 header::CACHE_CONTROL,
                 public_cache_control(&state, Some(&record_type)),
             );
+            budget.mark(&mut response);
             response
         }
         Err(error) => map_app_error(error),
@@ -343,8 +400,11 @@ pub(super) async fn get_content(
                     );
                 }
                 let etag = format!("\"{}\"", resolved.record.revision);
-                let mut response =
-                    (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+                let mut response = (
+                    StatusCode::OK,
+                    Json(authored_record(&state, resolved).await),
+                )
+                    .into_response();
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("private, no-store"),
@@ -441,8 +501,11 @@ pub(super) async fn get_singleton(
                         false,
                     );
                 }
-                let mut response =
-                    (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+                let mut response = (
+                    StatusCode::OK,
+                    Json(authored_record(&state, resolved).await),
+                )
+                    .into_response();
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("private, no-store"),
@@ -554,7 +617,11 @@ pub(super) async fn create_content(
     match state.service.resolve_record(record).await {
         Ok(mut resolved) => {
             resolved.record = policy.filter_read_record(resolved.record);
-            (StatusCode::CREATED, Json(RestRecord::from(resolved))).into_response()
+            (
+                StatusCode::CREATED,
+                Json(authored_record(&state, resolved).await),
+            )
+                .into_response()
         }
         Err(error) => map_app_error(error),
     }
@@ -666,7 +733,11 @@ pub(super) async fn update_content(
     match state.service.resolve_record(record).await {
         Ok(mut resolved) => {
             resolved.record = policy.filter_read_record(resolved.record);
-            (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
+            (
+                StatusCode::OK,
+                Json(authored_record(&state, resolved).await),
+            )
+                .into_response()
         }
         Err(error) => map_app_error(error),
     }

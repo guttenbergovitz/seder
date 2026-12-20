@@ -4,10 +4,10 @@ use crate::{
     HierarchyParent, InvalidReference, PasswordReset, Publication, Record, RecordRevision,
     RecordTranslation, ReferenceInspector, RelationReference, Repository, ReviewState,
     ReviewStatus, RevisionConflict, Role, RoleDefinition, RolePermission, Schedule, ScheduleChange,
-    Session, SingletonExists, SlugClaim, SlugConflict, SortOptions, TrashedRecord, UpdateRecord,
-    User,
+    Session, SingletonExists, SlugClaim, SlugConflict, TrashedRecord, UpdateRecord, User,
 };
 use crate::{MigrationRewrite, TotpRecord, WebhookDelivery};
+use crate::{PublishedSelect, RevisionRow};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -60,8 +60,8 @@ async fn insert_webhook_delivery(
         .execute(
             "INSERT INTO webhook_deliveries
                 (webhook, url, event, body, signature, status, attempts, last_error,
-                 next_attempt_at, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                 next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             &[
                 &delivery.webhook,
                 &delivery.url,
@@ -74,6 +74,9 @@ async fn insert_webhook_delivery(
                 &delivery.next_attempt_at,
                 &delivery.created_at,
                 &delivery.updated_at,
+                &delivery.subject,
+                &delivery.signature_v2,
+                &delivery.signed_at,
             ],
         )
         .await?;
@@ -347,6 +350,24 @@ impl PostgresRepository {
         // ponytail: ALTER TABLE for existing DBs - safe to run, errors ignored
         let _ = client
             .execute(
+                "ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS subject TEXT",
+                &[],
+            )
+            .await;
+        let _ = client
+            .execute(
+                "ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS signature_v2 TEXT",
+                &[],
+            )
+            .await;
+        let _ = client
+            .execute(
+                "ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS signed_at BIGINT",
+                &[],
+            )
+            .await;
+        let _ = client
+            .execute(
                 "ALTER TABLE role_permissions ADD COLUMN IF NOT EXISTS approve_scope TEXT NOT NULL DEFAULT 'none'",
                 &[],
             )
@@ -413,6 +434,32 @@ impl PostgresRepository {
                     note TEXT,
                     updated_at TEXT NOT NULL
                 )",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS record_revision_references (
+                    record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    target_type TEXT NOT NULL,
+                    target_id TEXT NOT NULL
+                )",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS record_revision_references_target
+                    ON record_revision_references (target_type, target_id, record_id, revision)",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS record_revision_references_revision
+                    ON record_revision_references (record_id, revision)",
                 &[],
             )
             .await?;
@@ -638,14 +685,82 @@ impl PostgresRepository {
             )
             .await?;
 
-        client
-            .execute(
-                "INSERT INTO record_revisions (record_id, revision, data, created_at)
-                 SELECT r.id, r.revision, r.data, r.updated_at FROM records r
-                 WHERE NOT EXISTS (SELECT 1 FROM record_revisions v WHERE v.record_id = r.id AND v.revision = r.revision)",
+        // Once only, as in SQLite: run on every start it would recreate a deleted revision row
+        // from the current draft, and that draft would then be served as the published copy.
+        let revisions_backfilled = client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM schema_metadata WHERE key = 'revision_rows_v1')",
                 &[],
             )
-            .await?;
+            .await?
+            .get::<_, bool>(0);
+        if !revisions_backfilled {
+            client
+                .execute(
+                    "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                     SELECT r.id, r.revision, r.data, r.updated_at FROM records r
+                     WHERE NOT EXISTS (SELECT 1 FROM record_revisions v WHERE v.record_id = r.id AND v.revision = r.revision)",
+                    &[],
+                )
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO schema_metadata (key, value) VALUES ('revision_rows_v1', 'done')",
+                    &[],
+                )
+                .await?;
+        }
+
+        // A record that points at a published revision with no stored row is corrupt. Start
+        // stops rather than serve some other revision in its place.
+        let missing: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM records r
+                 WHERE r.published_revision IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM record_revisions v
+                                   WHERE v.record_id = r.id AND v.revision = r.published_revision)",
+                &[],
+            )
+            .await?
+            .get(0);
+        if missing > 0 {
+            return Err(format!(
+                "{missing} record(s) point at a published revision that is not stored; restore the database from a backup"
+            )
+            .into());
+        }
+
+        // Content rows must belong to a record. Remove rows left behind before this change,
+        // then make the reference a foreign key: a write for a purged record is refused by
+        // the database, whichever code path issues it.
+        for (table, constraint) in [
+            ("record_revisions", "record_revisions_record_fk"),
+            ("record_translations", "record_translations_record_fk"),
+            ("record_reviews", "record_reviews_record_fk"),
+            ("slug_claims", "slug_claims_record_fk"),
+        ] {
+            client
+                .execute(
+                    &format!(
+                        "DELETE FROM {table} t WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.id = t.record_id)"
+                    ),
+                    &[],
+                )
+                .await?;
+            client
+                .execute(
+                    &format!(
+                        "DO $$ BEGIN
+                           IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{constraint}' AND conrelid = to_regclass('{table}')) THEN
+                             ALTER TABLE {table} ADD CONSTRAINT {constraint}
+                               FOREIGN KEY (record_id) REFERENCES records(id) ON DELETE CASCADE;
+                           END IF;
+                         END $$"
+                    ),
+                    &[],
+                )
+                .await?;
+        }
         let migration = client
             .query_opt(
                 "SELECT value FROM schema_metadata WHERE key = 'publication_migration_v1'",
@@ -757,8 +872,13 @@ impl PostgresRepository {
                     last_error TEXT,
                     next_attempt_at BIGINT NOT NULL,
                     created_at BIGINT NOT NULL,
-                    updated_at BIGINT NOT NULL
+                    updated_at BIGINT NOT NULL,
+                    subject TEXT,
+                    signature_v2 TEXT,
+                    signed_at BIGINT
                 );
+                CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject
+                    ON webhook_deliveries(subject);
                 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
                     ON webhook_deliveries(status, next_attempt_at);
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
@@ -816,15 +936,35 @@ impl PostgresRepository {
 
 /// Writes a record snapshot inside an open transaction. `Ok(false)` when the record is no
 /// longer at `expected_revision`; nothing is written then.
+/// Stores the relation references of one revision, in the transaction that writes the revision.
+async fn write_revision_references(
+    transaction: &Transaction<'_>,
+    record_id: &str,
+    revision: i32,
+    references: &[RelationReference],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    for reference in references {
+        transaction
+            .execute(
+                "INSERT INTO record_revision_references (record_id, revision, path, target_type, target_id)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[&record_id, &revision, &reference.path, &reference.target_type, &reference.target_id],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 async fn rewrite_record_in(
     transaction: &Transaction<'_>,
     id: &str,
     expected_revision: i64,
     expected_published: Option<Option<i64>>,
-    draft_json: &str,
-    published_json: Option<&str>,
+    draft: (&str, &[RelationReference]),
+    published: Option<(&str, &[RelationReference])>,
     now: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let (draft_json, draft_references) = draft;
     let row = transaction
         .query_one(
             "SELECT revision, published_revision FROM records WHERE id = $1 FOR UPDATE",
@@ -864,17 +1004,26 @@ async fn rewrite_record_in(
             &[&id, &next, &draft_json, &now],
         )
         .await?;
+    write_revision_references(transaction, id, next, draft_references).await?;
     // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
     transaction
         .execute("DELETE FROM slug_claims WHERE record_id = $1", &[&id])
         .await?;
-    if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+    if let (Some(pub_rev), Some((pub_json, published_references))) = (published_revision, published)
+    {
         transaction
             .execute(
                 "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
                 &[&pub_json, &id, &pub_rev],
             )
             .await?;
+        transaction
+            .execute(
+                "DELETE FROM record_revision_references WHERE record_id = $1 AND revision = $2",
+                &[&id, &pub_rev],
+            )
+            .await?;
+        write_revision_references(transaction, id, pub_rev, published_references).await?;
     }
     Ok(true)
 }
@@ -946,6 +1095,23 @@ async fn rewrite_translation_in(
         )
         .await?;
     Ok(true)
+}
+
+/// Refuses an assignment to a role that is missing. The shared row lock makes a concurrent
+/// role delete wait for the assignment to commit; the delete then refuses because a user holds
+/// the role. Either order leaves no user pointing at a deleted role.
+async fn require_assignable_role(
+    tx: &tokio_postgres::Transaction<'_>,
+    slug: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if tx
+        .query_opt("SELECT slug FROM roles WHERE slug = $1 FOR SHARE", &[&slug])
+        .await?
+        .is_none()
+    {
+        return Err(Box::new(AuthError::UnknownRole(slug.to_string())));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -1039,7 +1205,7 @@ impl Repository for PostgresRepository {
             }
         }
         if !references.is_empty() {
-            check_relation_targets(&transaction, references).await?;
+            check_relation_targets(&transaction, references.clone()).await?;
         }
         transaction.execute(
             "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -1049,6 +1215,7 @@ impl Repository for PostgresRepository {
             "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, 1, $2, $3)",
             &[&id, &data_json, &now],
         ).await?;
+        write_revision_references(&transaction, &id, 1, &references).await?;
         if let Some(claims) = &claims {
             write_slug_claims(&transaction, &id, "record", None, "draft", claims).await?;
         }
@@ -1124,7 +1291,7 @@ impl Repository for PostgresRepository {
             let graph = parent_graph(rows, parent.field)?;
             hierarchy::check_cycle(&graph, id, &parent.target_id)?;
         }
-        check_relation_targets(&transaction, references).await?;
+        check_relation_targets(&transaction, references.clone()).await?;
         let row = transaction
             .query_opt(
                 "SELECT type, revision FROM records WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
@@ -1162,6 +1329,7 @@ impl Repository for PostgresRepository {
                 &[&id, &next_revision, &data_json, &now],
             )
             .await?;
+        write_revision_references(&transaction, id, next_revision, &references).await?;
         if let Some(claims) = &claims {
             write_slug_claims(&transaction, id, "record", None, "draft", claims).await?;
         }
@@ -1220,6 +1388,12 @@ impl Repository for PostgresRepository {
         transaction
             .execute(
                 "DELETE FROM record_translations WHERE record_id = $1",
+                &[&id],
+            )
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM record_revision_references WHERE record_id = $1",
                 &[&id],
             )
             .await?;
@@ -1284,6 +1458,10 @@ impl Repository for PostgresRepository {
                 .await?;
         }
         if changed > 0 {
+            // A restored record needs a new review request: the approval does not carry over.
+            transaction
+                .execute("DELETE FROM record_reviews WHERE record_id = $1", &[&id])
+                .await?;
             transaction
                 .execute(
                     "DELETE FROM slug_claims WHERE record_id = $1 AND (scope = 'record' OR source = 'published')",
@@ -1430,7 +1608,9 @@ impl Repository for PostgresRepository {
             .execute(
                 "UPDATE record_reviews
                     SET status = $1, decided_by = $2, note = $3, updated_at = $4
-                  WHERE record_id = $5 AND revision = $6 AND status = 'in_review'",
+                  WHERE record_id = $5 AND revision = $6 AND status = 'in_review'
+                    AND EXISTS (SELECT 1 FROM records r
+                                WHERE r.id = record_reviews.record_id AND r.deleted_at IS NULL)",
                 &[
                     &status,
                     &review.decided_by,
@@ -1584,6 +1764,12 @@ impl Repository for PostgresRepository {
         transaction
             .execute(
                 "DELETE FROM record_translations WHERE record_id = $1",
+                &[&id],
+            )
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM record_revision_references WHERE record_id = $1",
                 &[&id],
             )
             .await?;
@@ -1776,6 +1962,12 @@ impl Repository for PostgresRepository {
             )
             .await?;
         if changed > 0 {
+            transaction
+                .execute(
+                    "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'record' AND source = 'published'",
+                    &[&id],
+                )
+                .await?;
             for delivery in &outbox {
                 insert_webhook_delivery(&transaction, delivery).await?;
             }
@@ -1991,6 +2183,99 @@ impl Repository for PostgresRepository {
             .collect()
     }
 
+    async fn list_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+        type Arg = Box<dyn tokio_postgres::types::ToSql + Sync + Send>;
+        fn bind(
+            args: &mut Vec<Arg>,
+            value: impl tokio_postgres::types::ToSql + Sync + Send + 'static,
+        ) -> String {
+            args.push(Box::new(value));
+            format!("${}", args.len())
+        }
+        let mut args: Vec<Arg> = Vec::new();
+        let type_arg = bind(&mut args, record_type.to_string());
+        let mut sql = format!(
+            "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
+             FROM records r JOIN record_revisions v
+               ON v.record_id = r.id AND v.revision = r.published_revision
+             WHERE r.type = {type_arg} AND r.deleted_at IS NULL"
+        );
+        for (field, value) in &select.equals {
+            let key = bind(&mut args, field.clone());
+            let expected = bind(&mut args, pg_json(value)?);
+            sql.push_str(&format!(
+                " AND (v.data::jsonb -> {key}::text) = {expected}::text::jsonb"
+            ));
+        }
+        for (field, value) in &select.contains {
+            let key = bind(&mut args, field.clone());
+            let expected = bind(&mut args, serde_json::json!([value]).to_string());
+            sql.push_str(&format!(
+                " AND (v.data::jsonb -> {key}::text) @> {expected}::text::jsonb"
+            ));
+        }
+        if let Some(locale) = &select.locale {
+            let locale = bind(&mut args, locale.clone());
+            sql.push_str(&format!(" AND r.locale = {locale}"));
+        }
+        if let Some((target_type, target_id)) = &select.references_to {
+            let target_type = bind(&mut args, target_type.clone());
+            let target_id = bind(&mut args, target_id.clone());
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM record_revision_references ref
+                   WHERE ref.record_id = r.id AND ref.revision = r.published_revision
+                     AND ref.target_type = {target_type} AND ref.target_id = {target_id})"
+            ));
+        }
+        match &select.sort {
+            None => sql.push_str(" ORDER BY r.id ASC"),
+            Some(sort) => {
+                let key = bind(&mut args, sort.field.clone());
+                let text = format!("(v.data::jsonb ->> {key}::text)");
+                // Numbers compare as numbers; text compares in byte order, not the database's
+                // locale collation, to match the in-memory order.
+                let value = if sort.numeric {
+                    format!("({text})::numeric")
+                } else {
+                    format!("({text}) COLLATE \"C\"")
+                };
+                let direction = if sort.ascending { "ASC" } else { "DESC" };
+                sql.push_str(&format!(
+                    " ORDER BY ({value} IS NOT NULL) {direction}, {value} {direction}, r.id ASC"
+                ));
+            }
+        }
+        let limit = bind(&mut args, select.limit as i64);
+        let offset = bind(&mut args, select.offset as i64);
+        sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+        let conn = self.pool.get().await;
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = args
+            .iter()
+            .map(|arg| &**arg as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let rows = conn.query(&sql, &refs).await?;
+        rows.into_iter()
+            .map(|row| {
+                let data: String = row.get(2);
+                Ok(Record {
+                    id: row.get(0),
+                    record_type: row.get(1),
+                    data: serde_json::from_str(&data)?,
+                    created_at: row.get(3),
+                    updated_at: row.get(4),
+                    locale: row.get(5),
+                    base_id: row.get(6),
+                    revision: i64::from(row.get::<_, i32>(7)),
+                    created_by: row.get(8),
+                })
+            })
+            .collect()
+    }
+
     async fn list(
         &self,
         record_type: &str,
@@ -2080,6 +2365,62 @@ impl Repository for PostgresRepository {
         Ok(true)
     }
 
+    async fn replace_revision_references(
+        &self,
+        record_id: &str,
+        revision: i64,
+        references: &[RelationReference],
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let revision = i32::try_from(revision)?;
+        let mut client = self.pool.get().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM record_revision_references WHERE record_id = $1 AND revision = $2",
+                &[&record_id, &revision],
+            )
+            .await?;
+        write_revision_references(&transaction, record_id, revision, references).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn revision_rows_after(
+        &self,
+        after: Option<(&str, i64)>,
+        limit: usize,
+    ) -> Result<Vec<RevisionRow>, Box<dyn Error + Send + Sync>> {
+        let (after_id, after_revision) = match after {
+            Some((id, revision)) => (id.to_string(), i32::try_from(revision)?),
+            None => (String::new(), -1),
+        };
+        let conn = self.pool.get().await;
+        let rows = conn
+            .query(
+                "SELECT v.record_id, r.type, v.revision, v.data FROM record_revisions v
+                 JOIN records r ON r.id = v.record_id
+                 WHERE (v.record_id, v.revision) > ($1, $2)
+                 ORDER BY v.record_id, v.revision LIMIT $3",
+                &[&after_id, &after_revision, &(limit as i64)],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let data: String = row.get(3);
+                Ok(RevisionRow {
+                    record_id: row.get(0),
+                    record_type: row.get(1),
+                    revision: i64::from(row.get::<_, i32>(2)),
+                    data: serde_json::from_str(&data)?,
+                })
+            })
+            .collect()
+    }
+
     async fn set_metadata(
         &self,
         key: &str,
@@ -2091,94 +2432,6 @@ impl Repository for PostgresRepository {
             &[&key, &value],
         ).await?;
         Ok(())
-    }
-
-    async fn list_filtered(
-        &self,
-        record_type: &str,
-        filter: Option<&Value>,
-        sort: Option<&SortOptions>,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
-        let conn = self.pool.get().await;
-
-        // Build WHERE clause from filter
-        let (where_clause, filter_values): (String, Vec<String>) = if let Some(f) = filter {
-            let obj = f.as_object().ok_or("Filter must be JSON object")?;
-            let mut conditions = Vec::new();
-            let mut values = Vec::new();
-            let mut param_num = 2; // $1 is for record_type
-
-            for (key, value) in obj {
-                conditions.push(format!(
-                    "data->>${}::text = ${}::text",
-                    param_num,
-                    param_num + 1
-                ));
-                values.push(key.clone());
-                values.push(value.as_str().unwrap_or("").to_string());
-                param_num += 2;
-            }
-
-            if conditions.is_empty() {
-                (String::new(), vec![])
-            } else {
-                (format!(" AND {}", conditions.join(" AND ")), values)
-            }
-        } else {
-            (String::new(), vec![])
-        };
-
-        // Build ORDER BY clause
-        let order_clause = if let Some(s) = sort {
-            format!(
-                " ORDER BY data->>'{}' {}",
-                s.field,
-                if s.ascending { "ASC" } else { "DESC" }
-            )
-        } else {
-            String::new()
-        };
-
-        let sql = format!(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 AND deleted_at IS NULL{}{} LIMIT ${} OFFSET ${}",
-            where_clause,
-            order_clause,
-            filter_values.len() / 2 + 2,
-            filter_values.len() / 2 + 3
-        );
-
-        // Build param slice
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&record_type];
-        let value_refs: Vec<&str> = filter_values.iter().map(|s| s.as_str()).collect();
-        for v in &value_refs {
-            params.push(v);
-        }
-        let limit_i64 = limit as i64;
-        let offset_i64 = offset as i64;
-        params.push(&limit_i64);
-        params.push(&offset_i64);
-
-        let rows = conn.query(&sql, &params).await?;
-
-        let mut records = Vec::new();
-        for row in rows {
-            let data_json: String = row.get(2);
-            records.push(Record {
-                id: row.get(0),
-                record_type: row.get(1),
-                data: serde_json::from_str(&data_json)?,
-                created_at: row.get(3),
-                updated_at: row.get(4),
-                locale: row.get(5),
-                base_id: row.get(6),
-                revision: i64::from(row.get::<_, i32>(7)),
-                created_by: row.get(8),
-            });
-        }
-
-        Ok(records)
     }
 
     async fn count_users(&self) -> Result<i64, Box<dyn Error + Send + Sync>> {
@@ -2343,9 +2596,11 @@ impl Repository for PostgresRepository {
     }
 
     async fn create_user(&self, user: &User) -> Result<User, Box<dyn Error + Send + Sync>> {
-        let client = self.pool.get().await;
+        let mut client = self.pool.get().await;
+        let tx = client.transaction().await?;
         let role = user.role.as_str();
-        match client
+        require_assignable_role(&tx, role).await?;
+        match tx
             .execute(
                 "INSERT INTO users (id, username, password_hash, role, active, created_at, updated_at, email)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -2362,7 +2617,10 @@ impl Repository for PostgresRepository {
             )
             .await
         {
-            Ok(_) => Ok(user.clone()),
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(user.clone())
+            }
             Err(error)
                 if error
                     .as_db_error()
@@ -2424,12 +2682,15 @@ impl Repository for PostgresRepository {
             }
         }
         let role_str = role.as_str();
+        require_assignable_role(&tx, role_str).await?;
         tx.execute(
             "UPDATE users SET role = $1, active = $2, updated_at = $3 WHERE id = $4",
             &[&role_str, &active, &updated_at, &id],
         )
         .await?;
         if !active {
+            tx.execute("DELETE FROM login_challenges WHERE user_id = $1", &[&id])
+                .await?;
             tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
                 .await?;
             // Deactivation ends API tokens too, so reactivating the account does not
@@ -2469,6 +2730,13 @@ impl Repository for PostgresRepository {
         if changed == 0 {
             return Err(Box::new(AuthError::NotFound(id.to_string())));
         }
+        tx.execute("DELETE FROM login_challenges WHERE user_id = $1", &[&id])
+            .await?;
+        tx.execute(
+            "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
+            &[&id],
+        )
+        .await?;
         tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&id])
             .await?;
         // API tokens are credentials too: a reset ends them, not only the sessions.
@@ -2504,6 +2772,16 @@ impl Repository for PostgresRepository {
             tx.execute(
                 "UPDATE users SET password_hash = $1, role = 'admin', active = TRUE, updated_at = $2 WHERE id = $3",
                 &[&password_hash, &now, &existing.id],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM login_challenges WHERE user_id = $1",
+                &[&existing.id],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
+                &[&existing.id],
             )
             .await?;
             tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&existing.id])
@@ -2688,8 +2966,8 @@ impl Repository for PostgresRepository {
             .query_one(
                 "INSERT INTO webhook_deliveries
                     (webhook, url, event, body, signature, status, attempts, last_error,
-                     next_attempt_at, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
                  RETURNING id",
                 &[
                     &delivery.webhook,
@@ -2703,6 +2981,9 @@ impl Repository for PostgresRepository {
                     &delivery.next_attempt_at,
                     &delivery.created_at,
                     &delivery.updated_at,
+                    &delivery.subject,
+                    &delivery.signature_v2,
+                    &delivery.signed_at,
                 ],
             )
             .await?;
@@ -2718,7 +2999,7 @@ impl Repository for PostgresRepository {
         let rows = client
             .query(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at
+                        next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at
                    FROM webhook_deliveries
                   WHERE status = 'pending' AND next_attempt_at <= $1
                   ORDER BY next_attempt_at, id
@@ -2778,7 +3059,7 @@ impl Repository for PostgresRepository {
         let rows = client
             .query(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at
+                        next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at
                    FROM webhook_deliveries ORDER BY id DESC LIMIT $1",
                 &[&limit],
             )
@@ -2821,6 +3102,13 @@ impl Repository for PostgresRepository {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut client = self.pool.get().await;
         let tx = client.transaction().await?;
+        // Read Committed: two creates would each see no earlier token and both insert. The
+        // user row lock makes the replace-then-insert step run one at a time per user.
+        tx.query_opt(
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            &[&reset.user_id],
+        )
+        .await?;
         tx.execute(
             "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
             &[&reset.user_id],
@@ -2874,6 +3162,11 @@ impl Repository for PostgresRepository {
         tx.execute(
             "UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3",
             &[&password_hash, &updated_at, &user_id],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM login_challenges WHERE user_id = $1",
+            &[&user_id],
         )
         .await?;
         tx.execute("DELETE FROM sessions WHERE user_id = $1", &[&user_id])
@@ -3128,8 +3421,13 @@ impl Repository for PostgresRepository {
         let mut client = self.pool.get().await;
         let slug = slug.trim().to_ascii_lowercase();
         let tx = client.transaction().await?;
+        // Locks the role row against assignments, which take it shared. The count below then
+        // sees every assignment that committed before this delete got the lock.
         let Some(row) = tx
-            .query_opt("SELECT is_system FROM roles WHERE slug = $1", &[&slug])
+            .query_opt(
+                "SELECT is_system FROM roles WHERE slug = $1 FOR UPDATE",
+                &[&slug],
+            )
             .await?
         else {
             return Ok(false);
@@ -3339,8 +3637,12 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        // FOR SHARE: a trash of this record waits for this write, and a trashed record is refused.
         let exists = transaction
-            .query_opt("SELECT 1 FROM records WHERE id = $1", &[&record_id])
+            .query_opt(
+                "SELECT 1 FROM records WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+                &[&record_id],
+            )
             .await?
             .is_some();
         if !exists {
@@ -3380,6 +3682,7 @@ impl Repository for PostgresRepository {
         locale: &str,
         references: Vec<RelationReference>,
         expected_revision: Option<i64>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut client = self.pool.get().await;
@@ -3404,6 +3707,9 @@ impl Repository for PostgresRepository {
             .await?;
         if changed > 0 {
             copy_translation_claims(&transaction, record_id, locale).await?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
         }
         transaction.commit().await?;
         Ok(changed > 0)
@@ -3413,6 +3719,7 @@ impl Repository for PostgresRepository {
         &self,
         record_id: &str,
         locale: &str,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut client = self.pool.get().await;
@@ -3421,23 +3728,39 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let changed = transaction
-            .execute(
-                "UPDATE record_translations
-                 SET published_revision = NULL,
-                     published_data = NULL,
-                     updated_at = $3
-                 WHERE record_id = $1 AND locale = $2",
-                &[&record_id, &locale, &now],
+        let live = transaction
+            .query_opt(
+                "SELECT 1 FROM records WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+                &[&record_id],
             )
-            .await?;
-        transaction
-            .execute(
-                "DELETE FROM slug_claims
-                 WHERE record_id = $1 AND scope = 'translation' AND locale = $2 AND source = 'published'",
-                &[&record_id, &locale],
-            )
-            .await?;
+            .await?
+            .is_some();
+        let changed = if live {
+            transaction
+                .execute(
+                    "UPDATE record_translations
+                     SET published_revision = NULL,
+                         published_data = NULL,
+                         updated_at = $3
+                     WHERE record_id = $1 AND locale = $2 AND published_revision IS NOT NULL",
+                    &[&record_id, &locale, &now],
+                )
+                .await?
+        } else {
+            0
+        };
+        if changed > 0 {
+            transaction
+                .execute(
+                    "DELETE FROM slug_claims
+                     WHERE record_id = $1 AND scope = 'translation' AND locale = $2 AND source = 'published'",
+                    &[&record_id, &locale],
+                )
+                .await?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -3453,18 +3776,32 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let changed = transaction
-            .execute(
-                "DELETE FROM record_translations WHERE record_id = $1 AND locale = $2",
-                &[&record_id, &locale],
+        // FOR SHARE: a trash of this record waits for this delete; a trashed record keeps its translations.
+        let live = transaction
+            .query_opt(
+                "SELECT 1 FROM records WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+                &[&record_id],
             )
-            .await?;
-        transaction
-            .execute(
-                "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
-                &[&record_id, &locale],
-            )
-            .await?;
+            .await?
+            .is_some();
+        let changed = if live {
+            transaction
+                .execute(
+                    "DELETE FROM record_translations WHERE record_id = $1 AND locale = $2",
+                    &[&record_id, &locale],
+                )
+                .await?
+        } else {
+            0
+        };
+        if changed > 0 {
+            transaction
+                .execute(
+                    "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
+                    &[&record_id, &locale],
+                )
+                .await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -3808,14 +4145,38 @@ impl Repository for PostgresRepository {
         form_key: &str,
         id: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.pool.get().await;
-        let deleted = client
+        let mut client = self.pool.get().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute("DELETE FROM webhook_deliveries WHERE subject = $1", &[&id])
+            .await?;
+        let deleted = transaction
             .execute(
                 "DELETE FROM form_submissions WHERE id = $1 AND form_key = $2",
                 &[&id, &form_key],
             )
             .await?;
+        transaction.commit().await?;
         Ok(deleted > 0)
+    }
+
+    async fn purge_webhook_deliveries(
+        &self,
+        updated_before: i64,
+    ) -> Result<usize, Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await;
+        let deleted = client
+            .execute(
+                "DELETE FROM webhook_deliveries
+                 WHERE status IN ('delivered', 'failed') AND updated_at < $1",
+                &[&updated_before],
+            )
+            .await?;
+        Ok(deleted as usize)
     }
 
     async fn list_applied_migrations(
@@ -3858,6 +4219,8 @@ impl Repository for PostgresRepository {
         expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
+        draft_references: &[RelationReference],
+        published_references: &[RelationReference],
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
@@ -3873,8 +4236,10 @@ impl Repository for PostgresRepository {
             id,
             expected_revision,
             None,
-            &draft_json,
-            published_json.as_deref(),
+            (draft_json.as_str(), draft_references),
+            published_json
+                .as_deref()
+                .map(|json| (json, published_references)),
             &now,
         )
         .await?;
@@ -3975,18 +4340,24 @@ impl Repository for PostgresRepository {
                     expected_published,
                     draft,
                     published,
+                    draft_references,
+                    published_references,
                 } => {
                     rewrite_record_in(
                         &transaction,
                         id,
                         *expected_revision,
                         Some(*expected_published),
-                        &serde_json::to_string(draft)?,
+                        (
+                            serde_json::to_string(draft)?.as_str(),
+                            draft_references.as_slice(),
+                        ),
                         published
                             .as_ref()
                             .map(serde_json::to_string)
                             .transpose()?
-                            .as_deref(),
+                            .as_deref()
+                            .map(|json| (json, published_references.as_slice())),
                         &now,
                     )
                     .await?
@@ -4064,12 +4435,25 @@ fn webhook_delivery_from_row(row: &tokio_postgres::Row) -> WebhookDelivery {
         event: row.get(3),
         body: row.get(4),
         signature: row.get(5),
+        signature_v2: row.get(13),
+        signed_at: row.get(14),
         status: row.get(6),
         attempts: row.get(7),
         last_error: row.get(8),
         next_attempt_at: row.get(9),
         created_at: row.get(10),
         updated_at: row.get(11),
+        subject: row.get(12),
+    }
+}
+
+/// One scalar as the JSON text a `jsonb` comparison reads.
+fn pg_json(value: &serde_json::Value) -> Result<String, Box<dyn Error + Send + Sync>> {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            Err(format!("{value} cannot be compared in a query").into())
+        }
+        scalar => Ok(scalar.to_string()),
     }
 }
 
@@ -4110,6 +4494,14 @@ mod tests {
             .await
             .expect("create test schema");
         (conn_str, schema)
+    }
+
+    async fn open_in_schema_result(
+        conn_str: &str,
+        schema: &str,
+    ) -> Result<PostgresRepository, Box<dyn Error + Send + Sync>> {
+        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        PostgresRepository::connect(&scoped).await
     }
 
     async fn open_in_schema(conn_str: &str, schema: &str) -> PostgresRepository {
@@ -4196,6 +4588,280 @@ mod tests {
     async fn translation_slug_claims_follow_draft_published_and_trash() {
         let repo = test_repo().await;
         crate::verify_translation_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn startup_refuses_a_missing_published_revision_and_never_republishes_drafts() {
+        let (conn_str, schema) = new_test_schema().await;
+        let repo = open_in_schema(&conn_str, &schema).await;
+        let live = repo
+            .create(&CreateRecord {
+                record_type: "pages".into(),
+                data: serde_json::json!({"title": "Live"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.publish(&live.id).await.unwrap();
+        let withdrawn = repo
+            .create(&CreateRecord {
+                record_type: "pages".into(),
+                data: serde_json::json!({"title": "Withdrawn"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.publish(&withdrawn.id).await.unwrap();
+        repo.unpublish(&withdrawn.id).await.unwrap();
+        {
+            let client = repo.pool.get().await;
+            client
+                .execute(
+                    "DELETE FROM record_revisions WHERE record_id = $1 AND revision = (SELECT revision FROM records WHERE id = $1)",
+                    &[&withdrawn.id],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "DELETE FROM record_revisions WHERE record_id = $1 AND revision = (SELECT published_revision FROM records WHERE id = $1)",
+                    &[&live.id],
+                )
+                .await
+                .unwrap();
+        }
+        drop(repo);
+        let refused = open_in_schema_result(&conn_str, &schema).await;
+        let error = refused
+            .err()
+            .expect("start must report the missing published revision");
+        assert!(error.to_string().contains("not stored"), "{error}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn racing_password_resets_leave_one_unused_token() {
+        let (first, second) = test_repo_pair().await;
+        first
+            .create_user(&User {
+                id: "u-race".into(),
+                username: "racer".into(),
+                email: None,
+                password_hash: "hash".into(),
+                role: Role::Editor,
+                active: true,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            })
+            .await
+            .unwrap();
+        let (first, second) = (std::sync::Arc::new(first), std::sync::Arc::new(second));
+        let mut tasks = Vec::new();
+        for attempt in 0..8 {
+            let repo = if attempt % 2 == 0 {
+                first.clone()
+            } else {
+                second.clone()
+            };
+            tasks.push(tokio::spawn(async move {
+                repo.create_password_reset(&PasswordReset {
+                    token_hash: format!("race-{attempt}"),
+                    user_id: "u-race".into(),
+                    expires_at: 4_000_000_000,
+                    created_at: 1,
+                })
+                .await
+                .map_err(|error| error.to_string())
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        let client = first.pool.get().await;
+        let unused: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM password_resets WHERE user_id = 'u-race' AND used_at IS NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(unused, 1, "concurrent resets must leave one usable token");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn racing_role_delete_and_assignment_never_leave_a_dangling_role() {
+        let (first, second) = test_repo_pair().await;
+        let (first, second) = (std::sync::Arc::new(first), std::sync::Arc::new(second));
+        for round in 0..20 {
+            let slug = format!("race-role-{round}");
+            first
+                .upsert_role(RoleDefinition {
+                    slug: slug.clone(),
+                    name: slug.clone(),
+                    description: String::new(),
+                    is_system: false,
+                    is_admin: false,
+                    created_at: "1".into(),
+                    updated_at: "1".into(),
+                })
+                .await
+                .unwrap();
+            let assigner = second.clone();
+            let assign_slug = slug.clone();
+            let assign = tokio::spawn(async move {
+                assigner
+                    .create_user(&User {
+                        id: format!("u-race-{round}"),
+                        username: format!("racer-{round}"),
+                        email: None,
+                        password_hash: "hash".into(),
+                        role: Role::Custom(assign_slug),
+                        active: true,
+                        created_at: "1".into(),
+                        updated_at: "1".into(),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+            let deleter = first.clone();
+            let delete_slug = slug.clone();
+            let delete = tokio::spawn(async move {
+                deleter
+                    .delete_role(&delete_slug)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+            let assigned = assign.await.unwrap();
+            let deleted = delete.await.unwrap();
+            let assigned_ok = assigned.is_ok();
+            let deleted_ok = matches!(deleted, Ok(true));
+            // Exactly one of the two wins: the assignment is kept and the delete refused, or
+            // the delete goes first and the assignment is refused. Both succeeding leaves a
+            // user on a deleted role.
+            assert!(
+                assigned_ok ^ deleted_ok,
+                "round {round}: assigned={assigned:?} deleted={deleted:?}"
+            );
+            if !assigned_ok {
+                assert!(
+                    assigned.unwrap_err().contains("does not exist"),
+                    "round {round}: refused assignment names the missing role"
+                );
+            }
+            // Clean up the round's role (kept by the assignment, so refused for deletion).
+            if assigned_ok {
+                assert!(first.get_role(&slug).await.unwrap().is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn content_rows_follow_their_record_through_upsert_and_purge() {
+        let (first, second) = test_repo_pair().await;
+        let (first, second) = (std::sync::Arc::new(first), std::sync::Arc::new(second));
+        for round in 0..20 {
+            let record = first
+                .create(&CreateRecord {
+                    record_type: "pages".into(),
+                    data: serde_json::json!({"title": format!("r{round}")}),
+                    locale: None,
+                    base_id: None,
+                    created_by: None,
+                })
+                .await
+                .unwrap();
+            let writer = second.clone();
+            let id = record.id.clone();
+            let write = tokio::spawn(async move {
+                writer
+                    .upsert_translation(
+                        &id,
+                        "pl",
+                        &serde_json::json!({"title": "x"}),
+                        Vec::new(),
+                        None,
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            });
+            let purger = first.clone();
+            let id = record.id.clone();
+            let purge = tokio::spawn(async move {
+                purger
+                    .trash_checked(&id, None, None, Vec::new())
+                    .await
+                    .unwrap();
+                purger.purge_trashed(&id).await.unwrap()
+            });
+            let _ = write.await.unwrap();
+            assert!(purge.await.unwrap());
+            let client = first.pool.get().await;
+            let orphans: i64 = client
+                .query_one(
+                    "SELECT COUNT(*) FROM record_translations t
+                     WHERE t.record_id = $1 AND NOT EXISTS (SELECT 1 FROM records r WHERE r.id = t.record_id)",
+                    &[&record.id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(
+                orphans, 0,
+                "round {round}: no translation outlives its record"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn content_rows_refuse_a_missing_record() {
+        let repo = test_repo().await;
+        let client = repo.pool.get().await;
+        let refused = client
+            .execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                 VALUES ('no-such-record', 1, '{}', '1')",
+                &[],
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "a revision for a missing record must be refused"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn credential_changes_end_login_challenges_and_unused_resets() {
+        let repo = test_repo().await;
+        crate::verify_credential_changes_end_login_challenges(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn concurrent_slug_creates_admit_one_winner_across_connections() {
+        let (first, second) = test_repo_pair().await;
+        crate::verify_concurrent_slug_create(
+            std::sync::Arc::new(first),
+            std::sync::Arc::new(second),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn unpublish_releases_the_published_slug() {
+        let repo = test_repo().await;
+        crate::verify_unpublish_releases_published_slug(&repo).await;
     }
 
     #[tokio::test]
@@ -4413,6 +5079,7 @@ mod tests {
         crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
         crate::check_publish_needs_approval_at_write(&test_repo().await).await;
         crate::check_request_review_is_conditional(&test_repo().await).await;
+        crate::check_trash_clears_review(&test_repo().await).await;
     }
 
     #[tokio::test]
@@ -4522,6 +5189,20 @@ mod tests {
         assert_eq!(hash.as_deref(), Some("def456"));
         assert_eq!(definition.as_deref(), Some("{}"));
         crate::verify_schema_checkpoint_compare_and_set(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn translation_writes_refuse_trashed_records() {
+        let repo = test_repo().await;
+        crate::verify_translation_writes_refuse_trashed_records(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn webhook_retention_and_submission_deletes() {
+        let repo = test_repo().await;
+        crate::verify_webhook_retention_and_submission_deletes(&repo).await;
     }
 
     #[tokio::test]

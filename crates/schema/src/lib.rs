@@ -49,6 +49,12 @@ pub enum WebhookEvent {
     /// A reviewer approved or rejected a draft (ADR 0085).
     #[serde(rename = "review.decided")]
     ReviewDecided,
+    /// A translation's draft went live. Carries the locale and the translation's fields.
+    #[serde(rename = "translation.published")]
+    TranslationPublished,
+    /// A translation's live text was withdrawn. Carries the locale and the withdrawn fields.
+    #[serde(rename = "translation.unpublished")]
+    TranslationUnpublished,
 }
 
 impl WebhookEvent {
@@ -59,6 +65,8 @@ impl WebhookEvent {
             Self::RecordDeleted => "record.deleted",
             Self::ReviewRequested => "review.requested",
             Self::ReviewDecided => "review.decided",
+            Self::TranslationPublished => "translation.published",
+            Self::TranslationUnpublished => "translation.unpublished",
         }
     }
 }
@@ -146,9 +154,20 @@ pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 /// bounded, so a file that grows during the read cannot exceed the limit either.
 pub fn read_document(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    // Refuse from the file's size before reading a byte of it.
+    if file.metadata()?.len() > MAX_DOCUMENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is larger than the {} MiB limit",
+                path.display(),
+                MAX_DOCUMENT_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
     let mut text = String::new();
-    std::fs::File::open(path)?
-        .take(MAX_DOCUMENT_BYTES + 1)
+    file.take(MAX_DOCUMENT_BYTES + 1)
         .read_to_string(&mut text)?;
     if text.len() as u64 > MAX_DOCUMENT_BYTES {
         return Err(std::io::Error::new(
@@ -167,8 +186,115 @@ pub fn read_document(path: &std::path::Path) -> std::io::Result<String> {
 /// such as collections and fields would otherwise keep only the last of two entries with
 /// the same name, silently.
 pub fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde_yaml::Error> {
+    check_expansion(text)?;
     let value: serde_yaml::Value = serde_yaml::from_str(text)?;
     serde_yaml::from_value(value)
+}
+
+/// Most nodes a document may expand to once its aliases are copied in. A fan-out, such as one
+/// large anchor referenced a thousand times, is refused before any copy is built.
+pub const MAX_YAML_NODES: usize = 2_000_000;
+
+/// Walks the document as serde_yaml replays it, counting every node, aliases included.
+/// Stops at [`MAX_YAML_NODES`], so an expansion is refused before its copies exist.
+fn check_expansion(text: &str) -> Result<(), serde_yaml::Error> {
+    let seen = std::cell::Cell::new(0usize);
+    if let Some(document) = serde_yaml::Deserializer::from_str(text).next() {
+        serde::de::DeserializeSeed::deserialize(NodeBudget { seen: &seen }, document)?;
+    }
+    Ok(())
+}
+
+struct NodeBudget<'a> {
+    seen: &'a std::cell::Cell<usize>,
+}
+
+impl NodeBudget<'_> {
+    fn count<E: serde::de::Error>(&self) -> Result<(), E> {
+        let next = self.seen.get() + 1;
+        self.seen.set(next);
+        if next > MAX_YAML_NODES {
+            return Err(E::custom(format!(
+                "the document expands to more than {MAX_YAML_NODES} nodes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for NodeBudget<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NodeBudget<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a YAML node")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        self.count()
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        self.count()
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        self.count()
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        self.count()
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        self.count()
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<(), E> {
+        self.count()
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        self.count()
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        self.count()
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        serde::de::DeserializeSeed::deserialize(self, deserializer)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        self.count()?;
+        while seq
+            .next_element_seed(NodeBudget { seen: self.seen })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        self.count()?;
+        while map.next_key_seed(NodeBudget { seen: self.seen })?.is_some() {
+            map.next_value_seed(NodeBudget { seen: self.seen })?;
+        }
+        Ok(())
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
+        // A tagged value: the tag itself is not a node, its payload is.
+        let (_, variant) = data.variant::<serde::de::IgnoredAny>()?;
+        serde::de::VariantAccess::newtype_variant_seed(variant, NodeBudget { seen: self.seen })
+    }
 }
 
 pub const MEDIA_TYPE: &str = "media";
@@ -176,8 +302,9 @@ pub const MEDIA_TYPE: &str = "media";
 /// Parent relation of a hierarchical vocabulary.
 pub const TAXONOMY_PARENT: &str = "parent";
 
-/// Media fields that only an upload may set (ADR 0049).
-pub const MEDIA_FILE_FIELDS: [&str; 5] = ["filename", "mime", "bytes", "width", "height"];
+/// Media fields that only an upload may set (ADR 0049). `sha256` is the checksum of the
+/// original, so an edit cannot change what a stored original is checked against.
+pub const MEDIA_FILE_FIELDS: [&str; 6] = ["filename", "mime", "bytes", "width", "height", "sha256"];
 
 /// Format names a `file` or `image` field may list in `accept` (ADR 0086), with
 /// whether the format is an image. The names are the media extensions.
@@ -214,6 +341,7 @@ fields:
   bytes: {type: integer, required: true, min: 1}
   width: {type: integer, min: 1}
   height: {type: integer, min: 1}
+  sha256: {type: text, max_length: 64}
   folder: {type: text, max_length: 200}
 "#;
 
@@ -1202,5 +1330,46 @@ mod document_limit_tests {
         let err = read_document(&big).unwrap_err().to_string();
         assert!(err.contains("limit"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod yaml_budget_tests {
+    use super::*;
+
+    fn fan_out() -> String {
+        // One 5,000-item anchor copied a thousand times: five million nodes from a small file.
+        let items = vec!["1"; 5_000].join(", ");
+        let copies = vec!["*big"; 1_000].join(", ");
+        format!("big: &big [{items}]\nrefs: [{copies}]\n")
+    }
+
+    #[test]
+    fn fan_out_is_refused_by_its_expanded_size() {
+        let error = parse_yaml::<serde_yaml::Value>(&fan_out())
+            .expect_err("a fan-out past the node budget must be refused");
+        assert!(
+            error.to_string().contains("nodes"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn billion_laughs_is_refused() {
+        // Each level references the previous one nine times: about 387 million nodes.
+        let mut text = String::from("l0: &l0 [x, x, x, x, x, x, x, x, x]\n");
+        for level in 1..=9 {
+            let copies = vec![format!("*l{}", level - 1); 9].join(", ");
+            text.push_str(&format!("l{level}: &l{level} [{copies}]\n"));
+        }
+        assert!(parse_yaml::<serde_yaml::Value>(&text).is_err());
+    }
+
+    #[test]
+    fn legal_aliases_and_tags_still_parse() {
+        let text = "base: &b [1, 2]\nfirst: *b\nsecond: *b\nnote: !label hello\n";
+        let value: serde_yaml::Value = parse_yaml(text).expect("ordinary aliases parse");
+        assert_eq!(value["second"], value["first"]);
+        assert!(parse_yaml::<serde_yaml::Value>(text).is_ok());
     }
 }

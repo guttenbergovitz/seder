@@ -39,7 +39,7 @@ Queries never return drafts, even with a token. For draft content, use the REST 
 | `getDocumentBySlug` | `type: String!`, `slug: String!`, `locale: String` | `Document` |
 | `getLocalizedDocument` | `baseId: String!`, `locale: String!` | `Document` |
 | `getSingleton` | `type: String!`, `locale: String` | `Document` |
-| `searchDocuments` | `query: String!`, `type: String`, `locale: String`, `limit: Int`, `autocomplete: Boolean` | `[SearchDocumentHit!]!` |
+| `searchDocuments` | `query: String!`, `type: String`, `locale: String`, `limit: Int`, `offset: Int`, `autocomplete: Boolean` | `[SearchDocumentHit!]!` |
 | `validateDocument` | `type: String!`, `data: JSON!` | `ValidationResult!` |
 | `tableGrid` | `table: JSON!` | `[TableSlot!]!` |
 | `publicationSchedule` | `id: String!` | `PublicationSchedule` |
@@ -118,7 +118,10 @@ The REST API reports the same case as `Draft saved, not published` with a
 
 **Limits.** A query nested deeper than 12 levels, or costlier than 2000 by the complexity
 count, is refused before it runs. Aliased fields count, so repeating one expensive field
-under many aliases does not get around the limit.
+under many aliases does not get around the limit. A `listDocuments` or
+`searchDocuments` field costs its effective `limit` times its selection (so
+`limit: 100` with `{ id }` costs 100), and `assets` costs 10 per document. A page
+asking for many rows is priced as those rows.
 
 ## Types
 
@@ -143,6 +146,7 @@ under many aliases does not get around the limit.
 | `assets` | `[JSON!]!` | Resolved media references. |
 | `mediaUrl` | `String` | URL of the media item, where the record is one. |
 | `firstPublishedAt`, `lastPublishedAt` | `String` | Publication times. |
+| `status` | `String` | `draft`, `published` or `changed`. `null` unless the caller can read the draft. |
 
 ### `ValidationResult`
 
@@ -157,9 +161,11 @@ published records are indexed.
 
 ### `PublicationSchedule`
 
-`publishAt`, `unpublishAt`, `revision` and `error`, all optional strings. `error` holds
-the reason a scheduled action could not run, for example a rule the content no longer
-meets.
+`publishAt`, `unpublishAt`, `revision` and `error`, all optional strings, and
+`draftRevision` and `version`, which are always set. `draftRevision` is the draft's current
+revision: pass it back as `input.revision` when changing the schedule, with `version`.
+`revision` is the revision a scheduled publish will publish. `error` holds the reason a
+scheduled action could not run, for example a rule the content no longer meets.
 
 ### `TableSlot`
 

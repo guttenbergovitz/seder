@@ -93,13 +93,21 @@ fn now_rfc3339() -> String {
 
 /// Builds the ADR 0018 JSON payload for a content lifecycle event.
 pub fn build_payload(event: WebhookEvent, record: &Record) -> Value {
-    json!({
+    let mut payload = json!({
         "event": event.as_str(),
         "type": record.record_type,
         "id": record.id,
         "timestamp": now_rfc3339(),
         "data": record.data,
-    })
+    });
+    // A translation event names its locale; a record event keeps its shape.
+    if matches!(
+        event,
+        WebhookEvent::TranslationPublished | WebhookEvent::TranslationUnpublished
+    ) {
+        payload["locale"] = json!(record.locale);
+    }
+    payload
 }
 
 /// Backoff after each failed attempt, in seconds. One delivery gets this many
@@ -109,6 +117,10 @@ const DELIVERY_LEASE_SECS: i64 = 60;
 
 const BACKOFF_SECS: [i64; 5] = [1, 5, 25, 125, 625];
 const MAX_ATTEMPTS: i64 = BACKOFF_SECS.len() as i64 + 1;
+
+/// Delivered and failed deliveries are purged this long after their last update. Pending ones
+/// are kept until they are sent or fail.
+pub const DELIVERY_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 
 /// Current time as Unix seconds, the clock used by stored deliveries.
 /// Event name of a queued form notification email. Its rows carry the notification
@@ -136,12 +148,15 @@ pub fn form_email_delivery(
     });
     let now = unix_now();
     storage::WebhookDelivery {
+        subject: Some(submission.id.clone()),
         id: 0,
         webhook: format!("form-email:{form_key}"),
         url: "mailto:form-notification".to_string(),
         event: FORM_EMAIL_EVENT.to_string(),
         body: body.to_string(),
         signature: None,
+        signature_v2: None,
+        signed_at: None,
         status: "pending".to_string(),
         attempts: 0,
         last_error: None,
@@ -190,12 +205,15 @@ pub fn form_webhook_delivery(
     });
     let now = unix_now();
     storage::WebhookDelivery {
+        subject: Some(submission.id.clone()),
         id: 0,
         webhook: format!("form:{form_key}"),
         url: url.to_string(),
         event: "form.submitted".to_string(),
         body: body.to_string(),
         signature: None,
+        signature_v2: None,
+        signed_at: None,
         status: "pending".to_string(),
         attempts: 0,
         last_error: None,
@@ -234,13 +252,119 @@ fn deliver_once(
     event: &str,
     body: &[u8],
     signature: Option<&str>,
+    signature_v2: Option<(i64, &str)>,
     delivery_id: i64,
 ) -> Result<(), String> {
+    deliver_once_to(
+        url,
+        event,
+        body,
+        signature,
+        signature_v2,
+        delivery_id,
+        allow_private_targets(),
+    )
+}
+
+/// Whether deliveries may reach loopback and private addresses. Off unless the operator
+/// sets `WEBHOOK_ALLOW_PRIVATE_HOSTS=1`, for receivers on the same machine or network.
+fn allow_private_targets() -> bool {
+    std::env::var("WEBHOOK_ALLOW_PRIVATE_HOSTS").is_ok_and(|value| value.trim() == "1")
+}
+
+/// Whether an address is one a delivery must not reach by default: loopback, private,
+/// link-local, shared (CGNAT), documentation, multicast and unspecified ranges, for IPv4
+/// and IPv6, including IPv4 mapped into IPv6.
+pub fn is_private_target(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || (a == 100 && (b & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_target(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Resolves like the default resolver, then drops private addresses. A name whose only
+/// addresses are private fails here, so the connection is never opened.
+#[derive(Debug)]
+struct PublicTargetResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicTargetResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use ureq::unversioned::resolver::DefaultResolver;
+        let found = ureq::unversioned::resolver::Resolver::resolve(
+            &DefaultResolver::default(),
+            uri,
+            config,
+            timeout,
+        )?;
+        let mut public = found.clone();
+        public.truncate(0);
+        for addr in found.iter().filter(|addr| !is_private_target(addr.ip())) {
+            public.push(*addr);
+        }
+        if public.is_empty() {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "webhook target resolves only to private addresses",
+            )));
+        }
+        Ok(public)
+    }
+}
+
+fn deliver_once_to(
+    url: &str,
+    event: &str,
+    body: &[u8],
+    signature: Option<&str>,
+    signature_v2: Option<(i64, &str)>,
+    delivery_id: i64,
+    allow_private: bool,
+) -> Result<(), String> {
+    // No redirects: a 3xx would send the request to a target that was never checked.
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
+        .max_redirects(0)
         .http_status_as_error(false)
         .build();
-    let agent: ureq::Agent = config.into();
+    let agent = if allow_private {
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::new(),
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        )
+    } else {
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::new(),
+            PublicTargetResolver,
+        )
+    };
     let mut req = agent
         .post(url)
         .header("Content-Type", "application/json")
@@ -254,9 +378,17 @@ fn deliver_once(
     if let Some(sig) = signature {
         req = req.header("X-Seder-Signature", sig);
     }
-    let response = req
-        .send(body)
-        .map_err(|e| format!("transport error: {e}"))?;
+    if let Some((signed_at, sig)) = signature_v2 {
+        req = req
+            .header("X-Seder-Timestamp", signed_at.to_string())
+            .header("X-Seder-Signature-V2", sig);
+    }
+    let response = req.send(body).map_err(|e| match e {
+        ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+            format!("target refused: {io}")
+        }
+        other => format!("transport error: {other}"),
+    })?;
     let status = response.status().as_u16();
     if (200..300).contains(&status) {
         Ok(())
@@ -285,7 +417,7 @@ pub fn deliveries(
     for webhook in &matching {
         // A configured secret that does not resolve (unset `${VAR}`) must not turn
         // into an unsigned delivery: skip this endpoint and report it.
-        let signature = match (
+        let secret = match (
             webhook.secret.as_deref(),
             resolve_secret(webhook.secret.as_deref()),
         ) {
@@ -296,15 +428,25 @@ pub fn deliveries(
                 );
                 continue;
             }
-            (_, resolved) => resolved.map(|secret| sign_payload(&secret, body.as_bytes())),
+            (_, resolved) => resolved,
         };
+        let signature = secret
+            .as_deref()
+            .map(|key| sign_payload(key, body.as_bytes()));
+        // Signs the time too, so a receiver can reject a copy sent later (replay).
+        let signature_v2 = secret
+            .as_deref()
+            .map(|key| sign_payload(key, format!("{now}.{body}").as_bytes()));
         rows.push(storage::WebhookDelivery {
+            subject: None,
             id: 0,
             webhook: webhook.name.clone(),
             url: webhook.url.clone(),
             event: event.as_str().to_string(),
             body: body.clone(),
             signature,
+            signature_v2,
+            signed_at: secret.as_ref().map(|_| now),
             status: "pending".to_string(),
             attempts: 0,
             last_error: None,
@@ -343,11 +485,16 @@ pub async fn process_due(
         let body_text = delivery.body.clone();
         let body = delivery.body.clone().into_bytes();
         let signature = delivery.signature.clone();
+        let signature_v2 = match (delivery.signed_at, delivery.signature_v2.clone()) {
+            (Some(at), Some(sig)) => Some((at, sig)),
+            _ => None,
+        };
         let outcome = if event == FORM_EMAIL_EVENT {
             send_form_email(&body_text).await
         } else {
             tokio::task::spawn_blocking(move || {
-                deliver_once(&url, &event, &body, signature.as_deref(), delivery_id)
+                let v2 = signature_v2.as_ref().map(|(at, sig)| (*at, sig.as_str()));
+                deliver_once(&url, &event, &body, signature.as_deref(), v2, delivery_id)
             })
             .await
             .map_err(|e| format!("webhook task join error: {e}"))?
@@ -432,5 +579,102 @@ mod tests {
         assert!(WebhookTypes::default().matches("articles"));
         assert!(WebhookTypes::List(vec!["articles".into(), "pages".into()]).matches("pages"));
         assert!(!WebhookTypes::List(vec!["articles".into()]).matches("pages"));
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use std::io::{ErrorKind, Read, Write};
+
+    /// A redirect must not be followed: the redirect target never receives a connection.
+    #[test]
+    fn a_redirect_is_not_followed_to_its_target() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_port = target.local_addr().unwrap().port();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let result = deliver_once_to(
+            &format!("http://127.0.0.1:{port}/hook"),
+            "test",
+            b"{}",
+            None,
+            None,
+            1,
+            true,
+        );
+        server.join().unwrap();
+        assert_eq!(result, Err("HTTP 302".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        match target.accept() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("the redirect target was contacted: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::net::IpAddr;
+
+    #[test]
+    fn private_and_reserved_addresses_are_recognised() {
+        for private in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.1",
+            "169.254.10.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            let ip: IpAddr = private.parse().unwrap();
+            assert!(is_private_target(ip), "{private} should be private");
+        }
+        for public in ["8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_private_target(ip), "{public} should be public");
+        }
+    }
+
+    /// A loopback receiver is refused by default: the connection is never opened.
+    #[test]
+    fn loopback_delivery_is_refused_without_opt_in() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let result = deliver_once_to(
+            &format!("http://127.0.0.1:{port}/hook"),
+            "test",
+            b"{}",
+            None,
+            None,
+            1,
+            false,
+        );
+        let error = result.expect_err("loopback must be refused");
+        assert!(error.starts_with("target refused"), "{error}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        match listener.accept() {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("a connection reached the refused target: {other:?}"),
+        }
     }
 }

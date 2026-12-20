@@ -54,6 +54,11 @@ pub fn load(entry: &Path, replacement: Option<(&Path, &str)>) -> Result<SchemaFi
     Ok(SchemaFiles { registry, files })
 }
 
+/// Deepest chain of imports a schema may nest, counting the entry file.
+const MAX_IMPORT_DEPTH: usize = 64;
+/// Most files one schema may load in total, across every branch of its imports.
+const MAX_SCHEMA_FILES: usize = 512;
+
 fn visit(
     path: &Path,
     root: &Path,
@@ -68,6 +73,20 @@ fn visit(
     }
     if files.iter().any(|(item, _)| item == path) {
         return Err(format!("Schema file imported more than once: {}", path.display()).into());
+    }
+    if stack.len() >= MAX_IMPORT_DEPTH {
+        return Err(format!(
+            "Schema import chain is deeper than {MAX_IMPORT_DEPTH} files at {}",
+            path.display()
+        )
+        .into());
+    }
+    if files.len() >= MAX_SCHEMA_FILES {
+        return Err(format!(
+            "A schema may load at most {MAX_SCHEMA_FILES} files; {} is one too many",
+            path.display()
+        )
+        .into());
     }
     let disk = schema::read_document(path)
         .map_err(|error| format!("Cannot read schema {}: {error}", path.display()))?;
@@ -247,5 +266,58 @@ mod tests {
         let error = load(&entry, None).err().unwrap().to_string();
         assert!(error.contains("Duplicate locales"), "{error}");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A chain of a thousand imports, each file importing the next. Loading must stop with an
+    /// error at a fixed depth, not walk the whole chain.
+    #[test]
+    fn an_import_chain_of_a_thousand_is_refused() {
+        let directory = std::env::temp_dir().join(format!(
+            "seder-chain-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        for index in 0..1000 {
+            let body = if index + 1 < 1000 {
+                format!("imports: [f{}.yaml]\n", index + 1)
+            } else {
+                String::new()
+            };
+            fs::write(directory.join(format!("f{index}.yaml")), body).unwrap();
+        }
+        let result = load(&directory.join("f0.yaml"), None);
+        let _ = fs::remove_dir_all(&directory);
+        let error = match result {
+            Ok(_) => panic!("a chain of a thousand imports must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("deeper"), "unexpected error: {error}");
+    }
+
+    /// An entry file over the document limit is refused, not read in part.
+    #[test]
+    fn an_entry_over_the_document_limit_is_refused() {
+        let directory = std::env::temp_dir().join(format!(
+            "seder-size-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let entry = directory.join("schema.yaml");
+        fs::write(&entry, vec![b'#'; 17 * 1024 * 1024]).unwrap();
+        let result = load(&entry, None);
+        let _ = fs::remove_dir_all(&directory);
+        let error = match result {
+            Ok(_) => panic!("a 17 MiB entry must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("larger"), "unexpected error: {error}");
     }
 }

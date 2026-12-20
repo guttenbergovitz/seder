@@ -233,11 +233,19 @@ pub fn dimensions(kind: MediaKind, bytes: &[u8]) -> Option<(u64, u64)> {
     if !kind.is_raster() {
         return None;
     }
-    let size = imagesize::blob_size(bytes).ok()?;
-    Some((
-        u64::try_from(size.width).ok()?,
-        u64::try_from(size.height).ok()?,
-    ))
+    let (width, height) = match imagesize::blob_size(bytes) {
+        Ok(size) => (size.width, size.height),
+        // imagesize misses some valid headers; the image crate reads the rest.
+        Err(_) => {
+            let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()?;
+            (usize::try_from(width).ok()?, usize::try_from(height).ok()?)
+        }
+    };
+    Some((u64::try_from(width).ok()?, u64::try_from(height).ok()?))
 }
 
 /// Keeps the last path component of a client file name without control
@@ -463,9 +471,10 @@ impl MediaStore {
         // ponytail: one hour like originals, so unpublishing takes effect
         // within that time; versioned URLs would allow immutable caching.
         let config = format!(
-            "[server]\ncache_control = \"public, max-age=3600\"\nmetrics_enabled = false\n\n[cache]\ndir = {}\n\n[limits]\nmax_input_bytes = {}\n\n[origins.local]\nenabled = true\nroot = {}\n\n{presets}\n",
+            "[server]\ncache_control = \"public, max-age=3600\"\nmetrics_enabled = false\n\n[cache]\ndir = {}\n\n[limits]\nmax_input_bytes = {}\nmax_decoded_pixels = {}\n\n[origins.local]\nenabled = true\nroot = {}\n\n{presets}\n",
             toml_string(&self.root.join("cache").to_string_lossy()),
             self.max_bytes,
+            MAX_IMAGE_PIXELS,
             toml_string(&self.root.to_string_lossy()),
         );
         let config = murklet::policy::MurkletConfig::from_toml_str(&config)
@@ -487,6 +496,8 @@ impl MediaStore {
     /// Serves a derivative of a raster original through Murklet. `None`
     /// means there is no such variant: derivatives are off, the original is
     /// not a raster image, or the preset or format is unknown.
+    // The checksum is the eighth input; grouping the request fields would only move it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn variant(
         &self,
         id: &str,
@@ -495,6 +506,7 @@ impl MediaStore {
         extension: &str,
         framing: Framing,
         headers: &axum::http::HeaderMap,
+        expected_sha256: Option<&str>,
     ) -> Option<axum::response::Response> {
         let derivatives = self.derivatives.as_ref()?;
         let format = VARIANT_FORMATS
@@ -507,7 +519,7 @@ impl MediaStore {
         {
             return None;
         }
-        if !self.ensure_local_original(id, kind).await {
+        if !self.ensure_local_original(id, kind, expected_sha256).await {
             return None;
         }
         let (source_rel, effective_focal) = match framing.crop {
@@ -550,13 +562,21 @@ impl MediaStore {
         let src = self.path(id, kind)?;
         let cropped_ok = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let bytes = std::fs::read(&src).map_err(|error| error.to_string())?;
+            // The same pixel budget as upload, checked on the header before any decode.
+            match dimensions(kind, &bytes) {
+                Some((width, height)) if width.saturating_mul(height) <= MAX_IMAGE_PIXELS => {}
+                _ => {
+                    return Err(
+                        "the image is over the pixel budget or its header cannot be read"
+                            .to_string(),
+                    );
+                }
+            }
             // Decode with explicit limits, so a crafted header cannot force a huge allocation.
             let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
                 .with_guessed_format()
                 .map_err(|error| error.to_string())?;
             let mut limits = image::Limits::default();
-            limits.max_image_width = Some(20_000);
-            limits.max_image_height = Some(20_000);
             limits.max_alloc = Some(512 * 1024 * 1024);
             reader.limits(limits);
             let decoded = reader.decode().map_err(|error| error.to_string())?;
@@ -680,7 +700,12 @@ impl MediaStore {
         Ok(())
     }
 
-    async fn ensure_local_original(&self, id: &str, kind: MediaKind) -> bool {
+    async fn ensure_local_original(
+        &self,
+        id: &str,
+        kind: MediaKind,
+        expected_sha256: Option<&str>,
+    ) -> bool {
         let Some(path) = self.path(id, kind) else {
             return false;
         };
@@ -704,6 +729,14 @@ impl MediaStore {
         if MediaKind::sniff(&bytes) != Some(kind) || bytes.len() > self.max_bytes {
             return false;
         }
+        // The record names the checksum of the original it was created with. Another image of
+        // the same type under the same key is refused here, before anything is cached.
+        if let Some(expected) = expected_sha256 {
+            if crate::s3::sha256_hex(&bytes) != expected {
+                eprintln!("media original {id} in S3 does not match its recorded checksum");
+                return false;
+            }
+        }
         if let Some(parent) = path.parent() {
             if tokio::fs::create_dir_all(parent).await.is_err() {
                 return false;
@@ -722,12 +755,17 @@ impl MediaStore {
         false
     }
 
-    pub async fn read(&self, id: &str, kind: MediaKind) -> io::Result<Vec<u8>> {
+    pub async fn read(
+        &self,
+        id: &str,
+        kind: MediaKind,
+        expected_sha256: Option<&str>,
+    ) -> io::Result<Vec<u8>> {
         let path = self.path(id, kind).ok_or_else(invalid_id)?;
         match tokio::fs::read(&path).await {
             Ok(bytes) => Ok(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound && self.s3.is_some() => {
-                if self.ensure_local_original(id, kind).await {
+                if self.ensure_local_original(id, kind, expected_sha256).await {
                     tokio::fs::read(&path).await
                 } else {
                     Err(error)
@@ -737,10 +775,14 @@ impl MediaStore {
         }
     }
 
+    /// Removes the original from S3 first. A failed S3 delete is returned, and the local copy
+    /// is kept, so the caller can retry.
     pub async fn remove(&self, id: &str, kind: MediaKind) -> io::Result<()> {
         if let Some(s3) = self.s3.clone() {
             let key = format!("originals/{id}.{}", kind.extension);
-            let _ = tokio::task::spawn_blocking(move || s3.delete_object(&key)).await;
+            tokio::task::spawn_blocking(move || s3.delete_object(&key))
+                .await
+                .map_err(io::Error::other)??;
         }
         match tokio::fs::remove_file(self.path(id, kind).ok_or_else(invalid_id)?).await {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -902,11 +944,11 @@ mod tests {
         let store = MediaStore::new(&root, 1024);
         let kind = MediaKind::from_mime("image/png").unwrap();
         store.write("ab12", kind, b"data").await.unwrap();
-        assert_eq!(store.read("ab12", kind).await.unwrap(), b"data");
+        assert_eq!(store.read("ab12", kind, None).await.unwrap(), b"data");
         assert!(store.write("../x", kind, b"data").await.is_err());
         store.remove("ab12", kind).await.unwrap();
         store.remove("ab12", kind).await.unwrap();
-        assert!(store.read("ab12", kind).await.is_err());
+        assert!(store.read("ab12", kind, None).await.is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -929,7 +971,7 @@ mod tests {
         for handle in handles {
             handle.await.unwrap().unwrap();
         }
-        let bytes = store.read(id, kind).await.unwrap();
+        let bytes = store.read(id, kind, None).await.unwrap();
         assert_eq!(bytes.len(), 64);
         assert!(bytes.iter().all(|b| *b == bytes[0]));
         let leftovers: Vec<_> = std::fs::read_dir(root.join("originals"))
