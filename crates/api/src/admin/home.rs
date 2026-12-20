@@ -385,6 +385,7 @@ pub(super) async fn dashboard(
     Html(admin_page(
         &state.registry,
         &session.role,
+        &super::ui::readable_types(&state.service, &state.registry, &session.role).await,
         Some("dashboard"),
         "Overview",
         &content,

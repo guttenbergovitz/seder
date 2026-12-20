@@ -75,9 +75,27 @@ pub(super) fn styled_document(title: &str, body: &str, assets: &str, theme_key: 
     )
 }
 
+/// Collections the role may read. The sidebar lists only these, so a type the role cannot read
+/// is not named to it. Computed before rendering, since the policy lookup is asynchronous.
+pub(super) async fn readable_types(
+    service: &application::ContentService,
+    registry: &Registry,
+    role: &storage::Role,
+) -> std::collections::HashSet<String> {
+    let mut readable = std::collections::HashSet::new();
+    for key in registry.collections.keys() {
+        let policy = service.resolve_policy(key, role).await;
+        if policy.scope_for(application::Action::Read).allows_any() {
+            readable.insert(key.clone());
+        }
+    }
+    readable
+}
+
 pub fn admin_page(
     registry: &Registry,
     role: &storage::Role,
+    readable: &std::collections::HashSet<String>,
     active: Option<&str>,
     title: &str,
     content: &str,
@@ -99,6 +117,7 @@ pub fn admin_page(
     let (library, content_types): (Vec<_>, Vec<_>) = registry
         .collections
         .iter()
+        .filter(|(key, _)| readable.contains(key.as_str()))
         .partition(|(key, _)| key.as_str() == schema::MEDIA_TYPE);
     for (heading, item_icon, definitions) in [
         ("Content", Icon::File, content_types),

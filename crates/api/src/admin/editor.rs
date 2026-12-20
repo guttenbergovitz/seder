@@ -241,6 +241,7 @@ async fn editor_response_inner(
         Html(render_editor_with_policy(
             &state.registry,
             role,
+            &super::ui::readable_types(&state.service, &state.registry, role).await,
             record_type,
             data,
             record_id.map(|id| EditorRecord {
@@ -445,9 +446,12 @@ pub(super) fn render_editor(
     errors: &[String],
     relation_datalists: &str,
 ) -> String {
+    // The administrator reads every collection.
+    let readable = registry.collections.keys().cloned().collect();
     render_editor_with_policy(
         registry,
         &Role::Admin,
+        &readable,
         record_type,
         data,
         record,
@@ -464,6 +468,7 @@ pub(super) fn render_editor(
 pub(super) fn render_editor_with_policy(
     registry: &Registry,
     role: &Role,
+    readable: &std::collections::HashSet<String>,
     record_type: &str,
     data: Option<&Value>,
     record: Option<EditorRecord<'_>>,
@@ -1013,6 +1018,7 @@ pub(super) fn render_editor_with_policy(
     admin_page(
         registry,
         role,
+        readable,
         Some(record_type),
         &title,
         &content,

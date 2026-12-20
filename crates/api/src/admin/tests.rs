@@ -3808,7 +3808,10 @@ forms:
 "#,
     )
     .unwrap();
-    let page = |role: &Role| super::ui::admin_page(&registry, role, None, "t", "", "csrf");
+    let no_collections = std::collections::HashSet::new();
+    let page = |role: &Role| {
+        super::ui::admin_page(&registry, role, &no_collections, None, "t", "", "csrf")
+    };
 
     let editor = page(&Role::Editor);
     assert!(editor.contains("/admin/forms/contact"));
@@ -5514,5 +5517,37 @@ collections:
     assert!(
         String::from_utf8_lossy(&reply).contains("Articles"),
         "a readable type must still be offered"
+    );
+}
+
+/// The sidebar names only the collections the role may read.
+#[test]
+fn sidebar_lists_only_collections_the_role_may_read() {
+    let registry = Registry::from_yaml(
+        r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+  press:
+    name: Press releases
+    singular_name: Press release
+    fields:
+      title: {type: text}
+"#,
+    )
+    .unwrap();
+    let readable: std::collections::HashSet<String> =
+        std::iter::once("articles".to_string()).collect();
+    let page = super::ui::admin_page(&registry, &Role::Editor, &readable, None, "t", "", "csrf");
+    assert!(
+        page.contains("/admin/articles"),
+        "a readable type is missing"
+    );
+    assert!(
+        !page.contains("Press releases") && !page.contains("/admin/press"),
+        "an unreadable type is named in the sidebar"
     );
 }
