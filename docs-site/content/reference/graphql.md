@@ -39,7 +39,7 @@ Queries never return drafts, even with a token. For draft content, use the REST 
 | `getDocumentBySlug` | `type: String!`, `slug: String!`, `locale: String` | `Document` |
 | `getLocalizedDocument` | `baseId: String!`, `locale: String!` | `Document` |
 | `getSingleton` | `type: String!`, `locale: String` | `Document` |
-| `searchDocuments` | `query: String!`, `type: String`, `locale: String`, `limit: Int`, `autocomplete: Boolean` | `[SearchDocumentHit!]!` |
+| `searchDocuments` | `query: String!`, `type: String`, `locale: String`, `limit: Int`, `offset: Int`, `autocomplete: Boolean` | `[SearchDocumentHit!]!` |
 | `validateDocument` | `type: String!`, `data: JSON!` | `ValidationResult!` |
 | `tableGrid` | `table: JSON!` | `[TableSlot!]!` |
 | `publicationSchedule` | `id: String!` | `PublicationSchedule` |

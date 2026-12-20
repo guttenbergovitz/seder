@@ -4621,3 +4621,101 @@ async fn list_bounds_are_identical_over_rest_and_graphql() {
         .await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
 }
+
+#[tokio::test]
+async fn search_pages_with_has_next_and_refuses_long_queries_and_bad_bounds() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+    for name in ["alpha", "bravo", "charlie", "delta", "echo"] {
+        let (status, _, body) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/content/articles")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"data":{{"title":"Harbour {name}"}},"publish":true}}"#
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    }
+
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            send_json(
+                &app,
+                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            )
+            .await
+        }
+    };
+    let mut seen = Vec::new();
+    for (offset, expect_more) in [(0, true), (2, true), (4, false)] {
+        let (status, _, body) =
+            get(format!("/api/v1/search?q=harbour&limit=2&offset={offset}")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(
+            body["meta"]["has_next"], expect_more,
+            "offset {offset}: {body}"
+        );
+        seen.extend(
+            body["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit["id"].as_str().unwrap().to_string()),
+        );
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 5, "pages cover every hit once");
+
+    let thirteen = (1..=13)
+        .map(|n| format!("term{n}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    for uri in [
+        format!("/api/v1/search?q={thirteen}"),
+        "/api/v1/search?q=harbour&limit=0".to_string(),
+        "/api/v1/search?q=harbour&limit=51".to_string(),
+        "/api/v1/search?q=harbour&offset=-1".to_string(),
+        "/api/v1/search?q=harbour&offset=1001".to_string(),
+    ] {
+        let (status, _, body) = get(uri.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+    }
+}

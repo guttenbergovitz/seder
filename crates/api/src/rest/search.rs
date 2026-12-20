@@ -9,7 +9,8 @@ pub(super) struct SearchQuery {
     #[serde(rename = "type")]
     pub(super) record_type: Option<String>,
     pub(super) locale: Option<String>,
-    pub(super) limit: Option<usize>,
+    pub(super) limit: Option<i64>,
+    pub(super) offset: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -45,7 +46,25 @@ pub(super) async fn search_published(
     Extension(state): Extension<AppState>,
     Query(query): Query<SearchQuery>,
 ) -> Response {
-    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=50).contains(&limit) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid limit",
+            "limit must be between 1 and 50.",
+            None,
+        );
+    }
+    let offset = query.offset.unwrap_or(0);
+    if offset < 0 {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid offset",
+            "offset must be 0 or more.",
+            None,
+        );
+    }
+    let (limit, offset) = (limit as usize, offset as usize);
     let record_type = query
         .record_type
         .as_deref()
@@ -58,21 +77,27 @@ pub(super) async fn search_published(
         .filter(|value| !value.is_empty());
     match state
         .service
-        .search(
+        .search_page(
             query.q.trim(),
             record_type,
             locale,
             application::SearchScope::Published,
             false,
             limit,
+            offset,
         )
         .await
     {
-        Ok(results) => {
-            let results: Vec<RestSearchHit> = results.into_iter().map(Into::into).collect();
+        Ok(page) => {
+            let results: Vec<RestSearchHit> = page.results.into_iter().map(Into::into).collect();
             let mut response = Json(serde_json::json!({
                 "query": query.q.trim(),
                 "results": results,
+                "meta": {
+                    "limit": limit,
+                    "offset": offset,
+                    "has_next": page.has_next,
+                },
             }))
             .into_response();
             response.headers_mut().insert(
@@ -89,7 +114,7 @@ pub(super) async fn suggest_published(
     Extension(state): Extension<AppState>,
     Query(query): Query<SearchQuery>,
 ) -> Response {
-    let limit = query.limit.unwrap_or(8).clamp(1, 20);
+    let limit = query.limit.unwrap_or(8).clamp(1, 20) as usize;
     let record_type = query
         .record_type
         .as_deref()

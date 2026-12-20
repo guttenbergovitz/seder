@@ -189,12 +189,15 @@ pub struct SearchHit {
     pub snippet: Option<String>,
 }
 
-/// Extracts safe Unicode alphanumeric tokens from a raw user search string.
+/// Most terms one search may use. A longer query is refused, not cut short.
+pub const MAX_SEARCH_TOKENS: usize = 12;
+
+/// Extracts safe Unicode alphanumeric tokens from a raw user search string. Every token is
+/// returned; callers that accept user input check the count against `MAX_SEARCH_TOKENS`.
 pub fn search_tokens(raw: &str) -> Vec<String> {
     raw.split(|ch: char| !ch.is_alphanumeric())
         .map(str::trim)
         .filter(|token| !token.is_empty())
-        .take(12)
         .map(str::to_lowercase)
         .collect()
 }

@@ -15,6 +15,7 @@ to the product contract.
 
 ### Fixed
 
+- Search pages: REST `GET /api/v1/search` and GraphQL `searchDocuments` take `offset`, and REST returns `meta.has_next`. A query with more than 12 terms returns `400` instead of silently searching the first 12, and `limit` outside 1 to 50 or an `offset` over 1000 is refused rather than clamped.
 - List `limit` and `offset` are checked the same way over REST and GraphQL: `limit` must be 1 to 100 and `offset` 0 or more, otherwise `400`. Before, REST accepted `limit=0` with an empty page that reported `has_next`, and GraphQL silently clamped out-of-range values.
 - GraphQL `listDocuments` and `searchDocuments` cost their effective `limit` times the selection, and `assets` costs 10 per document, so a wide page is refused by the complexity limit before it runs. Before, a page of 100 cost the same as a page of 1.
 - `?expand=` is checked against the schema: unknown fields, non-relation fields, paths deeper than two segments and empty segments return `400`, where they were skipped before. Expansion has a budget of 200 target resolves per request, shared across a list; when it runs out the response sets `x-expand-truncated: true`.
