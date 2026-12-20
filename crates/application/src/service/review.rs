@@ -76,10 +76,15 @@ impl ContentService {
                 "This content type does not use an approval workflow.",
             ));
         }
-        if let Some(current) = self.current_review(&record).await? {
-            if current.status == ReviewStatus::InReview {
-                return Ok(current);
-            }
+        let stored = self
+            .repository
+            .review_state(&record.id)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        if let Some(current) = stored.as_ref().filter(|current| {
+            current.revision == record.revision && current.status == ReviewStatus::InReview
+        }) {
+            return Ok(current.clone());
         }
         let review = ReviewState {
             record_id: record.id.clone(),
@@ -91,11 +96,22 @@ impl ContentService {
             updated_at: now_seconds(),
         };
         let outbox = self.outbox(WebhookEvent::ReviewRequested, &record)?;
-        self.repository
-            .set_review_state(&review, outbox)
+        // The write only lands if the review is still what was read above. Otherwise a
+        // decision made in between would be overwritten by this request.
+        let written = self
+            .repository
+            .request_review_state(&review, stored.as_ref(), outbox)
             .await
             .map_err(ApplicationError::Storage)?;
-        Ok(review)
+        if written {
+            return Ok(review);
+        }
+        match self.current_review(&record).await? {
+            Some(current) if current.status == ReviewStatus::InReview => Ok(current),
+            _ => Err(ApplicationError::InvalidReview(
+                "This review changed while you were requesting it. Reload and check its state.",
+            )),
+        }
     }
 
     /// Approves or rejects the pending request. The author of the request cannot

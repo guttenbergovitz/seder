@@ -1321,6 +1321,68 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn request_review_state(
+        &self,
+        review: &ReviewState,
+        expected: Option<&ReviewState>,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        let review = review.clone();
+        let expected = expected.cloned();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let params = params![
+                review.record_id,
+                review.revision,
+                review.status.as_str(),
+                review.requested_by,
+                review.decided_by,
+                review.note,
+                review.updated_at,
+            ];
+            let changed = match expected {
+                None => transaction.execute(
+                    "INSERT INTO record_reviews
+                        (record_id, revision, status, requested_by, decided_by, note, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(record_id) DO NOTHING",
+                    params,
+                )?,
+                Some(expected) => transaction.execute(
+                    "UPDATE record_reviews SET
+                        revision = ?2, status = ?3, requested_by = ?4, decided_by = ?5,
+                        note = ?6, updated_at = ?7
+                     WHERE record_id = ?1 AND revision = ?8 AND status = ?9 AND updated_at = ?10",
+                    params![
+                        review.record_id,
+                        review.revision,
+                        review.status.as_str(),
+                        review.requested_by,
+                        review.decided_by,
+                        review.note,
+                        review.updated_at,
+                        expected.revision,
+                        expected.status.as_str(),
+                        expected.updated_at,
+                    ],
+                )?,
+            };
+            if changed == 1 {
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
+            }
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(changed == 1)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn set_review_state(
         &self,
         review: &ReviewState,
@@ -4351,6 +4413,7 @@ mod tests {
         crate::check_discard_drops_only_the_scheduled_publish(&test_repo().await).await;
         crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
         crate::check_publish_needs_approval_at_write(&test_repo().await).await;
+        crate::check_request_review_is_conditional(&test_repo().await).await;
     }
 
     #[tokio::test]

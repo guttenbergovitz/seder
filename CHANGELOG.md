@@ -39,6 +39,8 @@ to the product contract.
   unapproved revision go live.
 ### Fixed
 
+- Requesting a review writes only if the review it read is still stored. A decision made while
+  the request was being written is no longer overwritten by a stale request.
 - The singleton editor needs read rights on the singleton, like the collection editor. The design-system
   page needs a signed-in user (it is enabled only with `ENABLE_COMPONENT_CATALOGUE=1`).
 - Relation options in an editor list only the records the signed-in role may read. Before, a
