@@ -22,6 +22,7 @@ to the product contract.
 
 ### Fixed
 
+- The git mirror gives each git command a deadline (120 seconds, then the process is killed) and disables credential prompts, so a hung push no longer stops later exports. After a schema reload the mirror exports the new schema, not the one it started with.
 - `seder backup` syncs the backup directory after the rename, so a completed backup survives a crash right after it.
 - A custom role granted create on the media type can upload. The upload gate used the built-in role rule, which refused every custom role.
 - The admin sidebar names only the collections the role may read.

@@ -161,6 +161,9 @@ impl AppState {
         let service = Arc::new(self.service.with_registry(registry.clone()));
         self.graphql_schema = crate::build_schema(registry.clone(), service.clone());
         self.registry = Arc::new(editor_registry(&registry));
+        if let Some(mirror) = &self.git_mirror {
+            mirror.follow_schema(service.clone(), registry.clone());
+        }
         self.content_registry = registry;
         self.service = service;
     }
