@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.50.0] - 2026-12-20
+
 ### Fixed
 
 - A schema reload from Settings checks the stored records without holding the state lock. Before, the lock was held for the whole check, and /health and every other request waited behind it. The lock is taken only to commit, and a reload checked against a schema that another reload has since replaced is refused.
@@ -1566,6 +1568,7 @@ to the product contract.
   for this release.
 
 [Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.47.0...HEAD
+[0.50.0]: https://github.com/guttenbergovitz/seder/compare/v0.49.0...v0.50.0
 [0.47.0]: https://github.com/guttenbergovitz/seder/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/guttenbergovitz/seder/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/guttenbergovitz/seder/compare/v0.44.0...v0.45.0
