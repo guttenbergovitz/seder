@@ -3452,6 +3452,32 @@ collections:
     assert!(response.errors.is_empty(), "{:?}", response.errors);
     bodies.push(("graphql list".into(), response.data.to_string()));
 
+    // GraphQL single record by id and by slug. Each must answer with the record, so the
+    // check below cannot pass on an empty reply.
+    let response = gql
+        .execute(&format!(
+            "{{ getDocument(id: \"{}\") {{ id data }} }}",
+            article.id
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert!(
+        !response.data.to_string().contains("null"),
+        "{}",
+        response.data
+    );
+    bodies.push(("graphql by id".into(), response.data.to_string()));
+    let response = gql
+        .execute("{ getDocumentBySlug(type: \"articles\", slug: \"matrix-title\") { id data } }")
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert!(
+        !response.data.to_string().contains("null"),
+        "{}",
+        response.data
+    );
+    bodies.push(("graphql by slug".into(), response.data.to_string()));
+
     for (surface, text) in &bodies {
         assert!(
             !text.contains(SECRET),
