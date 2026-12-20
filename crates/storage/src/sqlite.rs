@@ -3504,6 +3504,7 @@ impl Repository for SqliteRepository {
         locale: &str,
         references: Vec<RelationReference>,
         expected_revision: Option<i64>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
@@ -3528,6 +3529,9 @@ impl Repository for SqliteRepository {
             )?;
             if affected > 0 {
                 copy_translation_claims(&transaction, &record_id, &locale)?;
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
@@ -3540,6 +3544,7 @@ impl Repository for SqliteRepository {
         &self,
         record_id: &str,
         locale: &str,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
@@ -3555,7 +3560,7 @@ impl Repository for SqliteRepository {
                  SET published_revision = NULL,
                      published_data = NULL,
                      updated_at = ?3
-                 WHERE record_id = ?1 AND locale = ?2
+                 WHERE record_id = ?1 AND locale = ?2 AND published_revision IS NOT NULL
                    AND EXISTS (SELECT 1 FROM records r
                                WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
                 params![&record_id, &locale, &now],
@@ -3566,6 +3571,9 @@ impl Repository for SqliteRepository {
                      WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2 AND source = 'published'",
                     params![&record_id, &locale],
                 )?;
+                for delivery in &outbox {
+                    insert_webhook_delivery(&transaction, delivery)?;
+                }
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
@@ -4724,7 +4732,7 @@ mod tests {
         assert!(pl.published_data.is_none());
 
         assert!(repo
-            .publish_translation(&base.id, "pl", Vec::new(), None)
+            .publish_translation(&base.id, "pl", Vec::new(), None, Vec::new())
             .await
             .unwrap());
         let pl_pub = repo.get_translation(&base.id, "pl").await.unwrap().unwrap();
@@ -4745,7 +4753,10 @@ mod tests {
         );
         assert_eq!(pl_v2.published_data.unwrap()["title"], "Cześć");
 
-        assert!(repo.unpublish_translation(&base.id, "pl").await.unwrap());
+        assert!(repo
+            .unpublish_translation(&base.id, "pl", Vec::new())
+            .await
+            .unwrap());
         let pl_unpub = repo.get_translation(&base.id, "pl").await.unwrap().unwrap();
         assert_eq!(
             pl_unpub.publication_status(),
@@ -5167,11 +5178,11 @@ mod trash_translation_tests {
         .unwrap();
         // A stale revision is refused, so a concurrent save cannot be published unchecked.
         assert!(!repo
-            .publish_translation(&created.id, "pl", Vec::new(), Some(99))
+            .publish_translation(&created.id, "pl", Vec::new(), Some(99), Vec::new())
             .await
             .unwrap());
         assert!(repo
-            .publish_translation(&created.id, "pl", Vec::new(), Some(1))
+            .publish_translation(&created.id, "pl", Vec::new(), Some(1), Vec::new())
             .await
             .unwrap());
         assert!(repo
@@ -5180,7 +5191,7 @@ mod trash_translation_tests {
             .unwrap());
         // Trashed records are not published, even by a direct call.
         assert!(!repo
-            .publish_translation(&created.id, "pl", Vec::new(), None)
+            .publish_translation(&created.id, "pl", Vec::new(), None, Vec::new())
             .await
             .unwrap());
         assert!(repo

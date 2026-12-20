@@ -49,6 +49,12 @@ pub enum WebhookEvent {
     /// A reviewer approved or rejected a draft (ADR 0085).
     #[serde(rename = "review.decided")]
     ReviewDecided,
+    /// A translation's draft went live. Carries the locale and the translation's fields.
+    #[serde(rename = "translation.published")]
+    TranslationPublished,
+    /// A translation's live text was withdrawn. Carries the locale and the withdrawn fields.
+    #[serde(rename = "translation.unpublished")]
+    TranslationUnpublished,
 }
 
 impl WebhookEvent {
@@ -59,6 +65,8 @@ impl WebhookEvent {
             Self::RecordDeleted => "record.deleted",
             Self::ReviewRequested => "review.requested",
             Self::ReviewDecided => "review.decided",
+            Self::TranslationPublished => "translation.published",
+            Self::TranslationUnpublished => "translation.unpublished",
         }
     }
 }

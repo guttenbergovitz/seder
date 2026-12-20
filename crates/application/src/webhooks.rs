@@ -93,13 +93,21 @@ fn now_rfc3339() -> String {
 
 /// Builds the ADR 0018 JSON payload for a content lifecycle event.
 pub fn build_payload(event: WebhookEvent, record: &Record) -> Value {
-    json!({
+    let mut payload = json!({
         "event": event.as_str(),
         "type": record.record_type,
         "id": record.id,
         "timestamp": now_rfc3339(),
         "data": record.data,
-    })
+    });
+    // A translation event names its locale; a record event keeps its shape.
+    if matches!(
+        event,
+        WebhookEvent::TranslationPublished | WebhookEvent::TranslationUnpublished
+    ) {
+        payload["locale"] = json!(record.locale);
+    }
+    payload
 }
 
 /// Backoff after each failed attempt, in seconds. One delivery gets this many

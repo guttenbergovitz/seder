@@ -10,7 +10,7 @@ signed.
 
 | Kind | Declared in | Triggered by | Signed |
 | --- | --- | --- | --- |
-| Content webhook | top-level `webhooks:` | `record.published`, `record.unpublished`, `record.deleted` | Yes, when a secret resolves |
+| Content webhook | top-level `webhooks:` | `record.published`, `record.unpublished`, `record.deleted`, `translation.published`, `translation.unpublished` | Yes, when a secret resolves |
 | Form webhook | `webhook_url` on a form | `form.submitted` | No |
 
 ## Content webhooks
@@ -28,7 +28,7 @@ webhooks:
 | --- | --- | --- |
 | `name` | yes | Unique across all webhooks. Not empty. |
 | `url` | yes | An `http` or `https` URL. |
-| `events` | yes | At least one of the three events above. |
+| `events` | yes | At least one of the five events above. |
 | `types` | yes | `"*"` for every type, or a non-empty list of declared type keys. |
 | `secret` | no | A literal value, or `${ENV_VAR}`. The variable is read at delivery time, so the secret need not appear in the YAML. |
 
@@ -41,9 +41,16 @@ Startup rejects an invalid definition and reports every problem at once.
 | `record.published` | A record is published, including by a scheduled publication. |
 | `record.unpublished` | A published record is unpublished, including by a scheduled expiry. |
 | `record.deleted` | A record is moved to the Trash. In Seder, deleting and trashing are the same action. |
+| `translation.published` | A translation's draft goes live. One event per publish, for that locale. |
+| `translation.unpublished` | A live translation is withdrawn. One event per withdrawal. Withdrawing a translation that is not live fires nothing. |
 
 A purge from the Trash does not fire an event. The record was already unpublished when
 it was trashed.
+
+A translation event carries the record's identity and type, a `locale` field, and the
+translation's own fields as `data`. Fields the record shares with its base are not repeated
+in the translation's `data`. The event for a withdrawal carries the text that was live, not
+the draft.
 
 ### Payload
 

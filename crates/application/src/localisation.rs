@@ -758,9 +758,15 @@ impl ContentService {
         };
         // Pinned to the draft revision that was validated above: a save that lands in
         // between makes this publish refuse instead of publishing unchecked text.
+        let outbox = self.translation_outbox(
+            schema::WebhookEvent::TranslationPublished,
+            &record,
+            locale,
+            &translation.data,
+        )?;
         let published = self
             .repository
-            .publish_translation(id, locale, references, Some(translation.revision))
+            .publish_translation(id, locale, references, Some(translation.revision), outbox)
             .await
             .map_err(record_write_error)?;
         if !published {
@@ -799,9 +805,31 @@ impl ContentService {
                 return self.unpublish(id).await;
             }
         }
+        // The event carries the live text being withdrawn.
+        let live = self
+            .repository
+            .get_translation(id, locale)
+            .await
+            .map_err(ApplicationError::Storage)?
+            .and_then(|translation| translation.published_data);
+        let outbox = match (
+            self.repository
+                .read(id)
+                .await
+                .map_err(ApplicationError::Storage)?,
+            live,
+        ) {
+            (Some(record), Some(data)) => self.translation_outbox(
+                schema::WebhookEvent::TranslationUnpublished,
+                &record,
+                locale,
+                &data,
+            )?,
+            _ => Vec::new(),
+        };
         let unpublished = self
             .repository
-            .unpublish_translation(id, locale)
+            .unpublish_translation(id, locale, outbox)
             .await
             .map_err(ApplicationError::Storage)?;
         if unpublished {

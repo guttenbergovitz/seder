@@ -1024,17 +1024,23 @@ pub trait Repository: Send + Sync {
     /// Publishes the stored translation draft. With `expected_revision`, publication
     /// is refused (`false`) unless the draft still has that revision. Trashed records
     /// are never published.
+    /// Publishes the translation draft and queues `outbox` in the same transaction, only when
+    /// the publish happened.
     async fn publish_translation(
         &self,
         record_id: &str,
         locale: &str,
         references: Vec<RelationReference>,
         expected_revision: Option<i64>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Withdraws the live translation and queues `outbox` in the same transaction, only when
+    /// something was withdrawn.
     async fn unpublish_translation(
         &self,
         record_id: &str,
         locale: &str,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn delete_translation(
         &self,
@@ -2272,7 +2278,7 @@ pub(crate) async fn verify_record_ids_mentioning(repo: &dyn Repository) {
     .await
     .unwrap();
     assert!(repo
-        .publish_translation(&translated.id, "pl", Vec::new(), None)
+        .publish_translation(&translated.id, "pl", Vec::new(), None, Vec::new())
         .await
         .unwrap());
     let unrelated = repo
@@ -2749,7 +2755,7 @@ pub(crate) async fn verify_translation_writes_refuse_trashed_records(repo: &dyn 
     .await
     .unwrap();
     assert!(repo
-        .publish_translation(&record.id, "pl", Vec::new(), None)
+        .publish_translation(&record.id, "pl", Vec::new(), None, Vec::new())
         .await
         .unwrap());
     assert!(repo
@@ -2768,7 +2774,10 @@ pub(crate) async fn verify_translation_writes_refuse_trashed_records(repo: &dyn 
         )
         .await
         .is_err());
-    assert!(!repo.unpublish_translation(&record.id, "pl").await.unwrap());
+    assert!(!repo
+        .unpublish_translation(&record.id, "pl", Vec::new())
+        .await
+        .unwrap());
     assert!(!repo.delete_translation(&record.id, "pl").await.unwrap());
     let kept = repo
         .get_translation(&record.id, "pl")
@@ -2826,10 +2835,13 @@ pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
 
     // Publishing and unpublishing leave the draft claim in place.
     assert!(repo
-        .publish_translation(&a.id, "pl", Vec::new(), None)
+        .publish_translation(&a.id, "pl", Vec::new(), None, Vec::new())
         .await
         .unwrap());
-    assert!(repo.unpublish_translation(&a.id, "pl").await.unwrap());
+    assert!(repo
+        .unpublish_translation(&a.id, "pl", Vec::new())
+        .await
+        .unwrap());
     assert!(repo
         .upsert_translation(
             &b.id,
