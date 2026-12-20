@@ -3,7 +3,7 @@
 //! mirror (`GIT_MIRROR_DIR`) (ADR 0081 Pillar 2, `seder-aze.63`).
 
 use application::ContentService;
-use schema::{Registry, MEDIA_TYPE};
+use schema::{localisation::LocalisationMode, Registry, MEDIA_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -460,13 +460,7 @@ pub async fn import_dir(
             .validate_draft_dry_run(&item.record_type, item.data.clone(), None, exclude)
             .await?;
         for (locale, translation) in &item.translations {
-            service
-                .validate_draft_dry_run(
-                    &item.record_type,
-                    translation.data.clone(),
-                    Some(locale.as_str()),
-                    exclude,
-                )
+            check_translation_overlay(service, registry, item, locale, &translation.data, exclude)
                 .await?;
         }
     }
@@ -544,6 +538,77 @@ pub async fn import_dir(
         records_published,
         translations_imported,
     })
+}
+
+/// Mirrors `save_translation` for one locale of a bundle item, so the dry run refuses what the
+/// real write refuses. A fields-mode overlay holds only localised fields and is validated merged
+/// over the base record; a document-mode translation is a whole record; shared mode has none.
+async fn check_translation_overlay(
+    service: &ContentService,
+    registry: &Registry,
+    item: &CanonicalRecordFile,
+    locale: &str,
+    data: &Value,
+    target: Option<&str>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let refuse = |message: String| -> Box<dyn Error + Send + Sync> {
+        format!("record '{}' locale '{locale}': {message}", item.id).into()
+    };
+    let locales = registry
+        .locales
+        .as_ref()
+        .ok_or_else(|| refuse("localisation is not configured in the schema".to_string()))?;
+    if !locales.is_supported(locale) || locale == locales.default {
+        return Err(refuse(format!(
+            "'{locale}' is not a translation locale of this schema"
+        )));
+    }
+    let definition = registry
+        .get_type(&item.record_type)
+        .ok_or_else(|| refuse(format!("unknown type '{}'", item.record_type)))?;
+    match definition.localisation_policy().mode {
+        LocalisationMode::Shared => Err(refuse(format!(
+            "'{}' uses shared values and does not support translations",
+            item.record_type
+        ))),
+        LocalisationMode::Document => {
+            service
+                .validate_draft_dry_run(&item.record_type, data.clone(), Some(locale), target)
+                .await?;
+            Ok(())
+        }
+        LocalisationMode::Fields => {
+            let incoming = data
+                .as_object()
+                .ok_or_else(|| refuse("translation must be a JSON object".to_string()))?;
+            let mut merged = item.data.as_object().cloned().unwrap_or_default();
+            for (key, value) in incoming {
+                match definition.fields.get(key) {
+                    // Null clears an override, so it adds nothing to the merged record.
+                    Some(field) if field.is_localized() => {
+                        if !value.is_null() {
+                            merged.insert(key.clone(), value.clone());
+                        }
+                    }
+                    Some(_) => {
+                        return Err(refuse(format!(
+                            "field '{key}' is shared and cannot be set in a locale overlay"
+                        )))
+                    }
+                    None => return Err(refuse(format!("unknown field '{key}'"))),
+                }
+            }
+            service
+                .validate_draft_dry_run(
+                    &item.record_type,
+                    Value::Object(merged),
+                    Some(locale),
+                    target,
+                )
+                .await?;
+            Ok(())
+        }
+    }
 }
 
 /// Mirrors the write: refuses what the write would refuse, and returns the ID the write
@@ -1063,6 +1128,90 @@ singletons:
             "no draft may be written for an item that cannot publish"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_checks_translation_overlays_like_the_write() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true, required: true}
+      code: {type: text, required: true}
+  shared_notes:
+    name: Shared notes
+    singular_name: Shared note
+    localisation:
+      mode: shared
+    fields:
+      title: {type: text}
+"#,
+            )
+            .unwrap(),
+        );
+        let cases: [(&str, &str, bool); 4] = [
+            // A fields overlay carries only localised fields; the required shared code comes from the base.
+            (
+                "round-trip",
+                "id: aaa1\ntype: articles\ndata:\n  title: Hello\n  code: X\ntranslations:\n  pl:\n    data:\n      title: Cze\u{15b}\u{107}\n",
+                true,
+            ),
+            (
+                "shared field in overlay",
+                "id: aaa1\ntype: articles\ndata:\n  title: Hello\n  code: X\ntranslations:\n  pl:\n    data:\n      code: Y\n",
+                false,
+            ),
+            (
+                "unsupported locale",
+                "id: aaa1\ntype: articles\ndata:\n  title: Hello\n  code: X\ntranslations:\n  de:\n    data:\n      title: Hallo\n",
+                false,
+            ),
+            (
+                "translation of a shared-mode type",
+                "id: nnn1\ntype: shared_notes\ndata:\n  title: Note\ntranslations:\n  pl:\n    data:\n      title: Notatka\n",
+                false,
+            ),
+        ];
+        for (tag, body, accepted) in cases {
+            let dir = std::env::temp_dir().join(format!(
+                "seder-import-overlay-{}-{}",
+                tag.replace(' ', "-"),
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let type_dir = if body.contains("shared_notes") {
+                "shared_notes"
+            } else {
+                "articles"
+            };
+            fs::create_dir_all(dir.join(type_dir)).unwrap();
+            fs::write(dir.join(type_dir).join("item.yaml"), body).unwrap();
+            let target: Arc<dyn Repository> =
+                Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+            let service = ContentService::new(registry.clone(), target.clone());
+            let dry = import_dir(&service, &registry, &dir, true).await;
+            let real = import_dir(&service, &registry, &dir, false).await;
+            assert_eq!(dry.is_ok(), accepted, "dry run for {tag}: {dry:?}");
+            assert_eq!(real.is_ok(), accepted, "real import for {tag}: {real:?}");
+            if !accepted {
+                assert!(
+                    target.list("articles", 10, 0).await.unwrap().is_empty()
+                        && target.list("shared_notes", 10, 0).await.unwrap().is_empty(),
+                    "a refused overlay must leave the store empty ({tag})"
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
