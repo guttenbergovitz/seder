@@ -39,6 +39,7 @@ const SUBCOMMANDS: &[&str] = &[
     "content",
     "codegen",
     "backup",
+    "restore",
     "roles",
     "reset-admin",
     "reset-totp",
@@ -135,6 +136,26 @@ fn parse_init_args(args: &[String]) -> Result<(PathBuf, bool), String> {
     Ok((dir.unwrap_or_else(|| PathBuf::from(".")), force))
 }
 
+/// `seder restore <backup.db> [--force]`. An unknown flag is an error, never a path.
+fn parse_restore_args(args: &[String]) -> Result<(PathBuf, bool), String> {
+    const USAGE: &str = "usage: seder restore <backup.db> [--force]";
+    let mut source: Option<PathBuf> = None;
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}'; {USAGE}"));
+            }
+            _ if source.is_none() => source = Some(PathBuf::from(arg)),
+            _ => return Err(format!("unexpected argument '{arg}'; {USAGE}")),
+        }
+    }
+    source
+        .map(|source| (source, force))
+        .ok_or_else(|| USAGE.to_string())
+}
+
 /// `seder backup <output.db> [--force]`. An unknown flag is an error, never an output path.
 fn parse_backup_args(args: &[String]) -> Result<(PathBuf, bool), String> {
     const USAGE: &str = "usage: seder backup <output.db> [--force]";
@@ -165,7 +186,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder restore <backup.db> [--force] Restore a verified backup over DATABASE_URL (stop the server first)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -182,6 +203,19 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         }
         Some("codegen") => {
             codegen::run_cli(&args)?;
+            return Ok(());
+        }
+        Some("restore") => {
+            // Parse everything before touching the database or the backup file.
+            let (source, force) = parse_restore_args(&args[2..])?;
+            let database_url =
+                env::var("DATABASE_URL").unwrap_or_else(|_| "./data/seder.db".to_string());
+            let bytes = storage::sqlite::restore_database(&source, &database_url, force)?;
+            println!(
+                "Restored '{}' from '{}' ({bytes} bytes). Stop any running server before restoring.",
+                database_url,
+                source.display()
+            );
             return Ok(());
         }
         Some("backup") => {
@@ -754,6 +788,19 @@ mod cli_arg_tests {
         assert!(typo.contains("unknown option '--forc'"), "{typo}");
         assert!(parse_backup_args(&args(&[])).is_err());
         assert!(parse_backup_args(&args(&["a.db", "b.db"])).is_err());
+    }
+
+    #[test]
+    fn restore_needs_one_backup_and_refuses_unknown_flags() {
+        assert_eq!(
+            parse_restore_args(&args(&["backup.db", "--force"])).unwrap(),
+            (PathBuf::from("backup.db"), true)
+        );
+        // A typo of --force must never be read as a path.
+        let typo = parse_restore_args(&args(&["--forc"])).unwrap_err();
+        assert!(typo.contains("unknown option '--forc'"), "{typo}");
+        assert!(parse_restore_args(&args(&[])).is_err());
+        assert!(parse_restore_args(&args(&["a.db", "b.db"])).is_err());
     }
 }
 
