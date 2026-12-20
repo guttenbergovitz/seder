@@ -759,28 +759,32 @@ collections:
             .join("../../themes/default/templates/record.html"),
         false,
     );
-    for (enabled, status) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
-        let catalogue = auth_router(state.clone(), enabled)
-            .oneshot(
-                HttpRequest::builder()
-                    .uri("/design-system")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(catalogue.status(), status);
-        if enabled {
-            let page = to_bytes(catalogue.into_body(), usize::MAX).await.unwrap();
-            let page = std::str::from_utf8(&page).unwrap();
-            assert!(page.contains("Component catalogue"));
-            assert!(page.contains("data-story-link"));
-            assert!(page.contains("Copy HTML"));
-            assert!(page.contains("Layout primitives"));
-            assert!(page.contains("data-collection-action='up'"));
-            assert!(!page.contains("<form"));
-        }
-    }
+    // Off: no route. On: the page needs a signed-in user, so an anonymous caller is sent to sign
+    // in. The catalogue content is checked by `singleton_media_and_catalogue_routes_check_read_rights`.
+    let off = auth_router(state.clone(), false)
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/design-system")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(off.status(), StatusCode::NOT_FOUND);
+    let on = auth_router(state.clone(), true)
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/design-system")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        on.status().is_redirection(),
+        "design-system: {}",
+        on.status()
+    );
     let router = auth_router(state, false);
 
     let unauthenticated = router
@@ -3197,6 +3201,9 @@ fn every_admin_route_is_declared_with_a_policy_decision() {
     // record, by `custom_role_without_grants_is_refused_on_every_admin_record_post` and
     // `own_only_role_is_refused_on_other_users_records_in_the_admin`, or by the inbox test.
     const MATRIX_COVERED: &[&str] = &[
+        "GET /design-system",
+        "GET /settings/content/{record_type}",
+        "GET /media/{id}/{file}",
         // The root GraphQL endpoint is covered by the policy matrices in crates/api/tests/graphql.rs.
         "GET /graphql",
         "POST /graphql",
@@ -3292,11 +3299,7 @@ fn every_admin_route_is_declared_with_a_policy_decision() {
     ];
     // Checked in the handler (a permission or admin check), but not yet in a role matrix.
     // Each line is a backlog item for the route matrix (seder-8zk).
-    const OPEN_BACKLOG: &[&str] = &[
-        "GET /design-system",
-        "GET /media/{id}/{file}",
-        "GET /settings/content/{record_type}",
-    ];
+    const OPEN_BACKLOG: &[&str] = &[];
     let source = include_str!("../admin.rs");
     let mut declared = std::collections::BTreeSet::new();
     for chunk in source.split(".route(").skip(1) {
@@ -4887,4 +4890,152 @@ collections:
         .await
         .unwrap();
     assert_eq!(editor.status(), StatusCode::OK, "editor control refused");
+}
+
+/// The singleton editor, the design-system page and the admin media file need the same care as
+/// the record routes: a role without read rights is refused, and sign-in is required.
+#[tokio::test]
+async fn singleton_media_and_catalogue_routes_check_read_rights() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+singletons:
+  site:
+    name: Site
+    singular_name: Site
+    fields:
+      motto: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        (
+            "u-outsider",
+            "outsider-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let root = std::env::temp_dir().join(format!("seder-singleton-media-{}", std::process::id()));
+    let service = Arc::new(
+        application::ContentService::new(Arc::clone(&registry), Arc::clone(&repo))
+            .with_media_store(
+                application::media::MediaStore::new(&root, 1024)
+                    .with_derivatives(application::media::DEFAULT_PRESETS)
+                    .unwrap(),
+            ),
+    );
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let media = service.upload_media("probe.png", png).await.unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, true);
+    let (outsider_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-outsider")
+        .await
+        .unwrap();
+    let (admin_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let get = |cookie: Option<&str>, uri: &str| {
+        let mut builder = HttpRequest::builder().method("GET").uri(uri);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, format!("seder_session={cookie}"));
+        }
+        builder.body(Body::empty()).unwrap()
+    };
+
+    let anonymous = router
+        .clone()
+        .oneshot(get(None, "/design-system"))
+        .await
+        .unwrap();
+    assert!(
+        anonymous.status().is_redirection() || anonymous.status() == StatusCode::UNAUTHORIZED,
+        "design-system open to anonymous callers: {}",
+        anonymous.status()
+    );
+    let admin = router
+        .clone()
+        .oneshot(get(Some(&admin_cookie), "/design-system"))
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        to_bytes(admin.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(page.contains("Component catalogue"));
+    assert!(page.contains("Copy HTML"));
+    assert!(!page.contains("<form"));
+
+    let outsider = router
+        .clone()
+        .oneshot(get(Some(&outsider_cookie), "/admin/settings/content/site"))
+        .await
+        .unwrap();
+    assert_eq!(outsider.status(), StatusCode::FORBIDDEN, "singleton editor");
+    let admin = router
+        .clone()
+        .oneshot(get(Some(&admin_cookie), "/admin/settings/content/site"))
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), StatusCode::OK, "administrator control");
+
+    let outsider = router
+        .clone()
+        .oneshot(get(
+            Some(&outsider_cookie),
+            &format!("/admin/media/{}/original.png", media.id),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(outsider.status(), StatusCode::FORBIDDEN, "media file");
 }

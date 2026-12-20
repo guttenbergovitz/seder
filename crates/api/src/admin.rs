@@ -452,7 +452,13 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .merge(crate::llms::router())
         .nest("/admin", login.merge(protected));
     let router = if catalogue_enabled {
-        router.route("/design-system", get(catalogue::page))
+        router.route(
+            "/design-system",
+            get(catalogue::page).route_layer(middleware::from_fn_with_state(
+                state.service.repository().clone(),
+                require_authentication,
+            )),
+        )
     } else {
         router
     };
