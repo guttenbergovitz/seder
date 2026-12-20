@@ -12,6 +12,8 @@ to the product contract.
 
 ### Fixed
 
+- Import dry run models the write for slugs. A bundle without a slug over an existing record keeps the stored slug, and a generated slug is disambiguated, so a dry run no longer refuses what the import accepts.
+
 - Delivered and failed webhook deliveries are removed 30 days after their last update, so the queue no longer grows without limit. Pending deliveries are kept.
 - Deleting a form submission also deletes its queued form webhook and e-mail deliveries, so a removed submission is not sent later.
 
