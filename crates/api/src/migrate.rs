@@ -783,10 +783,18 @@ fn convert_value(value: &Value, target: ConvertTarget) -> Result<Value, String> 
         },
         ConvertTarget::Integer => match value {
             Value::Number(n) if n.is_i64() => Ok(value.clone()),
+            // A fraction would be cut off, and a value past i64 would saturate: both are refused.
             Value::Number(n) => n
                 .as_f64()
+                .filter(|f| {
+                    f.fract() == 0.0
+                        && *f >= -9_223_372_036_854_775_808.0
+                        && *f < 9_223_372_036_854_775_808.0
+                })
                 .map(|f| Value::from(f as i64))
-                .ok_or_else(|| format!("number {n} is not representable as integer")),
+                .ok_or_else(|| {
+                    format!("number {n} is not a whole number within the integer range")
+                }),
             Value::String(s) => s
                 .trim()
                 .parse::<i64>()
@@ -846,6 +854,21 @@ mod tests {
 
     /// Two operations in one migration: the second renames the field the first produced. Both
     /// run against one staged state and commit together, and a rerun skips the migration.
+    #[test]
+    fn integer_conversion_refuses_fractions_and_values_past_i64() {
+        assert!(convert_value(&json!(1.5), ConvertTarget::Integer).is_err());
+        assert!(convert_value(&json!(1e30), ConvertTarget::Integer).is_err());
+        assert!(convert_value(&json!(u64::MAX), ConvertTarget::Integer).is_err());
+        assert_eq!(
+            convert_value(&json!(3.0), ConvertTarget::Integer).unwrap(),
+            json!(3)
+        );
+        assert_eq!(
+            convert_value(&json!(-7), ConvertTarget::Integer).unwrap(),
+            json!(-7)
+        );
+    }
+
     #[tokio::test]
     async fn chained_operations_in_one_migration_see_each_other_and_commit_together() {
         let v1_yaml = r#"
