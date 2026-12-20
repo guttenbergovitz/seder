@@ -740,7 +740,9 @@ pub trait Repository: Send + Sync {
         limit: i64,
     ) -> Result<Vec<DuePublication>, Box<dyn Error + Send + Sync>>;
     /// Applies one due publish or expiry, and stores `outbox` in the same transaction
-    /// when the change applies.
+    /// when the change applies. With `require_approval`, a publish applies only while the
+    /// review of the scheduled revision is approved, checked in that same transaction.
+    /// Returns `false` when nothing applied.
     async fn apply_due_publication(
         &self,
         due: &DuePublication,
@@ -748,6 +750,7 @@ pub trait Repository: Send + Sync {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn fail_due_publication(
         &self,
@@ -1502,6 +1505,96 @@ pub(crate) async fn check_publication_lifecycle(repo: &dyn Repository) {
         .is_empty());
 }
 
+/// A review-gated scheduled publish applies only while the scheduled revision is approved at the
+/// moment of the write, so a revoked approval between the check and the apply is not published.
+#[cfg(test)]
+pub(crate) async fn check_scheduled_publish_needs_approval_at_apply(repo: &dyn Repository) {
+    use serde_json::json;
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Live"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let id = record.id.as_str();
+    assert!(repo.publish(id).await.unwrap());
+    let edited = repo
+        .update(
+            id,
+            &UpdateRecord {
+                data: json!({"title": "Pending"}),
+            },
+        )
+        .await
+        .unwrap();
+    let state = repo
+        .publication(&[id.to_string()])
+        .await
+        .unwrap()
+        .remove(id)
+        .unwrap();
+    assert!(repo
+        .change_schedule(
+            id,
+            ScheduleChange {
+                version: state.schedule.version,
+                revision: edited.revision,
+                publish_at: Some(500),
+                unpublish_at: None,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap());
+    let review = |status| ReviewState {
+        record_id: id.to_string(),
+        revision: edited.revision,
+        status,
+        requested_by: Some("author".into()),
+        decided_by: None,
+        note: None,
+        updated_at: "1".into(),
+    };
+    repo.set_review_state(&review(ReviewStatus::Approved), Vec::new())
+        .await
+        .unwrap();
+    let due = repo.due_publications(500, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+
+    // Approval is withdrawn after the due list was read: the apply must refuse.
+    repo.set_review_state(&review(ReviewStatus::InReview), Vec::new())
+        .await
+        .unwrap();
+    assert!(!repo
+        .apply_due_publication(&due[0], 500, Vec::new(), None, Vec::new(), true)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.read_published(id).await.unwrap().unwrap().data,
+        json!({"title": "Live"})
+    );
+    assert!(repo.publication(&[id.to_string()]).await.unwrap()[id]
+        .schedule
+        .is_active());
+
+    // Approved again: the same schedule applies.
+    repo.set_review_state(&review(ReviewStatus::Approved), Vec::new())
+        .await
+        .unwrap();
+    assert!(repo
+        .apply_due_publication(&due[0], 500, Vec::new(), None, Vec::new(), true)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.read_published(id).await.unwrap().unwrap().data,
+        json!({"title": "Pending"})
+    );
+}
+
 /// Discarding the draft drops a scheduled publish of the discarded revision, and keeps a scheduled
 /// unpublish of the live revision.
 #[cfg(test)]
@@ -1627,12 +1720,12 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     assert!(!due[0].expires);
     assert_eq!(due[0].data, Some(json!({"title": "Pinned"})));
     assert!(repo
-        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new())
+        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new(), false)
         .await
         .unwrap());
     // Applying the same action twice does nothing.
     assert!(!repo
-        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new())
+        .apply_due_publication(&due[0], 100, Vec::new(), None, Vec::new(), false)
         .await
         .unwrap());
     let published = repo.read_published(id).await.unwrap().unwrap();
@@ -1646,7 +1739,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     let due = repo.due_publications(200, 10).await.unwrap();
     assert!(due[0].expires);
     assert!(repo
-        .apply_due_publication(&due[0], 200, Vec::new(), None, Vec::new())
+        .apply_due_publication(&due[0], 200, Vec::new(), None, Vec::new(), false)
         .await
         .unwrap());
     assert!(repo.read_published(id).await.unwrap().is_none());
@@ -1661,7 +1754,7 @@ pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
     let due = repo.due_publications(500, 10).await.unwrap();
     assert_eq!(due.len(), 1);
     assert!(due[0].expires);
-    repo.apply_due_publication(&due[0], 500, Vec::new(), None, Vec::new())
+    repo.apply_due_publication(&due[0], 500, Vec::new(), None, Vec::new(), false)
         .await
         .unwrap();
     let after = state(repo, &late.id).await;

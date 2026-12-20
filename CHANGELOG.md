@@ -20,6 +20,8 @@ to the product contract.
   discard. A scheduled unpublish of the live revision is kept.
 ## [0.49.0] - 2026-12-20
 
+- A scheduled publish that needs review applies only while its revision is still approved. An
+  approval withdrawn after the due list was read no longer lets the revision go live.
 ### Added
 
 - Administrators can see recent webhook and form-notification deliveries at Settings → Webhook

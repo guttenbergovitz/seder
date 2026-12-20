@@ -1735,6 +1735,7 @@ impl Repository for PostgresRepository {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let mut conn = self.pool.get().await;
         let transaction = conn
@@ -1760,6 +1761,25 @@ impl Repository for PostgresRepository {
             changed
         } else {
             check_relation_targets(&transaction, references).await?;
+            if require_approval {
+                // FOR SHARE keeps a concurrent decision from moving the review off `approved`
+                // until this transaction commits.
+                let approved = transaction
+                    .query_opt(
+                        "SELECT 1 FROM record_reviews
+                         WHERE record_id = $1 AND revision = $2 AND status = 'approved' FOR SHARE",
+                        &[
+                            &due.id,
+                            &due.revision
+                                .and_then(|revision| i32::try_from(revision).ok()),
+                        ],
+                    )
+                    .await?
+                    .is_some();
+                if !approved {
+                    return Ok(false);
+                }
+            }
             let changed = transaction
                 .execute(
                     &schedule::PUBLISH.replace('?', "$"),
@@ -4185,6 +4205,7 @@ mod tests {
     async fn schedules_publish_pinned_revisions_and_expire_once() {
         crate::check_schedule_lifecycle(&test_repo().await).await;
         crate::check_discard_drops_only_the_scheduled_publish(&test_repo().await).await;
+        crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
     }
 
     #[tokio::test]
