@@ -52,7 +52,11 @@ pub struct Evaluation {
     hash: String,
     definition: String,
     forms: String,
+    /// The stored hash this evaluation was read against; recording only succeeds while it holds.
+    expected: Option<String>,
 }
+
+const CONFLICT: &str = "The stored schema changed while this change was being applied; another instance may have recorded a different schema. Reload Settings or restart, then try again.";
 
 /// Whether a plan needs an operator's acknowledgement before the schema is recorded.
 fn needs_acknowledgement(plan: &Plan) -> bool {
@@ -106,21 +110,44 @@ pub fn parse_registry(yaml: &str) -> Result<Registry, BoxError> {
 
 impl Evaluation {
     pub async fn record(&self, repository: &dyn Repository) -> Result<(), BoxError> {
-        repository
-            .set_schema_checkpoint(&self.hash, &self.definition)
-            .await?;
-        repository.set_metadata(FORMS_KEY, &self.forms).await
+        if repository
+            .set_schema_checkpoint_if(
+                self.expected.as_deref(),
+                &self.hash,
+                &self.definition,
+                &self.forms,
+            )
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(CONFLICT.into())
+        }
     }
 }
 
-pub async fn checkpoint(repository: &dyn Repository, registry: &Registry) -> Result<(), BoxError> {
-    let definition = evolution::normalised(registry)?;
-    repository
-        .set_schema_checkpoint(&sha256(&definition), &definition)
-        .await?;
-    repository
-        .set_metadata(FORMS_KEY, &evolution::forms_projection(registry)?)
-        .await
+/// Puts back the checkpoint of `previous` after `recorded` was written and the file could not be
+/// published. Only succeeds while `recorded` is still the stored checkpoint.
+pub async fn roll_back(
+    repository: &dyn Repository,
+    recorded: &Evaluation,
+    previous: &Registry,
+) -> Result<(), BoxError> {
+    let definition = evolution::normalised(previous)?;
+    let forms = evolution::forms_projection(previous)?;
+    if repository
+        .set_schema_checkpoint_if(
+            Some(&recorded.hash),
+            &sha256(&definition),
+            &definition,
+            &forms,
+        )
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(CONFLICT.into())
+    }
 }
 
 fn sha256(text: &str) -> String {
@@ -140,6 +167,7 @@ pub async fn evaluate(
     let hash = sha256(&definition);
     let forms = evolution::forms_projection(registry)?;
     let stored_hash = repository.get_metadata(HASH_KEY).await?;
+    let expected = stored_hash.clone();
     let decision = match stored_hash {
         None => Decision::Record,
         // Earlier versions hashed the raw YAML text.
@@ -167,6 +195,7 @@ pub async fn evaluate(
         hash,
         definition,
         forms,
+        expected,
     })
 }
 
@@ -188,6 +217,7 @@ pub async fn evaluate_reload(
     let hash = sha256(&definition);
     let forms = evolution::forms_projection(registry)?;
     let forms_before = evolution::forms_projection(previous)?;
+    let expected = repository.get_metadata(HASH_KEY).await?;
     let decision = if definition == evolution::normalised(previous)? && forms == forms_before {
         Decision::Unchanged
     } else {
@@ -206,6 +236,7 @@ pub async fn evaluate_reload(
         definition,
         hash,
         forms,
+        expected,
     })
 }
 
@@ -591,6 +622,39 @@ taxonomies:
         );
         assert!(start(&repository, &kind_changed, false).await.is_err());
         assert!(start(&repository, &kind_changed, true).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_read_before_another_instance_recorded_is_not_written() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        assert!(start(&repository, BASE, false).await.unwrap().is_none());
+
+        // This instance reads the checkpoint and prepares a compatible change.
+        let ours = BASE.replace(
+            "      title: {type: text}\n",
+            "      title: {type: text}\n      summary: {type: textarea}\n",
+        );
+        let ours_registry = Registry::from_yaml(&ours).unwrap();
+        let prepared = evaluate(&repository, &ours_registry, &ours).await.unwrap();
+
+        // Another instance records a different schema first.
+        let theirs = BASE.replace(
+            "      title: {type: text}\n",
+            "      title: {type: text}\n      teaser: {type: textarea}\n",
+        );
+        assert!(start(&repository, &theirs, false).await.unwrap().is_some());
+
+        // Ours must not overwrite theirs.
+        let error = prepared.record(&repository).await.err().unwrap();
+        assert!(error
+            .to_string()
+            .contains("changed while this change was being applied"));
+        let stored = repository
+            .get_metadata("schema_definition")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.contains("teaser") && !stored.contains("summary"));
     }
 
     #[tokio::test]

@@ -1915,23 +1915,43 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn set_schema_checkpoint(
+    async fn set_schema_checkpoint_if(
         &self,
+        expected: Option<&str>,
         hash: &str,
         definition: &str,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        forms: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let conn = self.conn.clone();
+        let expected = expected.map(str::to_owned);
         let hash = hash.to_owned();
         let definition = definition.to_owned();
+        let forms = forms.to_owned();
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            conn.execute(
-                "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', ?1), ('schema_definition', ?2)
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            // Immediate takes the write lock before the read, so no other writer slips in between.
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let stored: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM schema_metadata WHERE key = 'schema_hash'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if stored != expected {
+                return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+            }
+            transaction.execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', ?1), ('schema_definition', ?2), ('schema_forms', ?3)
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                params![hash, definition],
+                params![hash, definition, forms],
             )?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
-        }).await?
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await?
     }
 
     async fn set_metadata(
@@ -4507,6 +4527,11 @@ mod tests {
         // Original key unchanged
         let result = repo.get_metadata("schema_hash").await.unwrap();
         assert_eq!(result, Some("def456".to_string()));
+    }
+
+    #[tokio::test]
+    async fn schema_checkpoint_is_compare_and_set() {
+        crate::verify_schema_checkpoint_compare_and_set(&test_repo().await).await;
     }
 
     #[tokio::test]

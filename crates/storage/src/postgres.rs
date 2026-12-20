@@ -2038,18 +2038,46 @@ impl Repository for PostgresRepository {
         }
     }
 
-    async fn set_schema_checkpoint(
+    async fn set_schema_checkpoint_if(
         &self,
+        expected: Option<&str>,
         hash: &str,
         definition: &str,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.pool.get().await;
-        conn.execute(
-            "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', $1), ('schema_definition', $2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            &[&hash, &definition],
-        ).await?;
-        Ok(())
+        forms: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        // Serialises checkpoint writers; the row may not exist yet, so a row lock cannot.
+        transaction
+            .query_one(
+                "SELECT pg_advisory_xact_lock(hashtext('seder.schema_checkpoint'))",
+                &[],
+            )
+            .await?;
+        let stored: Option<String> = transaction
+            .query_opt(
+                "SELECT value FROM schema_metadata WHERE key = 'schema_hash'",
+                &[],
+            )
+            .await?
+            .map(|row| row.get(0));
+        if stored.as_deref() != expected {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        transaction
+            .execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', $1), ('schema_definition', $2), ('schema_forms', $3)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                &[&hash, &definition, &forms],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
     }
 
     async fn set_metadata(
@@ -4485,11 +4513,15 @@ mod tests {
         let result = repo.get_metadata("schema_hash").await.unwrap();
         assert_eq!(result, Some("abc123".to_string()));
 
-        repo.set_schema_checkpoint("def456", "{}").await.unwrap();
+        assert!(repo
+            .set_schema_checkpoint_if(Some("abc123"), "def456", "{}", "[]")
+            .await
+            .unwrap());
         let hash = repo.get_metadata("schema_hash").await.unwrap();
         let definition = repo.get_metadata("schema_definition").await.unwrap();
         assert_eq!(hash.as_deref(), Some("def456"));
         assert_eq!(definition.as_deref(), Some("{}"));
+        crate::verify_schema_checkpoint_compare_and_set(&repo).await;
     }
 
     #[tokio::test]

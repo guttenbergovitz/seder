@@ -8,6 +8,7 @@ to the product contract.
 
 ### Fixed
 
+- The schema checkpoint is written only if the stored hash is still the one the change was read against. Two instances starting or reloading with different schemas no longer overwrite each other silently; the later one is refused and asked to reload or restart. A failed save restores the checkpoint only if it is still the one that was written.
 - Startup and reload need an explicit `ACCEPT_SCHEMA_CHANGE=1` for a changed form, a removed locale or a changed default locale, and for a record type that moved between kinds. Before, these passed silently. Rotating a form's notification address or webhook URL is not a schema change and does not ask.
 - A migration is refused, and nothing is recorded, when a record or translation was published,
   withdrawn, or a record of its type was created or removed between the read and the commit. Before,
