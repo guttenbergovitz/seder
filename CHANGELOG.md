@@ -21,6 +21,7 @@ to the product contract.
 
 ### Fixed
 
+- A custom role granted create on the media type can upload. The upload gate used the built-in role rule, which refused every custom role.
 - The admin sidebar names only the collections the role may read.
 - Command search no longer offers a collection, its "New" entry or its records to a role without read access to it.
 - `llms.txt` and `llms-full.txt` list every published record of each type. They used to stop at 101 records per type without saying so, although the code named a cap of 500.

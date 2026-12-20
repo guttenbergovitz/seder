@@ -61,7 +61,16 @@ pub(super) async fn upload(
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|accept| accept.contains("application/json"));
-    if !session.role.can(application::Action::Create) {
+    // The media type's own create scope decides, so a custom role with that grant may upload.
+    if !state
+        .service
+        .can_perform(
+            schema::MEDIA_TYPE,
+            &session.role,
+            application::Action::Create,
+        )
+        .await
+    {
         if wants_json {
             return (
                 StatusCode::FORBIDDEN,
