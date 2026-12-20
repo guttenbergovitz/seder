@@ -2029,6 +2029,53 @@ collections:
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 6. The issuer's role is reduced to one that cannot read the draft: the link stops showing it.
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "no-read".into(),
+        name: "No read".into(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    repo.update_user("u-editor", Role::Custom("no-read".into()), true, "1")
+        .await
+        .unwrap();
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/preview/{token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a downgraded issuer must not see the draft"
+    );
+
+    // 7. The issuer is deactivated: the link is refused.
+    repo.update_user("u-editor", Role::Editor, true, "2")
+        .await
+        .unwrap();
+    repo.update_user("u-editor", Role::Editor, false, "3")
+        .await
+        .unwrap();
+    let (status, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/preview/{token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Reactivation makes the issuer valid again, so the same link is checked against them again.
 }
 
 #[tokio::test]
