@@ -14,6 +14,7 @@ to the product contract.
 
 ### Fixed
 
+- The publication schedule reports `draft_revision` (REST and GraphQL) and returns the current `draft_revision` and `version` in the `409` body when they are stale, so a client can retry from a schedule read. Before, the schedule reported the scheduled revision, which clients could not pass back as the draft revision.
 - A signed preview link is checked against its issuer as they are now. A deactivated or deleted issuer ends the link, and a reduced role limits what the link shows; before, the role recorded at minting applied for the link's whole lifetime.
 
 - A login challenge does not survive deactivation, a password reset, or an administrator's reset, and reactivating an account does not revive it. An administrator's reset also cancels an unused reset link. Both backends.

@@ -4,7 +4,8 @@ use super::*;
 
 #[derive(Deserialize)]
 pub(super) struct SchedulePayload {
-    /// Draft revision read from the schedule endpoint.
+    /// Draft revision read from the schedule endpoint as `draft_revision`.
+    #[serde(alias = "draft_revision")]
     revision: i64,
     /// Schedule version read from the schedule endpoint; a stale value is refused.
     version: i64,
@@ -32,6 +33,7 @@ fn schedule_json(publication: &application::Publication) -> Value {
         "publish_at": timestamp(publication.schedule.publish_at),
         "unpublish_at": timestamp(publication.schedule.unpublish_at),
         "revision": publication.schedule.revision,
+        "draft_revision": publication.draft_revision,
         "version": publication.schedule.version,
         "error": publication.schedule.error,
     })
@@ -152,6 +154,9 @@ pub(super) async fn set_schedule(
         .change_schedule(&id, change, now_seconds())
         .await
     {
+        if matches!(error, ApplicationError::ScheduleConflict) {
+            return schedule_conflict(&state, &id).await;
+        }
         return map_app_error(error);
     }
     state
@@ -179,4 +184,28 @@ pub(super) async fn set_schedule(
         },
         Err(error) => map_app_error(error),
     }
+}
+
+/// A stale revision or version: the response carries the current draft revision and
+/// schedule version, so the client can read them without another request.
+async fn schedule_conflict(state: &AppState, id: &str) -> Response {
+    let ids = [id.to_string()];
+    let current = state
+        .service
+        .publication(&ids)
+        .await
+        .ok()
+        .and_then(|mut map| map.remove(id));
+    let errors = current.map(|publication| {
+        json!({
+            "draft_revision": publication.draft_revision,
+            "version": publication.schedule.version,
+        })
+    });
+    problem(
+        StatusCode::CONFLICT,
+        "Schedule conflict",
+        "The draft or its schedule changed. Use draft_revision and version from errors, then retry.",
+        errors,
+    )
 }
