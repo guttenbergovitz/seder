@@ -1530,7 +1530,14 @@ async fn accept_lists_limit_which_media_a_field_may_reference() {
     let service =
         ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 4096));
     let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
-    let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0";
+    // A real JPEG: a bare JFIF stub has no frame header, so its size cannot be read.
+    let mut jpeg = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(3, 2))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
     let pdf = service
         .upload_media("brief.pdf", b"%PDF-1.7\n")
         .await
@@ -1544,7 +1551,7 @@ async fn accept_lists_limit_which_media_a_field_may_reference() {
         .await
         .unwrap();
     let photo = service.upload_media("photo.png", png).await.unwrap();
-    let other_photo = service.upload_media("other.jpg", jpeg).await.unwrap();
+    let other_photo = service.upload_media("other.jpg", &jpeg).await.unwrap();
     for id in [&pdf.id, &csv.id, &text.id, &photo.id, &other_photo.id] {
         service.publish(id).await.unwrap();
     }
@@ -3702,5 +3709,30 @@ async fn a_failed_original_delete_keeps_the_trashed_media() {
     assert!(
         service.read_trashed(&media.id).await.unwrap().is_some(),
         "the record must stay in the trash so the purge can be retried"
+    );
+}
+
+/// A PNG whose signature is valid but whose header cannot be read. Upload must refuse it:
+/// with no readable size there is no way to apply the pixel budget.
+#[tokio::test]
+async fn an_image_whose_header_cannot_be_read_is_refused_at_upload() {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-header-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let service = ContentService::new(registry, repository)
+        .with_media_store(MediaStore::new(&root, 1024 * 1024));
+    let mut broken = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    broken.extend_from_slice(&[0, 0, 0, 13]);
+    broken.extend_from_slice(b"IHD");
+    let result = service.upload_media("broken.png", &broken).await;
+    assert!(
+        result.is_err(),
+        "an unreadable image header must be refused, got {result:?}"
     );
 }

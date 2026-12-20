@@ -16,6 +16,7 @@ to the product contract.
 
 ### Fixed
 
+- A raster image whose header cannot be read is refused at upload, instead of being stored with its size unchecked. The 50-megapixel budget now applies to crops and to Murklet derivatives as well as uploads. Previously a crop was refused above 20,000 pixels on one side, even for images that uploads accept.
 - Media originals in S3 are checked against a SHA-256 recorded at upload before they are served or cached, so an object replaced with another image of the same type is refused. Media uploaded before this release has no recorded checksum and is served as before.
 - A permanent delete of a media item deletes the S3 original first. If S3 refuses, the error is returned and the item stays in the trash for a retry, instead of being removed with its original left behind.
 - AI assistant endpoint is checked: `https://` (or `http://` for localhost only) with a host and no user information. A stored key is cleared when the host changes, so it is never sent to a new host. Redirects are not followed, and prompts longer than 8,000 characters are refused before any request.

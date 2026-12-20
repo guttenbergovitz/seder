@@ -42,7 +42,15 @@ impl ContentService {
         })?;
         // Refuse decompression bombs before anything is decoded or stored: the header
         // states the pixel count, and a huge canvas exhausts memory on every crop.
-        if let Some((width, height)) = media::dimensions(kind, bytes) {
+        // A raster whose header cannot be read has no size to check, so it is refused rather
+        // than stored unchecked.
+        let dimensions = media::dimensions(kind, bytes);
+        if kind.is_raster() && dimensions.is_none() {
+            return Err(upload_error(
+                "The image header could not be read, so its size cannot be checked. Upload a valid image.".to_string(),
+            ));
+        }
+        if let Some((width, height)) = dimensions {
             if width.saturating_mul(height) > media::MAX_IMAGE_PIXELS {
                 return Err(upload_error(format!(
                     "The image is too large to process ({width} x {height} pixels; the limit is {} megapixels).",
