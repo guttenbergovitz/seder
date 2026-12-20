@@ -2880,6 +2880,13 @@ impl Repository for PostgresRepository {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut client = self.pool.get().await;
         let tx = client.transaction().await?;
+        // Read Committed: two creates would each see no earlier token and both insert. The
+        // user row lock makes the replace-then-insert step run one at a time per user.
+        tx.query_opt(
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            &[&reset.user_id],
+        )
+        .await?;
         tx.execute(
             "DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL",
             &[&reset.user_id],
@@ -4380,6 +4387,57 @@ mod tests {
             .err()
             .expect("start must report the missing published revision");
         assert!(error.to_string().contains("not stored"), "{error}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn racing_password_resets_leave_one_unused_token() {
+        let (first, second) = test_repo_pair().await;
+        first
+            .create_user(&User {
+                id: "u-race".into(),
+                username: "racer".into(),
+                email: None,
+                password_hash: "hash".into(),
+                role: Role::Editor,
+                active: true,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            })
+            .await
+            .unwrap();
+        let (first, second) = (std::sync::Arc::new(first), std::sync::Arc::new(second));
+        let mut tasks = Vec::new();
+        for attempt in 0..8 {
+            let repo = if attempt % 2 == 0 {
+                first.clone()
+            } else {
+                second.clone()
+            };
+            tasks.push(tokio::spawn(async move {
+                repo.create_password_reset(&PasswordReset {
+                    token_hash: format!("race-{attempt}"),
+                    user_id: "u-race".into(),
+                    expires_at: 4_000_000_000,
+                    created_at: 1,
+                })
+                .await
+                .map_err(|error| error.to_string())
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        let client = first.pool.get().await;
+        let unused: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM password_resets WHERE user_id = 'u-race' AND used_at IS NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(unused, 1, "concurrent resets must leave one usable token");
     }
 
     #[tokio::test]
