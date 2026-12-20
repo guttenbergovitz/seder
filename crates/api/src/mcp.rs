@@ -257,6 +257,18 @@ fn publication_status_str(status: PublicationStatus) -> &'static str {
     }
 }
 
+/// Reads an optional integer argument. Absent or null is `None`; any other type is an error,
+/// so `"3"` cannot silently drop a precondition.
+fn optional_integer_arg(args: &Value, name: &str) -> Result<Option<i64>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("'{name}' must be an integer.")),
+    }
+}
+
 fn tool_result(payload: Value, is_error: bool) -> Value {
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
     json!({
@@ -692,11 +704,17 @@ async fn dispatch_tool(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .trim();
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|n| (n as usize).clamp(1, 50))
-                .unwrap_or(20);
+            let limit = match optional_integer_arg(&args, "limit") {
+                Ok(Some(n)) if (1..=50).contains(&n) => n as usize,
+                Ok(None) => 20,
+                Ok(Some(_)) => {
+                    return tool_result(
+                        json!({ "error": "'limit' must be between 1 and 50." }),
+                        true,
+                    )
+                }
+                Err(message) => return tool_result(json!({ "error": message }), true),
+            };
             let locale = args
                 .get("locale")
                 .and_then(Value::as_str)
@@ -960,7 +978,10 @@ async fn dispatch_tool(
             let Some(data) = args.get("data").cloned() else {
                 return tool_result(json!({ "error": "Missing 'data' argument." }), true);
             };
-            let expected_revision = args.get("expected_revision").and_then(Value::as_i64);
+            let expected_revision = match optional_integer_arg(&args, "expected_revision") {
+                Ok(value) => value,
+                Err(message) => return tool_result(json!({ "error": message }), true),
+            };
             let existing = match state.service.preview(id).await {
                 Ok(Some(rec)) => rec,
                 Ok(None) => return tool_result(json!({ "error": "Record not found." }), true),
@@ -1619,6 +1640,64 @@ collections:
             reply.to_string().contains("does not permit validating"),
             "{reply}"
         );
+    }
+
+    #[tokio::test]
+    async fn typed_arguments_are_refused_rather_than_dropped() {
+        let (app, repo, editor_token, _) = test_app().await;
+        save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
+        let service = application::ContentService::new(
+            Arc::new(Registry::from_yaml(
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+            ).unwrap()),
+            repo.clone(),
+        );
+        let record = service
+            .create_draft("articles", json!({"title": "One"}))
+            .await
+            .unwrap();
+        let update = |expected: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_draft",
+                    "arguments": {"id": record.id, "data": {"title": "Two"}, "expected_revision": expected}
+                }
+            })
+        };
+
+        // A string revision is not a precondition. It must be refused, not treated as absent.
+        let (_, refused) = mcp_call(&app, &editor_token, update(json!("3"))).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert_eq!(
+            refused["result"]["structuredContent"]["error"],
+            "'expected_revision' must be an integer."
+        );
+        let stored = repo.read(&record.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.data["title"], "One",
+            "the refused write changed nothing"
+        );
+
+        // An integer or null is accepted as before.
+        let (_, ok) = mcp_call(&app, &editor_token, update(json!(stored.revision))).await;
+        assert_ne!(ok["result"]["isError"], true, "{ok}");
+
+        // Search limit is a number in 1 to 50; a string or an out-of-range value is refused.
+        let search = |limit: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "search_records", "arguments": {"type": "articles", "q": "One", "limit": limit}}
+            })
+        };
+        let (_, bad_type) = mcp_call(&app, &editor_token, search(json!("5"))).await;
+        assert_eq!(bad_type["result"]["isError"], true, "{bad_type}");
+        let (_, too_big) = mcp_call(&app, &editor_token, search(json!(51))).await;
+        assert_eq!(too_big["result"]["isError"], true, "{too_big}");
     }
 
     #[tokio::test]

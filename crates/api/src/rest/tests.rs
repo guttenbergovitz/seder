@@ -4719,3 +4719,61 @@ async fn search_pages_with_has_next_and_refuses_long_queries_and_bad_bounds() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
     }
 }
+
+#[tokio::test]
+async fn api_errors_are_problem_json_with_a_stable_code() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+
+    let cases = [
+        (
+            "/api/v1/content/articles?limit=0",
+            StatusCode::BAD_REQUEST,
+            "invalid_limit",
+        ),
+        (
+            "/api/v1/content/articles?limit=abc",
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "/api/v1/content/articles/no-such-id",
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+    ];
+    for (uri, expected_status, expected_code) in cases {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "{uri}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json",
+            "{uri}"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], expected_code, "{uri}: {body}");
+        assert_eq!(body["status"], expected_status.as_u16(), "{uri}: {body}");
+    }
+}

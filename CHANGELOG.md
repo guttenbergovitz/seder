@@ -15,6 +15,7 @@ to the product contract.
 
 ### Fixed
 
+- REST problems carry a stable `code` (the title in lower snake case), and errors the server raises before a handler, such as a malformed query value, are returned as `application/problem+json` instead of text. MCP `update_draft` refuses a non-integer `expected_revision` such as `"3"` instead of ignoring it and writing unconditionally; MCP `search_records` refuses a non-integer or out-of-range `limit`.
 - Search pages: REST `GET /api/v1/search` and GraphQL `searchDocuments` take `offset`, and REST returns `meta.has_next`. A query with more than 12 terms returns `400` instead of silently searching the first 12, and `limit` outside 1 to 50 or an `offset` over 1000 is refused rather than clamped.
 - List `limit` and `offset` are checked the same way over REST and GraphQL: `limit` must be 1 to 100 and `offset` 0 or more, otherwise `400`. Before, REST accepted `limit=0` with an empty page that reported `has_next`, and GraphQL silently clamped out-of-range values.
 - GraphQL `listDocuments` and `searchDocuments` cost their effective `limit` times the selection, and `assets` costs 10 per document, so a wide page is refused by the complexity limit before it runs. Before, a page of 100 cost the same as a page of 1.

@@ -77,6 +77,7 @@ fn refused(status: StatusCode, title: &str, detail: &str) -> Response {
         "type": "about:blank",
         "title": title,
         "status": status.as_u16(),
+        "code": crate::rest::problem_code(title),
         "detail": detail,
     });
     let mut response = (status, body.to_string()).into_response();
