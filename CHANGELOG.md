@@ -58,6 +58,8 @@ to the product contract.
 - `inbox_roles` entries must be valid role slugs (lowercase letters, digits, `-` and `_`). Startup
   warns about a listed role that does not exist, since custom roles live in the database.
 
+- A role whose stored field rules cannot be parsed is refused instead of losing its field rules,
+  which had exposed hidden fields to that role.
 ## [0.48.2] - 2026-12-20
 
 ### Fixed
