@@ -1718,9 +1718,76 @@ pub(crate) async fn check_publish_needs_approval_at_write(repo: &dyn Repository)
 /// A request is written only while the review it was based on is still stored, so a decision
 /// made after the request read the review is not overwritten by it.
 #[cfg(test)]
-pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
+pub(crate) async fn check_trash_clears_review(repo: &dyn Repository) {
+    use serde_json::json;
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Reviewed"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
     let waiting = ReviewState {
-        record_id: "rec-request".into(),
+        record_id: record.id.clone(),
+        revision: record.revision,
+        status: ReviewStatus::InReview,
+        requested_by: Some("author".into()),
+        decided_by: None,
+        note: None,
+        updated_at: "10".into(),
+    };
+    assert!(repo
+        .request_review_state(&waiting, None, Vec::new())
+        .await
+        .unwrap());
+    let mut approved = waiting.clone();
+    approved.status = ReviewStatus::Approved;
+    approved.decided_by = Some("editor".into());
+    approved.updated_at = "11".into();
+
+    assert!(repo
+        .trash_checked(&record.id, None, None, Vec::new())
+        .await
+        .unwrap());
+    // The trash takes the review with it, so nothing is left to approve.
+    assert!(repo.review_state(&record.id).await.unwrap().is_none());
+    // A decision that reads the review before the trash and writes after it is refused.
+    assert!(!repo
+        .decide_review_state(&approved, Vec::new())
+        .await
+        .unwrap());
+    assert!(repo.review_state(&record.id).await.unwrap().is_none());
+
+    // After a restore the approval does not come back; the record must be requested again.
+    assert!(repo
+        .restore_checked(&record.id, Vec::new(), false, None)
+        .await
+        .unwrap());
+    assert!(repo.review_state(&record.id).await.unwrap().is_none());
+    assert!(!repo
+        .decide_review_state(&approved, Vec::new())
+        .await
+        .unwrap());
+}
+
+#[cfg(test)]
+pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
+    // A review needs a live record to attach to.
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: serde_json::json!({"title": "Requested"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let waiting = ReviewState {
+        record_id: record.id.clone(),
         revision: 3,
         status: ReviewStatus::InReview,
         requested_by: Some("author".into()),
@@ -1754,7 +1821,7 @@ pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
         .request_review_state(&again, Some(&waiting), Vec::new())
         .await
         .unwrap());
-    let stored = repo.review_state("rec-request").await.unwrap().unwrap();
+    let stored = repo.review_state(&record.id).await.unwrap().unwrap();
     assert_eq!(stored.status, ReviewStatus::Approved);
     assert_eq!(stored.decided_by.as_deref(), Some("editor"));
 
@@ -1764,11 +1831,7 @@ pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
         .await
         .unwrap());
     assert_eq!(
-        repo.review_state("rec-request")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        repo.review_state(&record.id).await.unwrap().unwrap().status,
         ReviewStatus::InReview
     );
 }
@@ -2140,8 +2203,19 @@ pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
     assert_eq!(history[0].attempts, 1);
 
     // Conditional review decision: only the first writer from `in_review` wins.
+    // The review needs a live record to attach to.
+    let reviewed = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: serde_json::json!({"title": "Review"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
     let waiting = ReviewState {
-        record_id: "rec-review".into(),
+        record_id: reviewed.id.clone(),
         revision: 1,
         status: ReviewStatus::InReview,
         requested_by: Some("author".into()),
@@ -2158,7 +2232,7 @@ pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
     late.status = ReviewStatus::Rejected;
     late.decided_by = Some("second".into());
     assert!(!repo.decide_review_state(&late, Vec::new()).await.unwrap());
-    let stored = repo.review_state("rec-review").await.unwrap().unwrap();
+    let stored = repo.review_state(&reviewed.id).await.unwrap().unwrap();
     assert_eq!(stored.status, ReviewStatus::Approved);
     assert_eq!(stored.decided_by.as_deref(), Some("editor"));
 }
