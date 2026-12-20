@@ -47,6 +47,16 @@ impl ContentService {
     /// Starts the background worker that delivers queued webhooks and retries failed
     /// attempts. Call once at startup. Deliveries left over from a previous run resume.
     pub fn spawn_webhook_worker(&self) {
+        let purge_repository = std::sync::Arc::clone(&self.repository);
+        tokio::spawn(async move {
+            loop {
+                let cutoff = crate::webhooks::unix_now() - crate::webhooks::DELIVERY_RETENTION_SECS;
+                if let Err(error) = purge_repository.purge_webhook_deliveries(cutoff).await {
+                    eprintln!("webhook delivery purge failed: {error}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
         let repository = std::sync::Arc::clone(&self.repository);
         tokio::spawn(async move {
             loop {

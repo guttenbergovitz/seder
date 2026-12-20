@@ -44,6 +44,9 @@ Startup rejects an invalid definition and reports every problem at once.
 | `translation.published` | A translation's draft goes live. One event per publish, for that locale. |
 | `translation.unpublished` | A live translation is withdrawn. One event per withdrawal. Withdrawing a translation that is not live fires nothing. |
 
+Delivered and failed deliveries are removed 30 days after their last update. Pending
+deliveries are never removed. The worker checks once an hour.
+
 A purge from the Trash does not fire an event. The record was already unpublished when
 it was trashed.
 
@@ -143,6 +146,9 @@ The request is a `POST` with a JSON body:
 
 Form notification e-mails are queued in the same way as form webhooks, and the worker sends
 them with the same retry policy. Without SMTP configured, nothing is queued.
+
+Deleting a form submission also deletes its queued deliveries, pending ones included, so a
+removed submission is never sent later.
 
 Form webhooks have no signature header. They use the same timeout and retry rules as
 content webhooks. Protect the receiving endpoint with a network rule, a secret path, or
