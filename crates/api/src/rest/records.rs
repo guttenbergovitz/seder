@@ -100,8 +100,8 @@ impl From<ResolvedRecord> for RestRecord {
 
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
-    pub(super) limit: Option<usize>,
-    pub(super) offset: Option<usize>,
+    pub(super) limit: Option<i64>,
+    pub(super) offset: Option<i64>,
     pub(super) locale: Option<String>,
     pub(super) sort: Option<String>,
     pub(super) references_id: Option<String>,
@@ -227,8 +227,26 @@ pub(super) async fn list_content(
             })
         }
     });
-    let limit = query.limit.unwrap_or(10).min(100);
+    let limit = query.limit.unwrap_or(10);
+    if !(1..=100).contains(&limit) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid limit",
+            "limit must be between 1 and 100.",
+            None,
+        );
+    }
     let offset = query.offset.unwrap_or(0);
+    if offset < 0 {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid offset",
+            "offset must be 0 or more.",
+            None,
+        );
+    }
+    let limit = limit as usize;
+    let offset = offset as usize;
     match state
         .service
         .query_published(

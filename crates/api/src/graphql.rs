@@ -283,6 +283,14 @@ impl QueryRoot {
             order,
             references_id,
         } = options.unwrap_or_default();
+        let limit = limit.unwrap_or(10);
+        if !(1..=100).contains(&limit) {
+            return Err("limit must be between 1 and 100.".into());
+        }
+        let offset = offset.unwrap_or(0);
+        if offset < 0 {
+            return Err("offset must be 0 or more.".into());
+        }
 
         let filter_value = filter
             .map(|f| serde_json::from_str::<Value>(&f))
@@ -336,8 +344,8 @@ impl QueryRoot {
                     locale: locale.as_deref(),
                     references_id: references_id.as_deref(),
                     sort,
-                    limit: limit.unwrap_or(10).clamp(0, 100) as usize,
-                    offset: offset.unwrap_or(0).max(0) as usize,
+                    limit: limit as usize,
+                    offset: offset as usize,
                 },
             )
             .await

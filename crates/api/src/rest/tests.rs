@@ -4524,3 +4524,100 @@ async fn expand_refuses_unknown_non_relation_and_too_deep_specs() {
     .await;
     assert_eq!(status, StatusCode::OK, "no expand is accepted: {body}");
 }
+
+#[tokio::test]
+async fn list_bounds_are_identical_over_rest_and_graphql() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql.clone(),
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    repo.create_user(&User {
+        email: None,
+        id: "u-editor".into(),
+        username: "editor".into(),
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "0".into(),
+        updated_at: "0".into(),
+    })
+    .await
+    .unwrap();
+    let (_, token) = auth::create_user_api_token(repo.as_ref(), "u-editor", "editor")
+        .await
+        .unwrap();
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"One"},"publish":true}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+
+    for (limit, offset) in [("0", "0"), ("-1", "0"), ("101", "0"), ("10", "-1")] {
+        let (status, _, body) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/content/articles?limit={limit}&offset={offset}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "REST limit={limit} offset={offset}: {body}"
+        );
+        let response = gql
+            .execute(format!(
+                r#"{{ listDocuments(type: "articles", options: {{limit: {limit}, offset: {offset}}}) {{ id }} }}"#
+            ))
+            .await;
+        assert!(
+            !response.errors.is_empty(),
+            "GraphQL limit={limit} offset={offset} must be refused"
+        );
+    }
+
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=100")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let response = gql
+        .execute(r#"{ listDocuments(type: "articles", options: {limit: 100}) { id } }"#)
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+}
