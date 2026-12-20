@@ -141,7 +141,7 @@ pub enum RenderMode {
 }
 
 mod service;
-pub use service::ReviewDecision;
+pub use service::{is_portable_record_id, ReviewDecision};
 
 fn field_default(field: &Field, top_level: bool) -> Option<Value> {
     match field {

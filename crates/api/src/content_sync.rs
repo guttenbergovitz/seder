@@ -449,9 +449,10 @@ pub async fn import_dir(
     }
 
     // Every base record and translation is validated before anything is written, so one bad
-    // item cannot leave earlier items in the store.
+    // item cannot leave earlier items in the store. Identity is checked here too, because a
+    // refusal found during the write would leave earlier items behind.
     for item in &parsed_files {
-        let exists = service.repository().read(&item.id).await?.is_some();
+        let exists = check_import_identity(service, item).await?;
         let exclude = exists.then_some(item.id.as_str());
         service
             .validate_draft_dry_run(&item.record_type, item.data.clone(), None, exclude)
@@ -541,6 +542,41 @@ pub async fn import_dir(
         records_published,
         translations_imported,
     })
+}
+
+/// Refuses an item whose ID cannot be written, or whose ID is already held by another type
+/// or by a trashed record. Returns whether a live record with this ID exists, so the caller
+/// knows to update it rather than create it.
+async fn check_import_identity(
+    service: &ContentService,
+    item: &CanonicalRecordFile,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    if !application::is_portable_record_id(&item.id) {
+        return Err(format!(
+            "import record id '{}' is not portable: use 1 to 64 ASCII letters, digits, '-' or '_'",
+            item.id
+        )
+        .into());
+    }
+    let repo = service.repository();
+    if let Some(existing) = repo.read(&item.id).await? {
+        if existing.record_type != item.record_type {
+            return Err(format!(
+                "record '{}' is a '{}' here but the import declares '{}'",
+                item.id, existing.record_type, item.record_type
+            )
+            .into());
+        }
+        return Ok(true);
+    }
+    if repo.read_trashed(&item.id).await?.is_some() {
+        return Err(format!(
+            "import record id '{}' is held by a trashed record; restore or purge it first",
+            item.id
+        )
+        .into());
+    }
+    Ok(false)
 }
 
 /// Runtime configuration for the optional one-way post-publish Git mirror
@@ -783,6 +819,113 @@ collections:
             target.list("articles", 10, 0).await.unwrap().is_empty(),
             "an earlier item was written before the bad translation was refused"
         );
+    }
+
+    /// One exported article in a fresh bundle directory; returns the directory and the record ID.
+    async fn exported_article(registry: &Arc<Registry>, tag: &str) -> (PathBuf, String) {
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), source);
+        let record = service
+            .create_draft("articles", json!({"title": "Kept"}))
+            .await
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "seder-import-identity-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        export_dir(&service, registry, &dir, ExportFormat::Yaml, false, false)
+            .await
+            .unwrap();
+        (dir, record.id)
+    }
+
+    #[tokio::test]
+    async fn import_refuses_identity_clashes_in_dry_run_and_for_real() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+  notes:
+    name: Notes
+    singular_name: Note
+    fields:
+      title: {type: text}
+"#,
+            )
+            .unwrap(),
+        );
+
+        // A live record of another type holds the same ID.
+        let (dir, id) = exported_article(&registry, "type").await;
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        service
+            .create_draft_with_id(&id, "notes", json!({"title": "Other"}))
+            .await
+            .unwrap();
+        assert!(import_dir(&service, &registry, &dir, true).await.is_err());
+        assert!(import_dir(&service, &registry, &dir, false).await.is_err());
+        assert!(target.list("articles", 10, 0).await.unwrap().is_empty());
+        assert_eq!(target.list("notes", 10, 0).await.unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+
+        // A trashed record holds the ID: the insert would collide, so refuse up front.
+        let (dir, id) = exported_article(&registry, "trashed").await;
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        service
+            .create_draft_with_id(&id, "articles", json!({"title": "Old"}))
+            .await
+            .unwrap();
+        service.delete_draft(&id).await.unwrap();
+        assert!(import_dir(&service, &registry, &dir, true).await.is_err());
+        assert!(import_dir(&service, &registry, &dir, false).await.is_err());
+        assert!(target.list("articles", 10, 0).await.unwrap().is_empty());
+        assert!(target.read_trashed(&id).await.unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_refuses_unportable_ids_in_dry_run_and_for_real() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+            )
+            .unwrap(),
+        );
+        let (dir, id) = exported_article(&registry, "portable").await;
+        let file = fs::read_dir(dir.join("articles"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .next()
+            .unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace(&id, "has space")).unwrap();
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        assert!(import_dir(&service, &registry, &dir, true).await.is_err());
+        assert!(import_dir(&service, &registry, &dir, false).await.is_err());
+        assert!(target.list("articles", 10, 0).await.unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

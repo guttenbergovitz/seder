@@ -57,6 +57,10 @@ to the product contract.
 - Creating a record with a `locale` requires the schema to declare `locales` with that locale.
   Schemas without `locales` that sent a locale on create now get a validation error (422 in REST).
 
+- Content import checks identity before writing anything. A bundle item whose ID is not portable,
+  whose ID is held by a record of another type, or whose ID is held by a trashed record is refused
+  in the dry run and in a real import, and the store stays unchanged. Before, such an item could fail
+  partway through the write and leave earlier items behind.
 ## [0.49.0] - 2026-12-20
 
 ### Added
