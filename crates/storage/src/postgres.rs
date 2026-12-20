@@ -1,4 +1,3 @@
-use crate::PublishedSelect;
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, ClaimScope, ClaimSource, CreateRecord, DuePublication, FieldAccess,
@@ -8,6 +7,7 @@ use crate::{
     Session, SingletonExists, SlugClaim, SlugConflict, TrashedRecord, UpdateRecord, User,
 };
 use crate::{MigrationRewrite, TotpRecord, WebhookDelivery};
+use crate::{PublishedSelect, RevisionRow};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -434,6 +434,32 @@ impl PostgresRepository {
                     note TEXT,
                     updated_at TEXT NOT NULL
                 )",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS record_revision_references (
+                    record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    target_type TEXT NOT NULL,
+                    target_id TEXT NOT NULL
+                )",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS record_revision_references_target
+                    ON record_revision_references (target_type, target_id, record_id, revision)",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS record_revision_references_revision
+                    ON record_revision_references (record_id, revision)",
                 &[],
             )
             .await?;
@@ -910,15 +936,35 @@ impl PostgresRepository {
 
 /// Writes a record snapshot inside an open transaction. `Ok(false)` when the record is no
 /// longer at `expected_revision`; nothing is written then.
+/// Stores the relation references of one revision, in the transaction that writes the revision.
+async fn write_revision_references(
+    transaction: &Transaction<'_>,
+    record_id: &str,
+    revision: i32,
+    references: &[RelationReference],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    for reference in references {
+        transaction
+            .execute(
+                "INSERT INTO record_revision_references (record_id, revision, path, target_type, target_id)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[&record_id, &revision, &reference.path, &reference.target_type, &reference.target_id],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 async fn rewrite_record_in(
     transaction: &Transaction<'_>,
     id: &str,
     expected_revision: i64,
     expected_published: Option<Option<i64>>,
-    draft_json: &str,
-    published_json: Option<&str>,
+    draft: (&str, &[RelationReference]),
+    published: Option<(&str, &[RelationReference])>,
     now: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let (draft_json, draft_references) = draft;
     let row = transaction
         .query_one(
             "SELECT revision, published_revision FROM records WHERE id = $1 FOR UPDATE",
@@ -958,17 +1004,26 @@ async fn rewrite_record_in(
             &[&id, &next, &draft_json, &now],
         )
         .await?;
+    write_revision_references(transaction, id, next, draft_references).await?;
     // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
     transaction
         .execute("DELETE FROM slug_claims WHERE record_id = $1", &[&id])
         .await?;
-    if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+    if let (Some(pub_rev), Some((pub_json, published_references))) = (published_revision, published)
+    {
         transaction
             .execute(
                 "UPDATE record_revisions SET data = $1 WHERE record_id = $2 AND revision = $3",
                 &[&pub_json, &id, &pub_rev],
             )
             .await?;
+        transaction
+            .execute(
+                "DELETE FROM record_revision_references WHERE record_id = $1 AND revision = $2",
+                &[&id, &pub_rev],
+            )
+            .await?;
+        write_revision_references(transaction, id, pub_rev, published_references).await?;
     }
     Ok(true)
 }
@@ -1150,7 +1205,7 @@ impl Repository for PostgresRepository {
             }
         }
         if !references.is_empty() {
-            check_relation_targets(&transaction, references).await?;
+            check_relation_targets(&transaction, references.clone()).await?;
         }
         transaction.execute(
             "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -1160,6 +1215,7 @@ impl Repository for PostgresRepository {
             "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES ($1, 1, $2, $3)",
             &[&id, &data_json, &now],
         ).await?;
+        write_revision_references(&transaction, &id, 1, &references).await?;
         if let Some(claims) = &claims {
             write_slug_claims(&transaction, &id, "record", None, "draft", claims).await?;
         }
@@ -1235,7 +1291,7 @@ impl Repository for PostgresRepository {
             let graph = parent_graph(rows, parent.field)?;
             hierarchy::check_cycle(&graph, id, &parent.target_id)?;
         }
-        check_relation_targets(&transaction, references).await?;
+        check_relation_targets(&transaction, references.clone()).await?;
         let row = transaction
             .query_opt(
                 "SELECT type, revision FROM records WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
@@ -1273,6 +1329,7 @@ impl Repository for PostgresRepository {
                 &[&id, &next_revision, &data_json, &now],
             )
             .await?;
+        write_revision_references(&transaction, id, next_revision, &references).await?;
         if let Some(claims) = &claims {
             write_slug_claims(&transaction, id, "record", None, "draft", claims).await?;
         }
@@ -1331,6 +1388,12 @@ impl Repository for PostgresRepository {
         transaction
             .execute(
                 "DELETE FROM record_translations WHERE record_id = $1",
+                &[&id],
+            )
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM record_revision_references WHERE record_id = $1",
                 &[&id],
             )
             .await?;
@@ -1701,6 +1764,12 @@ impl Repository for PostgresRepository {
         transaction
             .execute(
                 "DELETE FROM record_translations WHERE record_id = $1",
+                &[&id],
+            )
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM record_revision_references WHERE record_id = $1",
                 &[&id],
             )
             .await?;
@@ -2153,6 +2222,15 @@ impl Repository for PostgresRepository {
             let locale = bind(&mut args, locale.clone());
             sql.push_str(&format!(" AND r.locale = {locale}"));
         }
+        if let Some((target_type, target_id)) = &select.references_to {
+            let target_type = bind(&mut args, target_type.clone());
+            let target_id = bind(&mut args, target_id.clone());
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM record_revision_references ref
+                   WHERE ref.record_id = r.id AND ref.revision = r.published_revision
+                     AND ref.target_type = {target_type} AND ref.target_id = {target_id})"
+            ));
+        }
         match &select.sort {
             None => sql.push_str(" ORDER BY r.id ASC"),
             Some(sort) => {
@@ -2285,6 +2363,62 @@ impl Repository for PostgresRepository {
             .await?;
         transaction.commit().await?;
         Ok(true)
+    }
+
+    async fn replace_revision_references(
+        &self,
+        record_id: &str,
+        revision: i64,
+        references: &[RelationReference],
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let revision = i32::try_from(revision)?;
+        let mut client = self.pool.get().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM record_revision_references WHERE record_id = $1 AND revision = $2",
+                &[&record_id, &revision],
+            )
+            .await?;
+        write_revision_references(&transaction, record_id, revision, references).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn revision_rows_after(
+        &self,
+        after: Option<(&str, i64)>,
+        limit: usize,
+    ) -> Result<Vec<RevisionRow>, Box<dyn Error + Send + Sync>> {
+        let (after_id, after_revision) = match after {
+            Some((id, revision)) => (id.to_string(), i32::try_from(revision)?),
+            None => (String::new(), -1),
+        };
+        let conn = self.pool.get().await;
+        let rows = conn
+            .query(
+                "SELECT v.record_id, r.type, v.revision, v.data FROM record_revisions v
+                 JOIN records r ON r.id = v.record_id
+                 WHERE (v.record_id, v.revision) > ($1, $2)
+                 ORDER BY v.record_id, v.revision LIMIT $3",
+                &[&after_id, &after_revision, &(limit as i64)],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let data: String = row.get(3);
+                Ok(RevisionRow {
+                    record_id: row.get(0),
+                    record_type: row.get(1),
+                    revision: i64::from(row.get::<_, i32>(2)),
+                    data: serde_json::from_str(&data)?,
+                })
+            })
+            .collect()
     }
 
     async fn set_metadata(
@@ -4085,6 +4219,8 @@ impl Repository for PostgresRepository {
         expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
+        draft_references: &[RelationReference],
+        published_references: &[RelationReference],
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
@@ -4100,8 +4236,10 @@ impl Repository for PostgresRepository {
             id,
             expected_revision,
             None,
-            &draft_json,
-            published_json.as_deref(),
+            (draft_json.as_str(), draft_references),
+            published_json
+                .as_deref()
+                .map(|json| (json, published_references)),
             &now,
         )
         .await?;
@@ -4202,18 +4340,24 @@ impl Repository for PostgresRepository {
                     expected_published,
                     draft,
                     published,
+                    draft_references,
+                    published_references,
                 } => {
                     rewrite_record_in(
                         &transaction,
                         id,
                         *expected_revision,
                         Some(*expected_published),
-                        &serde_json::to_string(draft)?,
+                        (
+                            serde_json::to_string(draft)?.as_str(),
+                            draft_references.as_slice(),
+                        ),
                         published
                             .as_ref()
                             .map(serde_json::to_string)
                             .transpose()?
-                            .as_deref(),
+                            .as_deref()
+                            .map(|json| (json, published_references.as_slice())),
                         &now,
                     )
                     .await?

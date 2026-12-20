@@ -1,4 +1,3 @@
-use crate::PublishedSelect;
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
@@ -10,6 +9,7 @@ use crate::{
 use crate::{
     ClaimScope, ClaimSource, MigrationRewrite, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery,
 };
+use crate::{PublishedSelect, RevisionRow};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -515,6 +515,17 @@ impl SqliteRepository {
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (record_id, revision)
                 );
+                CREATE TABLE IF NOT EXISTS record_revision_references (
+                    record_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    target_type TEXT NOT NULL,
+                    target_id TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS record_revision_references_target
+                    ON record_revision_references (target_type, target_id, record_id, revision);
+                CREATE INDEX IF NOT EXISTS record_revision_references_revision
+                    ON record_revision_references (record_id, revision);
                 CREATE TABLE IF NOT EXISTS record_reviews (
                     record_id TEXT PRIMARY KEY,
                     revision INTEGER NOT NULL,
@@ -849,6 +860,30 @@ impl SqliteRepository {
     }
 }
 
+/// Stores the relation references of one revision. Written in the same transaction as the
+/// revision, so the index never describes a revision that is not stored.
+fn write_revision_references(
+    conn: &Connection,
+    record_id: &str,
+    revision: i64,
+    references: &[RelationReference],
+) -> rusqlite::Result<()> {
+    for reference in references {
+        conn.execute(
+            "INSERT INTO record_revision_references (record_id, revision, path, target_type, target_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                record_id,
+                revision,
+                reference.path,
+                reference.target_type,
+                reference.target_id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Writes a record snapshot inside an open transaction. `Ok(false)` when the record is no
 /// longer at `expected_revision`; nothing is written then.
 fn rewrite_record_in(
@@ -856,10 +891,11 @@ fn rewrite_record_in(
     id: &str,
     expected_revision: i64,
     expected_published: Option<Option<i64>>,
-    draft_json: &str,
-    published_json: Option<&str>,
+    draft: (&str, &[RelationReference]),
+    published: Option<(&str, &[RelationReference])>,
     now: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let (draft_json, draft_references) = draft;
     let (revision, published_revision): (i64, Option<i64>) = conn.query_row(
         "SELECT revision, published_revision FROM records WHERE id = ?1",
         params![id],
@@ -891,13 +927,20 @@ fn rewrite_record_in(
          VALUES (?1, ?2, ?3, ?4)",
         params![id, next, draft_json, now],
     )?;
+    write_revision_references(conn, id, next, draft_references)?;
     // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
     conn.execute("DELETE FROM slug_claims WHERE record_id = ?1", params![id])?;
-    if let (Some(pub_rev), Some(pub_json)) = (published_revision, published_json) {
+    if let (Some(pub_rev), Some((pub_json, published_references))) = (published_revision, published)
+    {
         conn.execute(
             "UPDATE record_revisions SET data = ?1 WHERE record_id = ?2 AND revision = ?3",
             params![pub_json, id, pub_rev],
         )?;
+        conn.execute(
+            "DELETE FROM record_revision_references WHERE record_id = ?1 AND revision = ?2",
+            params![id, pub_rev],
+        )?;
+        write_revision_references(conn, id, pub_rev, published_references)?;
     }
     Ok(true)
 }
@@ -1067,7 +1110,7 @@ impl Repository for SqliteRepository {
                 }
             }
             if !references.is_empty() {
-                check_relation_targets(&transaction, references)?;
+                check_relation_targets(&transaction, references.clone())?;
             }
             transaction.execute(
                 "INSERT INTO records (id, type, data, created_at, updated_at, locale, base_id, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1077,6 +1120,7 @@ impl Repository for SqliteRepository {
                 "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES (?1, 1, ?2, ?3)",
                 params![&id_clone, &data_json_clone, &now_clone],
             )?;
+            write_revision_references(&transaction, &id_clone, 1, &references)?;
                         if let Some(claims) = &claims {
                 write_slug_claims(&transaction, &id_clone, "record", None, "draft", claims)?;
             }
@@ -1148,7 +1192,7 @@ impl Repository for SqliteRepository {
                 hierarchy::check_cycle(&graph, &id_clone, &parent.target_id)?;
             }
             if !references.is_empty() {
-                check_relation_targets(&transaction, references)?;
+                check_relation_targets(&transaction, references.clone())?;
             }
             let (record_type, current_revision, next_revision): (String, i64, i64) = transaction.query_row(
                 "SELECT type, revision, (SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = ?1)
@@ -1173,6 +1217,7 @@ impl Repository for SqliteRepository {
                 "INSERT INTO record_revisions (record_id, revision, data, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![&id_clone, next_revision, &data_json_clone, &now_clone],
             )?;
+            write_revision_references(&transaction, &id_clone, next_revision, &references)?;
                         if let Some(claims) = &claims {
                 write_slug_claims(&transaction, &id_clone, "record", None, "draft", claims)?;
             }
@@ -1232,6 +1277,10 @@ impl Repository for SqliteRepository {
             }
             transaction.execute(
                 "DELETE FROM record_translations WHERE record_id = ?1",
+                params![&id],
+            )?;
+            transaction.execute(
+                "DELETE FROM record_revision_references WHERE record_id = ?1",
                 params![&id],
             )?;
             transaction.execute(
@@ -1601,6 +1650,10 @@ impl Repository for SqliteRepository {
             }
             transaction.execute(
                 "DELETE FROM record_translations WHERE record_id = ?1",
+                params![&id],
+            )?;
+            transaction.execute(
+                "DELETE FROM record_revision_references WHERE record_id = ?1",
                 params![&id],
             )?;
             transaction.execute(
@@ -2030,6 +2083,15 @@ impl Repository for SqliteRepository {
             sql.push_str(" AND r.locale = ?");
             args.push(Sql::Text(locale.clone()));
         }
+        if let Some((target_type, target_id)) = &select.references_to {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM record_revision_references ref
+                   WHERE ref.record_id = r.id AND ref.revision = r.published_revision
+                     AND ref.target_type = ? AND ref.target_id = ?)",
+            );
+            args.push(Sql::Text(target_type.clone()));
+            args.push(Sql::Text(target_id.clone()));
+        }
         match &select.sort {
             None => sql.push_str(" ORDER BY r.id ASC"),
             Some(sort) => {
@@ -2149,6 +2211,78 @@ impl Repository for SqliteRepository {
             Ok(true)
         })
         .await?
+    }
+
+    async fn replace_revision_references(
+        &self,
+        record_id: &str,
+        revision: i64,
+        references: &[RelationReference],
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let record_id = record_id.to_string();
+        let references = references.to_vec();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM record_revision_references WHERE record_id = ?1 AND revision = ?2",
+                params![&record_id, revision],
+            )?;
+            write_revision_references(&transaction, &record_id, revision, &references)?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn revision_rows_after(
+        &self,
+        after: Option<(&str, i64)>,
+        limit: usize,
+    ) -> Result<Vec<RevisionRow>, Box<dyn Error + Send + Sync>> {
+        let (after_id, after_revision) = match after {
+            Some((id, revision)) => (id.to_string(), revision),
+            None => (String::new(), -1),
+        };
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(
+                "SELECT v.record_id, r.type, v.revision, v.data FROM record_revisions v
+                 JOIN records r ON r.id = v.record_id
+                 WHERE (v.record_id, v.revision) > (?1, ?2)
+                 ORDER BY v.record_id, v.revision LIMIT ?3",
+            )?;
+            let rows =
+                statement.query_map(params![after_id, after_revision, limit as i64], |row| {
+                    let data: String = row.get(3)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        data,
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (record_id, record_type, revision, data) = row?;
+                out.push(RevisionRow {
+                    record_id,
+                    record_type,
+                    revision,
+                    data: serde_json::from_str(&data)?,
+                });
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(out)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
     async fn set_metadata(
@@ -4257,11 +4391,15 @@ impl Repository for SqliteRepository {
         expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
+        draft_references: &[RelationReference],
+        published_references: &[RelationReference],
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
+        let draft_references = draft_references.to_vec();
+        let published_references = published_references.to_vec();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -4273,8 +4411,10 @@ impl Repository for SqliteRepository {
                 &id,
                 expected_revision,
                 None,
-                &draft_json,
-                published_json.as_deref(),
+                (draft_json.as_str(), draft_references.as_slice()),
+                published_json
+                    .as_deref()
+                    .map(|json| (json, published_references.as_slice())),
                 &now,
             )?;
             if written {
@@ -4378,17 +4518,23 @@ impl Repository for SqliteRepository {
                         expected_published,
                         draft,
                         published,
+                        draft_references,
+                        published_references,
                     } => rewrite_record_in(
                         &transaction,
                         id,
                         *expected_revision,
                         Some(*expected_published),
-                        &serde_json::to_string(draft)?,
+                        (
+                            serde_json::to_string(draft)?.as_str(),
+                            draft_references.as_slice(),
+                        ),
                         published
                             .as_ref()
                             .map(serde_json::to_string)
                             .transpose()?
-                            .as_deref(),
+                            .as_deref()
+                            .map(|json| (json, published_references.as_slice())),
                         &now,
                     )?,
                 };
@@ -5244,7 +5390,14 @@ mod migration_rewrite_tests {
             .unwrap();
         let before = created.revision;
         assert!(repo
-            .rewrite_record_snapshots(&created.id, before, &json!({"title": "After"}), None)
+            .rewrite_record_snapshots(
+                &created.id,
+                before,
+                &json!({"title": "After"}),
+                None,
+                &[],
+                &[]
+            )
             .await
             .unwrap());
         let after = repo.read(&created.id).await.unwrap().unwrap();
@@ -5252,7 +5405,14 @@ mod migration_rewrite_tests {
         assert_eq!(after.data["title"], "After");
         // A second rewrite that still names the old revision is refused.
         assert!(!repo
-            .rewrite_record_snapshots(&created.id, before, &json!({"title": "Stale"}), None)
+            .rewrite_record_snapshots(
+                &created.id,
+                before,
+                &json!({"title": "Stale"}),
+                None,
+                &[],
+                &[]
+            )
             .await
             .unwrap());
     }
@@ -5289,7 +5449,9 @@ mod migration_rewrite_tests {
                 &created.id,
                 created.revision,
                 &json!({"title": "Migrated"}),
-                None
+                None,
+                &[],
+                &[],
             )
             .await
             .unwrap());
@@ -5300,7 +5462,9 @@ mod migration_rewrite_tests {
                 &created.id,
                 newer.revision,
                 &json!({"title": "Migrated"}),
-                None
+                None,
+                &[],
+                &[],
             )
             .await
             .unwrap());

@@ -2,6 +2,10 @@
 
 use crate::*;
 
+/// Metadata key and version of the relation reference index backfill.
+const REVISION_REFERENCES_METADATA_KEY: &str = "revision_references_version";
+const REVISION_REFERENCES_VERSION: &str = "1";
+
 impl ContentService {
     pub async fn create_draft(
         &self,
@@ -513,6 +517,56 @@ impl ContentService {
                     })
             })
             .collect()
+    }
+
+    /// Fills the relation reference index for revisions written before it existed. Runs once:
+    /// the metadata key records the version that finished, so later starts skip the scan.
+    /// Returns the number of revisions indexed.
+    pub async fn backfill_revision_references(&self) -> Result<usize, ApplicationError> {
+        const BATCH: usize = 500;
+        let stored = self
+            .repository
+            .get_metadata(REVISION_REFERENCES_METADATA_KEY)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        if stored.as_deref() == Some(REVISION_REFERENCES_VERSION) {
+            return Ok(0);
+        }
+        let mut indexed = 0;
+        let mut after: Option<(String, i64)> = None;
+        loop {
+            let rows = self
+                .repository
+                .revision_rows_after(
+                    after
+                        .as_ref()
+                        .map(|(id, revision)| (id.as_str(), *revision)),
+                    BATCH,
+                )
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for row in &rows {
+                let references = record_references(&self.registry, &row.record_type, &row.data);
+                self.repository
+                    .replace_revision_references(&row.record_id, row.revision, &references)
+                    .await
+                    .map_err(ApplicationError::Storage)?;
+                indexed += 1;
+            }
+            let Some(last) = rows.last() else { break };
+            if rows.len() < BATCH {
+                break;
+            }
+            after = Some((last.record_id.clone(), last.revision));
+        }
+        self.repository
+            .set_metadata(
+                REVISION_REFERENCES_METADATA_KEY,
+                REVISION_REFERENCES_VERSION,
+            )
+            .await
+            .map_err(ApplicationError::Storage)?;
+        Ok(indexed)
     }
 
     /// Gives every existing record and translation its slug claims. A unit that clashes

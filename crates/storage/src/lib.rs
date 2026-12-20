@@ -26,9 +26,20 @@ pub struct PublishedSelect {
     pub contains: Vec<(String, Value)>,
     /// Locale the record must have, compared with the record's locale column.
     pub locale: Option<String>,
+    /// `(target type, target id)`: the published revision must hold a relation to it.
+    pub references_to: Option<(String, String)>,
     pub sort: Option<PublishedSort>,
     pub limit: usize,
     pub offset: usize,
+}
+
+/// One stored revision of a record, as the reference index backfill reads it.
+#[derive(Debug, Clone)]
+pub struct RevisionRow {
+    pub record_id: String,
+    pub record_type: String,
+    pub revision: i64,
+    pub data: Value,
 }
 
 /// Sort on one stored field. A record without the field sorts first when ascending, last when
@@ -294,6 +305,10 @@ pub enum MigrationRewrite {
         expected_published: Option<i64>,
         draft: Value,
         published: Option<Value>,
+        /// Relation references of the rewritten draft and published data, as the application
+        /// reads them from those values.
+        draft_references: Vec<RelationReference>,
+        published_references: Vec<RelationReference>,
     },
     /// Every stored record of a type, trashed ones included, as the migration read them. A record
     /// created or removed since then would be missed by the migration, so it is refused.
@@ -313,7 +328,7 @@ pub struct AuditEvent {
     pub details: Value,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationReference {
     pub path: String,
     pub target_type: String,
@@ -852,6 +867,20 @@ pub trait Repository: Send + Sync {
         key: &str,
         value: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Replaces the relation references stored for one revision of a record, in one transaction.
+    async fn replace_revision_references(
+        &self,
+        record_id: &str,
+        revision: i64,
+        references: &[RelationReference],
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Up to `limit` stored revisions of every record, trashed ones included, after `after`
+    /// (record id, revision), in that order.
+    async fn revision_rows_after(
+        &self,
+        after: Option<(&str, i64)>,
+        limit: usize,
+    ) -> Result<Vec<RevisionRow>, Box<dyn Error + Send + Sync>>;
     async fn count_users(&self) -> Result<i64, Box<dyn Error + Send + Sync>>;
     async fn list_users(&self) -> Result<Vec<User>, Box<dyn Error + Send + Sync>>;
     async fn get_user_by_id(&self, id: &str) -> Result<Option<User>, Box<dyn Error + Send + Sync>>;
@@ -1177,6 +1206,8 @@ pub trait Repository: Send + Sync {
         expected_revision: i64,
         draft: &Value,
         published: Option<&Value>,
+        draft_references: &[RelationReference],
+        published_references: &[RelationReference],
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Rewrites a translation row's draft and published overlay snapshots in place
     /// during an explicit schema data migration (ADR 0016).
@@ -2702,6 +2733,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             expected_published: None,
             draft: json!({"title": "Renamed"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
@@ -2709,6 +2742,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             expected_published: None,
             draft: json!({"title": "Stale"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         },
     ];
     assert!(!repo.apply_migration(&applied, &stale).await.unwrap());
@@ -2725,6 +2760,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             expected_published: None,
             draft: json!({"title": "Renamed"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
@@ -2732,6 +2769,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             expected_published: None,
             draft: json!({"title": "Also renamed"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         },
     ];
     assert!(repo.apply_migration(&applied, &current).await.unwrap());

@@ -3933,7 +3933,8 @@ collections:
             limit: case.limit,
             offset: case.offset,
         };
-        let chosen = crate::service::read::plain_select(&items, &query(), legacy_map.as_ref());
+        let chosen =
+            crate::service::read::plain_select(&items, &query(), legacy_map.as_ref(), None);
         assert_eq!(
             chosen.is_some(),
             case.pushable,
@@ -4205,4 +4206,189 @@ collections:
         "the reference from article 231 was not listed"
     );
     assert_eq!(found[0].1, "author");
+}
+
+/// Published ids that reference `target`, from the pushed-down path or the in-memory path.
+async fn referencing_published(
+    service: &ContentService,
+    target: &str,
+    pushdown: bool,
+) -> Vec<String> {
+    let mut ids: Vec<String> = service
+        .query_published_with(
+            "articles",
+            crate::query::PublishedQuery {
+                legacy_filter: None,
+                predicates: &[],
+                locale: None,
+                references_id: Some(target),
+                sort: None,
+                limit: 100,
+                offset: 0,
+            },
+            pushdown,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|resolved| resolved.record.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The reference filter answered from the index lists what the in-memory path lists, and it
+/// follows publication: a draft edit counts only once published.
+#[tokio::test]
+async fn reference_filter_is_pushed_down_and_follows_publication() {
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    reference_filter_follows_publication(repository).await;
+}
+
+/// The same check on PostgreSQL, where the reference index is read through its own query.
+#[tokio::test]
+#[ignore = "requires PostgreSQL; run DATABASE_URL=... cargo test -p application -- --ignored"]
+async fn reference_filter_is_pushed_down_and_follows_publication_on_postgres() {
+    let connection = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        "host=localhost user=postgres password=postgres dbname=seder_test".to_string()
+    });
+    let repository = Arc::new(
+        storage::postgres::PostgresRepository::connect(&connection)
+            .await
+            .unwrap(),
+    );
+    reference_filter_follows_publication(repository).await;
+}
+
+async fn reference_filter_follows_publication(repository: Arc<dyn storage::Repository>) {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      author: {type: relation, to: authors}
+"#,
+        )
+        .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let ada = service
+        .create_draft("authors", json!({"name": "Ada"}))
+        .await
+        .unwrap();
+    let bob = service
+        .create_draft("authors", json!({"name": "Bob"}))
+        .await
+        .unwrap();
+    let first = service
+        .create_draft("articles", json!({"title": "First", "author": ada.id}))
+        .await
+        .unwrap();
+    let second = service
+        .create_draft("articles", json!({"title": "Second", "author": bob.id}))
+        .await
+        .unwrap();
+    // Left as a draft: must not be listed for anyone.
+    service
+        .create_draft("articles", json!({"title": "Third", "author": ada.id}))
+        .await
+        .unwrap();
+    for id in [&ada.id, &bob.id, &first.id, &second.id] {
+        assert!(service.publish(id).await.unwrap());
+    }
+
+    assert_eq!(
+        referencing_published(&service, &ada.id, true).await,
+        vec![first.id.clone()]
+    );
+    assert_eq!(
+        referencing_published(&service, &ada.id, true).await,
+        referencing_published(&service, &ada.id, false).await,
+    );
+
+    // A draft edit moves the reference, but the published list keeps the old answer.
+    service
+        .update_draft(&first.id, json!({"title": "First", "author": bob.id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        referencing_published(&service, &ada.id, true).await,
+        vec![first.id.clone()],
+        "an unpublished edit must not change the published answer"
+    );
+
+    assert!(service.publish(&first.id).await.unwrap());
+    assert!(referencing_published(&service, &ada.id, true)
+        .await
+        .is_empty());
+    let mut both = vec![first.id.clone(), second.id.clone()];
+    both.sort();
+    assert_eq!(referencing_published(&service, &bob.id, true).await, both);
+    assert_eq!(
+        referencing_published(&service, &bob.id, true).await,
+        referencing_published(&service, &bob.id, false).await,
+    );
+}
+
+/// A relation in a hidden field is not visible to the public, so no published record is listed
+/// for it, whichever path answers.
+#[tokio::test]
+async fn reference_filter_ignores_relations_in_hidden_fields() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      editor: {type: relation, to: authors}
+    permissions:
+      hidden_from_public: [editor]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let ada = service
+        .create_draft("authors", json!({"name": "Ada"}))
+        .await
+        .unwrap();
+    let article = service
+        .create_draft("articles", json!({"title": "Hidden", "editor": ada.id}))
+        .await
+        .unwrap();
+    assert!(service.publish(&ada.id).await.unwrap());
+    assert!(service.publish(&article.id).await.unwrap());
+
+    assert!(referencing_published(&service, &ada.id, true)
+        .await
+        .is_empty());
+    assert!(referencing_published(&service, &ada.id, false)
+        .await
+        .is_empty());
 }

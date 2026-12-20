@@ -660,8 +660,11 @@ impl ContentService {
         let uses_policy_localisation = self.registry.locales.is_some()
             && definition.localisation_policy().mode
                 != schema::localisation::LocalisationMode::Shared;
-        if pushdown && target.is_none() && !uses_policy_localisation {
-            if let Some(select) = plain_select(definition, &query, legacy_filter) {
+        if pushdown && !uses_policy_localisation {
+            let references_to = target
+                .as_ref()
+                .map(|record| (record.record_type.clone(), record.id.clone()));
+            if let Some(select) = plain_select(definition, &query, legacy_filter, references_to) {
                 return self.published_from_storage(record_type, &select).await;
             }
         }
@@ -808,6 +811,7 @@ pub(crate) fn plain_select(
     definition: &schema::RecordType,
     query: &PublishedQuery<'_>,
     legacy_filter: Option<&Map<String, Value>>,
+    references_to: Option<(String, String)>,
 ) -> Option<storage::PublishedSelect> {
     use crate::query::{Direction, Operator};
     let hidden = |name: &str| {
@@ -876,10 +880,21 @@ pub(crate) fn plain_select(
             })
         }
     };
+    // The index holds the references of the stored data. The public view drops hidden fields and
+    // fills fallbacks, so a type with either keeps its reference filter in memory.
+    let references_stored = definition.fields.values().all(|f| f.fallback().is_none())
+        && definition
+            .permissions
+            .as_ref()
+            .is_none_or(|p| p.hidden_from_public.is_empty());
+    if references_to.is_some() && !references_stored {
+        return None;
+    }
     Some(storage::PublishedSelect {
         equals,
         contains,
         locale: query.locale.map(str::to_string),
+        references_to,
         sort,
         limit: if matches_nothing {
             0
