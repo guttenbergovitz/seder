@@ -465,6 +465,13 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         }
         Err(error) => eprintln!("Warning: slug claim backfill failed: {error}"),
     }
+    // Revisions written before the relation reference index get their references here, once
+    // (the metadata gate skips later starts). An incomplete index would hide records from the
+    // reference filter, so a failure stops startup instead of serving a partial answer.
+    service
+        .backfill_revision_references()
+        .await
+        .map_err(|error| format!("relation reference index backfill failed: {error}"))?;
     let graphql_schema = build_schema(registry.clone(), service.clone());
 
     let admin_credentials = match (env::var("ADMIN_USERNAME"), env::var("ADMIN_PASSWORD")) {

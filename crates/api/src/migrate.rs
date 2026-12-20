@@ -194,7 +194,7 @@ pub async fn run_migrations(
                 applied_at: publication_clock()?.to_string(),
             };
             if !repository
-                .apply_migration(&applied, &staged.rewrites())
+                .apply_migration(&applied, &staged.rewrites(registry))
                 .await?
             {
                 return Err(changed_during_migration(&migration.id).into());
@@ -586,7 +586,7 @@ impl Staged {
 
     /// The writes that make the staged state real. Each translation rewrite bumps its record's
     /// revision, so a record rewrite expects the revision its translations leave behind.
-    fn rewrites(&self) -> Vec<MigrationRewrite> {
+    fn rewrites(&self, registry: &Registry) -> Vec<MigrationRewrite> {
         let mut rewrites = Vec::new();
         let mut bumps: HashMap<&str, i64> = HashMap::new();
         for translation in self.translations.iter().filter(|t| t.changed) {
@@ -601,6 +601,8 @@ impl Staged {
             });
         }
         for record in self.records.iter().filter(|r| r.changed) {
+            // The reference index follows the rewritten data, so each revision's references are
+            // read from the values being written.
             rewrites.push(MigrationRewrite::Record {
                 id: record.id.clone(),
                 expected_revision: record.revision
@@ -608,6 +610,18 @@ impl Staged {
                 expected_published: record.published_revision,
                 draft: record.draft.clone(),
                 published: record.published.clone(),
+                draft_references: application::record_references(
+                    registry,
+                    &record.record_type,
+                    &record.draft,
+                ),
+                published_references: record
+                    .published
+                    .as_ref()
+                    .map(|published| {
+                        application::record_references(registry, &record.record_type, published)
+                    })
+                    .unwrap_or_default(),
             });
         }
         // A record created or removed since the migration read the store would be missed, so
@@ -1069,6 +1083,8 @@ collections:
             expected_published,
             draft: json!({"title": "New"}),
             published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
         };
 
         // Unpublished between the read and the commit: refused, nothing recorded.
@@ -1124,6 +1140,8 @@ collections:
                         expected_published: None,
                         draft: json!({"title": "New"}),
                         published: None,
+                        draft_references: Vec::new(),
+                        published_references: Vec::new(),
                     },
                 ],
             )
