@@ -2653,6 +2653,58 @@ pub(crate) async fn verify_slug_claims(repo: &dyn Repository) {
 /// its slug against other records in the same locale, publish and unpublish move the
 /// published source, and trash keeps the draft claim.
 #[cfg(test)]
+pub(crate) async fn verify_translation_writes_refuse_trashed_records(repo: &dyn Repository) {
+    use serde_json::json;
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Base"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    repo.upsert_translation(
+        &record.id,
+        "pl",
+        &json!({"title": "Tytul"}),
+        Vec::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(repo
+        .publish_translation(&record.id, "pl", Vec::new(), None)
+        .await
+        .unwrap());
+    assert!(repo
+        .trash_checked(&record.id, None, None, Vec::new())
+        .await
+        .unwrap());
+
+    // A write that was read before the trash is refused, and the trashed translation keeps its text.
+    assert!(repo
+        .upsert_translation(
+            &record.id,
+            "pl",
+            &json!({"title": "Zmienione"}),
+            Vec::new(),
+            None
+        )
+        .await
+        .is_err());
+    assert!(!repo.unpublish_translation(&record.id, "pl").await.unwrap());
+    assert!(!repo.delete_translation(&record.id, "pl").await.unwrap());
+    let kept = repo
+        .get_translation(&record.id, "pl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.data["title"], "Tytul");
+}
+
+#[cfg(test)]
 pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
     use serde_json::json;
     fn claim(value: &str) -> Vec<SlugClaim> {
@@ -2753,7 +2805,24 @@ pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
         .expect_err("trashed record keeps its translation slug");
     assert!(held.downcast_ref::<SlugConflict>().is_some(), "{held}");
 
-    // Deleting the translation releases it.
+    // A trashed record's translation is not deleted, so its slug stays held.
+    assert!(!repo.delete_translation(&a.id, "pl").await.unwrap());
+    assert!(repo
+        .upsert_translation(
+            &c.id,
+            "pl",
+            &json!({"slug": "y"}),
+            Vec::new(),
+            Some(claim("y")),
+        )
+        .await
+        .is_err());
+
+    // Restoring the record and deleting the translation releases it.
+    assert!(repo
+        .restore_checked(&a.id, Vec::new(), false, None)
+        .await
+        .unwrap());
     assert!(repo.delete_translation(&a.id, "pl").await.unwrap());
     repo.upsert_translation(
         &c.id,
