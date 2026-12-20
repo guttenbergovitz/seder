@@ -809,11 +809,16 @@ pub trait Repository: Send + Sync {
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
     async fn get_metadata(&self, key: &str)
         -> Result<Option<String>, Box<dyn Error + Send + Sync>>;
-    async fn set_schema_checkpoint(
+    /// Writes the schema checkpoint (hash, definition and form settings) only if the stored
+    /// hash is still `expected` (`None` means no hash is stored). Returns `false`, and writes
+    /// nothing, when another instance has recorded a different schema since it was read.
+    async fn set_schema_checkpoint_if(
         &self,
+        expected: Option<&str>,
         hash: &str,
         definition: &str,
-    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+        forms: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn set_metadata(
         &self,
         key: &str,
@@ -2358,6 +2363,58 @@ pub(crate) async fn verify_reset_link_and_recovery_end_api_tokens(repo: &dyn Rep
             .unwrap()
             .is_none(),
         "recovery must end API tokens"
+    );
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_schema_checkpoint_compare_and_set(repo: &dyn Repository) {
+    // Starts from whatever the store holds, so it works on a shared database too.
+    let stored = repo.get_metadata("schema_hash").await.unwrap();
+    assert!(repo
+        .set_schema_checkpoint_if(stored.as_deref(), "h1", "{\"v\":1}", "[]")
+        .await
+        .unwrap());
+    // A checkpoint read from a state that is no longer stored is refused and writes nothing.
+    assert!(!repo
+        .set_schema_checkpoint_if(Some("never-stored"), "h2", "{\"v\":2}", "[\"x\"]")
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get_metadata("schema_hash").await.unwrap().as_deref(),
+        Some("h1")
+    );
+    assert_eq!(
+        repo.get_metadata("schema_forms").await.unwrap().as_deref(),
+        Some("[]")
+    );
+
+    assert!(repo
+        .set_schema_checkpoint_if(Some("h1"), "h2", "{\"v\":2}", "[\"x\"]")
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get_metadata("schema_hash").await.unwrap().as_deref(),
+        Some("h2")
+    );
+    assert_eq!(
+        repo.get_metadata("schema_definition")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("{\"v\":2}")
+    );
+    assert_eq!(
+        repo.get_metadata("schema_forms").await.unwrap().as_deref(),
+        Some("[\"x\"]")
+    );
+
+    assert!(!repo
+        .set_schema_checkpoint_if(Some("h1"), "h3", "{}", "[]")
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.get_metadata("schema_hash").await.unwrap().as_deref(),
+        Some("h2")
     );
 }
 

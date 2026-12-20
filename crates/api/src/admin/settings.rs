@@ -291,7 +291,13 @@ async fn save(
             Ok(())
         };
         if let Err(error) = publish_file() {
-            schema_change::checkpoint(repository, &state.content_registry).await?;
+            if let Err(rollback) =
+                schema_change::roll_back(repository, evaluation, &state.content_registry).await
+            {
+                return Err(
+                    format!("{error}; the schema checkpoint was not restored: {rollback}").into(),
+                );
+            }
             return Err(error);
         }
         Ok::<(), BoxError>(())
