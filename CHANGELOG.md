@@ -17,6 +17,11 @@ to the product contract.
 
 ### Fixed
 
+- Relation options in an editor list only the records the signed-in role may read. Before, a
+  role without read rights on the target type saw its labels.
+- The new-record drawer needs create rights on the type, like the create route.
+- The SEO preview needs read rights on the record whose id it is given, and that record must be
+  of the type in the URL. Before, any signed-in role could read a record's first publication date.
 - The video, embed and map lookups used by the editor now need a role that may read content, like
   the geocode lookup already did. Before, any signed-in role could fetch link metadata.
 - The MCP schema view keeps only listed keys at every field depth, including nested fields,

@@ -1479,6 +1479,104 @@ collections:
         assert!(!text.contains(SECRET), "MCP published read leaked: {text}");
     }
 
+    /// A role that may read articles but not one field must not get that field's value from
+    /// `get_record` or find the record by it in `search_records`. An editor sees both.
+    #[tokio::test]
+    async fn hidden_field_value_stays_out_of_mcp_record_tools_for_a_reader() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      internal_notes: {type: text}
+"#;
+        let (app, repo, editor_token, _viewer) = test_app_with(yaml).await;
+        save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let service = application::ContentService::new(registry, repo.clone());
+        let record = service
+            .create_draft(
+                "articles",
+                json!({"title": "Probe Title", "internal_notes": "Secret Note"}),
+            )
+            .await
+            .unwrap();
+
+        repo.upsert_role(storage::RoleDefinition {
+            slug: "reader".into(),
+            name: "Reader".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        let mut field_rules = std::collections::BTreeMap::new();
+        field_rules.insert("internal_notes".to_string(), storage::FieldAccess::Hidden);
+        repo.upsert_role_permission(storage::RolePermission {
+            role_slug: "reader".into(),
+            record_type: "articles".into(),
+            create_scope: storage::AccessScope::None,
+            read_scope: storage::AccessScope::All,
+            update_scope: storage::AccessScope::None,
+            delete_scope: storage::AccessScope::None,
+            publish_scope: storage::AccessScope::None,
+            approve_scope: storage::AccessScope::None,
+            request_review_scope: storage::AccessScope::None,
+            field_rules,
+        })
+        .await
+        .unwrap();
+        repo.create_user(&User {
+            email: None,
+            id: "u-reader".into(),
+            username: "reader".into(),
+            password_hash: "unused".into(),
+            role: Role::Custom("reader".into()),
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        let (_, reader_token) = auth::create_user_api_token(repo.as_ref(), "u-reader", "agent")
+            .await
+            .unwrap();
+
+        let get = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_record", "arguments": {"id": record.id}}});
+        let search = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "search_records", "arguments": {"type": "articles", "q": "Secret Note"}}});
+
+        let (_, reader_get) = mcp_call(&app, &reader_token, get.clone()).await;
+        let reader_get = reader_get.to_string();
+        assert!(
+            reader_get.contains("Probe Title"),
+            "reader lost the title: {reader_get}"
+        );
+        assert!(
+            !reader_get.contains("Secret Note"),
+            "hidden value via get_record: {reader_get}"
+        );
+
+        let (_, reader_search) = mcp_call(&app, &reader_token, search.clone()).await;
+        assert!(
+            !reader_search.to_string().contains(&record.id),
+            "search matched a hidden value: {reader_search}"
+        );
+
+        // Control: the editor sees the value through the same tool.
+        let (_, editor_get) = mcp_call(&app, &editor_token, get).await;
+        assert!(
+            editor_get.to_string().contains("Secret Note"),
+            "editor control: {editor_get}"
+        );
+    }
+
     async fn mcp_call(app: &Router, token: &str, body: Value) -> (StatusCode, Value) {
         let response = app
             .clone()

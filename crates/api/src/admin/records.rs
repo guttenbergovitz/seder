@@ -516,6 +516,13 @@ pub(super) async fn drawer_new_record(
     if editable_type(&state.registry, &record_type).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if !state
+        .service
+        .can_perform(&record_type, &session.role, Action::Create)
+        .await
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let prefill = query
         .filter
         .as_deref()
@@ -527,6 +534,7 @@ pub(super) async fn drawer_new_record(
         prefill.as_ref(),
         None,
         &session.role,
+        Some(&session.user_id),
         &session.csrf_token,
         &[],
         StatusCode::OK,
@@ -572,6 +580,7 @@ pub(super) async fn drawer_create_record(
             Some(&data),
             None,
             &session.role,
+            Some(&session.user_id),
             &session.csrf_token,
             &errors,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -592,6 +601,7 @@ pub(super) async fn drawer_create_record(
                     Some(&data),
                     None,
                     &session.role,
+                    Some(&session.user_id),
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -610,6 +620,7 @@ pub(super) async fn drawer_create_record(
                     Some(&record.data),
                     Some(&record.id),
                     &session.role,
+                    Some(&session.user_id),
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -652,6 +663,7 @@ pub(super) async fn drawer_edit_record(
         Some(&record.data),
         Some(&record.id),
         &session.role,
+        Some(&session.user_id),
         &session.csrf_token,
         &[],
         StatusCode::OK,
@@ -713,6 +725,7 @@ pub(super) async fn drawer_update_record(
             Some(&data),
             Some(&existing.id),
             &session.role,
+            Some(&session.user_id),
             &session.csrf_token,
             &errors,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -729,6 +742,7 @@ pub(super) async fn drawer_update_record(
                     Some(&data),
                     Some(&existing.id),
                     &session.role,
+                    Some(&session.user_id),
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -747,6 +761,7 @@ pub(super) async fn drawer_update_record(
                     Some(&record.data),
                     Some(&record.id),
                     &session.role,
+                    Some(&session.user_id),
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,

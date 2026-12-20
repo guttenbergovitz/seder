@@ -321,6 +321,19 @@ pub(super) async fn preview_seo(
         .get("__seo_record_id")
         .map(String::as_str)
         .filter(|id| !id.is_empty());
+    // A record id only adds the record's first publication date to the preview, so the caller
+    // must be allowed to read that record and it must be of this type.
+    if let Some(id) = id {
+        match state.service.preview(id).await {
+            Ok(Some(record)) if record.record_type == record_type => {
+                if !super::records::record_is_readable(&state, &session, &record).await {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+            }
+            Ok(_) => return StatusCode::NOT_FOUND.into_response(),
+            Err(error) => return internal_error(error),
+        }
+    }
     let (data, _) = record_data(&state.registry, &record_type, &form.fields);
     match state.service.preview_seo(&record_type, id, data).await {
         Ok(Some(preview)) => ([(header::CACHE_CONTROL, "no-store")], Json(preview)).into_response(),
