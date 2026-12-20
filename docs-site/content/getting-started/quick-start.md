@@ -45,7 +45,7 @@ live counts from your schema and links to:
 
 The database is created at `./data/seder.db` unless you set `DATABASE_URL`.
 
-![The Overview page after the first sign-in, with counts, items that need attention and collections](/screenshots/dashboard.png)
+{{ screenshot(src="dashboard.png", alt="The Overview page after the first sign-in, with counts, items that need attention and collections") }}
 
 ## Run with Docker Compose and PostgreSQL
 

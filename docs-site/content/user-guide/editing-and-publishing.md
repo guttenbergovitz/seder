@@ -19,7 +19,7 @@ work, and reports the same messages the API would return on save. See [Field typ
 
 ## Saving and publishing
 
-![An article open in the editor, with the Publishing panel on the right showing Published status and the Schedule and Manage publication actions](/screenshots/editor.png)
+{{ screenshot(src="editor.png", alt="An article open in the editor, with the Publishing panel on the right showing Published status and the Schedule and Manage publication actions") }}
 
 | Action | Button | Effect |
 | --- | --- | --- |
