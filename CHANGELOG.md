@@ -69,6 +69,10 @@ to the product contract.
   written, since the import cannot grant the approval.
 ### Added
 
+- Content import checks translation overlays the way saving them does. A fields-mode overlay is
+  validated merged over its base, so a required shared field no longer makes a valid bundle fail.
+  An overlay that sets a shared field, an unsupported or default locale, or a translation of a
+  shared-mode type is refused in the dry run and in a real import.
 - Administrators can see recent webhook and form-notification deliveries at Settings → Webhook
   deliveries: status, attempts and the last error. Payloads, signatures and target URLs are not
   shown (ADR 0091).
