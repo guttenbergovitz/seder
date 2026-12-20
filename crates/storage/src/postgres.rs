@@ -3117,27 +3117,26 @@ impl Repository for PostgresRepository {
                 &[&role_slug],
             )
             .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let rules_json: String = row.get(9);
-                let field_rules: BTreeMap<String, FieldAccess> =
-                    serde_json::from_str(&rules_json).unwrap_or_default();
-                RolePermission {
-                    role_slug: row.get(0),
-                    record_type: row.get(1),
-                    create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
-                    read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
-                    update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
-                    delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
-                    publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
-                    approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
-                    request_review_scope: AccessScope::parse(&row.get::<_, String>(8))
-                        .unwrap_or_default(),
-                    field_rules,
-                }
-            })
-            .collect())
+        let mut permissions = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rules_json: String = row.get(9);
+            // A stored rule set that does not parse must refuse the role, not drop its field rules.
+            let field_rules: BTreeMap<String, FieldAccess> = serde_json::from_str(&rules_json)?;
+            permissions.push(RolePermission {
+                role_slug: row.get(0),
+                record_type: row.get(1),
+                create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
+                read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
+                update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
+                delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
+                publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
+                approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
+                request_review_scope: AccessScope::parse(&row.get::<_, String>(8))
+                    .unwrap_or_default(),
+                field_rules,
+            });
+        }
+        Ok(permissions)
     }
 
     async fn get_role_permission(
@@ -3155,23 +3154,23 @@ impl Repository for PostgresRepository {
                 &[&role_slug, &record_type],
             )
             .await?;
-        Ok(row.map(|row| {
-            let rules_json: String = row.get(9);
-            let field_rules: BTreeMap<String, FieldAccess> =
-                serde_json::from_str(&rules_json).unwrap_or_default();
-            RolePermission {
-                role_slug: row.get(0),
-                record_type: row.get(1),
-                create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
-                read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
-                update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
-                delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
-                publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
-                approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
-                request_review_scope: AccessScope::parse(&row.get::<_, String>(8))
-                    .unwrap_or_default(),
-                field_rules,
-            }
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let rules_json: String = row.get(9);
+        // A stored rule set that does not parse must refuse the role, not drop its field rules.
+        let field_rules: BTreeMap<String, FieldAccess> = serde_json::from_str(&rules_json)?;
+        Ok(Some(RolePermission {
+            role_slug: row.get(0),
+            record_type: row.get(1),
+            create_scope: AccessScope::parse(&row.get::<_, String>(2)).unwrap_or_default(),
+            read_scope: AccessScope::parse(&row.get::<_, String>(3)).unwrap_or_default(),
+            update_scope: AccessScope::parse(&row.get::<_, String>(4)).unwrap_or_default(),
+            delete_scope: AccessScope::parse(&row.get::<_, String>(5)).unwrap_or_default(),
+            publish_scope: AccessScope::parse(&row.get::<_, String>(6)).unwrap_or_default(),
+            approve_scope: AccessScope::parse(&row.get::<_, String>(7)).unwrap_or_default(),
+            request_review_scope: AccessScope::parse(&row.get::<_, String>(8)).unwrap_or_default(),
+            field_rules,
         }))
     }
 
@@ -4284,6 +4283,52 @@ mod tests {
     async fn references_prevent_concurrent_deletion_across_connections() {
         let (writer, deleter) = test_repo_pair().await;
         crate::verify_reference_guard_across_connections(&writer, &deleter).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn corrupt_field_rules_refuse_the_role_instead_of_dropping_them() {
+        let repo = test_repo().await;
+        let now = PostgresRepository::now().unwrap();
+        repo.upsert_role(RoleDefinition {
+            slug: "editor-lite".into(),
+            name: "Editor lite".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        repo.upsert_role_permission(RolePermission {
+            role_slug: "editor-lite".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::All,
+            read_scope: AccessScope::All,
+            update_scope: AccessScope::All,
+            delete_scope: AccessScope::None,
+            publish_scope: AccessScope::None,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: BTreeMap::from([("salary".to_string(), FieldAccess::Hidden)]),
+        })
+        .await
+        .unwrap();
+        repo.pool
+            .get()
+            .await
+            .execute(
+                "UPDATE role_permissions SET field_rules = '{\"salary\": \"hiden\"}' WHERE role_slug = 'editor-lite'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(repo
+            .get_role_permission("editor-lite", "articles")
+            .await
+            .is_err());
+        assert!(repo.list_role_permissions("editor-lite").await.is_err());
     }
 
     #[tokio::test]

@@ -3197,8 +3197,12 @@ impl Repository for SqliteRepository {
             )?;
             let rows = stmt.query_map([&role_slug], |row| {
                 let rules_json: String = row.get(9)?;
-                let field_rules: BTreeMap<String, FieldAccess> =
-                    serde_json::from_str(&rules_json).unwrap_or_default();
+                // A stored rule set that does not parse must refuse the role, not drop its
+                // field rules: dropped rules would expose hidden fields.
+                let field_rules: BTreeMap<String, FieldAccess> = serde_json::from_str(&rules_json)
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(error))
+                    })?;
                 Ok(RolePermission {
                     role_slug: row.get(0)?,
                     record_type: row.get(1)?,
@@ -3239,7 +3243,10 @@ impl Repository for SqliteRepository {
                     |row| {
                         let rules_json: String = row.get(9)?;
                         let field_rules: BTreeMap<String, FieldAccess> =
-                            serde_json::from_str(&rules_json).unwrap_or_default();
+                            serde_json::from_str(&rules_json)
+                                .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(error))
+                    })?;
                         Ok(RolePermission {
                             role_slug: row.get(0)?,
                             record_type: row.get(1)?,
@@ -4237,6 +4244,61 @@ mod tests {
 
     async fn test_repo() -> SqliteRepository {
         SqliteRepository::connect(":memory:").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn corrupt_field_rules_refuse_the_role_instead_of_dropping_them() {
+        let repo = test_repo().await;
+        let now = SqliteRepository::now().unwrap();
+        repo.upsert_role(RoleDefinition {
+            slug: "editor-lite".into(),
+            name: "Editor lite".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        repo.upsert_role_permission(RolePermission {
+            role_slug: "editor-lite".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::All,
+            read_scope: AccessScope::All,
+            update_scope: AccessScope::All,
+            delete_scope: AccessScope::None,
+            publish_scope: AccessScope::None,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: BTreeMap::from([("salary".to_string(), FieldAccess::Hidden)]),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.get_role_permission("editor-lite", "articles")
+                .await
+                .unwrap()
+                .unwrap()
+                .field_rules
+                .get("salary"),
+            Some(&FieldAccess::Hidden)
+        );
+
+        // A value that no longer parses must not turn into "no field rules".
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE role_permissions SET field_rules = '{\"salary\": \"hiden\"}' WHERE role_slug = 'editor-lite'",
+                [],
+            )
+            .unwrap();
+        assert!(repo
+            .get_role_permission("editor-lite", "articles")
+            .await
+            .is_err());
+        assert!(repo.list_role_permissions("editor-lite").await.is_err());
     }
 
     #[tokio::test]
