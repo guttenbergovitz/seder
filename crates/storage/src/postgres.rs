@@ -1423,6 +1423,74 @@ impl Repository for PostgresRepository {
         Ok(changed == 1)
     }
 
+    async fn request_review_state(
+        &self,
+        review: &ReviewState,
+        expected: Option<&ReviewState>,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut conn = self.pool.get().await;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let revision = review.revision as i32;
+        let status = review.status.as_str();
+        let changed = match expected {
+            None => {
+                transaction
+                    .execute(
+                        "INSERT INTO record_reviews
+                            (record_id, revision, status, requested_by, decided_by, note, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7)
+                         ON CONFLICT (record_id) DO NOTHING",
+                        &[
+                            &review.record_id,
+                            &revision,
+                            &status,
+                            &review.requested_by,
+                            &review.decided_by,
+                            &review.note,
+                            &review.updated_at,
+                        ],
+                    )
+                    .await?
+            }
+            Some(expected) => {
+                let expected_revision = expected.revision as i32;
+                let expected_status = expected.status.as_str();
+                transaction
+                    .execute(
+                        "UPDATE record_reviews SET
+                            revision = $2, status = $3, requested_by = $4, decided_by = $5,
+                            note = $6, updated_at = $7
+                         WHERE record_id = $1 AND revision = $8 AND status = $9 AND updated_at = $10",
+                        &[
+                            &review.record_id,
+                            &revision,
+                            &status,
+                            &review.requested_by,
+                            &review.decided_by,
+                            &review.note,
+                            &review.updated_at,
+                            &expected_revision,
+                            &expected_status,
+                            &expected.updated_at,
+                        ],
+                    )
+                    .await?
+            }
+        };
+        if changed == 1 {
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(changed == 1)
+    }
+
     async fn set_review_state(
         &self,
         review: &ReviewState,
@@ -4225,6 +4293,7 @@ mod tests {
         crate::check_discard_drops_only_the_scheduled_publish(&test_repo().await).await;
         crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
         crate::check_publish_needs_approval_at_write(&test_repo().await).await;
+        crate::check_request_review_is_conditional(&test_repo().await).await;
     }
 
     #[tokio::test]

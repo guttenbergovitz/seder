@@ -662,6 +662,14 @@ pub trait Repository: Send + Sync {
         review: &ReviewState,
         outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Writes a new request only while the stored review still equals `expected` (`None`: no
+    /// review stored). Returns `false` when the stored review changed since it was read.
+    async fn request_review_state(
+        &self,
+        review: &ReviewState,
+        expected: Option<&ReviewState>,
+        outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Writes a decision only while the stored review is still waiting at the same
     /// revision. Returns `false` when another decision or a new request got there first.
     async fn decide_review_state(
@@ -1692,6 +1700,64 @@ pub(crate) async fn check_publish_needs_approval_at_write(repo: &dyn Repository)
     assert_eq!(
         repo.read_published(id).await.unwrap().unwrap().data,
         json!({"title": "Second"})
+    );
+}
+
+/// A request is written only while the review it was based on is still stored, so a decision
+/// made after the request read the review is not overwritten by it.
+#[cfg(test)]
+pub(crate) async fn check_request_review_is_conditional(repo: &dyn Repository) {
+    let waiting = ReviewState {
+        record_id: "rec-request".into(),
+        revision: 3,
+        status: ReviewStatus::InReview,
+        requested_by: Some("author".into()),
+        decided_by: None,
+        note: None,
+        updated_at: "10".into(),
+    };
+    // No review stored yet: the first request lands, a second one that also expected none does not.
+    assert!(repo
+        .request_review_state(&waiting, None, Vec::new())
+        .await
+        .unwrap());
+    assert!(!repo
+        .request_review_state(&waiting, None, Vec::new())
+        .await
+        .unwrap());
+
+    // A request that read `waiting` and an approval that lands before the request writes:
+    // the stale request is refused and the approval stands.
+    let mut approved = waiting.clone();
+    approved.status = ReviewStatus::Approved;
+    approved.decided_by = Some("editor".into());
+    approved.updated_at = "11".into();
+    assert!(repo
+        .decide_review_state(&approved, Vec::new())
+        .await
+        .unwrap());
+    let mut again = waiting.clone();
+    again.updated_at = "12".into();
+    assert!(!repo
+        .request_review_state(&again, Some(&waiting), Vec::new())
+        .await
+        .unwrap());
+    let stored = repo.review_state("rec-request").await.unwrap().unwrap();
+    assert_eq!(stored.status, ReviewStatus::Approved);
+    assert_eq!(stored.decided_by.as_deref(), Some("editor"));
+
+    // Read again after the decision: the request lands and replaces it.
+    assert!(repo
+        .request_review_state(&again, Some(&approved), Vec::new())
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.review_state("rec-request")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ReviewStatus::InReview
     );
 }
 
