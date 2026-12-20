@@ -306,7 +306,7 @@ impl ContentService {
                             .map_err(record_write_error)
                             .and_then(|applied| {
                                 if applied || !require_approval {
-                                    Ok(())
+                                    Ok(applied)
                                 } else {
                                     Err(ApplicationError::ReviewRequired)
                                 }
@@ -315,9 +315,26 @@ impl ContentService {
                     (Err(error), _) | (_, Err(error)) => Err(error),
                 };
                 let message = match result {
-                    Ok(()) => {
-                        // The mirror and webhooks follow scheduled changes like any other.
+                    // Superseded by a newer schedule or change: nothing applied, nothing to index.
+                    Ok(false) => continue,
+                    Ok(true) => {
+                        // Search and the mirror follow scheduled changes like any other: the
+                        // published index must match what is live, and the mirror must notice.
                         if let Ok(Some(record)) = self.repository.read(&action.id).await {
+                            let base_locale = self.base_search_locale(&record).to_string();
+                            if action.expires {
+                                let _ = self
+                                    .repository
+                                    .delete_search_document(
+                                        &record.id,
+                                        Some(SearchScope::Published),
+                                        Some(base_locale.as_str()),
+                                    )
+                                    .await;
+                            } else {
+                                self.index_record(&record, SearchScope::Published).await;
+                                self.index_record(&record, SearchScope::Draft).await;
+                            }
                             let verb = if action.expires { "expire" } else { "publish" };
                             self.notify_change(format!(
                                 "content({}): scheduled {verb} {}",

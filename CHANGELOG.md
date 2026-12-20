@@ -24,6 +24,9 @@ to the product contract.
   approval withdrawn after the due list was read no longer lets the revision go live.
 ### Added
 
+- Scheduled publishes and expiries update the search index, so a scheduled publish is found by
+  search and a scheduled expiry is no longer found in the published index. The mirror follows only
+  changes that actually applied.
 - Administrators can see recent webhook and form-notification deliveries at Settings → Webhook
   deliveries: status, attempts and the last error. Payloads, signatures and target URLs are not
   shown (ADR 0091).

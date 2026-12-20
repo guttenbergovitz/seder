@@ -82,6 +82,88 @@ collections:
 }
 
 #[tokio::test]
+async fn scheduled_publish_and_expiry_keep_the_published_search_index_in_step() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft("articles", json!({"title": "Harbourlight"}))
+        .await
+        .unwrap();
+    service
+        .change_schedule(
+            &article.id,
+            ScheduleChange {
+                version: 0,
+                revision: article.revision,
+                publish_at: Some(200),
+                unpublish_at: None,
+            },
+            100,
+        )
+        .await
+        .unwrap();
+    let search = |scope| service.search("Harbourlight", Some("articles"), None, scope, false, 10);
+    assert!(search(storage::SearchScope::Published)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A scheduled publish puts the record in the published index, as a manual publish does.
+    service.apply_due_schedules(200).await.unwrap();
+    assert_eq!(
+        search(storage::SearchScope::Published).await.unwrap().len(),
+        1
+    );
+
+    // A scheduled expiry takes it out again; the draft index keeps it.
+    let version = service
+        .repository()
+        .publication(std::slice::from_ref(&article.id))
+        .await
+        .unwrap()
+        .remove(&article.id)
+        .unwrap()
+        .schedule
+        .version;
+    service
+        .change_schedule(
+            &article.id,
+            ScheduleChange {
+                version,
+                revision: article.revision,
+                publish_at: None,
+                unpublish_at: Some(300),
+            },
+            210,
+        )
+        .await
+        .unwrap();
+    service.apply_due_schedules(300).await.unwrap();
+    assert!(search(storage::SearchScope::Published)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(search(storage::SearchScope::Draft).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn stale_saved_revision_cannot_be_published() {
     let registry =
         Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
