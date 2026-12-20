@@ -3339,8 +3339,12 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        // FOR SHARE: a trash of this record waits for this write, and a trashed record is refused.
         let exists = transaction
-            .query_opt("SELECT 1 FROM records WHERE id = $1", &[&record_id])
+            .query_opt(
+                "SELECT 1 FROM records WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+                &[&record_id],
+            )
             .await?
             .is_some();
         if !exists {
@@ -3421,23 +3425,36 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let changed = transaction
-            .execute(
-                "UPDATE record_translations
-                 SET published_revision = NULL,
-                     published_data = NULL,
-                     updated_at = $3
-                 WHERE record_id = $1 AND locale = $2",
-                &[&record_id, &locale, &now],
+        let live = transaction
+            .query_opt(
+                "SELECT 1 FROM records WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+                &[&record_id],
             )
-            .await?;
-        transaction
-            .execute(
-                "DELETE FROM slug_claims
-                 WHERE record_id = $1 AND scope = 'translation' AND locale = $2 AND source = 'published'",
-                &[&record_id, &locale],
-            )
-            .await?;
+            .await?
+            .is_some();
+        let changed = if live {
+            transaction
+                .execute(
+                    "UPDATE record_translations
+                     SET published_revision = NULL,
+                         published_data = NULL,
+                         updated_at = $3
+                     WHERE record_id = $1 AND locale = $2",
+                    &[&record_id, &locale, &now],
+                )
+                .await?
+        } else {
+            0
+        };
+        if changed > 0 {
+            transaction
+                .execute(
+                    "DELETE FROM slug_claims
+                     WHERE record_id = $1 AND scope = 'translation' AND locale = $2 AND source = 'published'",
+                    &[&record_id, &locale],
+                )
+                .await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -3453,18 +3470,32 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let changed = transaction
-            .execute(
-                "DELETE FROM record_translations WHERE record_id = $1 AND locale = $2",
-                &[&record_id, &locale],
+        // FOR SHARE: a trash of this record waits for this delete; a trashed record keeps its translations.
+        let live = transaction
+            .query_opt(
+                "SELECT 1 FROM records WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+                &[&record_id],
             )
-            .await?;
-        transaction
-            .execute(
-                "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
-                &[&record_id, &locale],
-            )
-            .await?;
+            .await?
+            .is_some();
+        let changed = if live {
+            transaction
+                .execute(
+                    "DELETE FROM record_translations WHERE record_id = $1 AND locale = $2",
+                    &[&record_id, &locale],
+                )
+                .await?
+        } else {
+            0
+        };
+        if changed > 0 {
+            transaction
+                .execute(
+                    "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
+                    &[&record_id, &locale],
+                )
+                .await?;
+        }
         transaction.commit().await?;
         Ok(changed > 0)
     }
@@ -4522,6 +4553,13 @@ mod tests {
         assert_eq!(hash.as_deref(), Some("def456"));
         assert_eq!(definition.as_deref(), Some("{}"));
         crate::verify_schema_checkpoint_compare_and_set(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn translation_writes_refuse_trashed_records() {
+        let repo = test_repo().await;
+        crate::verify_translation_writes_refuse_trashed_records(&repo).await;
     }
 
     #[tokio::test]

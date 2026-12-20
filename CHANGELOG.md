@@ -8,6 +8,7 @@ to the product contract.
 
 ### Fixed
 
+- A translation save, publish, unpublish or delete that races with a trash of its record is refused, so a trashed record's translations are no longer edited or deleted. The check is in the storage write, in the same transaction, on both SQLite and PostgreSQL.
 - A migration that converts a number to an integer refuses a fraction and a value outside the 64-bit integer range. Before, `1.5` became `1` and a huge value saturated, and the migration was recorded as applied.
 
 ## [0.50.0] - 2026-12-20

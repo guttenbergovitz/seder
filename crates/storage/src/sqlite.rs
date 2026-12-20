@@ -3455,9 +3455,10 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A trashed record is not editable: its translations stay as they were in the trash.
             let exists: bool = transaction
                 .query_row(
-                    "SELECT 1 FROM records WHERE id = ?1",
+                    "SELECT 1 FROM records WHERE id = ?1 AND deleted_at IS NULL",
                     [&record_id],
                     |_| Ok(true),
                 )
@@ -3550,14 +3551,18 @@ impl Repository for SqliteRepository {
                  SET published_revision = NULL,
                      published_data = NULL,
                      updated_at = ?3
-                 WHERE record_id = ?1 AND locale = ?2",
+                 WHERE record_id = ?1 AND locale = ?2
+                   AND EXISTS (SELECT 1 FROM records r
+                               WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
                 params![&record_id, &locale, &now],
             )?;
-            transaction.execute(
-                "DELETE FROM slug_claims
-                 WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2 AND source = 'published'",
-                params![&record_id, &locale],
-            )?;
+            if affected > 0 {
+                transaction.execute(
+                    "DELETE FROM slug_claims
+                     WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2 AND source = 'published'",
+                    params![&record_id, &locale],
+                )?;
+            }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
         })
@@ -3578,14 +3583,20 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A trashed record keeps its translations and their claims for a restore.
             let affected = transaction.execute(
-                "DELETE FROM record_translations WHERE record_id = ?1 AND locale = ?2",
+                "DELETE FROM record_translations
+                 WHERE record_id = ?1 AND locale = ?2
+                   AND EXISTS (SELECT 1 FROM records r
+                               WHERE r.id = record_translations.record_id AND r.deleted_at IS NULL)",
                 params![&record_id, &locale],
             )?;
-            transaction.execute(
-                "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
-                params![&record_id, &locale],
-            )?;
+            if affected > 0 {
+                transaction.execute(
+                    "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
+                    params![&record_id, &locale],
+                )?;
+            }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(affected > 0)
         })
@@ -4527,6 +4538,11 @@ mod tests {
         // Original key unchanged
         let result = repo.get_metadata("schema_hash").await.unwrap();
         assert_eq!(result, Some("def456".to_string()));
+    }
+
+    #[tokio::test]
+    async fn translation_writes_refuse_trashed_records() {
+        crate::verify_translation_writes_refuse_trashed_records(&test_repo().await).await;
     }
 
     #[tokio::test]
