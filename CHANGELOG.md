@@ -16,6 +16,7 @@ to the product contract.
 
 ### Fixed
 
+- The unused storage query `list_filtered` is removed. Its SQLite version put filter keys into the SQL text, which is unsafe for any key that is not a plain name. Nothing called it.
 - CI actions are pinned to commit SHAs. The docs workflow checks the Zola 0.22.1 archive against its SHA-256 before it unpacks it. Pages and OIDC permissions now belong only to the deploy job, so pull requests no longer receive them. Pull request runs no longer save the Rust cache over the one main uses.
 - A schema document whose YAML aliases expand past 2,000,000 nodes is refused before the copies are built. One large anchor referenced a thousand times used to expand to millions of nodes. Ordinary aliases and tags still parse.
 - A schema import chain deeper than 64 files, or a schema loading more than 512 files, is refused with an error. A chain of a thousand imports used to overflow the stack and stop the server process. A file over 16 MiB is refused from its size, before it is read.

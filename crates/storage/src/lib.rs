@@ -15,12 +15,6 @@ pub use auth::{
 pub use hierarchy::{HierarchyCycle, HierarchyParent};
 pub use schedule::{DuePublication, Schedule, ScheduleChange};
 
-#[derive(Debug, Clone)]
-pub struct SortOptions {
-    pub field: String,
-    pub ascending: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     pub id: String,
@@ -806,14 +800,6 @@ pub trait Repository: Send + Sync {
     async fn list(
         &self,
         record_type: &str,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
-    async fn list_filtered(
-        &self,
-        record_type: &str,
-        filter: Option<&Value>,
-        sort: Option<&SortOptions>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
