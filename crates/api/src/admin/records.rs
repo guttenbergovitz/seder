@@ -10,6 +10,13 @@ pub(super) async fn singleton_editor(
     if !state.registry.singletons.contains_key(&record_type) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    if !policy.scope_for(Action::Read).allows_any() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     match state.service.draft_records(&record_type, 2, 0).await {
         Ok(records) if records.len() > 1 => (
             StatusCode::CONFLICT,

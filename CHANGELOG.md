@@ -17,6 +17,8 @@ to the product contract.
 
 ### Fixed
 
+- The singleton editor needs read rights on the singleton, like the collection editor. The design-system
+  page needs a signed-in user (it is enabled only with `ENABLE_COMPONENT_CATALOGUE=1`).
 - Relation options in an editor list only the records the signed-in role may read. Before, a
   role without read rights on the target type saw its labels.
 - The new-record drawer needs create rights on the type, like the create route.
