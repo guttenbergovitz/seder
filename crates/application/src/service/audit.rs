@@ -38,6 +38,18 @@ impl ContentService {
     }
 
     /// Lists recent audit events in reverse chronological order.
+    /// Most recent webhook and form-notification deliveries, newest first, for the
+    /// administrator's delivery history (ADR 0091).
+    pub async fn list_webhook_deliveries(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<storage::WebhookDelivery>, ApplicationError> {
+        self.repository
+            .recent_webhook_deliveries(limit)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
     pub async fn list_audit_events(
         &self,
         limit: usize,

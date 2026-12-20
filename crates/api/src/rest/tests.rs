@@ -4104,6 +4104,108 @@ async fn list_pages_report_has_next_at_the_last_page() {
     assert_eq!(last["meta"]["has_next"], false);
 }
 
+/// A role that may read every draft but has no right to a hidden field gets no value of that
+/// field over REST. The administrator control reads the same draft and sees the value.
+#[tokio::test]
+async fn hidden_field_value_stays_out_of_rest_drafts_for_a_role_without_the_field() {
+    let (app, repo, admin_token, _editor_token, _viewer_token) = setup().await;
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reader".to_string(),
+        name: "Reader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let mut field_rules = std::collections::BTreeMap::new();
+    field_rules.insert("priority".to_string(), storage::FieldAccess::Hidden);
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "reader".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::None,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules,
+    })
+    .await
+    .unwrap();
+    repo.create_user(&User {
+        email: None,
+        id: "u-reader".to_string(),
+        username: "reader".to_string(),
+        password_hash: "unused".to_string(),
+        role: Role::Custom("reader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let (_, reader_token) = auth::create_user_api_token(repo.as_ref(), "u-reader", "rest")
+        .await
+        .unwrap();
+
+    const SECRET: i64 = 7731;
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"data":{{"title":"Visible","priority":{SECRET}}}}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let uri = format!("/api/v1/content/articles/{id}?draft=true");
+
+    // Control: the administrator reads the draft and sees the value.
+    let (status, _, admin_view) = send_json(
+        &app,
+        Request::builder()
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        admin_view["data"]["priority"], SECRET,
+        "control missing the value"
+    );
+
+    let (status, _, reader_view) = send_json(
+        &app,
+        Request::builder()
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {reader_token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "reader refused on a draft it may read"
+    );
+    assert!(
+        reader_view["data"].get("priority").is_none(),
+        "hidden value reached the reader: {reader_view}"
+    );
+}
+
 /// A page of the largest allowed size reports `has_next` when more records follow. The page
 /// is fetched one row longer than requested, so the storage cap must allow that row.
 #[tokio::test]

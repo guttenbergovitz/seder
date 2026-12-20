@@ -46,6 +46,7 @@ pub(super) async fn editor_response(
     let policy = state.service.resolve_policy(record_type, role).await;
     editor_response_inner(
         state,
+        role,
         record_type,
         data,
         record_id,
@@ -62,6 +63,7 @@ pub(super) async fn editor_response(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn editor_response_with_policy(
     state: &AppState,
+    role: &Role,
     record_type: &str,
     data: Option<&Value>,
     record_id: Option<&str>,
@@ -73,6 +75,7 @@ pub(super) async fn editor_response_with_policy(
 ) -> Response {
     editor_response_inner(
         state,
+        role,
         record_type,
         data,
         record_id,
@@ -101,6 +104,7 @@ pub(super) async fn editor_response_with_schedule(
     let policy = state.service.resolve_policy(record_type, role).await;
     editor_response_inner(
         state,
+        role,
         record_type,
         data,
         record_id,
@@ -117,6 +121,7 @@ pub(super) async fn editor_response_with_schedule(
 #[allow(clippy::too_many_arguments)]
 async fn editor_response_inner(
     state: &AppState,
+    role: &Role,
     record_type: &str,
     data: Option<&Value>,
     record_id: Option<&str>,
@@ -127,7 +132,7 @@ async fn editor_response_inner(
     policy: Option<&TypePolicy>,
     viewer: Option<&str>,
 ) -> Response {
-    let mut datalists = match relation_datalists(state, record_type).await {
+    let mut datalists = match relation_datalists(state, role, viewer, record_type).await {
         Ok(datalists) => datalists,
         Err(error) => return internal_error(error),
     };
@@ -220,6 +225,7 @@ async fn editor_response_inner(
         [(header::CACHE_CONTROL, "no-store")],
         Html(render_editor_with_policy(
             &state.registry,
+            role,
             record_type,
             data,
             record_id.map(|id| EditorRecord {
@@ -362,8 +368,12 @@ pub(super) fn relation_datalist_id(target: &str) -> String {
     id
 }
 
+/// Options for relation fields. Only records the caller may read are listed, so a datalist never
+/// reveals a record the editor could not open.
 pub(super) async fn relation_datalists(
     state: &AppState,
+    role: &Role,
+    actor_id: Option<&str>,
     record_type: &str,
 ) -> Result<String, ApplicationError> {
     let mut targets = BTreeMap::new();
@@ -377,7 +387,14 @@ pub(super) async fn relation_datalists(
         let empty = Map::new();
         for option in state
             .service
-            .filtered_record_options(target, "", 100, source.filter.unwrap_or(&empty))
+            .readable_record_options(
+                target,
+                role,
+                actor_id,
+                "",
+                100,
+                source.filter.unwrap_or(&empty),
+            )
             .await?
         {
             html.push_str(&format!(
@@ -415,6 +432,7 @@ pub(super) fn render_editor(
 ) -> String {
     render_editor_with_policy(
         registry,
+        &Role::Admin,
         record_type,
         data,
         record,
@@ -430,6 +448,7 @@ pub(super) fn render_editor(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_editor_with_policy(
     registry: &Registry,
+    role: &Role,
     record_type: &str,
     data: Option<&Value>,
     record: Option<EditorRecord<'_>>,
@@ -976,7 +995,14 @@ pub(super) fn render_editor_with_policy(
     if content.contains(" data-rich-editor ") {
         content.push_str(RICH_TEXT_ASSET);
     }
-    admin_page(registry, Some(record_type), &title, &content, csrf_token)
+    admin_page(
+        registry,
+        role,
+        Some(record_type),
+        &title,
+        &content,
+        csrf_token,
+    )
 }
 
 fn inline_media_drawer() -> String {
@@ -1013,6 +1039,7 @@ pub(super) async fn drawer_form_response(
     data: Option<&Value>,
     record_id: Option<&str>,
     role: &Role,
+    actor_id: Option<&str>,
     csrf_token: &str,
     errors: &[String],
     status: StatusCode,
@@ -1021,7 +1048,7 @@ pub(super) async fn drawer_form_response(
         return StatusCode::NOT_FOUND.into_response();
     };
     let policy = state.service.resolve_policy(record_type, role).await;
-    let datalists = match relation_datalists(state, record_type).await {
+    let datalists = match relation_datalists(state, role, actor_id, record_type).await {
         Ok(datalists) => datalists,
         Err(error) => return internal_error(error),
     };

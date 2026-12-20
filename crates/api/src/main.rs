@@ -41,6 +41,7 @@ const SUBCOMMANDS: &[&str] = &[
     "roles",
     "reset-admin",
     "reset-totp",
+    "reindex-search",
 ];
 
 #[tokio::main]
@@ -54,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -320,6 +321,13 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let service = Arc::new(
         ContentService::new(registry.clone(), repository.clone()).with_media_store(media_store),
     );
+    if args.get(1).map(String::as_str) == Some("reindex-search") {
+        // Rebuilds the search index from stored data. Nothing is republished, and no
+        // webhook fires. Use it after a failed index write, reported at startup or in logs.
+        let count = service.reindex_search().await?;
+        println!("Reindexed {count} search rows.");
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("content") {
         content_sync::run_cli(&service, &registry, &args).await?;
         return Ok(());
@@ -342,6 +350,27 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     }
     if let Err(error) = service.reindex_search().await {
         eprintln!("Warning: search reindex at startup failed: {error}");
+    }
+    // A form's inbox_roles names roles that live in the database, so a typo cannot be caught
+    // when the schema loads. Warn at startup; the form then stays admin-only.
+    match repository.list_roles().await {
+        Ok(roles) => {
+            let known: Vec<&str> = roles
+                .iter()
+                .map(|role| role.slug.as_str())
+                .chain(["admin", "editor", "viewer"])
+                .collect();
+            for (key, form) in &registry.forms {
+                for slug in form.inbox_roles.iter().flatten() {
+                    if !known.contains(&slug.as_str()) {
+                        eprintln!(
+                            "Warning: form '{key}' lists inbox role '{slug}', which does not exist; only administrators can read its inbox"
+                        );
+                    }
+                }
+            }
+        }
+        Err(error) => eprintln!("Warning: inbox role check failed: {error}"),
     }
     // Records written before slug claims existed get them here (ADR 0089). A clash
     // leaves the later record unclaimed; the message names it so an editor can fix it.

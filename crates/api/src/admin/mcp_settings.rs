@@ -231,6 +231,7 @@ async fn render_page(
         status,
         Html(admin_page(
             &state.registry,
+            &session.role,
             Some("/settings/mcp"),
             "Agent access (MCP)",
             &content,

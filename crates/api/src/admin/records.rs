@@ -10,6 +10,13 @@ pub(super) async fn singleton_editor(
     if !state.registry.singletons.contains_key(&record_type) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    if !policy.scope_for(Action::Read).allows_any() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     match state.service.draft_records(&record_type, 2, 0).await {
         Ok(records) if records.len() > 1 => (
             StatusCode::CONFLICT,
@@ -492,6 +499,7 @@ pub(super) async fn record_list(
     }
     Html(admin_page(
         &state.registry,
+        &session.role,
         Some(&record_type),
         &definition.name,
         &content,
@@ -515,6 +523,13 @@ pub(super) async fn drawer_new_record(
     if editable_type(&state.registry, &record_type).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if !state
+        .service
+        .can_perform(&record_type, &session.role, Action::Create)
+        .await
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let prefill = query
         .filter
         .as_deref()
@@ -526,6 +541,7 @@ pub(super) async fn drawer_new_record(
         prefill.as_ref(),
         None,
         &session.role,
+        Some(&session.user_id),
         &session.csrf_token,
         &[],
         StatusCode::OK,
@@ -571,6 +587,7 @@ pub(super) async fn drawer_create_record(
             Some(&data),
             None,
             &session.role,
+            Some(&session.user_id),
             &session.csrf_token,
             &errors,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -591,6 +608,7 @@ pub(super) async fn drawer_create_record(
                     Some(&data),
                     None,
                     &session.role,
+                    Some(&session.user_id),
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -609,6 +627,7 @@ pub(super) async fn drawer_create_record(
                     Some(&record.data),
                     Some(&record.id),
                     &session.role,
+                    Some(&session.user_id),
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -651,6 +670,7 @@ pub(super) async fn drawer_edit_record(
         Some(&record.data),
         Some(&record.id),
         &session.role,
+        Some(&session.user_id),
         &session.csrf_token,
         &[],
         StatusCode::OK,
@@ -712,6 +732,7 @@ pub(super) async fn drawer_update_record(
             Some(&data),
             Some(&existing.id),
             &session.role,
+            Some(&session.user_id),
             &session.csrf_token,
             &errors,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -728,6 +749,7 @@ pub(super) async fn drawer_update_record(
                     Some(&data),
                     Some(&existing.id),
                     &session.role,
+                    Some(&session.user_id),
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -746,6 +768,7 @@ pub(super) async fn drawer_update_record(
                     Some(&record.data),
                     Some(&record.id),
                     &session.role,
+                    Some(&session.user_id),
                     &session.csrf_token,
                     &messages,
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -789,6 +812,7 @@ pub(super) async fn new_record(
     }
     editor::editor_response_with_policy(
         &state,
+        &session.role,
         &record_type,
         None,
         None,
@@ -822,6 +846,7 @@ pub(super) async fn create_record(
     if !input_errors.is_empty() {
         return editor::editor_response_with_policy(
             &state,
+            &session.role,
             &record_type,
             Some(&data),
             None,
@@ -914,6 +939,7 @@ pub(super) async fn edit_record(
             };
             return editor::editor_response_with_policy(
                 &state,
+                &session.role,
                 &record.record_type,
                 Some(&data),
                 Some(&record.id),
@@ -934,6 +960,7 @@ pub(super) async fn edit_record(
     }
     editor::editor_response_with_policy(
         &state,
+        &session.role,
         &record.record_type,
         Some(&record.data),
         Some(&record.id),

@@ -496,6 +496,7 @@ pub(super) async fn render_account_page(
         status,
         Html(admin_page(
             &state.registry,
+            &session.role,
             Some("/account"),
             "My account",
             &content,
@@ -981,6 +982,7 @@ async fn render_users_page(
         status,
         Html(admin_page(
             &state.registry,
+            &session.role,
             Some("/settings/users"),
             "Users & access",
             &content,

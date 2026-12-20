@@ -759,28 +759,32 @@ collections:
             .join("../../themes/default/templates/record.html"),
         false,
     );
-    for (enabled, status) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
-        let catalogue = auth_router(state.clone(), enabled)
-            .oneshot(
-                HttpRequest::builder()
-                    .uri("/design-system")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(catalogue.status(), status);
-        if enabled {
-            let page = to_bytes(catalogue.into_body(), usize::MAX).await.unwrap();
-            let page = std::str::from_utf8(&page).unwrap();
-            assert!(page.contains("Component catalogue"));
-            assert!(page.contains("data-story-link"));
-            assert!(page.contains("Copy HTML"));
-            assert!(page.contains("Layout primitives"));
-            assert!(page.contains("data-collection-action='up'"));
-            assert!(!page.contains("<form"));
-        }
-    }
+    // Off: no route. On: the page needs a signed-in user, so an anonymous caller is sent to sign
+    // in. The catalogue content is checked by `singleton_media_and_catalogue_routes_check_read_rights`.
+    let off = auth_router(state.clone(), false)
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/design-system")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(off.status(), StatusCode::NOT_FOUND);
+    let on = auth_router(state.clone(), true)
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/design-system")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        on.status().is_redirection(),
+        "design-system: {}",
+        on.status()
+    );
     let router = auth_router(state, false);
 
     let unauthenticated = router
@@ -2896,6 +2900,8 @@ fn admin_record_post_uris(id: &str) -> Vec<String> {
         format!("/admin/records/{id}/review/request"),
         format!("/admin/records/{id}/duplicate"),
         format!("/admin/records/{id}/schedule"),
+        format!("/admin/records/{id}/review/approve"),
+        format!("/admin/records/{id}/review/reject"),
         format!("/admin/records/{id}/discard"),
         format!("/admin/records/{id}/revisions/1/restore"),
         format!("/admin/records/{id}/drawer"),
@@ -3186,6 +3192,149 @@ collections:
     assert_eq!(stored.data["title"], "Alice secret", "the draft changed");
 }
 
+/// Every admin route is declared once, here, with a decision: refused to a role without
+/// grants by the matrix above, public by design, or open (handler-checked, no matrix yet).
+/// A new route fails this test until it has a line.
+#[test]
+fn every_admin_route_is_declared_with_a_policy_decision() {
+    // Refused to a custom role without grants, or to an own-only role on another user's
+    // record, by `custom_role_without_grants_is_refused_on_every_admin_record_post` and
+    // `own_only_role_is_refused_on_other_users_records_in_the_admin`, or by the inbox test.
+    const MATRIX_COVERED: &[&str] = &[
+        "GET /design-system",
+        "GET /settings/content/{record_type}",
+        "GET /media/{id}/{file}",
+        // The root GraphQL endpoint is covered by the policy matrices in crates/api/tests/graphql.rs.
+        "GET /graphql",
+        "POST /graphql",
+        "POST /{record_type}/seo-preview",
+        "GET /dashboard",
+        "GET /search",
+        "GET /{record_type}",
+        "POST /{record_type}",
+        "GET /{record_type}/new",
+        "GET /{record_type}/drawer/new",
+        "POST /{record_type}/drawer",
+        "POST /{record_type}/bulk",
+        "GET /{record_type}/options",
+        "GET /{record_type}/navigation",
+        "GET /records/{id}/drawer/edit",
+        "GET /records/{id}/preview",
+        "GET /records/{id}/consumer-preview",
+        "POST /records/{record_type}/ai-draft",
+        "POST /media/upload",
+        "GET /settings/trash",
+        "POST /settings/trash/{id}/restore",
+        "POST /settings/trash/{id}/purge",
+        "POST /settings/users/create",
+        "POST /settings/users/{id}/update",
+        "POST /settings/users/{id}/password",
+        "POST /settings/users/tokens",
+        "POST /settings/users/tokens/{id}/revoke",
+        "POST /settings/roles/create",
+        "GET /settings/roles/{slug}",
+        "POST /settings/roles/{slug}/delete",
+        "POST /settings/roles/{slug}/permissions/{record_type}",
+        "POST /settings/mcp",
+        "POST /settings/ai",
+        "POST /admin/settings/schema",
+        "GET /video-lookup",
+        "GET /embed-lookup",
+        "GET /location-geocode",
+        "POST /records/{id}/publish",
+        "POST /records/{id}/review/request",
+        "POST /records/{id}/review/approve",
+        "POST /records/{id}/review/reject",
+        "POST /records/{id}/duplicate",
+        "POST /records/{id}/schedule",
+        "POST /records/{id}/unpublish",
+        "POST /records/{id}/discard",
+        "POST /records/{id}/revisions/{revision}/restore",
+        "POST /records/{id}/drawer",
+        "POST /records/{id}/edit",
+        "GET /records/{id}/edit",
+        "GET /forms/{form_key}",
+        "GET /forms/{form_key}/export.csv",
+        "GET /settings/webhooks",
+        "GET /settings/users",
+        "GET /settings/roles",
+        "GET /settings/audit",
+        "GET /settings/mcp",
+        "GET /settings/ai",
+        "GET /admin/settings/schema",
+        "POST /forms/{form_key}/submissions/{id}/status",
+        "POST /forms/{form_key}/submissions/{id}/delete",
+    ];
+    // Unauthenticated by design (sign-in, password reset, SSO, static assets, probes).
+    const PUBLIC: &[&str] = &[
+        // Redirects to the dashboard, which is gated. The public record view is open by design.
+        "GET /admin",
+        "GET /{record_type}/{id}",
+        "GET /login",
+        "POST /login",
+        "GET /login/totp",
+        "POST /login/totp",
+        "GET /password/forgot",
+        "POST /password/forgot",
+        "GET /password/reset",
+        "POST /password/reset",
+        "GET /oidc/login",
+        "GET /oidc/callback",
+        "GET /assets/{*path}",
+        "GET /health",
+        "GET /ready",
+        "GET /favicon.ico",
+        "GET /",
+    ];
+    // Act on the signed-in user's own account only.
+    const ACCOUNT: &[&str] = &[
+        "GET /account",
+        "POST /account/password",
+        "POST /account/totp/setup",
+        "POST /account/totp/confirm",
+        "POST /account/totp/disable",
+        "POST /account/tokens",
+        "POST /account/tokens/{id}/revoke",
+        "POST /logout",
+    ];
+    // Checked in the handler (a permission or admin check), but not yet in a role matrix.
+    // Each line is a backlog item for the route matrix (seder-8zk).
+    const OPEN_BACKLOG: &[&str] = &[];
+    let source = include_str!("../admin.rs");
+    let mut declared = std::collections::BTreeSet::new();
+    for chunk in source.split(".route(").skip(1) {
+        let Some(start) = chunk.find('"').map(|i| i + 1) else {
+            continue;
+        };
+        let Some(end) = chunk[start..].find('"').map(|i| start + i) else {
+            continue;
+        };
+        let path = &chunk[start..end];
+        for method in ["get", "post", "put", "delete", "patch"] {
+            if chunk.contains(&format!("{method}(")) {
+                declared.insert(format!("{} {path}", method.to_uppercase()));
+            }
+        }
+    }
+    let known: std::collections::BTreeSet<String> = MATRIX_COVERED
+        .iter()
+        .chain(PUBLIC.iter())
+        .chain(ACCOUNT.iter())
+        .chain(OPEN_BACKLOG.iter())
+        .map(|route| route.to_string())
+        .collect();
+    let unlisted: Vec<&String> = declared.difference(&known).collect();
+    let stale: Vec<&String> = known.difference(&declared).collect();
+    assert!(
+        unlisted.is_empty(),
+        "admin routes with no policy decision: {unlisted:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "declared admin routes that no longer exist: {stale:?}"
+    );
+}
+
 /// Changing or deleting a submission needs the inbox read rights of its form, and the
 /// submission must belong to the form named in the URL.
 #[tokio::test]
@@ -3412,4 +3561,1481 @@ forms:
         .unwrap();
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(status_of("support", "sub-support").await, None);
+}
+
+/// The sidebar lists only the forms whose inbox the role may read, so a name or key of a
+/// restricted form does not reach a role outside its inbox.
+#[test]
+fn sidebar_lists_only_forms_the_role_may_read() {
+    let registry = Registry::from_yaml(
+        r#"
+forms:
+  contact:
+    name: Contact
+    fields:
+      email: {type: text}
+  support:
+    name: Support
+    inbox_roles: [reviewer]
+    fields:
+      email: {type: text}
+"#,
+    )
+    .unwrap();
+    let page = |role: &Role| super::ui::admin_page(&registry, role, None, "t", "", "csrf");
+
+    let editor = page(&Role::Editor);
+    assert!(editor.contains("/admin/forms/contact"));
+    assert!(
+        !editor.contains("/admin/forms/support"),
+        "editor sees a restricted form"
+    );
+
+    let viewer = page(&Role::Viewer);
+    assert!(
+        !viewer.contains("/admin/forms/"),
+        "viewer sees a form group"
+    );
+
+    let reviewer = page(&Role::Custom("reviewer".to_string()));
+    assert!(reviewer.contains("/admin/forms/support"));
+    assert!(!reviewer.contains("/admin/forms/contact"));
+
+    let admin = page(&Role::Admin);
+    assert!(admin.contains("/admin/forms/contact") && admin.contains("/admin/forms/support"));
+}
+
+/// The delivery history shows status and errors to administrators only. Payloads, signatures
+/// and target addresses never reach the page, even when a stored error echoes an address.
+#[tokio::test]
+async fn delivery_history_is_for_administrators_and_hides_payloads_and_urls() {
+    let registry = Arc::new(Registry::from_yaml("collections: {}").unwrap());
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        ("u-editor", "editor-user", Role::Editor),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    repo.enqueue_webhook_delivery(&storage::WebhookDelivery {
+        id: 0,
+        webhook: "deploy".to_string(),
+        url: "https://hooks.example/?token=planted-token".to_string(),
+        event: "record.published".to_string(),
+        body: r#"{"data":{"title":"planted-body"}}"#.to_string(),
+        signature: Some("planted-signature".to_string()),
+        status: "failed".to_string(),
+        attempts: 3,
+        last_error: Some(
+            "connect failed for https://hooks.example/?token=planted-token".to_string(),
+        ),
+        next_attempt_at: 0,
+        created_at: 1_800_000_000,
+        updated_at: 1_800_000_000,
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let get_page = |cookie: String| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/admin/settings/webhooks")
+                        .header(header::COOKIE, format!("seder_session={cookie}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // Control: an editor is refused, so the page is not open to every signed-in role.
+    let (editor_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-editor")
+        .await
+        .unwrap();
+    assert_eq!(
+        get_page(editor_cookie).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let (admin_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let response = get_page(admin_cookie).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let page = String::from_utf8_lossy(&bytes);
+    assert!(page.contains("deploy"), "webhook name missing");
+    assert!(
+        page.contains("connect failed for [url]"),
+        "error text missing"
+    );
+    for planted in [
+        "planted-token",
+        "planted-body",
+        "planted-signature",
+        "hooks.example",
+    ] {
+        assert!(
+            !page.contains(planted),
+            "{planted} reached the history page"
+        );
+    }
+}
+
+/// Administrative settings pages are for administrators. Roles without user-management rights
+/// are refused on each, with an administrator control so the refusal comes from the role. The
+/// trash page is not listed: it shows each record only to roles that may read it, by design.
+#[tokio::test]
+async fn non_administrator_roles_are_refused_on_every_settings_page() {
+    let registry = Arc::new(Registry::from_yaml("collections: {}").unwrap());
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        ("u-editor", "editor-user", Role::Editor),
+        ("u-viewer", "viewer-user", Role::Viewer),
+        (
+            "u-custom",
+            "custom-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let pages = [
+        "/admin/settings/users",
+        "/admin/settings/roles",
+        "/admin/settings/audit",
+        "/admin/settings/mcp",
+        "/admin/settings/ai",
+        "/admin/settings/webhooks",
+        "/admin/settings/schema",
+    ];
+    let status_for = |cookie: String, path: &'static str| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .header(header::COOKIE, format!("seder_session={cookie}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    let (admin_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    for path in pages {
+        assert_eq!(
+            status_for(admin_cookie.clone(), path).await,
+            StatusCode::OK,
+            "administrator control refused on {path}"
+        );
+    }
+    let mut failures = Vec::new();
+    for user in ["u-editor", "u-viewer", "u-custom"] {
+        let (cookie, _) = auth::create_browser_session(repo.as_ref(), user)
+            .await
+            .unwrap();
+        for path in pages {
+            let status = status_for(cookie.clone(), path).await;
+            if status != StatusCode::FORBIDDEN {
+                failures.push(format!("{user} on {path} -> {status}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "non-administrator reached a settings page:\n{}",
+        failures.join("\n")
+    );
+    // Settings changes need the same administrative right as the pages. Each POST carries a
+    // complete form, so the refusal comes from the role and not from form parsing.
+    let posts: [(&str, &str); 11] = [
+        ("/admin/settings/users/u-viewer/update", "role=admin"),
+        (
+            "/admin/settings/users/u-viewer/password",
+            "password=probe-pass-123",
+        ),
+        ("/admin/settings/users/tokens", "name=probe"),
+        ("/admin/settings/users/tokens/missing/revoke", ""),
+        ("/admin/settings/roles/outsider/delete", ""),
+        (
+            "/admin/settings/roles/outsider/permissions/articles",
+            "create_scope=all",
+        ),
+        (
+            "/admin/settings/users/create",
+            "username=probe-user&password=probe-pass-123&role=viewer",
+        ),
+        ("/admin/settings/roles/create", "name=Probe&slug=probe"),
+        ("/admin/settings/mcp", "mode=read_only"),
+        ("/admin/settings/ai", "provider=none"),
+        (
+            "/admin/settings/schema",
+            "version=1&yaml=collections%3A+%7B%7D&intent=save",
+        ),
+    ];
+    // Control: the administrator's role body reaches the handler and is accepted.
+    let (admin_cookie, admin_csrf) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let control = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/settings/roles/create")
+                .header(header::COOKIE, format!("seder_session={admin_cookie}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf_token={admin_csrf}&name=Control&slug=control"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        control.status(),
+        StatusCode::FORBIDDEN,
+        "administrator control refused"
+    );
+
+    let mut post_failures = Vec::new();
+    for user in ["u-editor", "u-viewer", "u-custom"] {
+        let (cookie, csrf) = auth::create_browser_session(repo.as_ref(), user)
+            .await
+            .unwrap();
+        for (uri, fields) in posts {
+            let response = router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::COOKIE, format!("seder_session={cookie}"))
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("csrf_token={csrf}&{fields}")))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if response.status() != StatusCode::FORBIDDEN {
+                post_failures.push(format!("{user} POST {uri} -> {}", response.status()));
+            }
+        }
+    }
+    assert!(
+        post_failures.is_empty(),
+        "non-administrator changed a setting:\n{}",
+        post_failures.join("\n")
+    );
+}
+
+/// A role that may read every article but has no right to a hidden field gets no value of
+/// that field on any admin editor surface. An administrator control shows the value, so the
+/// absence comes from the role.
+#[tokio::test]
+async fn hidden_field_value_stays_out_of_every_admin_editor_surface() {
+    const SECRET: &str = "SECRET-PRIORITY-7731";
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      priority: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reader".to_string(),
+        name: "Reader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let mut field_rules = std::collections::BTreeMap::new();
+    field_rules.insert("priority".to_string(), storage::FieldAccess::Hidden);
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "reader".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::None,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::All,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules,
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        (
+            "u-reader",
+            "reader-user",
+            Role::Custom("reader".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let record = service
+        .create_draft_by(
+            "articles",
+            serde_json::json!({"title": "Visible", "priority": SECRET}),
+            Some("u-admin".to_string()),
+        )
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let (admin_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let (reader_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-reader")
+        .await
+        .unwrap();
+
+    let surfaces = [
+        format!("/admin/records/{}/edit", record.id),
+        format!("/admin/records/{}/drawer/edit", record.id),
+        format!("/admin/records/{}/preview", record.id),
+        format!("/admin/records/{}/consumer-preview", record.id),
+    ];
+    // Control: the administrator sees the value on the editor, so the value reaches the page.
+    let mut control_seen = false;
+    for uri in &surfaces {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, format!("seder_session={admin_cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        control_seen |= String::from_utf8_lossy(&bytes).contains(SECRET);
+    }
+    assert!(
+        control_seen,
+        "administrator control does not show the value"
+    );
+
+    let mut failures = Vec::new();
+    for uri in &surfaces {
+        let response = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, format!("seder_session={reader_cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains(SECRET) {
+            failures.push(format!("{uri} shows the hidden value ({status})"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Creating, bulk-changing and drawer-creating records need create or publish rights on the
+/// type. A custom role without grants is refused on each, and the administrator control
+/// creates a record through the same form, so the refusal comes from the role.
+#[tokio::test]
+async fn custom_role_without_grants_is_refused_on_admin_record_creation_routes() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        (
+            "u-outsider",
+            "outsider-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let (admin_cookie, admin_csrf) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let (outsider_cookie, outsider_csrf) =
+        auth::create_browser_session(repo.as_ref(), "u-outsider")
+            .await
+            .unwrap();
+    let post = |cookie: &str, uri: &str, body: String| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::COOKIE, format!("seder_session={cookie}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // Control: the administrator creates a record through the same create route.
+    let response = router
+        .clone()
+        .oneshot(post(
+            &admin_cookie,
+            "/admin/articles",
+            format!("csrf_token={admin_csrf}&title=Control"),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        !response.status().is_client_error(),
+        "administrator control refused: {}",
+        response.status()
+    );
+
+    // An administrator's draft: the outsider may not publish it, so it must stay unpublished.
+    let bulk_target = service
+        .create_draft("articles", serde_json::json!({"title": "Held back"}))
+        .await
+        .unwrap()
+        .id;
+    let before = repo.list("articles", 100, 0).await.unwrap().len();
+    let routes = [
+        (
+            "/admin/articles".to_string(),
+            format!("csrf_token={outsider_csrf}&title=Injected"),
+        ),
+        (
+            "/admin/articles/drawer".to_string(),
+            format!("csrf_token={outsider_csrf}&title=Injected"),
+        ),
+        (
+            "/admin/articles/bulk".to_string(),
+            format!("csrf_token={outsider_csrf}&action=publish&ids={bulk_target}"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (uri, body) in routes {
+        let response = router
+            .clone()
+            .oneshot(post(&outsider_cookie, &uri, body))
+            .await
+            .unwrap();
+        // Create routes refuse the whole request. Bulk answers per record, so it redirects,
+        // and the record check below is what shows it changed nothing.
+        let expected = if uri.ends_with("/bulk") {
+            StatusCode::SEE_OTHER
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        if response.status() != expected {
+            failures.push(format!("{uri} -> {}", response.status()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let after = repo.list("articles", 100, 0).await.unwrap().len();
+    assert_eq!(before, after, "a refused request created a record");
+    assert!(
+        repo.read_published(&bulk_target).await.unwrap().is_none(),
+        "a refused bulk publish published the record"
+    );
+}
+
+/// The editor's lookup routes need a signed-in user who may read content. Anonymous callers
+/// are sent to sign in; a custom role without grants is refused before any provider is called.
+/// An editor's request reaches the handler and gets the handler's own answer for an
+/// unsupported link, which needs no network.
+#[tokio::test]
+async fn lookup_routes_need_a_signed_in_reader() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-editor", "editor-user", Role::Editor),
+        (
+            "u-outsider",
+            "outsider-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let (editor_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-editor")
+        .await
+        .unwrap();
+    let (outsider_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-outsider")
+        .await
+        .unwrap();
+    let get = |cookie: Option<&str>, uri: &str| {
+        let mut builder = HttpRequest::builder().method("GET").uri(uri);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, format!("seder_session={cookie}"));
+        }
+        builder.body(Body::empty()).unwrap()
+    };
+    let routes = [
+        "/admin/video-lookup?url=https%3A%2F%2Fexample.com%2Fnope",
+        "/admin/embed-lookup?url=https%3A%2F%2Fexample.com%2Fnope",
+        "/admin/location-geocode",
+    ];
+
+    let mut failures = Vec::new();
+    for uri in routes {
+        let anonymous = router.clone().oneshot(get(None, uri)).await.unwrap();
+        if !(anonymous.status().is_redirection() || anonymous.status() == StatusCode::UNAUTHORIZED)
+        {
+            failures.push(format!("anonymous {uri} -> {}", anonymous.status()));
+        }
+
+        let outsider = router
+            .clone()
+            .oneshot(get(Some(&outsider_cookie), uri))
+            .await
+            .unwrap();
+        if outsider.status() != StatusCode::FORBIDDEN {
+            failures.push(format!("outsider {uri} -> {}", outsider.status()));
+        }
+    }
+
+    // The editor reaches the handler. Geocode without a query is the handler's own 400, and an
+    // unsupported link is the lookup's own 422; neither touches a provider.
+    let editor = router
+        .clone()
+        .oneshot(get(
+            Some(&editor_cookie),
+            "/admin/video-lookup?url=https%3A%2F%2Fexample.com%2Fnope",
+        ))
+        .await
+        .unwrap();
+    if editor.status() != StatusCode::UNPROCESSABLE_ENTITY {
+        failures.push(format!("editor video-lookup -> {}", editor.status()));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Relation options in an editor are only the records the caller may read. A custom role that
+/// may read articles but not authors gets no author options, and an administrator gets both.
+/// A role without create rights cannot open the new-record drawer.
+#[tokio::test]
+async fn relation_options_follow_the_callers_read_rights() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      author: {type: relation, to: authors}
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "reader".to_string(),
+        name: "Reader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "reader".to_string(),
+        record_type: "articles".to_string(),
+        create_scope: storage::AccessScope::None,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: Default::default(),
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        (
+            "u-reader",
+            "reader-user",
+            Role::Custom("reader".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let published = service
+        .create_draft("authors", serde_json::json!({"name": "Public Author"}))
+        .await
+        .unwrap();
+    service.publish_snapshot(&published).await.unwrap();
+    service
+        .create_draft("authors", serde_json::json!({"name": "Unreleased Author"}))
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+
+    let reader = editor::relation_datalists(
+        &state,
+        &Role::Custom("reader".to_string()),
+        Some("u-reader"),
+        "articles",
+    )
+    .await
+    .unwrap();
+    assert!(
+        !reader.contains("Public Author") && !reader.contains("Unreleased Author"),
+        "a role without read rights on authors saw them: {reader}"
+    );
+
+    let admin = editor::relation_datalists(&state, &Role::Admin, Some("u-admin"), "articles")
+        .await
+        .unwrap();
+    assert!(admin.contains("Unreleased Author"), "{admin}");
+
+    let router = auth_router(state, false);
+    let (outsider_cookie, _) = {
+        repo.upsert_role(storage::RoleDefinition {
+            slug: "outsider".to_string(),
+            name: "Outsider".to_string(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+        repo.create_user(&storage::User {
+            email: None,
+            id: "u-outsider".to_string(),
+            username: "outsider-user".to_string(),
+            password_hash: "hash".to_string(),
+            role: Role::Custom("outsider".to_string()),
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+        auth::create_browser_session(repo.as_ref(), "u-outsider")
+            .await
+            .unwrap()
+    };
+    let response = router
+        .oneshot(
+            HttpRequest::builder()
+                .method("GET")
+                .uri("/admin/articles/drawer/new")
+                .header(header::COOKIE, format!("seder_session={outsider_cookie}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// Record, media and trash routes refuse a signed-out caller and a custom role without grants.
+/// The dashboard, search and trash pages still open to that role, but hide every record title it
+/// may not read. An administrator sees the trashed title, so the hiding is not a broken page.
+#[tokio::test]
+async fn record_media_and_trash_routes_refuse_a_role_without_grants() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        (
+            "u-outsider",
+            "outsider-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let live = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Hidden Live Title"}),
+        )
+        .await
+        .unwrap();
+    let gone = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Hidden Trashed Title"}),
+        )
+        .await
+        .unwrap();
+    service.delete_draft(&gone.id).await.unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let (outsider_cookie, outsider_csrf) =
+        auth::create_browser_session(repo.as_ref(), "u-outsider")
+            .await
+            .unwrap();
+    let (admin_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+
+    let send = |cookie: Option<&str>, method: &str, uri: &str, content_type: &str, body: String| {
+        let mut builder = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, content_type);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, format!("seder_session={cookie}"));
+        }
+        builder.body(Body::from(body)).unwrap()
+    };
+    let form = "application/x-www-form-urlencoded";
+    let live_id = live.id.clone();
+    let gone_id = gone.id.clone();
+    let multipart = format!(
+        "--seder-probe\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n{outsider_csrf}\r\n--seder-probe--\r\n"
+    );
+    let refused: Vec<(&str, String, &str, String)> = vec![
+        ("GET", "/admin/articles".into(), form, String::new()),
+        ("GET", "/admin/articles/new".into(), form, String::new()),
+        ("GET", "/admin/articles/options".into(), form, String::new()),
+        (
+            "GET",
+            "/admin/articles/navigation".into(),
+            form,
+            String::new(),
+        ),
+        (
+            "GET",
+            format!("/admin/records/{live_id}/drawer/edit"),
+            form,
+            String::new(),
+        ),
+        (
+            "GET",
+            format!("/admin/records/{live_id}/preview"),
+            form,
+            String::new(),
+        ),
+        (
+            "GET",
+            format!("/admin/records/{live_id}/consumer-preview"),
+            form,
+            String::new(),
+        ),
+        (
+            "POST",
+            "/admin/articles/drawer".into(),
+            form,
+            format!("csrf_token={outsider_csrf}&title=X"),
+        ),
+        (
+            "POST",
+            "/admin/records/articles/ai-draft".into(),
+            "application/json",
+            format!("{{\"csrf_token\":\"{outsider_csrf}\",\"prompt\":\"x\"}}"),
+        ),
+        (
+            "POST",
+            format!("/admin/settings/trash/{gone_id}/restore"),
+            form,
+            format!("csrf_token={outsider_csrf}"),
+        ),
+        (
+            "POST",
+            format!("/admin/settings/trash/{gone_id}/purge"),
+            form,
+            format!("csrf_token={outsider_csrf}"),
+        ),
+        (
+            "POST",
+            "/admin/media/upload".into(),
+            "multipart/form-data; boundary=seder-probe",
+            multipart,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (method, uri, content_type, body) in &refused {
+        let anonymous = router
+            .clone()
+            .oneshot(send(None, method, uri, content_type, body.clone()))
+            .await
+            .unwrap();
+        if !(anonymous.status().is_redirection() || anonymous.status() == StatusCode::UNAUTHORIZED)
+        {
+            failures.push(format!(
+                "anonymous {method} {uri} -> {}",
+                anonymous.status()
+            ));
+        }
+        let outsider = router
+            .clone()
+            .oneshot(send(
+                Some(&outsider_cookie),
+                method,
+                uri,
+                content_type,
+                body.clone(),
+            ))
+            .await
+            .unwrap();
+        if outsider.status() != StatusCode::FORBIDDEN {
+            failures.push(format!("outsider {method} {uri} -> {}", outsider.status()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // The trashed record is still in the database for the restore and purge checks above.
+    assert!(
+        service.read_trashed(&gone_id).await.unwrap().is_some(),
+        "a refused request changed the trashed record"
+    );
+
+    for uri in [
+        "/admin/dashboard",
+        "/admin/search?q=hidden",
+        "/admin/settings/trash",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(send(
+                Some(&outsider_cookie),
+                "GET",
+                uri,
+                form,
+                String::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !html.contains("Hidden Live Title") && !html.contains("Hidden Trashed Title"),
+            "{uri} showed a title the role may not read"
+        );
+    }
+
+    // Control: the administrator sees the trashed title on the trash page.
+    let response = router
+        .clone()
+        .oneshot(send(
+            Some(&admin_cookie),
+            "GET",
+            "/admin/settings/trash",
+            form,
+            String::new(),
+        ))
+        .await
+        .unwrap();
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html.contains("Hidden Trashed Title"),
+        "administrator control missing the trashed title"
+    );
+}
+
+/// The SEO preview reads a record's first publication date when given its id, so it needs the
+/// caller's read rights on that record. Without an id it only works on the submitted fields.
+#[tokio::test]
+async fn seo_preview_needs_read_rights_on_the_record_it_names() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    seo: true
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-editor", "editor-user", Role::Editor),
+        (
+            "u-outsider",
+            "outsider-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let draft = service
+        .create_draft("articles", serde_json::json!({"title": "Probe"}))
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let (outsider_cookie, outsider_csrf) =
+        auth::create_browser_session(repo.as_ref(), "u-outsider")
+            .await
+            .unwrap();
+    let (editor_cookie, editor_csrf) = auth::create_browser_session(repo.as_ref(), "u-editor")
+        .await
+        .unwrap();
+    let post = |cookie: &str, body: String| {
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/admin/articles/seo-preview")
+            .header(header::COOKIE, format!("seder_session={cookie}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let id = &draft.id;
+
+    let outsider = router
+        .clone()
+        .oneshot(post(
+            &outsider_cookie,
+            format!("csrf_token={outsider_csrf}&title=X&__seo_record_id={id}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(outsider.status(), StatusCode::FORBIDDEN);
+
+    let without_id = router
+        .clone()
+        .oneshot(post(
+            &outsider_cookie,
+            format!("csrf_token={outsider_csrf}&title=X"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(without_id.status(), StatusCode::OK);
+
+    let editor = router
+        .clone()
+        .oneshot(post(
+            &editor_cookie,
+            format!("csrf_token={editor_csrf}&title=X&__seo_record_id={id}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(editor.status(), StatusCode::OK, "editor control refused");
+}
+
+/// The singleton editor, the design-system page and the admin media file need the same care as
+/// the record routes: a role without read rights is refused, and sign-in is required.
+#[tokio::test]
+async fn singleton_media_and_catalogue_routes_check_read_rights() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+singletons:
+  site:
+    name: Site
+    singular_name: Site
+    fields:
+      motto: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "outsider".to_string(),
+        name: "Outsider".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    for (id, username, role) in [
+        ("u-admin", "admin-user", Role::Admin),
+        (
+            "u-outsider",
+            "outsider-user",
+            Role::Custom("outsider".to_string()),
+        ),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: username.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+    let root = std::env::temp_dir().join(format!("seder-singleton-media-{}", std::process::id()));
+    let service = Arc::new(
+        application::ContentService::new(Arc::clone(&registry), Arc::clone(&repo))
+            .with_media_store(
+                application::media::MediaStore::new(&root, 1024)
+                    .with_derivatives(application::media::DEFAULT_PRESETS)
+                    .unwrap(),
+            ),
+    );
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let media = service.upload_media("probe.png", png).await.unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, true);
+    let (outsider_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-outsider")
+        .await
+        .unwrap();
+    let (admin_cookie, _) = auth::create_browser_session(repo.as_ref(), "u-admin")
+        .await
+        .unwrap();
+    let get = |cookie: Option<&str>, uri: &str| {
+        let mut builder = HttpRequest::builder().method("GET").uri(uri);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, format!("seder_session={cookie}"));
+        }
+        builder.body(Body::empty()).unwrap()
+    };
+
+    let anonymous = router
+        .clone()
+        .oneshot(get(None, "/design-system"))
+        .await
+        .unwrap();
+    assert!(
+        anonymous.status().is_redirection() || anonymous.status() == StatusCode::UNAUTHORIZED,
+        "design-system open to anonymous callers: {}",
+        anonymous.status()
+    );
+    let admin = router
+        .clone()
+        .oneshot(get(Some(&admin_cookie), "/design-system"))
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        to_bytes(admin.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(page.contains("Component catalogue"));
+    assert!(page.contains("Copy HTML"));
+    assert!(!page.contains("<form"));
+
+    let outsider = router
+        .clone()
+        .oneshot(get(Some(&outsider_cookie), "/admin/settings/content/site"))
+        .await
+        .unwrap();
+    assert_eq!(outsider.status(), StatusCode::FORBIDDEN, "singleton editor");
+    let admin = router
+        .clone()
+        .oneshot(get(Some(&admin_cookie), "/admin/settings/content/site"))
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), StatusCode::OK, "administrator control");
+
+    let outsider = router
+        .clone()
+        .oneshot(get(
+            Some(&outsider_cookie),
+            &format!("/admin/media/{}/original.png", media.id),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(outsider.status(), StatusCode::FORBIDDEN, "media file");
 }

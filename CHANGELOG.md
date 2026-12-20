@@ -6,6 +6,36 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-20
+
+### Added
+
+- Administrators can see recent webhook and form-notification deliveries at Settings → Webhook
+  deliveries: status, attempts and the last error. Payloads, signatures and target URLs are not
+  shown (ADR 0091).
+- `seder reindex-search` rebuilds the search index from stored data without republishing anything
+  or sending webhooks. Search index write failures are now reported by the rebuild, which lists
+  every failed row.
+
+### Fixed
+
+- The singleton editor needs read rights on the singleton, like the collection editor. The design-system
+  page needs a signed-in user (it is enabled only with `ENABLE_COMPONENT_CATALOGUE=1`).
+- Relation options in an editor list only the records the signed-in role may read. Before, a
+  role without read rights on the target type saw its labels.
+- The new-record drawer needs create rights on the type, like the create route.
+- The SEO preview needs read rights on the record whose id it is given, and that record must be
+  of the type in the URL. Before, any signed-in role could read a record's first publication date.
+- The video, embed and map lookups used by the editor now need a role that may read content, like
+  the geocode lookup already did. Before, any signed-in role could fetch link metadata.
+- The MCP schema view keeps only listed keys at every field depth, including nested fields,
+  blocks, admin layout, form fields and localisation. A key added to the schema later is withheld
+  until it is listed.
+- The admin sidebar and command search list only the forms whose inbox the signed-in role may
+  read. Before, their names and keys were shown to every role.
+- `inbox_roles` entries must be valid role slugs (lowercase letters, digits, `-` and `_`). Startup
+  warns about a listed role that does not exist, since custom roles live in the database.
+
 ## [0.48.2] - 2026-12-20
 
 ### Fixed

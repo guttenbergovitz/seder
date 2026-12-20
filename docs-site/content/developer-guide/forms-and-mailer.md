@@ -50,7 +50,7 @@ Form definitions reject unknown keys at startup, as content types do.
 | `confirmation` | unset | Message returned after a valid submission. |
 | `honeypot` | unset | Name of a hidden field that bots tend to fill in. See [Spam protection](#spam-protection). |
 | `retention_days` | unset | Recorded in the schema for your own retention policy. Seder does not delete submissions by itself. |
-| `inbox_roles` | editors and administrators | Role slugs that may read and export this form's submissions in the admin inbox. Administrators always may. Viewers are excluded unless listed. |
+| `inbox_roles` | editors and administrators | Role slugs that may read and export this form's submissions in the admin inbox. Administrators always may. Viewers are excluded unless listed. Each slug must be lowercase letters, digits, `-` or `_`. The form is hidden from the menu of any role not listed. Startup warns about a slug that matches no role. |
 | `webhook_url` | unset | Receives a JSON `POST` for each valid submission. |
 | `notify` | unset | E-mail settings, below. |
 | `fields` | required | The fields, using the standard [field types](@/developer-guide/field-types.md). |

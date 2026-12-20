@@ -242,6 +242,20 @@ impl Registry {
                 "record type key '{MEDIA_TYPE}' is reserved for the built-in media library"
             )));
         }
+        for (key, form) in &registry.forms {
+            for slug in form.inbox_roles.iter().flatten() {
+                let well_formed = !slug.is_empty()
+                    && slug.len() <= 40
+                    && slug.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'
+                    });
+                if !well_formed {
+                    return Err(<serde_yaml::Error as serde::de::Error>::custom(format!(
+                        "form '{key}' lists inbox role '{slug}', which is not a valid role slug"
+                    )));
+                }
+            }
+        }
         for (key, definition) in &mut registry.taxonomies {
             if definition.hierarchical && !definition.fields.contains_key(TAXONOMY_PARENT) {
                 definition.fields.insert(
@@ -1146,6 +1160,19 @@ collections:
 #[cfg(test)]
 mod duplicate_key_tests {
     use super::*;
+
+    #[test]
+    fn malformed_inbox_role_slugs_are_refused() {
+        let form = |roles: &str| {
+            format!(
+                "forms:\n  contact:\n    name: Contact\n    inbox_roles: {roles}\n    fields:\n      email: {{type: text}}\n"
+            )
+        };
+        assert!(Registry::from_yaml(&form("[reviewer, hr-team]")).is_ok());
+        for bad in ["[Reviewer]", "[\"has space\"]", "[\"\"]"] {
+            assert!(Registry::from_yaml(&form(bad)).is_err(), "accepted {bad}");
+        }
+    }
 
     #[test]
     fn repeated_keys_are_refused_at_every_depth() {

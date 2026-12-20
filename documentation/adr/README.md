@@ -114,3 +114,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0088 | [Explicit publish contract, partial updates and field visibility](0088-explicit-publish-partial-update-and-field-visibility.md) | Accepted |
 | 0089 | [Slug claims enforced by storage](0089-slug-claims.md) | Accepted |
 | 0090 | [List paging reports `has_next`](0090-list-paging-has-next.md) | Accepted |
+| 0091 | [Webhook delivery history for administrators](0091-webhook-delivery-history.md) | Accepted | Administrators see status, attempts and errors of recent deliveries. Bodies, signatures and URLs are never shown; no API yet. |

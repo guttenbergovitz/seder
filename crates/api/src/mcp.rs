@@ -1117,6 +1117,55 @@ collections:
 
     /// A custom role with no grants must be refused by every MCP read and write tool and
     /// resource, even with draft writes switched on, and never see the draft's title.
+    /// Tools that read or change records on the caller's behalf: a role without grants is
+    /// refused on each, and the deny-all test below exercises it.
+    const MCP_RECORD_TOOLS: &[&str] = &[
+        "search_records",
+        "get_record",
+        "preview_document",
+        "create_draft",
+        "update_draft",
+    ];
+    /// Tools that answer every valid bearer by design: the schema views are redacted for
+    /// all of them, and validation reads no stored content.
+    const MCP_OPEN_TOOLS: &[&str] = &[
+        "list_content_types",
+        "describe_content_type",
+        "validate_document",
+    ];
+
+    /// Every tool in the catalogue is classified above, and no classified name is missing
+    /// from the catalogue. A new tool fails here until someone decides its policy.
+    #[test]
+    fn every_mcp_tool_is_classified_for_policy() {
+        let catalogue = tool_catalogue(true);
+        let served: Vec<&str> = catalogue
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        let classified: Vec<&str> = MCP_RECORD_TOOLS
+            .iter()
+            .chain(MCP_OPEN_TOOLS.iter())
+            .copied()
+            .collect();
+        let unclassified: Vec<&&str> = served
+            .iter()
+            .filter(|name| !classified.contains(name))
+            .collect();
+        assert!(
+            unclassified.is_empty(),
+            "tools without a policy decision: {unclassified:?}"
+        );
+        let missing: Vec<&&str> = classified
+            .iter()
+            .filter(|name| !served.contains(name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "classified tools not in the catalogue: {missing:?}"
+        );
+    }
+
     #[tokio::test]
     async fn deny_all_role_is_refused_by_every_mcp_tool_and_resource() {
         let yaml = r#"
@@ -1430,6 +1479,104 @@ collections:
         assert!(!text.contains(SECRET), "MCP published read leaked: {text}");
     }
 
+    /// A role that may read articles but not one field must not get that field's value from
+    /// `get_record` or find the record by it in `search_records`. An editor sees both.
+    #[tokio::test]
+    async fn hidden_field_value_stays_out_of_mcp_record_tools_for_a_reader() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      internal_notes: {type: text}
+"#;
+        let (app, repo, editor_token, _viewer) = test_app_with(yaml).await;
+        save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let service = application::ContentService::new(registry, repo.clone());
+        let record = service
+            .create_draft(
+                "articles",
+                json!({"title": "Probe Title", "internal_notes": "Secret Note"}),
+            )
+            .await
+            .unwrap();
+
+        repo.upsert_role(storage::RoleDefinition {
+            slug: "reader".into(),
+            name: "Reader".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        let mut field_rules = std::collections::BTreeMap::new();
+        field_rules.insert("internal_notes".to_string(), storage::FieldAccess::Hidden);
+        repo.upsert_role_permission(storage::RolePermission {
+            role_slug: "reader".into(),
+            record_type: "articles".into(),
+            create_scope: storage::AccessScope::None,
+            read_scope: storage::AccessScope::All,
+            update_scope: storage::AccessScope::None,
+            delete_scope: storage::AccessScope::None,
+            publish_scope: storage::AccessScope::None,
+            approve_scope: storage::AccessScope::None,
+            request_review_scope: storage::AccessScope::None,
+            field_rules,
+        })
+        .await
+        .unwrap();
+        repo.create_user(&User {
+            email: None,
+            id: "u-reader".into(),
+            username: "reader".into(),
+            password_hash: "unused".into(),
+            role: Role::Custom("reader".into()),
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        let (_, reader_token) = auth::create_user_api_token(repo.as_ref(), "u-reader", "agent")
+            .await
+            .unwrap();
+
+        let get = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_record", "arguments": {"id": record.id}}});
+        let search = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "search_records", "arguments": {"type": "articles", "q": "Secret Note"}}});
+
+        let (_, reader_get) = mcp_call(&app, &reader_token, get.clone()).await;
+        let reader_get = reader_get.to_string();
+        assert!(
+            reader_get.contains("Probe Title"),
+            "reader lost the title: {reader_get}"
+        );
+        assert!(
+            !reader_get.contains("Secret Note"),
+            "hidden value via get_record: {reader_get}"
+        );
+
+        let (_, reader_search) = mcp_call(&app, &reader_token, search.clone()).await;
+        assert!(
+            !reader_search.to_string().contains(&record.id),
+            "search matched a hidden value: {reader_search}"
+        );
+
+        // Control: the editor sees the value through the same tool.
+        let (_, editor_get) = mcp_call(&app, &editor_token, get).await;
+        assert!(
+            editor_get.to_string().contains("Secret Note"),
+            "editor control: {editor_get}"
+        );
+    }
+
     async fn mcp_call(app: &Router, token: &str, body: Value) -> (StatusCode, Value) {
         let response = app
             .clone()
@@ -1685,9 +1832,12 @@ fn redact_registry(value: &mut Value) {
         }
     }
     if let Some(forms) = value.get_mut("forms").and_then(Value::as_object_mut) {
-        forms
-            .values_mut()
-            .for_each(|form| keep_keys(form, FORM_KEYS));
+        for form in forms.values_mut() {
+            keep_keys(form, FORM_KEYS);
+            if let Some(fields) = form.get_mut("fields") {
+                redact_field_map(fields);
+            }
+        }
     }
     if let Some(hooks) = value.get_mut("webhooks").and_then(Value::as_array_mut) {
         hooks
@@ -1698,6 +1848,90 @@ fn redact_registry(value: &mut Value) {
 
 fn redact_record_type(value: &mut Value) {
     keep_keys(value, CONTENT_TYPE_KEYS);
+    if let Some(fields) = value.get_mut("fields") {
+        redact_field_map(fields);
+    }
+    if let Some(localisation) = value.get_mut("localisation") {
+        keep_keys(localisation, LOCALISATION_KEYS);
+    }
+}
+
+/// Keys of a field definition an MCP client may read, across every field type. Nested
+/// fields, blocks and admin layout are checked the same way, so a key added to a field
+/// later is withheld until it is listed here.
+const FIELD_KEYS: &[&str] = &[
+    "type",
+    "required",
+    "localized",
+    "searchable",
+    "admin",
+    "fallback",
+    "max_length",
+    "default",
+    "uses",
+    "min",
+    "max",
+    "options",
+    "multiple",
+    "limit",
+    "fields",
+    "blocks",
+    "to",
+    "filter",
+    "shape",
+    "write",
+    "max_bytes",
+    "max_depth",
+    "cells",
+    "header",
+    "max_rows",
+    "max_columns",
+    "caption",
+    "accept",
+    "folder",
+];
+/// Keys of a field's admin layout an MCP client may read.
+const FIELD_ADMIN_KEYS: &[&str] = &[
+    "placement",
+    "tab",
+    "section",
+    "collapsible",
+    "collapsed",
+    "display",
+    "label",
+    "help",
+    "hidden",
+    "readonly",
+];
+/// Keys of one block variant an MCP client may read.
+const BLOCK_VARIANT_KEYS: &[&str] = &["fields", "component"];
+/// Keys of a localisation policy an MCP client may read.
+const LOCALISATION_KEYS: &[&str] = &["mode", "fallback", "public_fallback"];
+
+/// Redacts a map of field definitions (a type's fields, a set's or collection's fields,
+/// an inline block's fields).
+fn redact_field_map(value: &mut Value) {
+    if let Some(fields) = value.as_object_mut() {
+        fields.values_mut().for_each(redact_field);
+    }
+}
+
+fn redact_field(value: &mut Value) {
+    keep_keys(value, FIELD_KEYS);
+    if let Some(admin) = value.get_mut("admin") {
+        keep_keys(admin, FIELD_ADMIN_KEYS);
+    }
+    if let Some(nested) = value.get_mut("fields") {
+        redact_field_map(nested);
+    }
+    if let Some(blocks) = value.get_mut("blocks").and_then(Value::as_object_mut) {
+        for variant in blocks.values_mut() {
+            keep_keys(variant, BLOCK_VARIANT_KEYS);
+            if let Some(fields) = variant.get_mut("fields") {
+                redact_field_map(fields);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1812,15 +2046,10 @@ webhooks:
         "mode",
         "events",
         "types",
-        "url",
-        "secret",
         "submit_label",
         "confirmation",
         "honeypot",
         "retention_days",
-        "subject",
-        "reply_to",
-        "to_list",
         "key",
     ];
 
@@ -1868,6 +2097,59 @@ webhooks:
         assert!(
             unexpected.is_empty(),
             "undecided keys reach MCP: {unexpected:?}"
+        );
+    }
+
+    /// A key an operator never meant to expose, planted at every depth a field can nest.
+    /// Each one must be withheld: a key that is not listed is removed, however deep.
+    #[test]
+    fn unlisted_keys_are_withheld_at_every_field_depth() {
+        let mut value = serde_json::json!({
+            "name": "Articles",
+            "singular_name": "Article",
+            "api_key": "planted-field-level",
+            "localisation": {"mode": "shared", "internal_hook": "planted-localisation"},
+            "fields": {
+                "title": {"type": "text", "internal_hook": "planted-field", "admin": {"label": "Title", "internal_hook": "planted-admin"}},
+                "parts": {
+                    "type": "set",
+                    "internal_hook": "planted-set",
+                    "fields": {"inner": {"type": "text", "internal_hook": "planted-nested-field"}}
+                },
+                "blocks": {
+                    "type": "block",
+                    "blocks": {
+                        "hero": {"fields": {"deep": {"type": "text", "internal_hook": "planted-block-field"}}, "internal_hook": "planted-block"},
+                        "ref": {"component": "promo", "internal_hook": "planted-reference"}
+                    }
+                }
+            }
+        });
+        redact_record_type(&mut value);
+        let text = value.to_string();
+        for planted in [
+            "planted-field-level",
+            "planted-localisation",
+            "planted-field",
+            "planted-admin",
+            "planted-set",
+            "planted-nested-field",
+            "planted-block-field",
+            "planted-block",
+            "planted-reference",
+        ] {
+            assert!(!text.contains(planted), "{planted} survived: {text}");
+        }
+        // The listed structure stays: types, labels and nested fields are still described.
+        assert_eq!(value["fields"]["title"]["admin"]["label"], "Title");
+        assert_eq!(value["fields"]["parts"]["fields"]["inner"]["type"], "text");
+        assert_eq!(
+            value["fields"]["blocks"]["blocks"]["hero"]["fields"]["deep"]["type"],
+            "text"
+        );
+        assert_eq!(
+            value["fields"]["blocks"]["blocks"]["ref"]["component"],
+            "promo"
         );
     }
 

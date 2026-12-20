@@ -28,6 +28,7 @@ pub(super) async fn command_search(
     if session.role.can_manage_users() {
         push_workspace("Users & access", "/admin/settings/users", "Settings");
         push_workspace("Audit log", "/admin/settings/audit", "Settings");
+        push_workspace("Webhook deliveries", "/admin/settings/webhooks", "Settings");
         push_workspace("Trash", "/admin/settings/trash", "Settings");
         push_workspace("Agent access (MCP)", "/admin/settings/mcp", "Settings");
         push_workspace("AI assistant", "/admin/settings/ai", "Settings");
@@ -82,7 +83,12 @@ pub(super) async fn command_search(
             }));
         }
     }
-    for (key, def) in &state.registry.forms {
+    for (key, def) in state
+        .registry
+        .forms
+        .iter()
+        .filter(|(_, def)| super::forms_inbox::may_read_inbox(def, &session.role))
+    {
         if matches_q(&def.name) || matches_q(key) || matches_q("Form") {
             type_items.push(serde_json::json!({
                 "title": def.name,
