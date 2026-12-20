@@ -86,7 +86,7 @@ pub(super) async fn get_signed_preview(
         );
     };
     // A token without its issuer cannot be checked against a policy, so it is refused.
-    let (Some(uid), Some(role)) = (claims.uid.as_deref(), claims.role.as_ref()) else {
+    let Some(uid) = claims.uid.as_deref().filter(|_| claims.role.is_some()) else {
         return problem(
             StatusCode::UNAUTHORIZED,
             "Unauthorized",
@@ -94,13 +94,30 @@ pub(super) async fn get_signed_preview(
             None,
         );
     };
+    // The issuer as they are now: a deactivated or deleted issuer ends the link, and the
+    // policy is their current role, not the one they had when the link was minted.
+    let issuer = match state.service.repository().get_user_by_id(uid).await {
+        Ok(Some(user)) if user.active => user,
+        Ok(_) => {
+            return problem(
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized",
+                "Preview token is invalid or has expired.",
+                None,
+            )
+        }
+        Err(error) => return map_app_error(application::ApplicationError::Storage(error)),
+    };
     match state
         .service
         .preview_record_view_localized(&claims.sub, claims.loc.as_deref())
         .await
     {
         Ok(Some(mut resolved)) if resolved.record.record_type == claims.typ => {
-            let policy = state.service.resolve_policy(&claims.typ, role).await;
+            let policy = state
+                .service
+                .resolve_policy(&claims.typ, &issuer.role)
+                .await;
             if !policy.allows_record(
                 Action::Read,
                 Some(uid),

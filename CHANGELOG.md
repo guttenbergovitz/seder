@@ -12,6 +12,8 @@ to the product contract.
 
 ### Fixed
 
+- A signed preview link is checked against its issuer as they are now. A deactivated or deleted issuer ends the link, and a reduced role limits what the link shows; before, the role recorded at minting applied for the link's whole lifetime.
+
 - A login challenge does not survive deactivation, a password reset, or an administrator's reset, and reactivating an account does not revive it. An administrator's reset also cancels an unused reset link. Both backends.
 
 - Revisions, translations, reviews and slug claims must belong to an existing record. PostgreSQL enforces this with foreign keys that cascade on delete; SQLite refuses such writes with triggers, which also apply to existing files. Rows left behind by earlier versions are removed when the database starts.
