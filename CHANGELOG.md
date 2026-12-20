@@ -21,6 +21,7 @@ to the product contract.
 
 ### Fixed
 
+- Command search no longer offers a collection, its "New" entry or its records to a role without read access to it.
 - `llms.txt` and `llms-full.txt` list every published record of each type. They used to stop at 101 records per type without saying so, although the code named a cap of 500.
 - The "used in" list of a media file or component counts references from every draft of the type, not from the first 200.
 - The unused storage query `list_filtered` is removed. Its SQLite version put filter keys into the SQL text, which is unsafe for any key that is not a plain name. Nothing called it.
