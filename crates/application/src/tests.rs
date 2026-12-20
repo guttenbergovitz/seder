@@ -3736,3 +3736,375 @@ async fn an_image_whose_header_cannot_be_read_is_refused_at_upload() {
         "an unreadable image header must be refused, got {result:?}"
     );
 }
+
+/// The storage path and the in-memory path must return the same page in the same order, with
+/// the same resolved data. Records are published and then edited in the draft, so the storage
+/// path must read the published revision. Hidden and fallback fields must keep the in-memory path.
+async fn assert_pushdown_matches_memory(repository: Arc<dyn storage::Repository>) {
+    use crate::query::{Direction, Operator, Predicate, PublishedQuery, Sort};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  items:
+    name: Items
+    singular_name: Item
+    fields:
+      title: {type: text}
+      rank: {type: integer}
+      score: {type: number}
+      active: {type: boolean}
+      tags: {type: select, multiple: true, options: {red: Red, green: Green, blue: Blue}}
+      headline: {type: text}
+      label: {type: text, fallback: headline}
+      secret: {type: text}
+    permissions:
+      hidden_from_public: [secret]
+"#,
+        )
+        .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let colours = ["red", "green", "blue"];
+    let mut seed: u64 = 42;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    for index in 0..300u64 {
+        let data = json!({
+            "title": format!("Title {}", next() % 25),
+            "rank": (next() % 40) as i64,
+            "score": (next() % 1000) as f64 / 8.0,
+            "active": next() % 2 == 0,
+            "tags": colours.iter().copied().filter(|_| next() % 3 == 0).collect::<Vec<_>>(),
+            "headline": format!("Headline {}", index % 7),
+            "label": if index % 4 == 0 { "" } else { "Label" },
+            "secret": format!("s{}", next() % 5),
+        });
+        let draft = service.create_draft("items", data.clone()).await.unwrap();
+        if index % 10 != 9 {
+            assert!(service.publish(&draft.id).await.unwrap());
+        }
+        if index % 5 == 0 {
+            // The draft now differs from the published revision; public queries must not see it.
+            let mut edited = data;
+            edited["title"] = json!("Draft only");
+            service.update_draft(&draft.id, edited).await.unwrap();
+        }
+    }
+
+    struct Case {
+        predicates: Vec<Predicate>,
+        legacy: Option<Value>,
+        sort: Option<(&'static str, Direction)>,
+        limit: usize,
+        offset: usize,
+        pushable: bool,
+    }
+    let equal = |field: &str, value: Value| Predicate {
+        field: field.to_string(),
+        operator: Operator::Equal,
+        value,
+    };
+    let cases = vec![
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: None,
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![equal("title", json!("Title 3"))],
+            legacy: None,
+            sort: None,
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![equal("active", json!(true))],
+            legacy: None,
+            sort: Some(("rank", Direction::Descending)),
+            limit: 20,
+            offset: 5,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: Some(json!({"rank": 7})),
+            sort: Some(("title", Direction::Ascending)),
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![Predicate {
+                field: "tags".to_string(),
+                operator: Operator::Contains,
+                value: json!("red"),
+            }],
+            legacy: None,
+            sort: Some(("score", Direction::Descending)),
+            limit: 50,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("rank", Direction::Ascending)),
+            limit: 101,
+            offset: 100,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("score", Direction::Descending)),
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("active", Direction::Ascending)),
+            limit: 101,
+            offset: 0,
+            pushable: true,
+        },
+        Case {
+            predicates: vec![],
+            legacy: Some(json!({"rank": "7"})),
+            sort: None,
+            limit: 101,
+            offset: 0,
+            pushable: false,
+        },
+        Case {
+            predicates: vec![equal("secret", json!("s1"))],
+            legacy: None,
+            sort: None,
+            limit: 101,
+            offset: 0,
+            pushable: false,
+        },
+        Case {
+            predicates: vec![],
+            legacy: None,
+            sort: Some(("label", Direction::Ascending)),
+            limit: 101,
+            offset: 0,
+            pushable: false,
+        },
+    ];
+    let items = service.registry.get_type("items").unwrap().clone();
+    for (number, case) in cases.iter().enumerate() {
+        let legacy_map = case
+            .legacy
+            .as_ref()
+            .and_then(|value| value.as_object().cloned());
+        let sort = case.sort.as_ref().map(|(field, direction)| Sort {
+            field,
+            direction: *direction,
+        });
+        let query = || PublishedQuery {
+            legacy_filter: case.legacy.as_ref(),
+            predicates: &case.predicates,
+            locale: None,
+            references_id: None,
+            sort: sort.as_ref().map(|s| Sort {
+                field: s.field,
+                direction: s.direction,
+            }),
+            limit: case.limit,
+            offset: case.offset,
+        };
+        let chosen = crate::service::read::plain_select(&items, &query(), legacy_map.as_ref());
+        assert_eq!(
+            chosen.is_some(),
+            case.pushable,
+            "case {number}: wrong choice of storage path"
+        );
+        let pushed = service
+            .query_published_with("items", query(), true)
+            .await
+            .unwrap();
+        let in_memory = service
+            .query_published_with("items", query(), false)
+            .await
+            .unwrap();
+        let pushed: Vec<_> = pushed
+            .into_iter()
+            .map(|r| (r.record.id, r.record.data))
+            .collect();
+        let in_memory: Vec<_> = in_memory
+            .into_iter()
+            .map(|r| (r.record.id, r.record.data))
+            .collect();
+        assert_eq!(pushed, in_memory, "case {number}: pages differ");
+        if case.pushable {
+            assert!(
+                !pushed.is_empty(),
+                "case {number} matched nothing; the comparison is empty"
+            );
+        }
+    }
+    // Drafts edited after publication are not public: the title only the draft has matches nothing.
+    let draft_only = PublishedQuery {
+        legacy_filter: None,
+        predicates: &[equal("title", json!("Draft only"))],
+        locale: None,
+        references_id: None,
+        sort: None,
+        limit: 101,
+        offset: 0,
+    };
+    let seen = service
+        .query_published_with("items", draft_only, true)
+        .await
+        .unwrap();
+    assert!(
+        seen.is_empty(),
+        "an unpublished draft edit leaked into public queries"
+    );
+}
+
+#[tokio::test]
+async fn pushed_down_published_queries_match_the_in_memory_path() {
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    assert_pushdown_matches_memory(repository).await;
+}
+
+/// The same comparison against PostgreSQL, whose SQL differs from SQLite's. Runs with
+/// `DATABASE_URL` set, as the storage PostgreSQL tests do.
+#[tokio::test]
+#[ignore = "requires PostgreSQL; run DATABASE_URL=... cargo test -p application -- --ignored"]
+async fn pushed_down_published_queries_match_the_in_memory_path_on_postgres() {
+    let connection = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        "host=localhost user=postgres password=postgres dbname=seder_test".to_string()
+    });
+    let repository = Arc::new(
+        storage::postgres::PostgresRepository::connect(&connection)
+            .await
+            .unwrap(),
+    );
+    assert_pushdown_matches_memory(repository).await;
+}
+
+/// Benchmark, not a gate: one page of a filtered, sorted list over 100,000 published records.
+/// The storage path returns only the page; the in-memory path loads every record of the type.
+#[tokio::test]
+#[ignore = "benchmark: creates 100,000 records; run cargo test -p application -- --ignored --nocapture one_hundred_thousand"]
+async fn one_hundred_thousand_published_records_page_without_loading_the_type() {
+    use crate::query::{Direction, Operator, Predicate, PublishedQuery, Sort};
+    use std::time::Instant;
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  items:
+    name: Items
+    singular_name: Item
+    fields:
+      title: {type: text}
+      rank: {type: integer}
+      active: {type: boolean}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    // Seeded through the repository: the service's per-write work is not what this measures.
+    let started = Instant::now();
+    for index in 0..100_000i64 {
+        let created = storage::Repository::create(
+            &*repository,
+            &storage::CreateRecord {
+                record_type: "items".to_string(),
+                data: json!({"title": format!("Item {index}"), "rank": (index * 7919) % 100_003, "active": index % 3 != 0}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(storage::Repository::publish(&*repository, &created.id)
+            .await
+            .unwrap());
+        if index % 10_000 == 9_999 {
+            println!("{} records in {:?}", index + 1, started.elapsed());
+        }
+    }
+    let service = ContentService::new(registry, repository);
+    println!(
+        "created 100,000 published records in {:?}",
+        started.elapsed()
+    );
+
+    let predicates = [Predicate {
+        field: "active".to_string(),
+        operator: Operator::Equal,
+        value: json!(true),
+    }];
+    let sort = Sort {
+        field: "rank",
+        direction: Direction::Descending,
+    };
+    let query = || PublishedQuery {
+        legacy_filter: None,
+        predicates: &predicates,
+        locale: None,
+        references_id: None,
+        sort: Some(Sort {
+            field: sort.field,
+            direction: Direction::Descending,
+        }),
+        limit: 101,
+        offset: 0,
+    };
+    let mut pushed_best = std::time::Duration::MAX;
+    let mut pushed = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        pushed = service
+            .query_published_with("items", query(), true)
+            .await
+            .unwrap();
+        pushed_best = pushed_best.min(started.elapsed());
+    }
+    let started = Instant::now();
+    let in_memory = service
+        .query_published_with("items", query(), false)
+        .await
+        .unwrap();
+    let in_memory_time = started.elapsed();
+    println!("storage path, one page of 101: best of 5 = {pushed_best:?}");
+    println!("in-memory path, same page: {in_memory_time:?}");
+    assert_eq!(
+        pushed.len(),
+        101,
+        "the storage path must return one page only"
+    );
+    let ids =
+        |rows: &[ResolvedRecord]| rows.iter().map(|r| r.record.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(&pushed),
+        ids(&in_memory),
+        "pages differ at 100,000 records"
+    );
+}

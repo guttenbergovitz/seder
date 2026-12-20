@@ -14,6 +14,10 @@ to the product contract.
 - REST record responses (create, update, authenticated read) include `revision` and `status` (`draft`, `published` or `changed`), so an update can send back the `expected_revision` it was given. Public responses keep `revision` and omit `status`.
 - Webhook events `translation.published` and `translation.unpublished`. Each publish or withdrawal of a translation queues one delivery per matching endpoint, in the same transaction as the change, and carries the `locale`. A withdrawal of a translation that is not live queues nothing.
 
+### Changed
+
+- A published list filtered, sorted or paged by plain fields is answered by storage: one page is read, not the whole type. On 100,000 published records, one page of 101 sorted, filtered rows took 83 ms in storage and 56 s in memory (release build, SQLite). Lists that use fallback fields, fields hidden from the public view, `references_id`, or a localisation policy still read the type into memory.
+
 ### Fixed
 
 - The unused storage query `list_filtered` is removed. Its SQLite version put filter keys into the SQL text, which is unsafe for any key that is not a plain name. Nothing called it.

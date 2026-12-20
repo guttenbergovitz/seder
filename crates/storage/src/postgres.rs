@@ -1,3 +1,4 @@
+use crate::PublishedSelect;
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, ClaimScope, ClaimSource, CreateRecord, DuePublication, FieldAccess,
@@ -2095,6 +2096,90 @@ impl Repository for PostgresRepository {
                 &[&record_type, &(limit as i64), &(offset as i64)],
             )
             .await?;
+        rows.into_iter()
+            .map(|row| {
+                let data: String = row.get(2);
+                Ok(Record {
+                    id: row.get(0),
+                    record_type: row.get(1),
+                    data: serde_json::from_str(&data)?,
+                    created_at: row.get(3),
+                    updated_at: row.get(4),
+                    locale: row.get(5),
+                    base_id: row.get(6),
+                    revision: i64::from(row.get::<_, i32>(7)),
+                    created_by: row.get(8),
+                })
+            })
+            .collect()
+    }
+
+    async fn list_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+        type Arg = Box<dyn tokio_postgres::types::ToSql + Sync + Send>;
+        fn bind(
+            args: &mut Vec<Arg>,
+            value: impl tokio_postgres::types::ToSql + Sync + Send + 'static,
+        ) -> String {
+            args.push(Box::new(value));
+            format!("${}", args.len())
+        }
+        let mut args: Vec<Arg> = Vec::new();
+        let type_arg = bind(&mut args, record_type.to_string());
+        let mut sql = format!(
+            "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
+             FROM records r JOIN record_revisions v
+               ON v.record_id = r.id AND v.revision = r.published_revision
+             WHERE r.type = {type_arg} AND r.deleted_at IS NULL"
+        );
+        for (field, value) in &select.equals {
+            let key = bind(&mut args, field.clone());
+            let expected = bind(&mut args, pg_json(value)?);
+            sql.push_str(&format!(
+                " AND (v.data::jsonb -> {key}::text) = {expected}::text::jsonb"
+            ));
+        }
+        for (field, value) in &select.contains {
+            let key = bind(&mut args, field.clone());
+            let expected = bind(&mut args, serde_json::json!([value]).to_string());
+            sql.push_str(&format!(
+                " AND (v.data::jsonb -> {key}::text) @> {expected}::text::jsonb"
+            ));
+        }
+        if let Some(locale) = &select.locale {
+            let locale = bind(&mut args, locale.clone());
+            sql.push_str(&format!(" AND r.locale = {locale}"));
+        }
+        match &select.sort {
+            None => sql.push_str(" ORDER BY r.id ASC"),
+            Some(sort) => {
+                let key = bind(&mut args, sort.field.clone());
+                let text = format!("(v.data::jsonb ->> {key}::text)");
+                // Numbers compare as numbers; text compares in byte order, not the database's
+                // locale collation, to match the in-memory order.
+                let value = if sort.numeric {
+                    format!("({text})::numeric")
+                } else {
+                    format!("({text}) COLLATE \"C\"")
+                };
+                let direction = if sort.ascending { "ASC" } else { "DESC" };
+                sql.push_str(&format!(
+                    " ORDER BY ({value} IS NOT NULL) {direction}, {value} {direction}, r.id ASC"
+                ));
+            }
+        }
+        let limit = bind(&mut args, select.limit as i64);
+        let offset = bind(&mut args, select.offset as i64);
+        sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+        let conn = self.pool.get().await;
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = args
+            .iter()
+            .map(|arg| &**arg as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let rows = conn.query(&sql, &refs).await?;
         rows.into_iter()
             .map(|row| {
                 let data: String = row.get(2);
@@ -4215,6 +4300,16 @@ fn webhook_delivery_from_row(row: &tokio_postgres::Row) -> WebhookDelivery {
         created_at: row.get(10),
         updated_at: row.get(11),
         subject: row.get(12),
+    }
+}
+
+/// One scalar as the JSON text a `jsonb` comparison reads.
+fn pg_json(value: &serde_json::Value) -> Result<String, Box<dyn Error + Send + Sync>> {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            Err(format!("{value} cannot be compared in a query").into())
+        }
+        scalar => Ok(scalar.to_string()),
     }
 }
 

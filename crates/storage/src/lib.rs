@@ -15,6 +15,32 @@ pub use auth::{
 pub use hierarchy::{HierarchyCycle, HierarchyParent};
 pub use schedule::{DuePublication, Schedule, ScheduleChange};
 
+/// Criteria a published list is filtered, ordered and paged by inside storage, so the
+/// application never loads a whole type to answer one page of it. Fields named here must be
+/// plain: stored as written, not filled by a fallback and not hidden from the public view.
+#[derive(Debug, Clone, Default)]
+pub struct PublishedSelect {
+    /// Scalar values the field must equal. Values are typed by the schema.
+    pub equals: Vec<(String, Value)>,
+    /// Strings a multi-value field must contain.
+    pub contains: Vec<(String, Value)>,
+    /// Locale the record must have, compared with the record's locale column.
+    pub locale: Option<String>,
+    pub sort: Option<PublishedSort>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// Sort on one stored field. A record without the field sorts first when ascending, last when
+/// descending; ties keep ascending id order.
+#[derive(Debug, Clone)]
+pub struct PublishedSort {
+    pub field: String,
+    pub ascending: bool,
+    /// Numbers compare as numbers; everything else compares as text in byte order.
+    pub numeric: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     pub id: String,
@@ -788,6 +814,12 @@ pub trait Repository: Send + Sync {
         record_type: &str,
         limit: usize,
         offset: usize,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
+    /// The published records of a type that match `select`, in its order, one page of them.
+    async fn list_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>>;
     /// IDs of the live records of a type whose draft, published revision or any
     /// translation text contains `needle` as a plain substring. A superset filter for

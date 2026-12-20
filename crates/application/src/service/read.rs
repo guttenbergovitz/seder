@@ -602,6 +602,17 @@ impl ContentService {
         record_type: &str,
         query: PublishedQuery<'_>,
     ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
+        self.query_published_with(record_type, query, true).await
+    }
+
+    /// `pushdown` lets a query that touches only plain fields be filtered, ordered and paged
+    /// by storage. Tests pass `false` to compare that path with the in-memory one.
+    pub(crate) async fn query_published_with(
+        &self,
+        record_type: &str,
+        query: PublishedQuery<'_>,
+        pushdown: bool,
+    ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
         let definition = self.registry.get_type(record_type).ok_or_else(|| {
             ApplicationError::Validation(vec![FieldError {
                 path: String::new(),
@@ -619,6 +630,11 @@ impl ContentService {
         let uses_policy_localisation = self.registry.locales.is_some()
             && definition.localisation_policy().mode
                 != schema::localisation::LocalisationMode::Shared;
+        if pushdown && target.is_none() && !uses_policy_localisation {
+            if let Some(select) = plain_select(definition, &query, legacy_filter) {
+                return self.published_from_storage(record_type, &select).await;
+            }
+        }
         let mut records: Vec<ResolvedRecord> = if uses_policy_localisation {
             let all_records = self.all_records(record_type, false).await?;
             let mut resolved_list = Vec::new();
@@ -716,6 +732,112 @@ impl ContentService {
             .take(query.limit.min(MAX_PUBLISHED_FETCH))
             .collect())
     }
+}
+
+impl ContentService {
+    /// Reads one page of published records already filtered, ordered and paged by storage,
+    /// and resolves only those rows.
+    async fn published_from_storage(
+        &self,
+        record_type: &str,
+        select: &storage::PublishedSelect,
+    ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
+        let records = self
+            .repository
+            .list_published_matching(record_type, select)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        let records: Vec<Record> = records
+            .into_iter()
+            .map(|record| self.public_record_view(record))
+            .collect();
+        let ids: Vec<_> = records
+            .iter()
+            .filter(|record| self.uses_publication_fallback(record))
+            .map(|record| record.id.clone())
+            .collect();
+        let publications = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.publication(&ids).await?
+        };
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let publication = publications.get(&record.id);
+                self.resolve_with_publication(record, publication)
+            })
+            .collect())
+    }
+}
+
+/// The storage query equal to the in-memory filter, order and page, when every field involved
+/// is stored as written: no fallback, not hidden from the public view, not the SEO object.
+/// Otherwise `None`, and the records are read and filtered in memory.
+pub(crate) fn plain_select(
+    definition: &schema::RecordType,
+    query: &PublishedQuery<'_>,
+    legacy_filter: Option<&Map<String, Value>>,
+) -> Option<storage::PublishedSelect> {
+    use crate::query::{Direction, Operator};
+    let plain = |name: &str| {
+        definition
+            .fields
+            .get(name)
+            .is_some_and(|field| field.fallback().is_none())
+            && definition
+                .permissions
+                .as_ref()
+                .is_none_or(|p| !p.hidden_from_public.iter().any(|hidden| hidden == name))
+    };
+    let mut equals = Vec::new();
+    for (field, value) in legacy_filter.into_iter().flatten() {
+        let schema_field = definition.fields.get(field)?;
+        if !plain(field) || !schema::validate::scalar_value(schema_field, value) {
+            return None;
+        }
+        equals.push((field.clone(), value.clone()));
+    }
+    let mut contains = Vec::new();
+    for predicate in query.predicates {
+        let schema_field = definition.fields.get(&predicate.field)?;
+        if !plain(&predicate.field) {
+            return None;
+        }
+        match predicate.operator {
+            Operator::Equal => {
+                if !schema::validate::scalar_value(schema_field, &predicate.value) {
+                    return None;
+                }
+                equals.push((predicate.field.clone(), predicate.value.clone()));
+            }
+            Operator::Contains => {
+                contains.push((predicate.field.clone(), predicate.value.clone()));
+            }
+        }
+    }
+    let sort = match &query.sort {
+        None => None,
+        Some(sort) => {
+            let schema_field = definition.fields.get(sort.field)?;
+            if !plain(sort.field) {
+                return None;
+            }
+            Some(storage::PublishedSort {
+                field: sort.field.to_string(),
+                ascending: matches!(sort.direction, Direction::Ascending),
+                numeric: matches!(schema_field, Field::Integer { .. } | Field::Number { .. }),
+            })
+        }
+    };
+    Some(storage::PublishedSelect {
+        equals,
+        contains,
+        locale: query.locale.map(str::to_string),
+        sort,
+        limit: query.limit.min(MAX_PUBLISHED_FETCH),
+        offset: query.offset,
+    })
 }
 
 fn option_list(

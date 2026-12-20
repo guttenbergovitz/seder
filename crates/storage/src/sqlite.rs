@@ -1,3 +1,4 @@
+use crate::PublishedSelect;
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, CreateRecord, DuePublication, FieldAccess, HierarchyParent,
@@ -1994,6 +1995,65 @@ impl Repository for SqliteRepository {
                  WHERE r.type = ?1 AND r.deleted_at IS NULL ORDER BY r.id LIMIT ?2 OFFSET ?3",
             )?;
             let rows = statement.query_map(params![record_type, limit, offset], record_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
+    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
+        use rusqlite::types::Value as Sql;
+        let mut sql = String::from(
+            "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
+             FROM records r JOIN record_revisions v
+               ON v.record_id = r.id AND v.revision = r.published_revision
+             WHERE r.type = ? AND r.deleted_at IS NULL",
+        );
+        let mut args = vec![Sql::Text(record_type.to_string())];
+        for (field, value) in &select.equals {
+            sql.push_str(" AND json_extract(v.data, ?) = ?");
+            args.push(sqlite_path(field)?);
+            args.push(sqlite_scalar(value)?);
+        }
+        for (field, value) in &select.contains {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(v.data, ?) WHERE json_each.value = ?)",
+            );
+            args.push(sqlite_path(field)?);
+            args.push(sqlite_scalar(value)?);
+        }
+        if let Some(locale) = &select.locale {
+            sql.push_str(" AND r.locale = ?");
+            args.push(Sql::Text(locale.clone()));
+        }
+        match &select.sort {
+            None => sql.push_str(" ORDER BY r.id ASC"),
+            Some(sort) => {
+                // Missing values sort first when ascending and last when descending, as the
+                // in-memory order does. The id tie-break always ascends.
+                let direction = if sort.ascending { "ASC" } else { "DESC" };
+                sql.push_str(&format!(
+                    " ORDER BY (json_extract(v.data, ?) IS NOT NULL) {direction}, json_extract(v.data, ?) {direction}, r.id ASC"
+                ));
+                args.push(sqlite_path(&sort.field)?);
+                args.push(sqlite_path(&sort.field)?);
+            }
+        }
+        sql.push_str(" LIMIT ? OFFSET ?");
+        args.push(Sql::Integer(select.limit as i64));
+        args.push(Sql::Integer(select.offset as i64));
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(&sql)?;
+            let rows =
+                statement.query_map(rusqlite::params_from_iter(args.iter()), record_from_row)?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
         .await
@@ -5685,4 +5745,26 @@ mod backup_permission_tests {
         assert_eq!(mode, 0o600, "backup must not be readable by others");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// JSON path of one top-level key, quoted so any key name is read as one label.
+fn sqlite_path(field: &str) -> Result<rusqlite::types::Value, Box<dyn Error + Send + Sync>> {
+    if field.contains(['"', '\\']) {
+        return Err(format!("field name {field:?} cannot be used in a query").into());
+    }
+    Ok(rusqlite::types::Value::Text(format!("$.\"{field}\"")))
+}
+
+/// A scalar as SQLite holds it in JSON: booleans are 1 and 0, numbers keep their kind.
+fn sqlite_scalar(value: &Value) -> Result<rusqlite::types::Value, Box<dyn Error + Send + Sync>> {
+    use rusqlite::types::Value as Sql;
+    Ok(match value {
+        Value::Bool(flag) => Sql::Integer(i64::from(*flag)),
+        Value::Number(number) => match number.as_i64() {
+            Some(integer) => Sql::Integer(integer),
+            None => Sql::Real(number.as_f64().ok_or("number cannot be used in a query")?),
+        },
+        Value::String(text) => Sql::Text(text.clone()),
+        other => return Err(format!("{other} cannot be compared in a query").into()),
+    })
 }
