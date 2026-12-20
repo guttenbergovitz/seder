@@ -1,7 +1,7 @@
 +++
 title = "Configuration"
 description = "Every environment variable Seder reads, with its default and purpose, and the CLI commands that share the same configuration."
-weight = 2
+weight = 4
 +++
 
 Seder reads its configuration from environment variables and from nothing else.

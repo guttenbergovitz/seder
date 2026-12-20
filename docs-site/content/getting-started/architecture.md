@@ -1,7 +1,7 @@
 +++
 title = "Architecture and stack"
 description = "Core architectural principles, workspace boundaries, and the rationale behind Seder's technology choices."
-weight = 3
+weight = 5
 +++
 
 Seder is designed to stay small, predictable, and easy to operate for years without accumulating external services or framework churn. This page explains the main architectural decisions and why each piece of the stack was chosen.

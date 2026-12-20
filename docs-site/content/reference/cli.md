@@ -127,6 +127,19 @@ by its owner only (mode `0600`). Backups are supported for
 SQLite only. For PostgreSQL, use the database's own tools. See
 [Deployment: backups](@/developer-guide/deployment.md#backups).
 
+## `seder restore`
+
+```sh
+seder restore ./backups/seder-2026-12-16.db
+seder restore ./backups/seder.db --force
+```
+
+Replaces the SQLite database at `DATABASE_URL` with a backup made by `seder backup`. Stop the
+server first. The backup must be non-empty and pass an integrity check, or the command
+stops without touching the target. It refuses to replace an existing database unless
+`--force` is given. It also removes the old database's `-wal` and `-shm` files, so
+the restored data is not mixed with pending writes. Restore is supported for SQLite only.
+
 ## `seder roles`
 
 ```sh
@@ -167,6 +180,17 @@ administrator, and ends that user's existing sessions. The command requires
 `RECOVERY_PASSWORD` in the environment, and uses it as the new password. It does not
 read a password from the command line, so it does not appear in shell history. See
 [Deployment: emergency admin recovery](@/developer-guide/deployment.md#emergency-admin-recovery).
+
+## `seder reset-totp`
+
+```sh
+seder reset-totp alice
+```
+
+Turns off two-factor sign-in for the named account and removes its recovery codes, for an
+operator who has lost the authenticator. The account then signs in with its password, and
+can choose **Set up two-factor** on its **My account** page to add a new authenticator. The
+command needs access to the server's database and environment.
 
 ## `seder --version`
 
