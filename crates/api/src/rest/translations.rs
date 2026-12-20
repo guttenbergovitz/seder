@@ -51,7 +51,7 @@ pub(super) async fn save_translation(
     }
     if let Err(error) = state
         .service
-        .save_translation(&id, &locale, payload.data)
+        .save_translation_as(&id, &locale, payload.data, &policy)
         .await
     {
         return map_app_error(error);

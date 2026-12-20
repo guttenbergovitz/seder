@@ -63,6 +63,37 @@ impl ContentService {
                 "Create media by uploading a file.".to_string(),
             ));
         }
+        if let Some(requested) = locale.as_deref() {
+            let supported = self.registry.locales.as_ref().is_some_and(|locales| {
+                locales.is_supported(requested) || requested == locales.default
+            });
+            if !supported {
+                return Err(ApplicationError::Validation(vec![FieldError {
+                    path: "locale".to_string(),
+                    message: format!("unsupported locale '{requested}'"),
+                }]));
+            }
+        }
+        if let Some(base) = base_id.as_deref() {
+            // A translation can only hang off a base record of the same type, and not off
+            // another translation.
+            let target = self
+                .repository
+                .read(base)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            let valid = target.as_ref().is_some_and(|target| {
+                target.record_type == record_type
+                    && target.base_id.is_none()
+                    && target.locale.as_deref() != locale.as_deref()
+            });
+            if !valid {
+                return Err(ApplicationError::Validation(vec![FieldError {
+                    path: "base_id".to_string(),
+                    message: format!("base record '{base}' is not a base '{record_type}' record"),
+                }]));
+            }
+        }
         self.insert_draft(record_type, data, locale, base_id, created_by, None)
             .await
     }
