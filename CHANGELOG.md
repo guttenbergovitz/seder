@@ -12,6 +12,8 @@ to the product contract.
 
 ### Fixed
 
+- Starting several processes on one SQLite file, fresh or upgraded from an older version, no longer fails with `duplicate column name`. The schema bootstrap runs in one immediate transaction.
+
 - SQLite databases open in WAL journal mode, so readers no longer wait for the writer. Startup removes sessions left behind for users that no longer exist, and reports how many.
 
 - Unpublishing a record releases the slug it published, as expiry already did. Another record can take that slug at once, on SQLite and PostgreSQL.

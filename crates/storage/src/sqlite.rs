@@ -421,6 +421,37 @@ impl SqliteRepository {
             // PostgreSQL enforces the same references, so the backends stay in step.
             conn.pragma_update(None, "foreign_keys", true)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            // WAL lets readers run beside the single writer. A file that refuses it is an error,
+            // not a silent fallback to the rollback journal. In-memory databases report "memory".
+            if path != ":memory:" {
+                // Switching the mode is not covered by the busy timeout, so a switch that finds
+                // another starting process retries here.
+                let mut attempts = 0;
+                let mode: String = loop {
+                    match conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)) {
+                        Ok(mode) => break mode,
+                        Err(error)
+                            if attempts < 200
+                                && matches!(
+                                    error.sqlite_error_code(),
+                                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                                        | Some(rusqlite::ErrorCode::DatabaseLocked)
+                                ) =>
+                        {
+                            attempts += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                if mode != "wal" {
+                    return Err(format!("SQLite refused WAL journal mode, got '{mode}'").into());
+                }
+            }
+
+            // The whole bootstrap runs in one immediate transaction. Two processes starting on
+            // the same file would otherwise both see a column missing and both add it.
+            conn.execute_batch("BEGIN IMMEDIATE")?;
             conn.execute(
                 r#"
                 CREATE TABLE IF NOT EXISTS records (
@@ -722,14 +753,7 @@ impl SqliteRepository {
                 eprintln!("Removed {orphaned} session(s) whose user no longer exists.");
             }
 
-            // WAL lets readers run beside the single writer. A file that refuses it is an error,
-            // not a silent fallback to the rollback journal. In-memory databases report "memory".
-            if path != ":memory:" {
-                let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-                if mode != "wal" {
-                    return Err(format!("SQLite refused WAL journal mode, got '{mode}'").into());
-                }
-            }
+            conn.execute_batch("COMMIT")?;
 
             Ok::<_, Box<dyn Error + Send + Sync>>(Self {
                 conn: Arc::new(Mutex::new(conn)),
@@ -5372,6 +5396,50 @@ mod slug_claims_tests {
 #[cfg(test)]
 mod foreign_key_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_bootstrap_succeeds_on_fresh_and_legacy_files() {
+        for legacy in [false, true] {
+            let path = std::env::temp_dir().join(format!(
+                "seder-bootstrap-{}.db",
+                SqliteRepository::generate_id().unwrap()
+            ));
+            let path_text = path.to_str().unwrap().to_string();
+            if legacy {
+                // A file from before the column additions the bootstrap backfills.
+                drop(SqliteRepository::connect(&path_text).await.unwrap());
+                let old = Connection::open(&path_text).unwrap();
+                old.execute_batch(
+                    "DROP INDEX IF EXISTS idx_users_email;
+                     ALTER TABLE users DROP COLUMN email;
+                     ALTER TABLE role_permissions DROP COLUMN approve_scope;
+                     ALTER TABLE role_permissions DROP COLUMN request_review_scope;",
+                )
+                .unwrap();
+                drop(old);
+            }
+            let connects: Vec<_> = (0..8)
+                .map(|_| {
+                    let path = path_text.clone();
+                    tokio::spawn(async move {
+                        SqliteRepository::connect(&path)
+                            .await
+                            .map(drop)
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .collect();
+            for connect in connects {
+                connect
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("legacy={legacy}: {error}"));
+            }
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn startup_removes_orphaned_sessions_and_enables_wal() {
