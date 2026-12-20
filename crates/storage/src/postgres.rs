@@ -4,8 +4,7 @@ use crate::{
     HierarchyParent, InvalidReference, PasswordReset, Publication, Record, RecordRevision,
     RecordTranslation, ReferenceInspector, RelationReference, Repository, ReviewState,
     ReviewStatus, RevisionConflict, Role, RoleDefinition, RolePermission, Schedule, ScheduleChange,
-    Session, SingletonExists, SlugClaim, SlugConflict, SortOptions, TrashedRecord, UpdateRecord,
-    User,
+    Session, SingletonExists, SlugClaim, SlugConflict, TrashedRecord, UpdateRecord, User,
 };
 use crate::{MigrationRewrite, TotpRecord, WebhookDelivery};
 use async_trait::async_trait;
@@ -2214,94 +2213,6 @@ impl Repository for PostgresRepository {
             &[&key, &value],
         ).await?;
         Ok(())
-    }
-
-    async fn list_filtered(
-        &self,
-        record_type: &str,
-        filter: Option<&Value>,
-        sort: Option<&SortOptions>,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
-        let conn = self.pool.get().await;
-
-        // Build WHERE clause from filter
-        let (where_clause, filter_values): (String, Vec<String>) = if let Some(f) = filter {
-            let obj = f.as_object().ok_or("Filter must be JSON object")?;
-            let mut conditions = Vec::new();
-            let mut values = Vec::new();
-            let mut param_num = 2; // $1 is for record_type
-
-            for (key, value) in obj {
-                conditions.push(format!(
-                    "data->>${}::text = ${}::text",
-                    param_num,
-                    param_num + 1
-                ));
-                values.push(key.clone());
-                values.push(value.as_str().unwrap_or("").to_string());
-                param_num += 2;
-            }
-
-            if conditions.is_empty() {
-                (String::new(), vec![])
-            } else {
-                (format!(" AND {}", conditions.join(" AND ")), values)
-            }
-        } else {
-            (String::new(), vec![])
-        };
-
-        // Build ORDER BY clause
-        let order_clause = if let Some(s) = sort {
-            format!(
-                " ORDER BY data->>'{}' {}",
-                s.field,
-                if s.ascending { "ASC" } else { "DESC" }
-            )
-        } else {
-            String::new()
-        };
-
-        let sql = format!(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 AND deleted_at IS NULL{}{} LIMIT ${} OFFSET ${}",
-            where_clause,
-            order_clause,
-            filter_values.len() / 2 + 2,
-            filter_values.len() / 2 + 3
-        );
-
-        // Build param slice
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&record_type];
-        let value_refs: Vec<&str> = filter_values.iter().map(|s| s.as_str()).collect();
-        for v in &value_refs {
-            params.push(v);
-        }
-        let limit_i64 = limit as i64;
-        let offset_i64 = offset as i64;
-        params.push(&limit_i64);
-        params.push(&offset_i64);
-
-        let rows = conn.query(&sql, &params).await?;
-
-        let mut records = Vec::new();
-        for row in rows {
-            let data_json: String = row.get(2);
-            records.push(Record {
-                id: row.get(0),
-                record_type: row.get(1),
-                data: serde_json::from_str(&data_json)?,
-                created_at: row.get(3),
-                updated_at: row.get(4),
-                locale: row.get(5),
-                base_id: row.get(6),
-                revision: i64::from(row.get::<_, i32>(7)),
-                created_by: row.get(8),
-            });
-        }
-
-        Ok(records)
     }
 
     async fn count_users(&self) -> Result<i64, Box<dyn Error + Send + Sync>> {

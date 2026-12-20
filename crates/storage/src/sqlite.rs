@@ -4,7 +4,7 @@ use crate::{
     InvalidReference, PasswordReset, Publication, Record, RecordRevision, RecordTranslation,
     ReferenceInspector, RelationReference, Repository, ReviewState, ReviewStatus, RevisionConflict,
     Role, RoleDefinition, RolePermission, Schedule, ScheduleChange, Session, SingletonExists,
-    SortOptions, TrashedRecord, UpdateRecord, User,
+    TrashedRecord, UpdateRecord, User,
 };
 use crate::{
     ClaimScope, ClaimSource, MigrationRewrite, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery,
@@ -2109,86 +2109,6 @@ impl Repository for SqliteRepository {
                 params![&key, &value],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
-        })
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
-    }
-
-    async fn list_filtered(
-        &self,
-        record_type: &str,
-        filter: Option<&Value>,
-        sort: Option<&SortOptions>,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
-        let record_type = record_type.to_string();
-        let conn = self.conn.clone();
-
-        // Build WHERE clause from filter
-        let (where_clause, filter_json) = if let Some(f) = filter {
-            let obj = f.as_object().ok_or("Filter must be JSON object")?;
-            let conditions: Vec<String> = obj
-                .keys()
-                .map(|k| {
-                    format!(
-                        "json_extract(data, '$.{}') = json_extract(?2, '$.{}')",
-                        k, k
-                    )
-                })
-                .collect();
-            if conditions.is_empty() {
-                (String::new(), None)
-            } else {
-                (
-                    format!(" AND {}", conditions.join(" AND ")),
-                    Some(serde_json::to_string(f)?),
-                )
-            }
-        } else {
-            (String::new(), None)
-        };
-
-        // Build ORDER BY clause
-        let order_clause = if let Some(s) = sort {
-            format!(
-                " ORDER BY json_extract(data, '$.{}') {}",
-                s.field,
-                if s.ascending { "ASC" } else { "DESC" }
-            )
-        } else {
-            String::new()
-        };
-
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-
-            let mut records = Vec::new();
-
-            if let Some(fj) = filter_json {
-                let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1 AND deleted_at IS NULL{}{} LIMIT ?3 OFFSET ?4",
-                    where_clause,
-                    order_clause
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params![&record_type, &fj, limit, offset], record_from_row)?;
-                for record in rows {
-                    records.push(record?);
-                }
-            } else {
-                let sql = format!(
-                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = ?1 AND deleted_at IS NULL{} LIMIT ?2 OFFSET ?3",
-                    order_clause
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params![&record_type, limit, offset], record_from_row)?;
-                for record in rows {
-                    records.push(record?);
-                }
-            }
-
-            Ok::<_, Box<dyn Error + Send + Sync>>(records)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
