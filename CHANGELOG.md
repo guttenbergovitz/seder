@@ -86,6 +86,10 @@ to the product contract.
   where `data` was the only value.
 ### Fixed
 
+- Content import writes relations between records of the same bundle. A relation to a record
+  written later (forward, self, cyclic, or to a singleton) is left out of the first write and
+  restored once every record exists. A required relation to such a record is refused before
+  anything is written, because a record cannot be created without it.
 - The singleton editor needs read rights on the singleton, like the collection editor. The design-system
   page needs a signed-in user (it is enabled only with `ENABLE_COMPONENT_CATALOGUE=1`).
 - Relation options in an editor list only the records the signed-in role may read. Before, a

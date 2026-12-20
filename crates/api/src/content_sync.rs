@@ -3,7 +3,7 @@
 //! mirror (`GIT_MIRROR_DIR`) (ADR 0081 Pillar 2, `seder-aze.63`).
 
 use application::ContentService;
-use schema::{localisation::LocalisationMode, Registry, MEDIA_TYPE};
+use schema::{localisation::LocalisationMode, Field, Registry, MEDIA_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -476,22 +476,33 @@ pub async fn import_dir(
         }
     }
 
+    let repo = service.repository();
+    let mut pending = Pending::new();
+    for item in &parsed_files {
+        if repo.read(&item.id).await?.is_none() {
+            pending.insert(item.id.clone(), item.record_type.clone());
+        }
+    }
+
     // Every base record and translation is validated before anything is written, so one bad
     // item cannot leave earlier items in the store. Identity is checked here too, because a
-    // refusal found during the write would leave earlier items behind.
+    // refusal found during the write would leave earlier items behind. Relations to records
+    // this import writes later are left out of validation, as the write leaves them out.
     for item in &parsed_files {
         // The write updates `target` when there is one; validation must ignore that record's
         // own slugs, not the bundle ID's.
         let target = check_import_identity(service, registry, item).await?;
         let exclude = target.as_deref();
+        let draft = strip_pending(registry, &item.record_type, &item.data, &pending)?;
         service
-            .validate_draft_dry_run(&item.record_type, item.data.clone(), None, exclude)
+            .validate_draft_dry_run(&item.record_type, draft, None, exclude)
             .await?;
         // The live snapshot is what publishing makes public, so it is validated too.
         let snapshot = item.published_data.as_ref().filter(|_| item.published);
         if let Some(snapshot) = snapshot {
+            let snapshot = strip_pending(registry, &item.record_type, snapshot, &pending)?;
             service
-                .validate_draft_dry_run(&item.record_type, snapshot.clone(), None, exclude)
+                .validate_draft_dry_run(&item.record_type, snapshot, None, exclude)
                 .await?;
         }
         for (locale, translation) in &item.translations {
@@ -502,7 +513,10 @@ pub async fn import_dir(
                 &item.data,
                 locale,
                 &translation.data,
-                exclude,
+                &Landing {
+                    target: exclude,
+                    pending: &pending,
+                },
             )
             .await?;
             if let Some(snapshot) = translation
@@ -517,7 +531,10 @@ pub async fn import_dir(
                     snapshot_base(item),
                     locale,
                     snapshot,
-                    exclude,
+                    &Landing {
+                        target: exclude,
+                        pending: &pending,
+                    },
                 )
                 .await?;
             }
@@ -539,7 +556,11 @@ pub async fn import_dir(
         });
     }
 
-    let repo = service.repository();
+    // Writes in three passes, so that a relation to a record of this bundle resolves:
+    // 1. create or update every record, leaving out relations to records not written yet;
+    // 2. write the full draft wherever a relation was left out;
+    // 3. publish, then translations, when every record exists.
+    let mut written_records: Vec<(String, CanonicalRecordFile, Value)> = Vec::new();
     for item in parsed_files {
         let existing_id = if let Some(existing) = repo.read(&item.id).await? {
             // An ID is only ever updated within its own content type.
@@ -563,32 +584,41 @@ pub async fn import_dir(
 
         // Publishing takes the draft, so a published item is written as its snapshot, published,
         // and then given its draft back when the two differ.
-        let restores_draft = item.published && item.published_data.is_some();
-        let written = if item.published {
+        let full = if item.published {
             snapshot_base(&item).clone()
         } else {
             item.data.clone()
         };
+        let first = strip_pending(registry, &item.record_type, &full, &pending)?;
         let target_id = match existing_id {
             Some(id) => {
-                service.update_draft(&id, written).await?;
+                service.update_draft(&id, first.clone()).await?;
                 id
             }
             None => {
                 service
-                    .create_draft_with_id(&item.id, &item.record_type, written)
+                    .create_draft_with_id(&item.id, &item.record_type, first.clone())
                     .await?
                     .id
             }
         };
         records_imported += 1;
+        written_records.push((target_id, item, full));
+    }
 
+    for (target_id, item, full) in &written_records {
+        if strip_pending(registry, &item.record_type, full, &pending)? != *full {
+            service.update_draft(target_id, full.clone()).await?;
+        }
+    }
+
+    for (target_id, item, _) in written_records {
         if item.published {
             service.publish(&target_id).await?;
             records_published += 1;
         }
-        if restores_draft {
-            service.update_draft(&target_id, item.data).await?;
+        if item.published && item.published_data.is_some() {
+            service.update_draft(&target_id, item.data.clone()).await?;
         }
 
         for (locale, tr) in item.translations {
@@ -620,6 +650,64 @@ pub async fn import_dir(
     })
 }
 
+/// Bundle records not yet in the store, by ID and type. A relation to one of them cannot
+/// validate until that record is written, so the import writes such relations last.
+type Pending = BTreeMap<String, String>;
+
+/// Removes the top-level relation fields that point at records of this bundle not yet written.
+/// Nested relations and required relations cannot be left out of a create, so they are refused.
+fn strip_pending(
+    registry: &Registry,
+    record_type: &str,
+    data: &Value,
+    pending: &Pending,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    let Some(definition) = registry.get_type(record_type) else {
+        return Ok(data.clone());
+    };
+    let mut stripped = data.clone();
+    for reference in application::record_references(registry, record_type, data) {
+        let Some(target_type) = pending.get(&reference.target_id) else {
+            continue;
+        };
+        if *target_type != reference.target_type {
+            return Err(format!(
+                "relation '{}' points at '{}', which is a '{target_type}' in this import",
+                reference.path, reference.target_id
+            )
+            .into());
+        }
+        let top = reference
+            .path
+            .split(['.', '['])
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        match definition.fields.get(&top) {
+            Some(field @ Field::Relation { .. }) if !field.is_required() => {
+                if let Some(object) = stripped.as_object_mut() {
+                    object.remove(&top);
+                }
+            }
+            Some(Field::Relation { .. }) => {
+                return Err(format!(
+                    "required relation '{top}' points at '{}', which this import writes later; make it optional or import the records separately",
+                    reference.target_id
+                )
+                .into())
+            }
+            _ => {
+                return Err(format!(
+                    "'{}' has a relation to '{}' inside a nested value, which this import cannot order",
+                    record_type, reference.target_id
+                )
+                .into())
+            }
+        }
+    }
+    Ok(stripped)
+}
+
 /// The record as publishing makes it live: the snapshot when the bundle has one.
 fn snapshot_base(item: &CanonicalRecordFile) -> &Value {
     item.published_data.as_ref().unwrap_or(&item.data)
@@ -628,6 +716,12 @@ fn snapshot_base(item: &CanonicalRecordFile) -> &Value {
 /// Mirrors `save_translation` for one locale of a bundle item, so the dry run refuses what the
 /// real write refuses. A fields-mode overlay holds only localised fields and is validated merged
 /// over the base record; a document-mode translation is a whole record; shared mode has none.
+/// Where a bundle item lands: the record it updates, if any, and the records not yet written.
+struct Landing<'a> {
+    target: Option<&'a str>,
+    pending: &'a Pending,
+}
+
 async fn check_translation_overlay(
     service: &ContentService,
     registry: &Registry,
@@ -635,8 +729,9 @@ async fn check_translation_overlay(
     base: &Value,
     locale: &str,
     data: &Value,
-    target: Option<&str>,
+    landing: &Landing<'_>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (target, pending) = (landing.target, landing.pending);
     let refuse = |message: String| -> Box<dyn Error + Send + Sync> {
         format!("record '{}' locale '{locale}': {message}", item.id).into()
     };
@@ -658,8 +753,9 @@ async fn check_translation_overlay(
             item.record_type
         ))),
         LocalisationMode::Document => {
+            let whole = strip_pending(registry, &item.record_type, data, pending)?;
             service
-                .validate_draft_dry_run(&item.record_type, data.clone(), Some(locale), target)
+                .validate_draft_dry_run(&item.record_type, whole, Some(locale), target)
                 .await?;
             Ok(())
         }
@@ -684,13 +780,10 @@ async fn check_translation_overlay(
                     None => return Err(refuse(format!("unknown field '{key}'"))),
                 }
             }
+            let merged =
+                strip_pending(registry, &item.record_type, &Value::Object(merged), pending)?;
             service
-                .validate_draft_dry_run(
-                    &item.record_type,
-                    Value::Object(merged),
-                    Some(locale),
-                    target,
-                )
+                .validate_draft_dry_run(&item.record_type, merged, Some(locale), target)
                 .await?;
             Ok(())
         }
@@ -1408,6 +1501,141 @@ collections:
         );
         let _ = fs::remove_dir_all(&first);
         let _ = fs::remove_dir_all(&second);
+    }
+
+    const RELATION_SCHEMA: &str = r#"
+collections:
+  reviews:
+    name: Reviews
+    singular_name: Review
+    fields:
+      article: {type: relation, to: articles}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      related: {type: relation, to: articles, multiple: true}
+      about_home: {type: relation, to: home}
+singletons:
+  home:
+    name: Home
+    singular_name: Home
+    fields:
+      title: {type: text}
+      featured: {type: relation, to: articles}
+"#;
+
+    #[tokio::test]
+    async fn import_writes_forward_self_and_singleton_relations_into_an_empty_store() {
+        let registry = Arc::new(Registry::from_yaml(RELATION_SCHEMA).unwrap());
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source);
+        let a = source_service
+            .create_draft("articles", json!({"title": "A"}))
+            .await
+            .unwrap();
+        let home = source_service
+            .create_draft("home", json!({"title": "Home", "featured": a.id}))
+            .await
+            .unwrap();
+        let b = source_service
+            .create_draft(
+                "articles",
+                json!({"title": "B", "related": [a.id], "about_home": home.id}),
+            )
+            .await
+            .unwrap();
+        // A points back at B: a cycle, and A already points at itself after this update.
+        source_service
+            .update_draft(&a.id, json!({"title": "A", "related": [a.id, b.id]}))
+            .await
+            .unwrap();
+        let review = source_service
+            .create_draft("reviews", json!({"article": b.id}))
+            .await
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("seder-import-rel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        export_dir(
+            &source_service,
+            &registry,
+            &dir,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        import_dir(&service, &registry, &dir, true)
+            .await
+            .expect("the dry run must accept relations between bundle records");
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+
+        let restored_a = target.read(&a.id).await.unwrap().unwrap();
+        let mut related: Vec<String> = restored_a.data["related"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        related.sort();
+        let mut expected = vec![a.id.clone(), b.id.clone()];
+        expected.sort();
+        assert_eq!(related, expected, "the self and cyclic relations survive");
+        let restored_home = target.read(&home.id).await.unwrap().unwrap();
+        assert_eq!(restored_home.data["featured"], a.id);
+        let restored_b = target.read(&b.id).await.unwrap().unwrap();
+        assert_eq!(restored_b.data["about_home"], home.id);
+        let restored_review = target.read(&review.id).await.unwrap().unwrap();
+        assert_eq!(restored_review.data["article"], b.id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_refuses_a_required_relation_to_a_later_record_before_writing() {
+        let schema = RELATION_SCHEMA.replace(
+            "article: {type: relation, to: articles}",
+            "article: {type: relation, to: articles, required: true}",
+        );
+        let registry = Arc::new(Registry::from_yaml(&schema).unwrap());
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source);
+        let article = source_service
+            .create_draft("articles", json!({"title": "A"}))
+            .await
+            .unwrap();
+        source_service
+            .create_draft("reviews", json!({"article": article.id}))
+            .await
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("seder-import-req-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        export_dir(
+            &source_service,
+            &registry,
+            &dir,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        assert!(import_dir(&service, &registry, &dir, true).await.is_err());
+        assert!(import_dir(&service, &registry, &dir, false).await.is_err());
+        assert!(target.list("reviews", 10, 0).await.unwrap().is_empty());
+        assert!(target.list("articles", 10, 0).await.unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
