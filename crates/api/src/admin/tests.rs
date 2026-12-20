@@ -3827,6 +3827,8 @@ async fn delivery_history_is_for_administrators_and_hides_payloads_and_urls() {
         event: "record.published".to_string(),
         body: r#"{"data":{"title":"planted-body"}}"#.to_string(),
         signature: Some("planted-signature".to_string()),
+        signature_v2: None,
+        signed_at: None,
         status: "failed".to_string(),
         attempts: 3,
         last_error: Some(

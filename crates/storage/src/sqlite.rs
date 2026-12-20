@@ -179,6 +179,18 @@ fn ensure_webhook_subject_column(
     if !columns.iter().any(|name| name == "subject") {
         connection.execute("ALTER TABLE webhook_deliveries ADD COLUMN subject TEXT", [])?;
     }
+    if !columns.iter().any(|name| name == "signature_v2") {
+        connection.execute(
+            "ALTER TABLE webhook_deliveries ADD COLUMN signature_v2 TEXT",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|name| name == "signed_at") {
+        connection.execute(
+            "ALTER TABLE webhook_deliveries ADD COLUMN signed_at INTEGER",
+            [],
+        )?;
+    }
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject ON webhook_deliveries(subject)",
         [],
@@ -252,8 +264,8 @@ fn insert_webhook_delivery(
     transaction.execute(
         "INSERT INTO webhook_deliveries
             (webhook, url, event, body, signature, status, attempts, last_error,
-             next_attempt_at, created_at, updated_at, subject)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             delivery.webhook,
             delivery.url,
@@ -266,7 +278,9 @@ fn insert_webhook_delivery(
             delivery.next_attempt_at,
             delivery.created_at,
             delivery.updated_at,
-            delivery.subject
+            delivery.subject,
+            delivery.signature_v2,
+            delivery.signed_at
         ],
     )?;
     Ok(())
@@ -745,7 +759,9 @@ impl SqliteRepository {
                     next_attempt_at INTEGER NOT NULL,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL,
-                    subject TEXT
+                    subject TEXT,
+                    signature_v2 TEXT,
+                    signed_at INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
                     ON webhook_deliveries(status, next_attempt_at);
@@ -2777,8 +2793,8 @@ impl Repository for SqliteRepository {
             conn.execute(
                 "INSERT INTO webhook_deliveries
                     (webhook, url, event, body, signature, status, attempts, last_error,
-                     next_attempt_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                     next_attempt_at, created_at, updated_at, signature_v2, signed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     d.webhook,
                     d.url,
@@ -2790,7 +2806,9 @@ impl Repository for SqliteRepository {
                     d.last_error,
                     d.next_attempt_at,
                     d.created_at,
-                    d.updated_at
+                    d.updated_at,
+                    d.signature_v2,
+                    d.signed_at
                 ],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(conn.last_insert_rowid())
@@ -2809,7 +2827,7 @@ impl Repository for SqliteRepository {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at, subject
+                        next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at
                    FROM webhook_deliveries
                   WHERE status = 'pending' AND next_attempt_at <= ?1
                   ORDER BY next_attempt_at, id
@@ -2881,7 +2899,7 @@ impl Repository for SqliteRepository {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at, subject
+                        next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at
                    FROM webhook_deliveries ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = stmt
@@ -5193,6 +5211,8 @@ fn webhook_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeli
         event: row.get(3)?,
         body: row.get(4)?,
         signature: row.get(5)?,
+        signature_v2: row.get(13)?,
+        signed_at: row.get(14)?,
         status: row.get(6)?,
         attempts: row.get(7)?,
         last_error: row.get(8)?,
@@ -5383,6 +5403,8 @@ mod webhook_claim_tests {
                 event: "record.published".into(),
                 body: "{}".into(),
                 signature: None,
+                signature_v2: None,
+                signed_at: None,
                 status: "pending".into(),
                 attempts: 0,
                 last_error: None,
