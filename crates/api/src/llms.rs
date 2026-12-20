@@ -4,7 +4,7 @@
 //! `seder-aze.62`).
 
 use crate::admin::AppState;
-use application::{query::PublishedQuery, ResolvedRecord};
+use application::ResolvedRecord;
 use axum::{
     extract::Extension,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -15,8 +15,6 @@ use axum::{
 use schema::{Field, Registry, MEDIA_TYPE};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-
-const MAX_LLMS_RECORDS_PER_TYPE: usize = 500;
 
 pub fn router() -> Router {
     Router::new()
@@ -308,27 +306,11 @@ pub async fn build_llms_index(state: &AppState) -> Result<String, String> {
         if key == MEDIA_TYPE {
             continue;
         }
-        let Ok(records) = state
-            .service
-            .query_published(
-                key,
-                PublishedQuery {
-                    legacy_filter: None,
-                    predicates: &[],
-                    locale: None,
-                    references_id: None,
-                    sort: None,
-                    limit: MAX_LLMS_RECORDS_PER_TYPE,
-                    offset: 0,
-                },
-            )
-            .await
-            .map(|list| {
-                list.into_iter()
-                    .map(|r| state.service.public_resolved_view(r))
-                    .collect::<Vec<_>>()
-            })
-        else {
+        let Ok(records) = state.service.all_published(key).await.map(|list| {
+            list.into_iter()
+                .map(|r| state.service.public_resolved_view(r))
+                .collect::<Vec<_>>()
+        }) else {
             continue;
         };
         if records.is_empty() {
@@ -386,27 +368,11 @@ async fn llms_full(Extension(state): Extension<AppState>) -> Response {
         if key == MEDIA_TYPE {
             continue;
         }
-        if let Ok(records) = state
-            .service
-            .query_published(
-                key,
-                PublishedQuery {
-                    legacy_filter: None,
-                    predicates: &[],
-                    locale: None,
-                    references_id: None,
-                    sort: None,
-                    limit: MAX_LLMS_RECORDS_PER_TYPE,
-                    offset: 0,
-                },
-            )
-            .await
-            .map(|list| {
-                list.into_iter()
-                    .map(|r| state.service.public_resolved_view(r))
-                    .collect::<Vec<_>>()
-            })
-        {
+        if let Ok(records) = state.service.all_published(key).await.map(|list| {
+            list.into_iter()
+                .map(|r| state.service.public_resolved_view(r))
+                .collect::<Vec<_>>()
+        }) {
             for resolved in &records {
                 let (doc, _) = render_record_markdown(&state.content_registry, resolved);
                 docs.push(doc);
