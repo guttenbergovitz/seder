@@ -89,6 +89,8 @@ pub struct ImportSummary {
     pub records_imported: usize,
     pub records_published: usize,
     pub translations_imported: usize,
+    /// Live records absent from the bundle that `--prune` moved to the trash.
+    pub records_pruned: usize,
 }
 
 pub async fn run_cli(
@@ -153,6 +155,7 @@ pub async fn run_cli(
         Some("import") => {
             let mut dir = PathBuf::from("./content");
             let mut dry_run = false;
+            let mut prune = false;
             let mut idx = 3;
             while idx < args.len() {
                 match args[idx].as_str() {
@@ -162,6 +165,7 @@ pub async fn run_cli(
                         dir = PathBuf::from(value);
                     }
                     "--dry-run" => dry_run = true,
+                    "--prune" => prune = true,
                     other if !other.starts_with('-') => {
                         dir = PathBuf::from(other);
                     }
@@ -173,10 +177,15 @@ pub async fn run_cli(
                 }
                 idx += 1;
             }
-            let summary = import_dir(service, registry, &dir, dry_run).await?;
+            let summary = import_dir_with(service, registry, &dir, dry_run, prune).await?;
+            let pruned = if prune {
+                format!(", {} record(s) moved to trash", summary.records_pruned)
+            } else {
+                String::new()
+            };
             if dry_run {
                 println!(
-                    "Dry run OK: would import {} record(s) ({} published) and {} translation(s) from '{}'.",
+                    "Dry run OK: would import {} record(s) ({} published) and {} translation(s) from '{}'{pruned}.",
                     summary.records_imported,
                     summary.records_published,
                     summary.translations_imported,
@@ -184,7 +193,7 @@ pub async fn run_cli(
                 );
             } else {
                 println!(
-                    "Imported {} record(s) ({} published) and {} translation(s) from '{}'.",
+                    "Imported {} record(s) ({} published) and {} translation(s) from '{}'{pruned}.",
                     summary.records_imported,
                     summary.records_published,
                     summary.translations_imported,
@@ -194,7 +203,7 @@ pub async fn run_cli(
             Ok(())
         }
         _ => Err(
-            "usage:\n  seder content export [--dir ./content] [--format yaml|json] [--published-only] [--with-markdown]\n  seder content import [--dir ./content] [--dry-run]"
+            "usage:\n  seder content export [--dir ./content] [--format yaml|json] [--published-only] [--with-markdown]\n  seder content import [--dir ./content] [--dry-run] [--prune]"
                 .into(),
         ),
     }
@@ -399,6 +408,18 @@ pub async fn import_dir(
     dir: &Path,
     dry_run: bool,
 ) -> Result<ImportSummary, Box<dyn Error + Send + Sync>> {
+    import_dir_with(service, registry, dir, dry_run, false).await
+}
+
+/// `prune` moves every live record that the bundle does not name to the trash. It is an
+/// explicit operator choice; the startup import never prunes.
+pub async fn import_dir_with(
+    service: &ContentService,
+    registry: &Registry,
+    dir: &Path,
+    dry_run: bool,
+    prune: bool,
+) -> Result<ImportSummary, Box<dyn Error + Send + Sync>> {
     if !dir.exists() {
         return Err(format!("content directory '{}' does not exist", dir.display()).into());
     }
@@ -488,10 +509,12 @@ pub async fn import_dir(
     // item cannot leave earlier items in the store. Identity is checked here too, because a
     // refusal found during the write would leave earlier items behind. Relations to records
     // this import writes later are left out of validation, as the write leaves them out.
+    let mut keep = std::collections::BTreeSet::new();
     for item in &parsed_files {
         // The write updates `target` when there is one; validation must ignore that record's
         // own slugs, not the bundle ID's.
         let target = check_import_identity(service, registry, item).await?;
+        keep.insert(target.clone().unwrap_or_else(|| item.id.clone()));
         let exclude = target.as_deref();
         let draft = strip_pending(registry, &item.record_type, &item.data, &pending)?;
         service
@@ -541,6 +564,34 @@ pub async fn import_dir(
         }
     }
 
+    let doomed = if prune {
+        prune_candidates(service, registry, &keep).await?
+    } else {
+        Vec::new()
+    };
+    if prune {
+        // A pruned record that a bundle record still points at would leave that relation dangling.
+        for item in &parsed_files {
+            for record in [Some(&item.data), item.published_data.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                for reference in application::record_references(registry, &item.record_type, record)
+                {
+                    if let Some((_, doomed_type)) =
+                        doomed.iter().find(|(id, _)| *id == reference.target_id)
+                    {
+                        return Err(format!(
+                            "--prune would remove '{}' ('{doomed_type}'), which record '{}' still points at",
+                            reference.target_id, item.id
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+
     if dry_run {
         for item in &parsed_files {
             records_imported += 1;
@@ -553,6 +604,7 @@ pub async fn import_dir(
             records_imported,
             records_published,
             translations_imported,
+            records_pruned: doomed.len(),
         });
     }
 
@@ -560,6 +612,7 @@ pub async fn import_dir(
     // 1. create or update every record, leaving out relations to records not written yet;
     // 2. write the full draft wherever a relation was left out;
     // 3. publish, then translations, when every record exists.
+    let mut records_pruned = 0;
     let mut written_records: Vec<(String, CanonicalRecordFile, Value)> = Vec::new();
     for item in parsed_files {
         let existing_id = if let Some(existing) = repo.read(&item.id).await? {
@@ -614,8 +667,11 @@ pub async fn import_dir(
 
     for (target_id, item, _) in written_records {
         if item.published {
-            service.publish(&target_id).await?;
-            records_published += 1;
+            if service.publish(&target_id).await? {
+                records_published += 1;
+            }
+        } else if repo.read_published(&target_id).await?.is_some() {
+            service.unpublish(&target_id).await?;
         }
         if item.published && item.published_data.is_some() {
             service.update_draft(&target_id, item.data.clone()).await?;
@@ -638,16 +694,51 @@ pub async fn import_dir(
                         .save_translation(&target_id, &locale, tr.data)
                         .await?;
                 }
+            } else {
+                let live = repo
+                    .list_translations(&target_id)
+                    .await?
+                    .into_iter()
+                    .any(|t| t.locale == locale && t.published_data.is_some());
+                if live {
+                    service.unpublish_translation(&target_id, &locale).await?;
+                }
             }
         }
     }
 
+    for (id, _) in &doomed {
+        if service.delete_draft(id).await? {
+            records_pruned += 1;
+        }
+    }
     let _ = service.reindex_search().await;
     Ok(ImportSummary {
         records_imported,
         records_published,
         translations_imported,
+        records_pruned,
     })
+}
+
+/// Live records of every type that the import does not keep, with their types.
+async fn prune_candidates(
+    service: &ContentService,
+    registry: &Registry,
+    keep: &std::collections::BTreeSet<String>,
+) -> Result<Vec<(String, String)>, Box<dyn Error + Send + Sync>> {
+    let mut doomed = Vec::new();
+    for (record_type, _) in registry.all_types() {
+        if record_type == MEDIA_TYPE {
+            continue;
+        }
+        for record in all_of_type(service.repository().as_ref(), record_type).await? {
+            if !keep.contains(&record.id) {
+                doomed.push((record.id, record_type.to_string()));
+            }
+        }
+    }
+    Ok(doomed)
 }
 
 /// Bundle records not yet in the store, by ID and type. A relation to one of them cannot
@@ -1636,6 +1727,163 @@ singletons:
         assert!(target.list("reviews", 10, 0).await.unwrap().is_empty());
         assert!(target.list("articles", 10, 0).await.unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_bundle(tag: &str, files: &[(&str, &str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("seder-import-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (record_type, name, body) in files {
+            fs::create_dir_all(dir.join(record_type)).unwrap();
+            fs::write(dir.join(record_type).join(name), body).unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn import_withdraws_what_the_bundle_does_not_publish() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true}
+"#,
+            )
+            .unwrap(),
+        );
+        let live = "id: aaa1\ntype: articles\npublished: true\ndata:\n  title: Hello\ntranslations:\n  pl:\n    published: true\n    data:\n      title: Cze\u{15b}\u{107}\n";
+        let withdrawn = "id: aaa1\ntype: articles\npublished: false\ndata:\n  title: Hello\ntranslations:\n  pl:\n    published: false\n    data:\n      title: Cze\u{15b}\u{107}\n";
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        let dir = write_bundle("withdraw-live", &[("articles", "a.yaml", live)]);
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+        assert!(target.read_published("aaa1").await.unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = write_bundle("withdraw-draft", &[("articles", "a.yaml", withdrawn)]);
+        let summary = import_dir(&service, &registry, &dir, false).await.unwrap();
+        assert_eq!(summary.records_published, 0);
+        assert!(
+            target.read_published("aaa1").await.unwrap().is_none(),
+            "published:false must withdraw the live record"
+        );
+        assert!(
+            target.read("aaa1").await.unwrap().is_some(),
+            "the draft stays"
+        );
+        let pl = target
+            .list_translations("aaa1")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.locale == "pl")
+            .unwrap();
+        assert!(
+            pl.published_data.is_none(),
+            "the translation is withdrawn too"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prune_moves_absent_records_to_trash_and_refuses_dangling_pointers() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      related: {type: relation, to: articles, multiple: true}
+"#,
+            )
+            .unwrap(),
+        );
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        let old = service
+            .create_draft("articles", json!({"title": "Old"}))
+            .await
+            .unwrap();
+
+        // Without --prune the old record stays.
+        let kept = write_bundle(
+            "prune-off",
+            &[(
+                "articles",
+                "a.yaml",
+                "id: aaa1\ntype: articles\ndata:\n  title: New\n",
+            )],
+        );
+        let summary = import_dir_with(&service, &registry, &kept, false, false)
+            .await
+            .unwrap();
+        assert_eq!(summary.records_pruned, 0);
+        assert!(target.read(&old.id).await.unwrap().is_some());
+        let _ = fs::remove_dir_all(&kept);
+
+        // With --prune the record the bundle does not name goes to the trash, after a dry run
+        // that reports it and changes nothing.
+        let bundle = write_bundle(
+            "prune-on",
+            &[(
+                "articles",
+                "a.yaml",
+                "id: aaa2\ntype: articles\ndata:\n  title: Only\n",
+            )],
+        );
+        let dry = import_dir_with(&service, &registry, &bundle, true, true)
+            .await
+            .unwrap();
+        assert_eq!(dry.records_pruned, 2);
+        assert!(target.read(&old.id).await.unwrap().is_some());
+        let real = import_dir_with(&service, &registry, &bundle, false, true)
+            .await
+            .unwrap();
+        assert_eq!(real.records_pruned, 2);
+        assert!(target.read(&old.id).await.unwrap().is_none());
+        assert!(target.read_trashed(&old.id).await.unwrap().is_some());
+        assert!(target.read("aaa2").await.unwrap().is_some());
+        let _ = fs::remove_dir_all(&bundle);
+
+        // A bundle record that still points at a record --prune would remove is refused, and
+        // nothing is written or removed.
+        let victim = service
+            .create_draft("articles", json!({"title": "Victim"}))
+            .await
+            .unwrap();
+        let pointing = write_bundle(
+            "prune-dangling",
+            &[(
+                "articles",
+                "a.yaml",
+                &format!(
+                    "id: aaa3\ntype: articles\ndata:\n  title: Keeps\n  related: [{}]\n",
+                    victim.id
+                ),
+            )],
+        );
+        // The victim is in the store, so the bundle can name it only by including it.
+        let refused_dry = import_dir_with(&service, &registry, &pointing, true, true).await;
+        assert!(refused_dry.is_err());
+        let refused = import_dir_with(&service, &registry, &pointing, false, true).await;
+        assert!(refused.is_err());
+        assert!(target.read(&victim.id).await.unwrap().is_some());
+        assert!(target.read("aaa3").await.unwrap().is_none());
+        let _ = fs::remove_dir_all(&pointing);
     }
 
     #[tokio::test]
