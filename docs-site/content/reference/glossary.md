@@ -4,7 +4,7 @@ description = "The terms Seder uses, in the sense the product uses them: content
 weight = 4
 +++
 
-Each entry gives the meaning in Seder. Where a term has an ADR, it is named at the end.
+Each entry gives the meaning in Seder. Where a term has a decision record, it is linked at the end.
 
 ## Content model
 
@@ -33,17 +33,17 @@ of which picks a variant and stores that variant's fields. See [Content modellin
 
 **Record label.** The name an editor sees when choosing a record, for example in a relation
 field. Set by the type's `label`, otherwise the `title` or `name` value, otherwise the
-record ID. ADR 0042.
+record ID. [ADR 0042](https://github.com/guttenbergovitz/seder/blob/main/documentation/adr/0042-record-labels-and-reference-pickers.md).
 
 **Constant.** A value declared in the schema, returned with every record and never
 editable. See [Content modelling: constants](@/developer-guide/content-modelling.md#constants).
 
 **Slug.** A short identifier of lowercase ASCII letters, digits and hyphens. An editor can
 set it, or Seder can derive it from a source field. A slug does not by itself make a URL.
-ADR 0070.
+[ADR 0070](https://github.com/guttenbergovitz/seder/blob/main/documentation/adr/0070-slug-uniqueness-and-lookup.md).
 
 **Media item.** A record of the built-in `media` type: an uploaded original with its title,
-alt text, focal point and file facts. ADR 0049.
+alt text, focal point and file facts. [ADR 0049](https://github.com/guttenbergovitz/seder/blob/main/documentation/adr/0049-media-uploads-and-original-delivery.md).
 
 ## Editorial states
 
@@ -57,13 +57,13 @@ overwritten. You can restore an older revision as a new draft.
 published revision.
 
 **Changed.** A published record that has draft changes newer than its published revision.
-ADR 0043.
+[ADR 0043](https://github.com/guttenbergovitz/seder/blob/main/documentation/adr/0043-system-publication-metadata.md).
 
 **Scheduled publication.** A publish or expiry time set on a saved revision, in UTC. Seder
 checks the schedule every five seconds.
 
 **Trash.** Where a deleted record waits before it is purged. A record in the Trash is not
-public and does not appear in search. ADR 0083. See [Trash and recovery](@/user-guide/trash.md).
+public and does not appear in search. [ADR 0083](https://github.com/guttenbergovitz/seder/blob/main/documentation/adr/0083-soft-delete-trash-and-retention.md). See [Trash and recovery](@/user-guide/trash.md).
 
 **Purge.** Permanent removal of a trashed record, with its revisions, translations and
 media files. It cannot be undone.
@@ -91,7 +91,7 @@ It acts as its owner. The form is `seder_` followed by 64 hexadecimal characters
 
 **Session.** A signed-in admin browser, identified by the `seder_session` cookie. Revocable.
 
-**Single sign-on.** Sign-in through an external OpenID Connect provider. ADR 0084.
+**Single sign-on.** Sign-in through an external OpenID Connect provider. [ADR 0084](https://github.com/guttenbergovitz/seder/blob/main/documentation/adr/0084-oidc-single-sign-on.md).
 
 ## Delivery
 
