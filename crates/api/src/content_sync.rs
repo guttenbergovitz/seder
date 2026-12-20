@@ -452,8 +452,10 @@ pub async fn import_dir(
     // item cannot leave earlier items in the store. Identity is checked here too, because a
     // refusal found during the write would leave earlier items behind.
     for item in &parsed_files {
-        let exists = check_import_identity(service, item).await?;
-        let exclude = exists.then_some(item.id.as_str());
+        // The write updates `target` when there is one; validation must ignore that record's
+        // own slugs, not the bundle ID's.
+        let target = check_import_identity(service, registry, item).await?;
+        let exclude = target.as_deref();
         service
             .validate_draft_dry_run(&item.record_type, item.data.clone(), None, exclude)
             .await?;
@@ -544,13 +546,23 @@ pub async fn import_dir(
     })
 }
 
-/// Refuses an item whose ID cannot be written, or whose ID is already held by another type
-/// or by a trashed record. Returns whether a live record with this ID exists, so the caller
-/// knows to update it rather than create it.
+/// Mirrors the write: refuses what the write would refuse, and returns the ID the write
+/// updates, or `None` when it creates a record. A singleton's record is updated whatever
+/// the bundle calls it. Publishing needs an approval the import cannot give, so an
+/// approval-workflow type is refused here rather than after its draft is written.
 async fn check_import_identity(
     service: &ContentService,
+    registry: &Registry,
     item: &CanonicalRecordFile,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
+) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+    let publishes = item.published || item.translations.values().any(|t| t.published);
+    if publishes && service.requires_review(&item.record_type) {
+        return Err(format!(
+            "record '{}' is published in the bundle, but '{}' needs approval; import it as a draft",
+            item.id, item.record_type
+        )
+        .into());
+    }
     if !application::is_portable_record_id(&item.id) {
         return Err(format!(
             "import record id '{}' is not portable: use 1 to 64 ASCII letters, digits, '-' or '_'",
@@ -567,7 +579,7 @@ async fn check_import_identity(
             )
             .into());
         }
-        return Ok(true);
+        return Ok(Some(item.id.clone()));
     }
     if repo.read_trashed(&item.id).await?.is_some() {
         return Err(format!(
@@ -576,7 +588,15 @@ async fn check_import_identity(
         )
         .into());
     }
-    Ok(false)
+    if registry.singletons.contains_key(&item.record_type) {
+        return Ok(repo
+            .list(&item.record_type, 1, 0)
+            .await?
+            .into_iter()
+            .next()
+            .map(|record| record.id));
+    }
+    Ok(None)
 }
 
 /// Runtime configuration for the optional one-way post-publish Git mirror
@@ -925,6 +945,123 @@ collections:
         assert!(import_dir(&service, &registry, &dir, true).await.is_err());
         assert!(import_dir(&service, &registry, &dir, false).await.is_err());
         assert!(target.list("articles", 10, 0).await.unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_matches_the_write_for_singletons_and_approval_types() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  reviewed_notes:
+    name: Reviewed notes
+    singular_name: Reviewed note
+    workflow: approval
+    fields:
+      title: {type: text}
+singletons:
+  home:
+    name: Home
+    singular_name: Home
+    fields:
+      title: {type: text}
+      slug: {type: slug, uses: title}
+"#,
+            )
+            .unwrap(),
+        );
+
+        // Singleton: the write updates the existing home record, whatever the bundle ID is.
+        // The bundle's slug equals the stored one, so validation must ignore the stored record.
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source);
+        source_service
+            .create_draft("home", json!({"title": "Home", "slug": "home"}))
+            .await
+            .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("seder-import-singleton-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        export_dir(
+            &source_service,
+            &registry,
+            &dir,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        let stored = service
+            .create_draft("home", json!({"title": "Old", "slug": "home"}))
+            .await
+            .unwrap();
+        let file = fs::read_dir(dir.join("home"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .next()
+            .unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace("Home", "Updated")).unwrap();
+        import_dir(&service, &registry, &dir, true)
+            .await
+            .expect("a dry run must accept what the write accepts");
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+        let homes = target.list("home", 10, 0).await.unwrap();
+        assert_eq!(homes.len(), 1);
+        assert_eq!(homes[0].id, stored.id, "the stored singleton is updated");
+        assert_eq!(homes[0].data["title"], "Updated");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Approval type: publishing in the bundle cannot succeed, so refuse before any write.
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source);
+        source_service
+            .create_draft("reviewed_notes", json!({"title": "Note"}))
+            .await
+            .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("seder-import-approval-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        export_dir(
+            &source_service,
+            &registry,
+            &dir,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let file = fs::read_dir(dir.join("reviewed_notes"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .next()
+            .unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("published: false"), "{text}");
+        fs::write(&file, text.replace("published: false", "published: true")).unwrap();
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        assert!(import_dir(&service, &registry, &dir, true).await.is_err());
+        assert!(import_dir(&service, &registry, &dir, false).await.is_err());
+        assert!(
+            target
+                .list("reviewed_notes", 10, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no draft may be written for an item that cannot publish"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
