@@ -150,6 +150,39 @@ impl ContentService {
         }
     }
 
+    /// Every published record of a type, read page by page through the public query. Used where
+    /// a complete list is the contract, such as the llms.txt index.
+    pub async fn all_published(
+        &self,
+        record_type: &str,
+    ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
+        let mut all = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .query_published(
+                    record_type,
+                    crate::query::PublishedQuery {
+                        legacy_filter: None,
+                        predicates: &[],
+                        locale: None,
+                        references_id: None,
+                        sort: None,
+                        limit: MAX_PUBLISHED_FETCH,
+                        offset,
+                    },
+                )
+                .await?;
+            // The query reads up to one row past its limit, so a short page is the last one.
+            let last = page.len() < MAX_PUBLISHED_FETCH;
+            all.extend(page);
+            if last {
+                return Ok(all);
+            }
+            offset += MAX_PUBLISHED_FETCH;
+        }
+    }
+
     /// Lists saved draft records (and their field paths) that reference `(target_type, target_id)`.
     pub async fn referencing_records(
         &self,
@@ -161,12 +194,9 @@ impl ContentService {
             if source_type == MEDIA_TYPE {
                 continue;
             }
-            let records = self
-                .repository
-                .list(source_type, 200, 0)
-                .await
-                .map_err(ApplicationError::Storage)?;
-            for record in records {
+            // Every draft of the type, not a first page: a referencing record past any cap must
+            // still be listed.
+            for record in self.all_records(source_type, false).await? {
                 if record.id == target_id {
                     continue;
                 }

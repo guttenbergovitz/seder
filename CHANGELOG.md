@@ -20,6 +20,8 @@ to the product contract.
 
 ### Fixed
 
+- `llms.txt` and `llms-full.txt` list every published record of each type. They used to stop at 101 records per type without saying so, although the code named a cap of 500.
+- The "used in" list of a media file or component counts references from every draft of the type, not from the first 200.
 - The unused storage query `list_filtered` is removed. Its SQLite version put filter keys into the SQL text, which is unsafe for any key that is not a plain name. Nothing called it.
 - CI actions are pinned to commit SHAs. The docs workflow checks the Zola 0.22.1 archive against its SHA-256 before it unpacks it. Pages and OIDC permissions now belong only to the deploy job, so pull requests no longer receive them. Pull request runs no longer save the Rust cache over the one main uses.
 - A schema document whose YAML aliases expand past 2,000,000 nodes is refused before the copies are built. One large anchor referenced a thousand times used to expand to millions of nodes. Ordinary aliases and tags still parse.

@@ -4118,3 +4118,91 @@ collections:
         "pages differ at 100,000 records"
     );
 }
+
+/// Every published record of a type is returned, not only the first query page.
+#[tokio::test]
+async fn all_published_lists_every_record_past_the_query_page() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  items:
+    name: Items
+    singular_name: Item
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    for index in 0..250 {
+        let draft = service
+            .create_draft("items", json!({"title": format!("Item {index}")}))
+            .await
+            .unwrap();
+        assert!(service.publish(&draft.id).await.unwrap());
+    }
+    let all = service.all_published("items").await.unwrap();
+    assert_eq!(all.len(), 250, "records past the first page were dropped");
+    let mut ids: Vec<_> = all.iter().map(|r| r.record.id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 250, "a record was listed twice");
+}
+
+/// A reference from a draft past the first 200 drafts of its type is still listed as a use.
+#[tokio::test]
+async fn references_from_records_beyond_the_first_page_are_listed() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      author: {type: relation, to: authors}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let author = service
+        .create_draft("authors", json!({"name": "Ada"}))
+        .await
+        .unwrap();
+    for index in 0..250 {
+        let mut data = json!({"title": format!("Article {index}")});
+        if index == 230 {
+            data["author"] = json!(author.id);
+        }
+        service.create_draft("articles", data).await.unwrap();
+    }
+    let found = service
+        .referencing_records("authors", &author.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.len(),
+        1,
+        "the reference from article 231 was not listed"
+    );
+    assert_eq!(found[0].1, "author");
+}
