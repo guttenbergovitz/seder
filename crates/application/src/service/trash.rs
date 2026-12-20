@@ -109,6 +109,14 @@ impl ContentService {
             }
             _ => None,
         };
+        // The stored original goes first. If S3 refuses the delete, the error is returned and
+        // the record stays in the trash, so the purge can be retried.
+        if let (Some(store), Some(kind)) = (&self.media, media_kind) {
+            store
+                .remove(id, kind)
+                .await
+                .map_err(|error| ApplicationError::Storage(Box::new(error)))?;
+        }
         let purged = self
             .repository
             .purge_trashed(id)
@@ -118,11 +126,6 @@ impl ContentService {
             let _ = self.repository.delete_search_document(id, None, None).await;
         }
         if let (true, Some(store), Some(kind)) = (purged, &self.media, media_kind) {
-            // ponytail: a failed removal leaves an orphaned file, never a
-            // dangling reference; a storage sweep can reclaim it later.
-            if let Err(error) = store.remove(id, kind).await {
-                eprintln!("failed to remove media original {id}: {error}");
-            }
             if let Err(error) = store.purge(id, kind).await {
                 eprintln!("failed to purge media variants of {id}: {error}");
             }

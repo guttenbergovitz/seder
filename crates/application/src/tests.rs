@@ -3512,3 +3512,195 @@ async fn pixel_bomb_headers_are_refused_at_upload() {
     assert!(stored.is_empty(), "nothing is stored for a refused upload");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A stand-in S3 on loopback for media tests: PUT stores, GET returns or 404s, and DELETE
+/// can be made to fail with a 500.
+struct FakeS3 {
+    port: u16,
+    objects: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    fail_delete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn spawn_fake_s3() -> FakeS3 {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let objects = Arc::new(Mutex::new(
+        std::collections::HashMap::<String, Vec<u8>>::new(),
+    ));
+    let fail_delete = Arc::new(AtomicBool::new(false));
+    let (objects_for_server, fail_for_server) = (objects.clone(), fail_delete.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let objects = objects_for_server.clone();
+            let fail = fail_for_server.clone();
+            std::thread::spawn(move || {
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => data.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+                let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")?
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                while data.len() < head_end + 4 + length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => data.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = data[head_end + 4..].to_vec();
+                // Path style: /<bucket>/<key>
+                let key = path
+                    .trim_start_matches('/')
+                    .split_once('/')
+                    .map(|(_, key)| key.to_string())
+                    .unwrap_or_default();
+                let (status, payload) = match method.as_str() {
+                    "PUT" => {
+                        objects.lock().unwrap().insert(key, body);
+                        ("200 OK", Vec::new())
+                    }
+                    "GET" => match objects.lock().unwrap().get(&key) {
+                        Some(bytes) => ("200 OK", bytes.clone()),
+                        None => ("404 Not Found", Vec::new()),
+                    },
+                    "DELETE" if fail.load(Ordering::SeqCst) => {
+                        ("500 Internal Server Error", Vec::new())
+                    }
+                    "DELETE" => {
+                        objects.lock().unwrap().remove(&key);
+                        ("204 No Content", Vec::new())
+                    }
+                    _ => ("405 Method Not Allowed", Vec::new()),
+                };
+                let mut out = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .into_bytes();
+                out.extend(payload);
+                let _ = stream.write_all(&out);
+            });
+        }
+    });
+    FakeS3 {
+        port,
+        objects,
+        fail_delete,
+    }
+}
+
+fn fake_s3_config(port: u16) -> crate::s3::S3Config {
+    crate::s3::S3Config {
+        endpoint: format!("http://127.0.0.1:{port}"),
+        bucket: "b".into(),
+        region: "us-east-1".into(),
+        access_key_id: "AKIATEST".into(),
+        secret_access_key: "secret".into(),
+        prefix: String::new(),
+        force_path_style: true,
+    }
+}
+
+fn png_of(width: u32, height: u32, colour: [u8; 4]) -> Vec<u8> {
+    let picture = image::RgbaImage::from_fn(width, height, |_, _| image::Rgba(colour));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(picture)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png
+}
+
+async fn fake_s3_media_service(s3: &FakeS3, root: &std::path::Path) -> ContentService {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let store = MediaStore::new(root, 1024 * 1024).with_s3(fake_s3_config(s3.port));
+    ContentService::new(registry, repository).with_media_store(store)
+}
+
+/// The stored original is replaced in S3 by another image of the same type. Serving it
+/// would hand out content the record never had, so the original must not be hydrated.
+#[tokio::test]
+async fn an_original_with_other_content_is_not_hydrated() {
+    let s3 = spawn_fake_s3();
+    let root = std::env::temp_dir().join(format!("seder-hydrate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let service = fake_s3_media_service(&s3, &root).await;
+    let media = service
+        .upload_media("first.png", &png_of(200, 100, [220, 20, 20, 255]))
+        .await
+        .unwrap();
+    let other = png_of(10, 10, [20, 220, 20, 255]);
+    s3.objects
+        .lock()
+        .unwrap()
+        .insert(format!("originals/{}.png", media.id), other.clone());
+    // Force the next read to go to S3: the local copy is gone.
+    let _ = std::fs::remove_dir_all(root.join("originals"));
+
+    let served = service.media_original(&media.id, false).await.unwrap();
+    assert!(
+        served.is_none(),
+        "an original whose content no longer matches the record must not be served"
+    );
+    assert!(
+        !root
+            .join("originals")
+            .join(format!("{}.png", media.id))
+            .exists(),
+        "a mismatched original must not be cached locally"
+    );
+}
+
+/// A failed S3 delete must reach the caller and keep the trashed record, so the purge can
+/// be retried. Reporting success while the original remains is the bug this guards.
+#[tokio::test]
+async fn a_failed_original_delete_keeps_the_trashed_media() {
+    let s3 = spawn_fake_s3();
+    let root = std::env::temp_dir().join(format!("seder-delete-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let service = fake_s3_media_service(&s3, &root).await;
+    let media = service
+        .upload_media("gone.png", &png_of(20, 20, [1, 2, 3, 255]))
+        .await
+        .unwrap();
+    service.delete_draft(&media.id).await.unwrap();
+    s3.fail_delete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let result = service.purge_record(&media.id).await;
+    assert!(
+        result.is_err(),
+        "a failed S3 delete must be reported, got {result:?}"
+    );
+    assert!(
+        service.read_trashed(&media.id).await.unwrap().is_some(),
+        "the record must stay in the trash so the purge can be retried"
+    );
+}

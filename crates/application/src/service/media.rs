@@ -81,6 +81,8 @@ impl ContentService {
         if let Some(folder) = folder {
             data["folder"] = folder.into();
         }
+        // The checksum lets a later read refuse an original whose content has changed.
+        data["sha256"] = crate::s3::sha256_hex(bytes).into();
         let record = self
             .insert_draft(MEDIA_TYPE, data, None, None, None, None)
             .await?;
@@ -123,7 +125,15 @@ impl ContentService {
         };
         let framing = media::Framing::from_data(&record.data);
         Ok(store
-            .variant(&record.id, kind, preset, extension, framing, headers)
+            .variant(
+                &record.id,
+                kind,
+                preset,
+                extension,
+                framing,
+                headers,
+                record.data["sha256"].as_str(),
+            )
             .await)
     }
 
@@ -148,7 +158,10 @@ impl ContentService {
         let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
             return Ok(None);
         };
-        match store.read(&record.id, kind).await {
+        match store
+            .read(&record.id, kind, record.data["sha256"].as_str())
+            .await
+        {
             Ok(bytes) => Ok(Some(MediaOriginal {
                 bytes,
                 kind,

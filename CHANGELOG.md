@@ -16,6 +16,8 @@ to the product contract.
 
 ### Fixed
 
+- Media originals in S3 are checked against a SHA-256 recorded at upload before they are served or cached, so an object replaced with another image of the same type is refused. Media uploaded before this release has no recorded checksum and is served as before.
+- A permanent delete of a media item deletes the S3 original first. If S3 refuses, the error is returned and the item stays in the trash for a retry, instead of being removed with its original left behind.
 - AI assistant endpoint is checked: `https://` (or `http://` for localhost only) with a host and no user information. A stored key is cleared when the host changes, so it is never sent to a new host. Redirects are not followed, and prompts longer than 8,000 characters are refused before any request.
 - Webhook deliveries refuse loopback, private, link-local, shared and unspecified targets, checked on each connection, so a webhook URL cannot reach internal services. Receivers on the same machine or network need `WEBHOOK_ALLOW_PRIVATE_HOSTS=1`.
 - Webhook deliveries no longer follow redirects. A redirect response is a delivery failure, so a receiver cannot send Seder to an address that was never checked.

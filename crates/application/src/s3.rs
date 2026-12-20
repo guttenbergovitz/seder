@@ -260,7 +260,7 @@ fn format_amz_utc(secs: u64) -> (String, String) {
     (date_stamp, amz_date)
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&Sha256::digest(data))
 }
 
