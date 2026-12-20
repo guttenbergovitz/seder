@@ -1,4 +1,6 @@
-use crate::{record_write_error, ApplicationError, ContentService, RenderMode, ResolvedRecord};
+use crate::{
+    record_write_error, ApplicationError, ContentService, RenderMode, ResolvedRecord, TypePolicy,
+};
 use schema::{
     localisation::{LocalesConfig, LocalisationFallback, LocalisationMode},
     validate::{validate, FieldError},
@@ -490,6 +492,24 @@ impl ContentService {
             self.update_draft(&record.id, record.data.clone()).await?;
         }
         Ok(())
+    }
+
+    /// Saves a translation as `policy` allows: the overlay keeps the values of the fields the role
+    /// may not write, and a write to one of them is not stored.
+    pub async fn save_translation_as(
+        &self,
+        id: &str,
+        locale: &str,
+        data: Value,
+        policy: &TypePolicy,
+    ) -> Result<RecordTranslation, ApplicationError> {
+        let current = self
+            .repository
+            .get_translation(id, locale)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        let merged = policy.preserve_unwritable_fields(&data, current.as_ref().map(|t| &t.data));
+        self.save_translation(id, locale, merged).await
     }
 
     /// Creates or updates a non-default locale overlay (`fields` mode) or complete

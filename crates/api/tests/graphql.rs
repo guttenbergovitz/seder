@@ -11,6 +11,9 @@ use graphql::{MutationAccess, MutationRoot, QueryRoot};
 
 async fn create_test_schema() -> Schema<QueryRoot, MutationRoot, EmptySubscription> {
     let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
 collections:
   articles:
     name: Articles
@@ -2593,6 +2596,108 @@ collections:
         )))
         .await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
+}
+
+/// A translator may save the localised fields it can write, and a read-only localised field
+/// keeps its overlay value: the mutation is refused rather than overwriting or clearing it.
+#[tokio::test]
+async fn translation_save_keeps_read_only_localised_fields() {
+    use storage::{AccessScope, Role, RoleDefinition, RolePermission};
+    let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true}
+      notes: {type: text, localized: true}
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    repository
+        .upsert_role(RoleDefinition {
+            slug: "translator".into(),
+            name: "Translator".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+    repository
+        .upsert_role_permission(RolePermission {
+            role_slug: "translator".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::None,
+            read_scope: AccessScope::All,
+            update_scope: AccessScope::All,
+            delete_scope: AccessScope::None,
+            publish_scope: AccessScope::None,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: std::collections::BTreeMap::from([(
+                "notes".to_string(),
+                storage::FieldAccess::ReadOnly,
+            )]),
+        })
+        .await
+        .unwrap();
+    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let record = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Hello", "notes": "Base"}),
+        )
+        .await
+        .unwrap();
+    service
+        .save_translation(
+            &record.id,
+            "pl",
+            serde_json::json!({"title": "Cześć", "notes": "Stara notatka"}),
+        )
+        .await
+        .unwrap();
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry.clone())
+        .data(service.clone())
+        .data(graphql::AuthenticatedRole::for_user(
+            "u-translator".to_string(),
+            Role::Custom("translator".into()),
+        ))
+        .finish();
+
+    let refused = schema
+        .execute(Request::new(format!(
+            r#"mutation {{ saveTranslation(id: "{}", locale: "pl", data: {{notes: "Nowa"}}) {{ id }} }}"#,
+            record.id
+        )))
+        .await;
+    assert!(!refused.errors.is_empty(), "read-only field was written");
+    let title = schema
+        .execute(Request::new(format!(
+            r#"mutation {{ saveTranslation(id: "{}", locale: "pl", data: {{title: "Witaj"}}) {{ id }} }}"#,
+            record.id
+        )))
+        .await;
+    assert!(title.errors.is_empty(), "{:?}", title.errors);
+
+    let stored = repository
+        .get_translation(&record.id, "pl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.data["notes"], "Stara notatka");
+    assert_eq!(stored.data["title"], "Witaj");
 }
 
 /// The public GraphQL queries never return a hidden value, in any locale or view.

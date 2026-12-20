@@ -321,6 +321,104 @@ collections:
 }
 
 #[tokio::test]
+async fn translations_need_a_supported_locale_and_a_base_of_the_same_type() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text, required: true}
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+    fields:
+      title: {type: text, required: true, localized: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let base = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    let author = service
+        .create_draft("authors", json!({"name": "Ada"}))
+        .await
+        .unwrap();
+    let refused = |result: Result<Record, ApplicationError>| {
+        matches!(result, Err(ApplicationError::Validation(_)))
+    };
+
+    assert!(
+        refused(
+            service
+                .create_draft_localized_by(
+                    "articles",
+                    json!({"title": "Hallo"}),
+                    Some("de".into()),
+                    Some(base.id.clone()),
+                    None,
+                )
+                .await
+        ),
+        "unsupported locale was accepted"
+    );
+    assert!(
+        refused(
+            service
+                .create_draft_localized_by(
+                    "articles",
+                    json!({"title": "Hallo"}),
+                    Some("pl".into()),
+                    Some(author.id.clone()),
+                    None,
+                )
+                .await
+        ),
+        "base of another type was accepted"
+    );
+    assert!(
+        refused(
+            service
+                .create_draft_localized_by(
+                    "articles",
+                    json!({"title": "Hallo"}),
+                    Some("pl".into()),
+                    Some("missing-base".into()),
+                    None,
+                )
+                .await
+        ),
+        "unknown base was accepted"
+    );
+    let translation = service
+        .create_draft_localized_by(
+            "articles",
+            json!({"title": "Cześć"}),
+            Some("pl".into()),
+            Some(base.id.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(translation.base_id.as_deref(), Some(base.id.as_str()));
+}
+
+#[tokio::test]
 async fn stale_saved_revision_cannot_be_published() {
     let registry =
         Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());

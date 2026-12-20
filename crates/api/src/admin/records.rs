@@ -1055,7 +1055,11 @@ pub(super) async fn update_record(
                         let mut overlay = serde_json::Map::new();
                         if let Some(submitted) = data.as_object() {
                             for (field_name, field_def) in &definition.fields {
-                                if !field_def.is_localized() {
+                                // Translators keep the overlay value of fields they may not
+                                // write, and cannot clear it.
+                                if !field_def.is_localized()
+                                    || !access_policy.is_field_writable(field_name)
+                                {
                                     continue;
                                 }
                                 if let Some(val) = submitted.get(field_name) {
@@ -1075,7 +1079,7 @@ pub(super) async fn update_record(
 
                     return match state
                         .service
-                        .save_translation(&id, requested_locale, payload)
+                        .save_translation_as(&id, requested_locale, payload, &access_policy)
                         .await
                     {
                         Ok(_) => {
