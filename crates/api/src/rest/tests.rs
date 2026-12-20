@@ -2622,6 +2622,7 @@ async fn publication_schedule_rest_contract() {
     assert_eq!(status, StatusCode::OK, "body: {current}");
     assert!(current["publish_at"].is_null());
     let version = current["version"].as_i64().unwrap();
+    assert_eq!(current["draft_revision"].as_i64(), Some(revision));
 
     let future = schema::value::rfc3339_from_unix(
         &(std::time::SystemTime::now()
@@ -2692,6 +2693,8 @@ async fn publication_schedule_rest_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "stale version: {stale}");
+    assert_eq!(stale["errors"]["draft_revision"].as_i64(), Some(revision));
+    assert_eq!(stale["errors"]["version"].as_i64(), Some(next_version));
 
     let (status, _, cleared) = send_json(
         &app,

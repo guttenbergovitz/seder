@@ -853,6 +853,8 @@ struct PublicationSchedule {
     publish_at: Option<String>,
     unpublish_at: Option<String>,
     revision: Option<String>,
+    /// Current draft revision. Pass it back as the input `revision` when changing the schedule.
+    draft_revision: String,
     /// Pass back as `version` when changing the schedule.
     version: String,
     error: Option<String>,
@@ -861,7 +863,7 @@ struct PublicationSchedule {
 /// Input for `setPublicationSchedule`. Times are RFC 3339 in UTC; omit both to clear.
 #[derive(InputObject)]
 struct PublicationScheduleInput {
-    /// Draft revision read from `publicationSchedule`.
+    /// Draft revision read from `publicationSchedule.draftRevision`.
     revision: String,
     /// Schedule version read from `publicationSchedule`; a stale value is refused.
     version: String,
@@ -874,6 +876,7 @@ fn schedule_view(state: &application::Publication) -> PublicationSchedule {
         publish_at: schedule_timestamp(state.schedule.publish_at),
         unpublish_at: schedule_timestamp(state.schedule.unpublish_at),
         revision: state.schedule.revision.map(|revision| revision.to_string()),
+        draft_revision: state.draft_revision.to_string(),
         version: state.schedule.version.to_string(),
         error: state.schedule.error.clone(),
     }

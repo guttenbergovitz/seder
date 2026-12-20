@@ -293,8 +293,8 @@ A record that another live record still references cannot be trashed, and return
 
 | Request | Effect | Returns |
 | --- | --- | --- |
-| `GET /api/v1/content/{type}/{id}/schedule` | Reads the schedule of a draft. | `200` with `{"publish_at", "unpublish_at", "revision", "version", "error"}` |
-| `PUT /api/v1/content/{type}/{id}/schedule` | Sets or clears the schedule. Body `{"revision", "version", "publish_at", "unpublish_at"}`. | `200` with the new schedule |
+| `GET /api/v1/content/{type}/{id}/schedule` | Reads the schedule of a draft. | `200` with `{"publish_at", "unpublish_at", "revision", "draft_revision", "version", "error"}` |
+| `PUT /api/v1/content/{type}/{id}/schedule` | Sets or clears the schedule. Body `{"revision", "version", "publish_at", "unpublish_at"}`; `revision` takes the `draft_revision` read from GET. | `200` with the new schedule. `409` on a stale revision or version, with the current `draft_revision` and `version` in `errors` |
 
 Send the `revision` and `version` you read. A stale pair returns `409` with the title
 `Schedule conflict`. Times are RFC 3339 in UTC, for example `2026-12-18T09:00:00Z`; `null`

@@ -203,8 +203,9 @@ remain Unix-second strings for now.
 
 `publicationSchedule(id)` requires the write bearer token and returns the
 pending `publishAt` and `unpublishAt` times in RFC 3339 UTC, the scheduled
-`revision` and any `error` from a failed scheduled publication. It also
-reports schedules for records that are not public yet
+`revision`, the current `draftRevision` and `version`, and any `error` from a failed
+scheduled publication. Pass `draftRevision` and `version` back when changing the schedule.
+It also reports schedules for records that are not public yet
 ([ADR 0047](../adr/0047-scheduled-publication.md)).
 
 ## Media

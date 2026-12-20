@@ -158,9 +158,11 @@ published records are indexed.
 
 ### `PublicationSchedule`
 
-`publishAt`, `unpublishAt`, `revision` and `error`, all optional strings. `error` holds
-the reason a scheduled action could not run, for example a rule the content no longer
-meets.
+`publishAt`, `unpublishAt`, `revision` and `error`, all optional strings, and
+`draftRevision` and `version`, which are always set. `draftRevision` is the draft's current
+revision: pass it back as `input.revision` when changing the schedule, with `version`.
+`revision` is the revision a scheduled publish will publish. `error` holds the reason a
+scheduled action could not run, for example a rule the content no longer meets.
 
 ### `TableSlot`
 
