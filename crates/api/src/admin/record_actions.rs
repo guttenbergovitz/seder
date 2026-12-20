@@ -118,7 +118,8 @@ pub(super) async fn duplicate_record(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut cloned_data = record.data.clone();
+    // Hidden and read-only values of the source are not carried over to the copy.
+    let mut cloned_data = policy.without_unwritable_fields(&record.data);
     if let (Some(def), Some(obj)) = (
         state.registry.get_type(&record.record_type),
         cloned_data.as_object_mut(),
@@ -136,6 +137,13 @@ pub(super) async fn duplicate_record(
                             }
                             obj.insert(field_name.clone(), Value::String(next));
                         }
+                    } else if !policy.is_field_writable(field_name) {
+                        // The source slug was restricted and not copied: the copy gets a fresh one.
+                        let mut next = format!("copy-{short_suffix}");
+                        if let Some(max) = max_length {
+                            next = next.chars().take(*max).collect();
+                        }
+                        obj.insert(field_name.clone(), Value::String(next));
                     }
                 }
                 schema::Field::Text { max_length, .. }
@@ -365,7 +373,11 @@ pub(super) async fn restore_record_revision(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match state.service.restore_revision(&id, revision).await {
+    let policy = state
+        .service
+        .resolve_policy(&record_type, &session.role)
+        .await;
+    match state.service.restore_revision(&id, revision, &policy).await {
         Ok(restored) => {
             let actor = actor_name(&state, &session).await;
             state

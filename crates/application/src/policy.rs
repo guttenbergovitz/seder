@@ -193,6 +193,27 @@ impl TypePolicy {
         }
     }
 
+    /// Whether the role may set `field` through a write.
+    pub fn is_field_writable(&self, field: &str) -> bool {
+        self.field_rules
+            .get(field)
+            .is_none_or(|access| access.is_writable())
+    }
+
+    /// Drops the `ReadOnly` and `Hidden` fields from `data`, for data copied from another record.
+    pub fn without_unwritable_fields(&self, data: &Value) -> Value {
+        let Some(obj) = data.as_object() else {
+            return data.clone();
+        };
+        let mut kept = obj.clone();
+        for (key, access) in &self.field_rules {
+            if !access.is_writable() {
+                kept.remove(key);
+            }
+        }
+        Value::Object(kept)
+    }
+
     /// Merges `ReadOnly` and `Hidden` field values from `existing` into `incoming` so that
     /// server-rendered admin forms never accidentally overwrite or blank restricted fields.
     pub fn preserve_unwritable_fields(&self, incoming: &Value, existing: Option<&Value>) -> Value {
