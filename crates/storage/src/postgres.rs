@@ -689,6 +689,38 @@ impl PostgresRepository {
             )
             .into());
         }
+
+        // Content rows must belong to a record. Remove rows left behind before this change,
+        // then make the reference a foreign key: a write for a purged record is refused by
+        // the database, whichever code path issues it.
+        for (table, constraint) in [
+            ("record_revisions", "record_revisions_record_fk"),
+            ("record_translations", "record_translations_record_fk"),
+            ("record_reviews", "record_reviews_record_fk"),
+            ("slug_claims", "slug_claims_record_fk"),
+        ] {
+            client
+                .execute(
+                    &format!(
+                        "DELETE FROM {table} t WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.id = t.record_id)"
+                    ),
+                    &[],
+                )
+                .await?;
+            client
+                .execute(
+                    &format!(
+                        "DO $$ BEGIN
+                           IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{constraint}' AND conrelid = to_regclass('{table}')) THEN
+                             ALTER TABLE {table} ADD CONSTRAINT {constraint}
+                               FOREIGN KEY (record_id) REFERENCES records(id) ON DELETE CASCADE;
+                           END IF;
+                         END $$"
+                    ),
+                    &[],
+                )
+                .await?;
+        }
         let migration = client
             .query_opt(
                 "SELECT value FROM schema_metadata WHERE key = 'publication_migration_v1'",
@@ -4534,6 +4566,83 @@ mod tests {
                 assert!(first.get_role(&slug).await.unwrap().is_some());
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn content_rows_follow_their_record_through_upsert_and_purge() {
+        let (first, second) = test_repo_pair().await;
+        let (first, second) = (std::sync::Arc::new(first), std::sync::Arc::new(second));
+        for round in 0..20 {
+            let record = first
+                .create(&CreateRecord {
+                    record_type: "pages".into(),
+                    data: serde_json::json!({"title": format!("r{round}")}),
+                    locale: None,
+                    base_id: None,
+                    created_by: None,
+                })
+                .await
+                .unwrap();
+            let writer = second.clone();
+            let id = record.id.clone();
+            let write = tokio::spawn(async move {
+                writer
+                    .upsert_translation(
+                        &id,
+                        "pl",
+                        &serde_json::json!({"title": "x"}),
+                        Vec::new(),
+                        None,
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            });
+            let purger = first.clone();
+            let id = record.id.clone();
+            let purge = tokio::spawn(async move {
+                purger
+                    .trash_checked(&id, None, None, Vec::new())
+                    .await
+                    .unwrap();
+                purger.purge_trashed(&id).await.unwrap()
+            });
+            let _ = write.await.unwrap();
+            assert!(purge.await.unwrap());
+            let client = first.pool.get().await;
+            let orphans: i64 = client
+                .query_one(
+                    "SELECT COUNT(*) FROM record_translations t
+                     WHERE t.record_id = $1 AND NOT EXISTS (SELECT 1 FROM records r WHERE r.id = t.record_id)",
+                    &[&record.id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(
+                orphans, 0,
+                "round {round}: no translation outlives its record"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn content_rows_refuse_a_missing_record() {
+        let repo = test_repo().await;
+        let client = repo.pool.get().await;
+        let refused = client
+            .execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                 VALUES ('no-such-record', 1, '{}', '1')",
+                &[],
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "a revision for a missing record must be refused"
+        );
     }
 
     #[tokio::test]
