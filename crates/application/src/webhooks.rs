@@ -155,6 +155,8 @@ pub fn form_email_delivery(
         event: FORM_EMAIL_EVENT.to_string(),
         body: body.to_string(),
         signature: None,
+        signature_v2: None,
+        signed_at: None,
         status: "pending".to_string(),
         attempts: 0,
         last_error: None,
@@ -210,6 +212,8 @@ pub fn form_webhook_delivery(
         event: "form.submitted".to_string(),
         body: body.to_string(),
         signature: None,
+        signature_v2: None,
+        signed_at: None,
         status: "pending".to_string(),
         attempts: 0,
         last_error: None,
@@ -248,6 +252,7 @@ fn deliver_once(
     event: &str,
     body: &[u8],
     signature: Option<&str>,
+    signature_v2: Option<(i64, &str)>,
     delivery_id: i64,
 ) -> Result<(), String> {
     deliver_once_to(
@@ -255,6 +260,7 @@ fn deliver_once(
         event,
         body,
         signature,
+        signature_v2,
         delivery_id,
         allow_private_targets(),
     )
@@ -336,6 +342,7 @@ fn deliver_once_to(
     event: &str,
     body: &[u8],
     signature: Option<&str>,
+    signature_v2: Option<(i64, &str)>,
     delivery_id: i64,
     allow_private: bool,
 ) -> Result<(), String> {
@@ -371,6 +378,11 @@ fn deliver_once_to(
     if let Some(sig) = signature {
         req = req.header("X-Seder-Signature", sig);
     }
+    if let Some((signed_at, sig)) = signature_v2 {
+        req = req
+            .header("X-Seder-Timestamp", signed_at.to_string())
+            .header("X-Seder-Signature-V2", sig);
+    }
     let response = req.send(body).map_err(|e| match e {
         ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
             format!("target refused: {io}")
@@ -405,7 +417,7 @@ pub fn deliveries(
     for webhook in &matching {
         // A configured secret that does not resolve (unset `${VAR}`) must not turn
         // into an unsigned delivery: skip this endpoint and report it.
-        let signature = match (
+        let secret = match (
             webhook.secret.as_deref(),
             resolve_secret(webhook.secret.as_deref()),
         ) {
@@ -416,8 +428,15 @@ pub fn deliveries(
                 );
                 continue;
             }
-            (_, resolved) => resolved.map(|secret| sign_payload(&secret, body.as_bytes())),
+            (_, resolved) => resolved,
         };
+        let signature = secret
+            .as_deref()
+            .map(|key| sign_payload(key, body.as_bytes()));
+        // Signs the time too, so a receiver can reject a copy sent later (replay).
+        let signature_v2 = secret
+            .as_deref()
+            .map(|key| sign_payload(key, format!("{now}.{body}").as_bytes()));
         rows.push(storage::WebhookDelivery {
             subject: None,
             id: 0,
@@ -426,6 +445,8 @@ pub fn deliveries(
             event: event.as_str().to_string(),
             body: body.clone(),
             signature,
+            signature_v2,
+            signed_at: secret.as_ref().map(|_| now),
             status: "pending".to_string(),
             attempts: 0,
             last_error: None,
@@ -464,11 +485,16 @@ pub async fn process_due(
         let body_text = delivery.body.clone();
         let body = delivery.body.clone().into_bytes();
         let signature = delivery.signature.clone();
+        let signature_v2 = match (delivery.signed_at, delivery.signature_v2.clone()) {
+            (Some(at), Some(sig)) => Some((at, sig)),
+            _ => None,
+        };
         let outcome = if event == FORM_EMAIL_EVENT {
             send_form_email(&body_text).await
         } else {
             tokio::task::spawn_blocking(move || {
-                deliver_once(&url, &event, &body, signature.as_deref(), delivery_id)
+                let v2 = signature_v2.as_ref().map(|(at, sig)| (*at, sig.as_str()));
+                deliver_once(&url, &event, &body, signature.as_deref(), v2, delivery_id)
             })
             .await
             .map_err(|e| format!("webhook task join error: {e}"))?
@@ -584,6 +610,7 @@ mod redirect_tests {
             "test",
             b"{}",
             None,
+            None,
             1,
             true,
         );
@@ -637,6 +664,7 @@ mod target_tests {
             &format!("http://127.0.0.1:{port}/hook"),
             "test",
             b"{}",
+            None,
             None,
             1,
             false,

@@ -1709,9 +1709,33 @@ async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers
     let seen_clone = std::sync::Arc::clone(&seen);
     std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = vec![0u8; 16384];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            *seen_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            // Read until the headers and the full Content-Length body have arrived: the client
+            // may send them in separate writes, and one read can return the headers alone.
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n]);
+                if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length:")?
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            *seen_clone.lock().unwrap() = String::from_utf8_lossy(&data).to_string();
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
@@ -1736,6 +1760,14 @@ async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].status, "pending");
     assert!(queued[0].signature.is_some(), "signature stored at enqueue");
+    assert!(
+        queued[0].signature_v2.is_some(),
+        "timestamped signature stored at enqueue"
+    );
+    assert!(
+        queued[0].signed_at.is_some(),
+        "signing time stored at enqueue"
+    );
 
     let attempted = crate::webhooks::process_due(repository.as_ref(), 10)
         .await
@@ -1748,6 +1780,29 @@ async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers
     // HTTP header names are case-insensitive; the client may send them lowercased.
     let lower = request.to_ascii_lowercase();
     assert!(lower.contains("x-seder-signature:"), "request: {request}");
+    // The V2 signature covers the signing time and the body, and the time is sent too.
+    let header = |name: &str| -> Option<String> {
+        lower.lines().find_map(|line| {
+            line.strip_prefix(&format!("{name}:"))
+                .map(|v| v.trim().to_string())
+        })
+    };
+    let timestamp = header("x-seder-timestamp").expect("timestamp header");
+    let v2 = header("x-seder-signature-v2").expect("v2 signature header");
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert_eq!(
+        Some(timestamp.clone()),
+        queued[0].signed_at.map(|t| t.to_string())
+    );
+    assert_eq!(
+        v2,
+        crate::webhooks::sign_payload("test-secret", format!("{timestamp}.{body}").as_bytes())
+    );
+    assert_ne!(
+        v2,
+        crate::webhooks::sign_payload("test-secret", body.as_bytes()),
+        "the V2 signature must bind the time, not only the body"
+    );
     assert!(
         lower.contains("x-seder-event: record.published"),
         "request: {request}"

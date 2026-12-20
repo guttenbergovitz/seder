@@ -60,8 +60,8 @@ async fn insert_webhook_delivery(
         .execute(
             "INSERT INTO webhook_deliveries
                 (webhook, url, event, body, signature, status, attempts, last_error,
-                 next_attempt_at, created_at, updated_at, subject)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                 next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             &[
                 &delivery.webhook,
                 &delivery.url,
@@ -75,6 +75,8 @@ async fn insert_webhook_delivery(
                 &delivery.created_at,
                 &delivery.updated_at,
                 &delivery.subject,
+                &delivery.signature_v2,
+                &delivery.signed_at,
             ],
         )
         .await?;
@@ -349,6 +351,18 @@ impl PostgresRepository {
         let _ = client
             .execute(
                 "ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS subject TEXT",
+                &[],
+            )
+            .await;
+        let _ = client
+            .execute(
+                "ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS signature_v2 TEXT",
+                &[],
+            )
+            .await;
+        let _ = client
+            .execute(
+                "ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS signed_at BIGINT",
                 &[],
             )
             .await;
@@ -833,7 +847,9 @@ impl PostgresRepository {
                     next_attempt_at BIGINT NOT NULL,
                     created_at BIGINT NOT NULL,
                     updated_at BIGINT NOT NULL,
-                    subject TEXT
+                    subject TEXT,
+                    signature_v2 TEXT,
+                    signed_at BIGINT
                 );
                 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject
                     ON webhook_deliveries(subject);
@@ -2820,8 +2836,8 @@ impl Repository for PostgresRepository {
             .query_one(
                 "INSERT INTO webhook_deliveries
                     (webhook, url, event, body, signature, status, attempts, last_error,
-                     next_attempt_at, created_at, updated_at, subject)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                     next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
                  RETURNING id",
                 &[
                     &delivery.webhook,
@@ -2836,6 +2852,8 @@ impl Repository for PostgresRepository {
                     &delivery.created_at,
                     &delivery.updated_at,
                     &delivery.subject,
+                    &delivery.signature_v2,
+                    &delivery.signed_at,
                 ],
             )
             .await?;
@@ -2851,7 +2869,7 @@ impl Repository for PostgresRepository {
         let rows = client
             .query(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at, subject
+                        next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at
                    FROM webhook_deliveries
                   WHERE status = 'pending' AND next_attempt_at <= $1
                   ORDER BY next_attempt_at, id
@@ -2911,7 +2929,7 @@ impl Repository for PostgresRepository {
         let rows = client
             .query(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at, subject
+                        next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at
                    FROM webhook_deliveries ORDER BY id DESC LIMIT $1",
                 &[&limit],
             )
@@ -4277,6 +4295,8 @@ fn webhook_delivery_from_row(row: &tokio_postgres::Row) -> WebhookDelivery {
         event: row.get(3),
         body: row.get(4),
         signature: row.get(5),
+        signature_v2: row.get(13),
+        signed_at: row.get(14),
         status: row.get(6),
         attempts: row.get(7),
         last_error: row.get(8),

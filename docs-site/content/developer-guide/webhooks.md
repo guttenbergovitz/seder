@@ -72,7 +72,9 @@ The request is a `POST` with `Content-Type: application/json`. Two headers are a
 | Header | Value |
 | --- | --- |
 | `X-Seder-Event` | The event name. |
-| `X-Seder-Signature` | Lowercase hexadecimal HMAC-SHA256 of the exact request body, keyed with the secret. Present only when a secret resolves. |
+| `X-Seder-Signature` | Lowercase hexadecimal HMAC-SHA256 of the exact request body, keyed with the secret. Present only when a secret resolves. It does not cover the time, so it cannot stop a replay. Kept for existing receivers; move to `X-Seder-Signature-V2`. The old header will be removed in a later release. |
+| `X-Seder-Timestamp` | Unix seconds at which the V2 signature was made. Present with `X-Seder-Signature-V2`. |
+| `X-Seder-Signature-V2` | Lowercase hexadecimal HMAC-SHA256 of the timestamp, a dot, and the exact request body (`<timestamp>.<body>`), keyed with the secret. Present only when a secret resolves. |
 | `X-Seder-Delivery` | An identifier for the delivery. It is the same on every retry, so a receiver can ignore a repeat. |
 
 A webhook whose secret refers to an environment variable that is not set is not sent.
@@ -94,6 +96,30 @@ def verify(secret: bytes, body: bytes, header: str) -> bool:
 If the secret does not resolve at delivery time, the webhook is sent without a
 signature. Set the secret on every production deployment, and reject unsigned requests
 on the receiving side.
+
+### Rejecting replays (V2)
+
+Check `X-Seder-Signature-V2` and `X-Seder-Timestamp` together. The HMAC covers the time, so an old
+copy cannot be re-sent with a new time. Reject the request when the timestamp is outside your
+window, and when the HMAC does not match:
+
+```python
+import hmac, hashlib, time
+
+WINDOW_SECONDS = 15 * 60  # see the note below
+
+def verify_v2(secret: bytes, body: bytes, timestamp: str, header: str) -> bool:
+    if abs(time.time() - int(timestamp)) > WINDOW_SECONDS:
+        return False
+    signed = timestamp.encode() + b"." + body
+    expected = hmac.new(secret, signed, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, header)
+```
+
+The timestamp is the time the delivery was queued, not the time of the attempt. Retries are
+sent at 1, 5, 25, 125 and 625 seconds after the first attempt, so the last one is about 10
+minutes old. A window shorter than about 11 minutes rejects valid retries. 15 minutes is a safe
+choice. A copy older than the window is refused, so replay is limited to that window.
 
 ### Delivery
 

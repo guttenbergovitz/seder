@@ -523,6 +523,11 @@ pub struct WebhookDelivery {
     pub event: String,
     pub body: String,
     pub signature: Option<String>,
+    /// `X-Seder-Signature-V2`: HMAC over `signed_at` and the body, so a receiver can reject a
+    /// replayed delivery. Set together with `signed_at` when the delivery is queued.
+    pub signature_v2: Option<String>,
+    /// Unix seconds at which `signature_v2` was made.
+    pub signed_at: Option<i64>,
     /// `pending`, `delivered` or `failed`.
     pub status: String,
     pub attempts: i64,
@@ -2190,6 +2195,8 @@ pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
         event: "record.published".into(),
         body: "{}".into(),
         signature: Some("abc".into()),
+        signature_v2: None,
+        signed_at: None,
         status: "pending".into(),
         attempts: 0,
         last_error: None,
@@ -2522,6 +2529,8 @@ pub(crate) async fn verify_webhook_retention_and_submission_deletes(repo: &dyn R
             event: "record.published".into(),
             body: "{}".into(),
             signature: None,
+            signature_v2: None,
+            signed_at: None,
             status: status.into(),
             attempts: 1,
             last_error: None,
@@ -2602,6 +2611,8 @@ pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository)
         event: "record.published".into(),
         body: "{}".into(),
         signature: None,
+        signature_v2: None,
+        signed_at: None,
         status: "pending".into(),
         attempts: 0,
         last_error: None,
