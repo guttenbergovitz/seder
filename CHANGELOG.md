@@ -8,6 +8,7 @@ to the product contract.
 
 ### Added
 
+- GraphQL documents expose `status` (`draft`, `published` or `changed`) to callers who can read the draft, and `null` to everyone else, so public reads cannot see that unpublished changes exist.
 - REST record responses (create, update, authenticated read) include `revision` and `status` (`draft`, `published` or `changed`), so an update can send back the `expected_revision` it was given. Public responses keep `revision` and omit `status`.
 - Webhook events `translation.published` and `translation.unpublished`. Each publish or withdrawal of a translation queues one delivery per matching endpoint, in the same transaction as the change, and carries the `locale`. A withdrawal of a translation that is not live queues nothing.
 

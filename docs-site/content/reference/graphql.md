@@ -143,6 +143,7 @@ under many aliases does not get around the limit.
 | `assets` | `[JSON!]!` | Resolved media references. |
 | `mediaUrl` | `String` | URL of the media item, where the record is one. |
 | `firstPublishedAt`, `lastPublishedAt` | `String` | Publication times. |
+| `status` | `String` | `draft`, `published` or `changed`. `null` unless the caller can read the draft. |
 
 ### `ValidationResult`
 

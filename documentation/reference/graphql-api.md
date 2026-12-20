@@ -184,6 +184,12 @@ stores those two overrides. Other SEO properties follow their sources.
 A blank or null override clears that key. See the
 [SEO preset reference](contenttypes-yaml.md#seo-preset).
 
+## Publication status
+
+`status` is `draft`, `published` or `changed` for a caller who can read the
+draft, and `null` for everyone else. `changed` reveals unpublished work, so
+public reads never receive it. The REST API follows the same rule.
+
 ## Publication times
 
 Documents expose `firstPublishedAt` and `lastPublishedAt` as RFC 3339 UTC
