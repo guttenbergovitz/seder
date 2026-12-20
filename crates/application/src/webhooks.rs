@@ -250,8 +250,10 @@ fn deliver_once(
     signature: Option<&str>,
     delivery_id: i64,
 ) -> Result<(), String> {
+    // No redirects: a 3xx would send the request to a target that was never checked.
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
+        .max_redirects(0)
         .http_status_as_error(false)
         .build();
     let agent: ureq::Agent = config.into();
@@ -447,5 +449,45 @@ mod tests {
         assert!(WebhookTypes::default().matches("articles"));
         assert!(WebhookTypes::List(vec!["articles".into(), "pages".into()]).matches("pages"));
         assert!(!WebhookTypes::List(vec!["articles".into()]).matches("pages"));
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use std::io::{ErrorKind, Read, Write};
+
+    /// A redirect must not be followed: the redirect target never receives a connection.
+    #[test]
+    fn a_redirect_is_not_followed_to_its_target() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_port = target.local_addr().unwrap().port();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let result = deliver_once(
+            &format!("http://127.0.0.1:{port}/hook"),
+            "test",
+            b"{}",
+            None,
+            1,
+        );
+        server.join().unwrap();
+        assert_eq!(result, Err("HTTP 302".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        match target.accept() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("the redirect target was contacted: {other:?}"),
+        }
     }
 }
