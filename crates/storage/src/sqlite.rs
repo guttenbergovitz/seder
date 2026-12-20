@@ -725,6 +725,7 @@ fn rewrite_record_in(
     conn: &Connection,
     id: &str,
     expected_revision: i64,
+    expected_published: Option<Option<i64>>,
     draft_json: &str,
     published_json: Option<&str>,
     now: &str,
@@ -737,6 +738,10 @@ fn rewrite_record_in(
     if revision != expected_revision {
         // A newer edit landed after the migration read the record; writing now would
         // overwrite it, so nothing is changed.
+        return Ok(false);
+    }
+    if expected_published.is_some_and(|expected| published_revision != expected) {
+        // Published or withdrawn since the migration read it.
         return Ok(false);
     }
     // A rewrite is a new revision: approvals and review requests made for the old content no
@@ -770,15 +775,28 @@ fn rewrite_record_in(
 /// Writes a translation snapshot inside an open transaction and bumps the record revision,
 /// since translation edits bump it too. `Ok(false)` when the translation is not at
 /// `expected_revision`; nothing is written then.
+#[allow(clippy::too_many_arguments)] // the migration check adds one expectation
 fn rewrite_translation_in(
     conn: &Connection,
     record_id: &str,
     locale: &str,
     expected_revision: i64,
+    expected_published: Option<Option<i64>>,
     draft_json: &str,
     published_json: Option<&str>,
     now: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let published_now: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT published_revision FROM record_translations WHERE record_id = ?1 AND locale = ?2",
+            params![record_id, locale],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if expected_published.is_some_and(|expected| published_now != Some(expected)) {
+        // Published or unpublished since the migration read it.
+        return Ok(false);
+    }
     let changed = conn.execute(
         "UPDATE record_translations
          SET data = ?1, published_data = COALESCE(?2, published_data), updated_at = ?3
@@ -4061,6 +4079,7 @@ impl Repository for SqliteRepository {
                 &transaction,
                 &id,
                 expected_revision,
+                None,
                 &draft_json,
                 published_json.as_deref(),
                 &now,
@@ -4098,6 +4117,7 @@ impl Repository for SqliteRepository {
                 &record_id,
                 &locale,
                 expected_revision,
+                None,
                 &draft_json,
                 published_json.as_deref(),
                 &now,
@@ -4127,10 +4147,22 @@ impl Repository for SqliteRepository {
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for rewrite in &rewrites {
                 let written = match rewrite {
+                    MigrationRewrite::TypeCount {
+                        record_type,
+                        expected,
+                    } => {
+                        let count: i64 = transaction.query_row(
+                            "SELECT COUNT(*) FROM records WHERE type = ?1",
+                            params![record_type],
+                            |row| row.get(0),
+                        )?;
+                        count == *expected
+                    }
                     MigrationRewrite::Translation {
                         record_id,
                         locale,
                         expected_revision,
+                        expected_published,
                         draft,
                         published,
                     } => rewrite_translation_in(
@@ -4138,6 +4170,7 @@ impl Repository for SqliteRepository {
                         record_id,
                         locale,
                         *expected_revision,
+                        Some(*expected_published),
                         &serde_json::to_string(draft)?,
                         published
                             .as_ref()
@@ -4149,12 +4182,14 @@ impl Repository for SqliteRepository {
                     MigrationRewrite::Record {
                         id,
                         expected_revision,
+                        expected_published,
                         draft,
                         published,
                     } => rewrite_record_in(
                         &transaction,
                         id,
                         *expected_revision,
+                        Some(*expected_published),
                         &serde_json::to_string(draft)?,
                         published
                             .as_ref()

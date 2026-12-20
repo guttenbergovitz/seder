@@ -412,6 +412,8 @@ struct Staged {
     records: Vec<StagedRecord>,
     translations: Vec<StagedTranslation>,
     translations_by_record: HashMap<String, Vec<usize>>,
+    /// Every record type the migration reads; each keeps its record count checked at apply.
+    types: Vec<String>,
 }
 
 struct StagedRecord {
@@ -421,6 +423,8 @@ struct StagedRecord {
     revision: i64,
     draft: Value,
     published: Option<Value>,
+    /// Published revision as read; apply refuses if a publish or withdrawal happened since.
+    published_revision: Option<i64>,
     changed: bool,
 }
 
@@ -431,6 +435,7 @@ struct StagedTranslation {
     revision: i64,
     data: Value,
     published_data: Option<Value>,
+    published_revision: Option<i64>,
     changed: bool,
 }
 
@@ -458,7 +463,9 @@ async fn stage_record(
     repository: &dyn Repository,
     record: Record,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let published = repository.read_published(&record.id).await?.map(|r| r.data);
+    let live = repository.read_published(&record.id).await?;
+    let published_revision = live.as_ref().map(|r| r.revision);
+    let published = live.map(|r| r.data);
     let translations = repository.list_translations(&record.id).await?;
     staged.records.push(StagedRecord {
         id: record.id.clone(),
@@ -466,6 +473,7 @@ async fn stage_record(
         revision: record.revision,
         draft: record.data,
         published,
+        published_revision,
         changed: false,
     });
     for translation in translations {
@@ -481,6 +489,7 @@ async fn stage_record(
             revision: translation.revision,
             data: translation.data,
             published_data: translation.published_data,
+            published_revision: translation.published_revision,
             changed: false,
         });
     }
@@ -499,6 +508,10 @@ impl Staged {
             records: Vec::new(),
             translations: Vec::new(),
             translations_by_record: HashMap::new(),
+            types: types
+                .iter()
+                .map(|record_type| record_type.to_string())
+                .collect(),
         };
         for record_type in types {
             // Page through the whole type: a single capped read would leave every record past the
@@ -582,6 +595,7 @@ impl Staged {
                 record_id: translation.record_id.clone(),
                 locale: translation.locale.clone(),
                 expected_revision: translation.revision,
+                expected_published: translation.published_revision,
                 draft: translation.data.clone(),
                 published: translation.published_data.clone(),
             });
@@ -591,8 +605,22 @@ impl Staged {
                 id: record.id.clone(),
                 expected_revision: record.revision
                     + bumps.get(record.id.as_str()).copied().unwrap_or(0),
+                expected_published: record.published_revision,
                 draft: record.draft.clone(),
                 published: record.published.clone(),
+            });
+        }
+        // A record created or removed since the migration read the store would be missed, so
+        // the count of each type is part of the commit.
+        for record_type in &self.types {
+            let expected = self
+                .records
+                .iter()
+                .filter(|r| &r.record_type == record_type)
+                .count();
+            rewrites.push(MigrationRewrite::TypeCount {
+                record_type: record_type.clone(),
+                expected: i64::try_from(expected).unwrap_or(i64::MAX),
             });
         }
         rewrites
@@ -984,6 +1012,102 @@ collections:
     }
 
     /// Staging reads every record of the type, not just the first page of it.
+    #[tokio::test]
+    async fn migration_commit_refuses_a_publish_or_a_create_since_the_read() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let service = ContentService::new(registry, repo.clone());
+        let record = service
+            .create_draft("articles", json!({"title": "Old"}))
+            .await
+            .unwrap();
+        assert!(service.publish(&record.id).await.unwrap());
+        let draft = repo.read(&record.id).await.unwrap().unwrap();
+        let live = repo.read_published(&record.id).await.unwrap().unwrap();
+        let count = repo.list("articles", 100, 0).await.unwrap().len() as i64;
+        let applied = |id: &str| AppliedMigration {
+            id: id.to_string(),
+            checksum: "checksum".to_string(),
+            applied_at: "0".to_string(),
+        };
+        let rewrite = |expected_published| MigrationRewrite::Record {
+            id: record.id.clone(),
+            expected_revision: draft.revision,
+            expected_published,
+            draft: json!({"title": "New"}),
+            published: None,
+        };
+
+        // Unpublished between the read and the commit: refused, nothing recorded.
+        service.unpublish(&record.id).await.unwrap();
+        let refused = repo
+            .apply_migration(&applied("0001_a.yaml"), &[rewrite(Some(live.revision))])
+            .await
+            .unwrap();
+        assert!(
+            !refused,
+            "an unpublish since the read must refuse the migration"
+        );
+        assert!(repo.list_applied_migrations().await.unwrap().is_empty());
+        assert_eq!(
+            repo.read(&record.id).await.unwrap().unwrap().data["title"],
+            "Old"
+        );
+
+        // A record created since the read: the type count no longer matches.
+        service
+            .create_draft("articles", json!({"title": "Late"}))
+            .await
+            .unwrap();
+        let refused = repo
+            .apply_migration(
+                &applied("0002_b.yaml"),
+                &[MigrationRewrite::TypeCount {
+                    record_type: "articles".to_string(),
+                    expected: count,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            !refused,
+            "a create since the read must refuse the migration"
+        );
+
+        // With the state as read, the same commit goes through.
+        let current = repo.list("articles", 100, 0).await.unwrap().len() as i64;
+        let now = repo.read(&record.id).await.unwrap().unwrap();
+        let accepted = repo
+            .apply_migration(
+                &applied("0003_c.yaml"),
+                &[
+                    MigrationRewrite::TypeCount {
+                        record_type: "articles".to_string(),
+                        expected: current,
+                    },
+                    MigrationRewrite::Record {
+                        id: record.id.clone(),
+                        expected_revision: now.revision,
+                        expected_published: None,
+                        draft: json!({"title": "New"}),
+                        published: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(accepted);
+    }
+
     #[tokio::test]
     async fn migration_reaches_trashed_and_scheduled_records() {
         let v1_yaml = r#"
