@@ -40,6 +40,10 @@ to the product contract.
 - Creating a localised record checks the locale against the schema's supported locales and the
   base record against the same type. An unknown locale or a foreign base is refused.
 
+- Schema imports must stay inside the directory of the entry file, after symlinks are resolved.
+  An import such as `../x.yaml` or a symlink pointing outside is refused, so the schema editor
+  cannot list or write files outside the schema tree.
+
 ### Changed
 
 - Creating a record with a `locale` requires the schema to declare `locales` with that locale.
