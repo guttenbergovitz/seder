@@ -1722,6 +1722,42 @@ collections:
         .await
         .unwrap();
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    // A refused file leaves no record and no original behind, not even a trashed one.
+    let originals = media_dir.join("originals");
+    let stored = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let before_refusal = stored(&originals);
+    let refused_again = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/media/upload")
+                .header(header::COOKIE, &cookie)
+                .header(header::ACCEPT, "application/json")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart_body(
+                    "image",
+                    "other.pdf",
+                    "application/pdf",
+                    b"%PDF-1.4\n%%EOF",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused_again.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        stored(&originals),
+        before_refusal,
+        "a refused PDF must not leave an original on disk"
+    );
 
     let _ = std::fs::remove_dir_all(media_dir);
 }

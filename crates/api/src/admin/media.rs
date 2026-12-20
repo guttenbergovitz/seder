@@ -126,7 +126,12 @@ pub(super) async fn upload(
     let (name, bytes) = file.unwrap_or_default();
     match state
         .service
-        .upload_media_in(folder.as_deref(), &name, &bytes)
+        .upload_media_checked(
+            folder.as_deref(),
+            &name,
+            &bytes,
+            kind.as_deref() == Some("image"),
+        )
         .await
     {
         Ok(record) => {
@@ -135,22 +140,6 @@ pub(super) async fn upload(
                 .get("mime")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if kind.as_deref() == Some("image") && !mime.starts_with("image/") {
-                let _ = state.service.delete_draft(&record.id).await;
-                let message = "Choose an image file (JPEG, PNG, GIF, WebP, AVIF or SVG).";
-                if wants_json {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": message })),
-                    )
-                        .into_response();
-                }
-                return Redirect::to(&format!(
-                    "/admin/media?upload_error={}",
-                    percent_encode(message)
-                ))
-                .into_response();
-            }
             if wants_json {
                 let has_thumb = state
                     .service
