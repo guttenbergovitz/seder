@@ -233,11 +233,19 @@ pub fn dimensions(kind: MediaKind, bytes: &[u8]) -> Option<(u64, u64)> {
     if !kind.is_raster() {
         return None;
     }
-    let size = imagesize::blob_size(bytes).ok()?;
-    Some((
-        u64::try_from(size.width).ok()?,
-        u64::try_from(size.height).ok()?,
-    ))
+    let (width, height) = match imagesize::blob_size(bytes) {
+        Ok(size) => (size.width, size.height),
+        // imagesize misses some valid headers; the image crate reads the rest.
+        Err(_) => {
+            let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()?;
+            (usize::try_from(width).ok()?, usize::try_from(height).ok()?)
+        }
+    };
+    Some((u64::try_from(width).ok()?, u64::try_from(height).ok()?))
 }
 
 /// Keeps the last path component of a client file name without control
@@ -463,9 +471,10 @@ impl MediaStore {
         // ponytail: one hour like originals, so unpublishing takes effect
         // within that time; versioned URLs would allow immutable caching.
         let config = format!(
-            "[server]\ncache_control = \"public, max-age=3600\"\nmetrics_enabled = false\n\n[cache]\ndir = {}\n\n[limits]\nmax_input_bytes = {}\n\n[origins.local]\nenabled = true\nroot = {}\n\n{presets}\n",
+            "[server]\ncache_control = \"public, max-age=3600\"\nmetrics_enabled = false\n\n[cache]\ndir = {}\n\n[limits]\nmax_input_bytes = {}\nmax_decoded_pixels = {}\n\n[origins.local]\nenabled = true\nroot = {}\n\n{presets}\n",
             toml_string(&self.root.join("cache").to_string_lossy()),
             self.max_bytes,
+            MAX_IMAGE_PIXELS,
             toml_string(&self.root.to_string_lossy()),
         );
         let config = murklet::policy::MurkletConfig::from_toml_str(&config)
@@ -553,13 +562,21 @@ impl MediaStore {
         let src = self.path(id, kind)?;
         let cropped_ok = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let bytes = std::fs::read(&src).map_err(|error| error.to_string())?;
+            // The same pixel budget as upload, checked on the header before any decode.
+            match dimensions(kind, &bytes) {
+                Some((width, height)) if width.saturating_mul(height) <= MAX_IMAGE_PIXELS => {}
+                _ => {
+                    return Err(
+                        "the image is over the pixel budget or its header cannot be read"
+                            .to_string(),
+                    );
+                }
+            }
             // Decode with explicit limits, so a crafted header cannot force a huge allocation.
             let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
                 .with_guessed_format()
                 .map_err(|error| error.to_string())?;
             let mut limits = image::Limits::default();
-            limits.max_image_width = Some(20_000);
-            limits.max_image_height = Some(20_000);
             limits.max_alloc = Some(512 * 1024 * 1024);
             reader.limits(limits);
             let decoded = reader.decode().map_err(|error| error.to_string())?;

@@ -73,7 +73,7 @@ Seder does not provision the second origin. Point a second host name at the same
 or at a reverse proxy in front of it, and make sure `/media/…` answers on that host. The
 admin interface still shows the path on this server.
 
-- **Dimensions:** raster image pixel dimensions (`width`, `height`) are read from the file header on upload and stored as read-only metadata on the `media` record.
+- **Dimensions:** raster image pixel dimensions (`width`, `height`) are read from the file header on upload and stored as read-only metadata on the `media` record. A raster whose header cannot be read is refused at upload. One budget applies everywhere: at most 50 megapixels, checked at upload, before a crop is decoded, and as Murklet's `max_decoded_pixels`.
 
 ## Publication visibility and URL structure
 
