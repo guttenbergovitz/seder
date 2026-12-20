@@ -3216,3 +3216,47 @@ async fn document_status_is_shown_only_to_callers_who_can_read_the_draft() {
     .await;
     assert!(public["getDocument"]["status"].is_null());
 }
+
+#[tokio::test]
+async fn list_and_search_cost_follows_their_limit() {
+    let schema = graphql::limited_schema_builder()
+        .data(Arc::new(
+            Registry::from_yaml(
+                "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
+            )
+            .unwrap(),
+        ))
+        .finish();
+    let complex = |errors: &[async_graphql::ServerError]| {
+        errors
+            .iter()
+            .any(|e| e.message.to_lowercase().contains("complex"))
+    };
+
+    // Sixty aliases of a 100-row page are 6000 rows of work: refused before any resolver runs.
+    let wide = format!(
+        "{{ {} }}",
+        (0..60)
+            .map(|n| format!(
+                "a{n}: listDocuments(type: \"articles\", options: {{limit: 100}}) {{ id }}"
+            ))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let response = schema.execute(wide).await;
+    assert!(complex(&response.errors), "{:?}", response.errors);
+
+    // One 100-row page is within budget, and so is a page with a nested asset list.
+    let one = schema
+        .execute(r#"{ listDocuments(type: "articles", options: {limit: 100}) { id } }"#)
+        .await;
+    assert!(!complex(&one.errors), "{:?}", one.errors);
+    let nested = schema
+        .execute(r#"{ listDocuments(type: "articles", options: {limit: 50}) { id assets } }"#)
+        .await;
+    assert!(!complex(&nested.errors), "{:?}", nested.errors);
+    let search = schema
+        .execute(r#"{ searchDocuments(query: "x", limit: 50) { id } }"#)
+        .await;
+    assert!(!complex(&search.errors), "{:?}", search.errors);
+}

@@ -118,7 +118,10 @@ The REST API reports the same case as `Draft saved, not published` with a
 
 **Limits.** A query nested deeper than 12 levels, or costlier than 2000 by the complexity
 count, is refused before it runs. Aliased fields count, so repeating one expensive field
-under many aliases does not get around the limit.
+under many aliases does not get around the limit. A `listDocuments` or
+`searchDocuments` field costs its effective `limit` times its selection (so
+`limit: 100` with `{ id }` costs 100), and `assets` costs 10 per document. A page
+asking for many rows is priced as those rows.
 
 ## Types
 

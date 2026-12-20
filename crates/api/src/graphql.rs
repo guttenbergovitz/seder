@@ -63,6 +63,8 @@ struct SearchDocumentHit {
 #[Object]
 impl QueryRoot {
     /// Full-text search across published documents, with optional locale filter and prefix autocomplete (ADR 0019).
+    /// Costs its effective limit times the selection, so a wide page is priced as the rows it returns.
+    #[graphql(complexity = "limit.unwrap_or(20).clamp(1, 50) as usize * child_complexity")]
     async fn search_documents(
         &self,
         ctx: &Context<'_>,
@@ -259,6 +261,10 @@ impl QueryRoot {
         }
     }
 
+    /// Costs its effective limit times the selection, so a wide page is priced as the rows it returns.
+    #[graphql(
+        complexity = "options.as_ref().and_then(|o| o.limit).unwrap_or(10).clamp(1, 100) as usize * child_complexity"
+    )]
     async fn list_documents(
         &self,
         ctx: &Context<'_>,
@@ -947,6 +953,8 @@ pub struct Document {
 impl Document {
     /// Published media that this document references, with delivery URLs
     /// and alternative text (ADR 0050).
+    /// Each document resolves its media separately, so it costs more than a scalar field.
+    #[graphql(complexity = "10 + child_complexity")]
     async fn assets(&self, ctx: &Context<'_>) -> Result<Vec<Value>> {
         let service = ctx.data::<Arc<ContentService>>()?;
         Ok(service
