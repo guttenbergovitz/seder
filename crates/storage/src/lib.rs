@@ -512,6 +512,8 @@ pub struct ReviewState {
 /// a restart. `signature` is computed at enqueue time, so the secret is not stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookDelivery {
+    /// The form submission this delivery carries. Deleting the submission deletes it.
+    pub subject: Option<String>,
     pub id: i64,
     pub webhook: String,
     pub url: String,
@@ -1113,11 +1115,18 @@ pub trait Repository: Send + Sync {
         status: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Deletes a submission, only when it belongs to `form_key`.
+    /// Deletes the submission together with every delivery that carries it, pending ones included.
     async fn delete_form_submission(
         &self,
         form_key: &str,
         id: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Deletes delivered and failed deliveries last updated before `updated_before`. Pending
+    /// deliveries are never purged. Returns how many rows were removed.
+    async fn purge_webhook_deliveries(
+        &self,
+        updated_before: i64,
+    ) -> Result<usize, Box<dyn Error + Send + Sync>>;
     async fn list_applied_migrations(
         &self,
     ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>>;
@@ -2171,6 +2180,7 @@ pub(crate) async fn verify_recent_storage_paths(repo: &dyn Repository) {
     // Webhook deliveries: queued, due, written back, and kept in history.
     let now = 1_000;
     let delivery = WebhookDelivery {
+        subject: None,
         id: 0,
         webhook: "rebuild".into(),
         url: "https://hooks.example.com/x".into(),
@@ -2499,6 +2509,75 @@ pub(crate) async fn verify_schema_checkpoint_compare_and_set(repo: &dyn Reposito
 }
 
 #[cfg(test)]
+pub(crate) async fn verify_webhook_retention_and_submission_deletes(repo: &dyn Repository) {
+    fn delivery(status: &str, updated_at: i64, subject: Option<&str>) -> WebhookDelivery {
+        WebhookDelivery {
+            subject: subject.map(str::to_owned),
+            id: 0,
+            webhook: "hook".into(),
+            url: "https://hooks.example.test/x".into(),
+            event: "record.published".into(),
+            body: "{}".into(),
+            signature: None,
+            status: status.into(),
+            attempts: 1,
+            last_error: None,
+            next_attempt_at: 0,
+            created_at: updated_at,
+            updated_at,
+        }
+    }
+    // Purge removes only terminal rows last updated before the cutoff.
+    for row in [
+        delivery("delivered", 10, None),
+        delivery("failed", 20, None),
+        delivery("pending", 30, None),
+        delivery("delivered", 500, None),
+    ] {
+        repo.enqueue_webhook_delivery(&row).await.unwrap();
+    }
+    assert_eq!(repo.purge_webhook_deliveries(100).await.unwrap(), 2);
+    let left = repo.recent_webhook_deliveries(50).await.unwrap();
+    assert!(left
+        .iter()
+        .any(|d| d.status == "pending" && d.updated_at == 30));
+    assert!(left
+        .iter()
+        .any(|d| d.status == "delivered" && d.updated_at == 500));
+    assert!(!left
+        .iter()
+        .any(|d| d.updated_at == 10 || d.updated_at == 20));
+
+    // Deleting a form submission deletes the deliveries that carry it, pending ones included.
+    let submission = FormSubmission {
+        id: "sub-retention".into(),
+        form_key: "contact".into(),
+        data: serde_json::json!({"email": "a@example.test"}),
+        status: "unread".into(),
+        submitted_at: "1".into(),
+        ip_hash: None,
+    };
+    repo.create_form_submission(
+        &submission,
+        vec![delivery("pending", 40, Some("sub-retention"))],
+    )
+    .await
+    .unwrap();
+    assert!(repo
+        .delete_form_submission("contact", "sub-retention")
+        .await
+        .unwrap());
+    let after = repo.recent_webhook_deliveries(50).await.unwrap();
+    assert!(!after
+        .iter()
+        .any(|d| d.subject.as_deref() == Some("sub-retention")));
+    // The unrelated pending delivery is still there.
+    assert!(after
+        .iter()
+        .any(|d| d.updated_at == 30 && d.status == "pending"));
+}
+
+#[cfg(test)]
 pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository) {
     use crate::WebhookDelivery;
     use serde_json::json;
@@ -2513,6 +2592,7 @@ pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository)
         .await
         .unwrap();
     let row = |webhook: &str| WebhookDelivery {
+        subject: None,
         id: 0,
         webhook: webhook.into(),
         url: "http://127.0.0.1:9/hook".into(),

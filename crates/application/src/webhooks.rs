@@ -118,6 +118,10 @@ const DELIVERY_LEASE_SECS: i64 = 60;
 const BACKOFF_SECS: [i64; 5] = [1, 5, 25, 125, 625];
 const MAX_ATTEMPTS: i64 = BACKOFF_SECS.len() as i64 + 1;
 
+/// Delivered and failed deliveries are purged this long after their last update. Pending ones
+/// are kept until they are sent or fail.
+pub const DELIVERY_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+
 /// Current time as Unix seconds, the clock used by stored deliveries.
 /// Event name of a queued form notification email. Its rows carry the notification
 /// instead of an endpoint, so the same durable queue and retry policy apply.
@@ -144,6 +148,7 @@ pub fn form_email_delivery(
     });
     let now = unix_now();
     storage::WebhookDelivery {
+        subject: Some(submission.id.clone()),
         id: 0,
         webhook: format!("form-email:{form_key}"),
         url: "mailto:form-notification".to_string(),
@@ -198,6 +203,7 @@ pub fn form_webhook_delivery(
     });
     let now = unix_now();
     storage::WebhookDelivery {
+        subject: Some(submission.id.clone()),
         id: 0,
         webhook: format!("form:{form_key}"),
         url: url.to_string(),
@@ -307,6 +313,7 @@ pub fn deliveries(
             (_, resolved) => resolved.map(|secret| sign_payload(&secret, body.as_bytes())),
         };
         rows.push(storage::WebhookDelivery {
+            subject: None,
             id: 0,
             webhook: webhook.name.clone(),
             url: webhook.url.clone(),

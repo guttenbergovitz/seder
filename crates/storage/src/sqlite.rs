@@ -169,6 +169,23 @@ fn ensure_record_column(
     Ok(())
 }
 
+fn ensure_webhook_subject_column(
+    connection: &Connection,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut statement = connection.prepare("PRAGMA table_info(webhook_deliveries)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|name| name == "subject") {
+        connection.execute("ALTER TABLE webhook_deliveries ADD COLUMN subject TEXT", [])?;
+    }
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject ON webhook_deliveries(subject)",
+        [],
+    )?;
+    Ok(())
+}
+
 fn ensure_role_permission_column(
     connection: &Connection,
     column: &str,
@@ -235,8 +252,8 @@ fn insert_webhook_delivery(
     transaction.execute(
         "INSERT INTO webhook_deliveries
             (webhook, url, event, body, signature, status, attempts, last_error,
-             next_attempt_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             next_attempt_at, created_at, updated_at, subject)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             delivery.webhook,
             delivery.url,
@@ -248,7 +265,8 @@ fn insert_webhook_delivery(
             delivery.last_error,
             delivery.next_attempt_at,
             delivery.created_at,
-            delivery.updated_at
+            delivery.updated_at,
+            delivery.subject
         ],
     )?;
     Ok(())
@@ -664,7 +682,8 @@ impl SqliteRepository {
                     last_error TEXT,
                     next_attempt_at INTEGER NOT NULL,
                     created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    subject TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
                     ON webhook_deliveries(status, next_attempt_at);
@@ -686,6 +705,7 @@ impl SqliteRepository {
                 CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id);",
             )?;
             ensure_user_column(&conn, "email", "email TEXT")?;
+            ensure_webhook_subject_column(&conn)?;
             ensure_role_permission_column(&conn, "approve_scope", "approve_scope TEXT NOT NULL DEFAULT 'none'")?;
             ensure_role_permission_column(&conn, "request_review_scope", "request_review_scope TEXT NOT NULL DEFAULT 'none'")?;
             conn.execute_batch(
@@ -2684,7 +2704,7 @@ impl Repository for SqliteRepository {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at
+                        next_attempt_at, created_at, updated_at, subject
                    FROM webhook_deliveries
                   WHERE status = 'pending' AND next_attempt_at <= ?1
                   ORDER BY next_attempt_at, id
@@ -2756,7 +2776,7 @@ impl Repository for SqliteRepository {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at
+                        next_attempt_at, created_at, updated_at, subject
                    FROM webhook_deliveries ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = stmt
@@ -4042,14 +4062,40 @@ impl Repository for SqliteRepository {
         let id = id.to_string();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM webhook_deliveries WHERE subject = ?1",
+                params![&id],
+            )?;
+            let deleted = transaction.execute(
+                "DELETE FROM form_submissions WHERE id = ?1 AND form_key = ?2",
+                params![&id, &form_key],
+            )?;
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn purge_webhook_deliveries(
+        &self,
+        updated_before: i64,
+    ) -> Result<usize, Box<dyn Error + Send + Sync>> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let deleted = conn.execute(
-                "DELETE FROM form_submissions WHERE id = ?1 AND form_key = ?2",
-                params![&id, &form_key],
+                "DELETE FROM webhook_deliveries
+                 WHERE status IN ('delivered', 'failed') AND updated_at < ?1",
+                params![updated_before],
             )?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -4558,6 +4604,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_retention_and_submission_deletes() {
+        crate::verify_webhook_retention_and_submission_deletes(&test_repo().await).await;
+    }
+
+    #[tokio::test]
     async fn schema_checkpoint_is_compare_and_set() {
         crate::verify_schema_checkpoint_compare_and_set(&test_repo().await).await;
     }
@@ -5042,6 +5093,7 @@ fn webhook_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeli
         next_attempt_at: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        subject: row.get(12)?,
     })
 }
 
@@ -5218,6 +5270,7 @@ mod webhook_claim_tests {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         let id = repo
             .enqueue_webhook_delivery(&WebhookDelivery {
+                subject: None,
                 id: 0,
                 webhook: "hook".into(),
                 url: "http://127.0.0.1:1/".into(),

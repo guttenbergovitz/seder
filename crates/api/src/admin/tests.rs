@@ -3820,6 +3820,7 @@ async fn delivery_history_is_for_administrators_and_hides_payloads_and_urls() {
         .unwrap();
     }
     repo.enqueue_webhook_delivery(&storage::WebhookDelivery {
+        subject: None,
         id: 0,
         webhook: "deploy".to_string(),
         url: "https://hooks.example/?token=planted-token".to_string(),

@@ -60,8 +60,8 @@ async fn insert_webhook_delivery(
         .execute(
             "INSERT INTO webhook_deliveries
                 (webhook, url, event, body, signature, status, attempts, last_error,
-                 next_attempt_at, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                 next_attempt_at, created_at, updated_at, subject)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
             &[
                 &delivery.webhook,
                 &delivery.url,
@@ -74,6 +74,7 @@ async fn insert_webhook_delivery(
                 &delivery.next_attempt_at,
                 &delivery.created_at,
                 &delivery.updated_at,
+                &delivery.subject,
             ],
         )
         .await?;
@@ -345,6 +346,12 @@ impl PostgresRepository {
             .await?;
 
         // ponytail: ALTER TABLE for existing DBs - safe to run, errors ignored
+        let _ = client
+            .execute(
+                "ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS subject TEXT",
+                &[],
+            )
+            .await;
         let _ = client
             .execute(
                 "ALTER TABLE role_permissions ADD COLUMN IF NOT EXISTS approve_scope TEXT NOT NULL DEFAULT 'none'",
@@ -757,8 +764,11 @@ impl PostgresRepository {
                     last_error TEXT,
                     next_attempt_at BIGINT NOT NULL,
                     created_at BIGINT NOT NULL,
-                    updated_at BIGINT NOT NULL
+                    updated_at BIGINT NOT NULL,
+                    subject TEXT
                 );
+                CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_subject
+                    ON webhook_deliveries(subject);
                 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
                     ON webhook_deliveries(status, next_attempt_at);
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
@@ -2694,8 +2704,8 @@ impl Repository for PostgresRepository {
             .query_one(
                 "INSERT INTO webhook_deliveries
                     (webhook, url, event, body, signature, status, attempts, last_error,
-                     next_attempt_at, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     next_attempt_at, created_at, updated_at, subject)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                  RETURNING id",
                 &[
                     &delivery.webhook,
@@ -2709,6 +2719,7 @@ impl Repository for PostgresRepository {
                     &delivery.next_attempt_at,
                     &delivery.created_at,
                     &delivery.updated_at,
+                    &delivery.subject,
                 ],
             )
             .await?;
@@ -2724,7 +2735,7 @@ impl Repository for PostgresRepository {
         let rows = client
             .query(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at
+                        next_attempt_at, created_at, updated_at, subject
                    FROM webhook_deliveries
                   WHERE status = 'pending' AND next_attempt_at <= $1
                   ORDER BY next_attempt_at, id
@@ -2784,7 +2795,7 @@ impl Repository for PostgresRepository {
         let rows = client
             .query(
                 "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at
+                        next_attempt_at, created_at, updated_at, subject
                    FROM webhook_deliveries ORDER BY id DESC LIMIT $1",
                 &[&limit],
             )
@@ -3853,14 +3864,38 @@ impl Repository for PostgresRepository {
         form_key: &str,
         id: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let client = self.pool.get().await;
-        let deleted = client
+        let mut client = self.pool.get().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute("DELETE FROM webhook_deliveries WHERE subject = $1", &[&id])
+            .await?;
+        let deleted = transaction
             .execute(
                 "DELETE FROM form_submissions WHERE id = $1 AND form_key = $2",
                 &[&id, &form_key],
             )
             .await?;
+        transaction.commit().await?;
         Ok(deleted > 0)
+    }
+
+    async fn purge_webhook_deliveries(
+        &self,
+        updated_before: i64,
+    ) -> Result<usize, Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await;
+        let deleted = client
+            .execute(
+                "DELETE FROM webhook_deliveries
+                 WHERE status IN ('delivered', 'failed') AND updated_at < $1",
+                &[&updated_before],
+            )
+            .await?;
+        Ok(deleted as usize)
     }
 
     async fn list_applied_migrations(
@@ -4115,6 +4150,7 @@ fn webhook_delivery_from_row(row: &tokio_postgres::Row) -> WebhookDelivery {
         next_attempt_at: row.get(9),
         created_at: row.get(10),
         updated_at: row.get(11),
+        subject: row.get(12),
     }
 }
 
@@ -4575,6 +4611,13 @@ mod tests {
     async fn translation_writes_refuse_trashed_records() {
         let repo = test_repo().await;
         crate::verify_translation_writes_refuse_trashed_records(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn webhook_retention_and_submission_deletes() {
+        let repo = test_repo().await;
+        crate::verify_webhook_retention_and_submission_deletes(&repo).await;
     }
 
     #[tokio::test]
