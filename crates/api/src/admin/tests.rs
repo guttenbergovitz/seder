@@ -5769,3 +5769,183 @@ collections:
     assert!(html.contains("Shown"), "the readable field is missing");
     assert!(!html.contains(SECRET), "the form leaked a hidden value");
 }
+
+/// A custom role granted create on the media type may upload. The gate used the built-in role
+/// rule, which refuses every custom role, so the grant was ignored.
+#[tokio::test]
+async fn custom_role_with_media_create_grant_can_upload() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-uploader".to_string(),
+        username: "uploader".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("uploader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "uploader".to_string(),
+        name: "Uploader".to_string(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "uploader".to_string(),
+        record_type: schema::MEDIA_TYPE.to_string(),
+        create_scope: storage::AccessScope::All,
+        read_scope: storage::AccessScope::All,
+        update_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    let root = std::env::temp_dir().join(format!("seder-uploader-{}", std::process::id()));
+    let service = Arc::new(
+        application::ContentService::new(Arc::clone(&registry), Arc::clone(&repo))
+            .with_media_store(
+                application::media::MediaStore::new(&root, 1024)
+                    .with_derivatives(application::media::DEFAULT_PRESETS)
+                    .unwrap(),
+            ),
+    );
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=uploader&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("uploader signs in")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // The media library page carries the CSRF token for the upload form.
+    let page = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/media")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let csrf = page
+        .split_once("name='csrf_token' value='")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .unwrap()
+        .0
+        .to_string();
+    let boundary = "b";
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+    let mut body = format!(
+        "--{boundary}\r\ncontent-disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n\
+         --{boundary}\r\ncontent-disposition: form-data; name=\"kind\"\r\n\r\nimage\r\n\
+         --{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\
+         content-type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(png);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/media/upload")
+                .header(header::COOKIE, &cookie)
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header(header::ACCEPT, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let reply = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_ne!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the media create grant was ignored: {}",
+        String::from_utf8_lossy(&reply)
+    );
+    let stored = service
+        .draft_records(schema::MEDIA_TYPE, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.len(),
+        1,
+        "the upload was not stored: {}",
+        String::from_utf8_lossy(&reply)
+    );
+}
