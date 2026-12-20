@@ -23,6 +23,33 @@ impl ContentService {
         if let Err(error) = self.index_record_checked(record, scope).await {
             eprintln!("search index update failed for {}: {error}", record.id);
         }
+        // A translation row depends on its base: Fields-mode rows merge the base, and the
+        // published rows follow the base snapshot. Rebuild them with the base they depend on.
+        self.reindex_translations(record, scope).await;
+    }
+
+    async fn reindex_translations(&self, record: &Record, scope: SearchScope) {
+        let translations = match self.repository.list_translations(&record.id).await {
+            Ok(translations) => translations,
+            Err(error) => {
+                eprintln!("search index update failed for {}: {error}", record.id);
+                return;
+            }
+        };
+        for translation in &translations {
+            match scope {
+                SearchScope::Published => {
+                    if let Some(published) = &translation.published_data {
+                        self.index_translation(record, &translation.locale, published, scope)
+                            .await;
+                    }
+                }
+                SearchScope::Draft => {
+                    self.index_translation(record, &translation.locale, &translation.data, scope)
+                        .await;
+                }
+            }
+        }
     }
 
     pub(crate) async fn index_record_checked(

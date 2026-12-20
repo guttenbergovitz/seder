@@ -98,12 +98,10 @@ impl ContentService {
             .await
             .map_err(ApplicationError::Storage)?;
         if unpublished {
-            let base_locale = record_snapshot
-                .as_ref()
-                .map(|rec| self.base_search_locale(rec).to_string());
+            // All published rows of the record: the base and its translations.
             let _ = self
                 .repository
-                .delete_search_document(id, Some(SearchScope::Published), base_locale.as_deref())
+                .delete_search_document(id, Some(SearchScope::Published), None)
                 .await;
             if let Some(record) = record_snapshot {
                 self.notify_change(format!("content({}): unpublish {}", record.record_type, id));
@@ -325,14 +323,14 @@ impl ContentService {
                         // Search and the mirror follow scheduled changes like any other: the
                         // published index must match what is live, and the mirror must notice.
                         if let Ok(Some(record)) = self.repository.read(&action.id).await {
-                            let base_locale = self.base_search_locale(&record).to_string();
                             if action.expires {
+                                // All published rows of the record: the base and its translations.
                                 let _ = self
                                     .repository
                                     .delete_search_document(
                                         &record.id,
                                         Some(SearchScope::Published),
-                                        Some(base_locale.as_str()),
+                                        None,
                                     )
                                     .await;
                             } else {

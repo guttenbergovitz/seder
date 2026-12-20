@@ -8,6 +8,7 @@ to the product contract.
 
 ### Fixed
 
+- Translation search rows follow their base. A base publish, edit, discard, restore or scheduled publish rebuilds them, and an unpublish or scheduled expiry removes all published rows of the record. Before, a Fields-mode translation kept the base text it was indexed with until a manual reindex.
 - Trashing a record clears its review. Restoring it needs a new review request, so an approval given before the trash does not carry over. A decision that races with the trash is refused and writes no decision or webhook.
 - A translation save, publish, unpublish or delete that races with a trash of its record is refused, so a trashed record's translations are no longer edited or deleted. The check is in the storage write, in the same transaction, on both SQLite and PostgreSQL.
 - A migration that converts a number to an integer refuses a fraction and a value outside the 64-bit integer range. Before, `1.5` became `1` and a huge value saturated, and the migration was recorded as applied.

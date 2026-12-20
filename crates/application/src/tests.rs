@@ -2354,6 +2354,83 @@ collections:
 }
 
 #[tokio::test]
+async fn translation_search_rows_follow_base_publish_unpublish_and_restore() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true, searchable: true}
+      shared_code: {type: text, searchable: true}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository);
+    let article = service
+        .create_draft(
+            "articles",
+            json!({"title": "Hello", "shared_code": "old-code"}),
+        )
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    service
+        .save_translation(&article.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap();
+    let find = |query: &'static str, scope| {
+        let service = &service;
+        async move {
+            service
+                .search(query, Some("articles"), Some("pl"), scope, false, 10)
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+
+    // A Fields-mode translation merges the base, so a base publish reaches its published row.
+    service
+        .update_draft(&article.id, json!({"shared_code": "fresh-code"}))
+        .await
+        .unwrap();
+    assert_eq!(find("fresh", storage::SearchScope::Published).await, 0);
+    service.publish(&article.id).await.unwrap();
+    assert_eq!(find("fresh", storage::SearchScope::Published).await, 1);
+    assert_eq!(find("fresh", storage::SearchScope::Draft).await, 1);
+
+    // Unpublishing the base takes its translation rows out of the published index too.
+    assert!(service.unpublish(&article.id).await.unwrap());
+    assert_eq!(find("Cześć", storage::SearchScope::Published).await, 0);
+    assert_eq!(find("fresh", storage::SearchScope::Published).await, 0);
+
+    // Trash removes every row; restoring brings back the draft translation rows.
+    service.delete_draft(&article.id).await.unwrap();
+    assert_eq!(find("Cześć", storage::SearchScope::Draft).await, 0);
+    service.restore_record(&article.id).await.unwrap();
+    assert_eq!(find("Cześć", storage::SearchScope::Draft).await, 1);
+}
+
+#[tokio::test]
 async fn public_queries_cannot_filter_or_sort_on_hidden_from_public_fields() {
     let registry = Arc::new(
         Registry::from_yaml(
