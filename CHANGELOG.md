@@ -8,6 +8,7 @@ to the product contract.
 
 ### Fixed
 
+- A schema reload from Settings checks the stored records without holding the state lock. Before, the lock was held for the whole check, and /health and every other request waited behind it. The lock is taken only to commit, and a reload checked against a schema that another reload has since replaced is refused.
 - The schema checkpoint is written only if the stored hash is still the one the change was read against. Two instances starting or reloading with different schemas no longer overwrite each other silently; the later one is refused and asked to reload or restart. A failed save restores the checkpoint only if it is still the one that was written.
 - Startup and reload need an explicit `ACCEPT_SCHEMA_CHANGE=1` for a changed form, a removed locale or a changed default locale, and for a record type that moved between kinds. Before, these passed silently. Rotating a form's notification address or webhook URL is not a schema change and does not ask.
 - A migration is refused, and nothing is recorded, when a record or translation was published,
