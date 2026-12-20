@@ -33,6 +33,11 @@ pub(super) fn inspect(bytes: &[u8]) -> Option<&'static str> {
 
 pub(super) fn inspect_with(bytes: &[u8], limits: Limits) -> Option<&'static str> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).ok()?;
+    // The reader keeps one entry per name, so a duplicated name is invisible to it. The
+    // directory's own count shows whether it declares more entries than the reader sees.
+    if declared_entries(bytes)? != archive.len() {
+        return None;
+    }
     if archive.len() > limits.entries {
         return None;
     }
@@ -52,8 +57,8 @@ pub(super) fn inspect_with(bytes: &[u8], limits: Limits) -> Option<&'static str>
             return None;
         }
         let name = entry.name().ok()?.into_owned();
-        // Macros in any Office flavour: the VBA project part.
-        if name.ends_with("vbaProject.bin") {
+        // Macros in any Office flavour: the VBA project part, whatever its case.
+        if name.to_ascii_lowercase().ends_with("vbaproject.bin") {
             return None;
         }
         names.insert(name);
@@ -61,7 +66,7 @@ pub(super) fn inspect_with(bytes: &[u8], limits: Limits) -> Option<&'static str>
 
     let content_types = read_content_types(&mut archive)?;
     // Macro-enabled main parts declare their own content types.
-    if content_types.contains("macroEnabled") {
+    if content_types.to_ascii_lowercase().contains("macroenabled") {
         return None;
     }
     let candidates = [
@@ -87,6 +92,20 @@ pub(super) fn inspect_with(bytes: &[u8], limits: Limits) -> Option<&'static str>
             names.contains(*part) && content_types.contains(content_type)
         })
         .map(|(_, _, mime)| mime)
+}
+
+/// The entry count the end-of-central-directory record declares. `None` when the record
+/// is missing or uses ZIP64, which Office packages in this size range do not need.
+fn declared_entries(bytes: &[u8]) -> Option<usize> {
+    const SIGNATURE: &[u8] = b"PK\x05\x06";
+    // The record sits in the last 22 bytes plus a comment of at most 65535 bytes.
+    let window_start = bytes.len().saturating_sub(22 + 65_535);
+    let window = &bytes[window_start..];
+    let at = window
+        .windows(SIGNATURE.len())
+        .rposition(|w| w == SIGNATURE)?;
+    let count = u16::from_le_bytes([*window.get(at + 10)?, *window.get(at + 11)?]);
+    (count != u16::MAX).then_some(usize::from(count))
 }
 
 fn read_content_types<R: std::io::Read + std::io::Seek>(
@@ -256,6 +275,46 @@ mod tests {
             ..LIMITS
         };
         assert!(inspect_with(&crowded, total_too_small).is_none());
+    }
+
+    #[test]
+    fn vba_project_is_refused_whatever_its_case() {
+        assert_eq!(inspect(&docx(&[("word/VBAProject.bin", b"macro")])), None);
+        assert_eq!(inspect(&docx(&[("word/VbaProject.BIN", b"macro")])), None);
+    }
+
+    #[test]
+    fn macro_enabled_content_types_are_refused_whatever_its_case() {
+        let shouting = package(
+            &[
+                (
+                    "[Content_Types].xml",
+                    b"<Override ContentType=\"application/vnd.ms-word.document.MACROENABLED.main+xml\"/>",
+                ),
+                ("word/document.xml", b"<w:document/>"),
+            ],
+            true,
+        );
+        assert_eq!(inspect(&shouting), None);
+    }
+
+    #[test]
+    fn duplicate_entry_names_are_refused() {
+        // Two entries with one name: which one a reader uses is ambiguous, so refuse.
+        // The writer refuses duplicate names, so build two same-length names and rename the
+        // second one to the first in the raw bytes, both in the local header and the directory.
+        let mut duplicated = docx(&[("word/documenX.xml", b"<w:document>second</w:document>")]);
+        let needle = b"word/documenX.xml";
+        let mut at = 0;
+        while let Some(found) = duplicated[at..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        {
+            let start = at + found;
+            duplicated[start..start + needle.len()].copy_from_slice(b"word/document.xml");
+            at = start + needle.len();
+        }
+        assert_eq!(inspect(&duplicated), None);
     }
 
     #[test]
