@@ -12,6 +12,8 @@ to the product contract.
 
 ### Fixed
 
+- SQLite databases open in WAL journal mode, so readers no longer wait for the writer. Startup removes sessions left behind for users that no longer exist, and reports how many.
+
 - Unpublishing a record releases the slug it published, as expiry already did. Another record can take that slug at once, on SQLite and PostgreSQL.
 
 - The development compose file no longer starts with the administrator password `admin`. `docker compose up` now requires `ADMIN_PASSWORD` in the environment or in `docker/.env`.
