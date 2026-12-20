@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-20
+
 ### Added
 
 - Administrators can see recent webhook and form-notification deliveries at Settings → Webhook
