@@ -67,6 +67,8 @@ to the product contract.
   write, in the admin and the REST API.
 ### Fixed
 
+- The editor shows a reference label only for a target the role may read, and lists a "used in"
+  record only if the role may read it, with the fields it may read.
 - Changing the status of, or deleting, a form submission needs the inbox read rights of its form.
   Before, any role that could update content could do it by ID. A submission is changed only
   through the form it belongs to.
