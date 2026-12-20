@@ -1687,6 +1687,10 @@ impl Repository for SqliteRepository {
                 params![id],
             )?;
             if changed > 0 {
+                transaction.execute(
+                    "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'record' AND source = 'published'",
+                    params![&id],
+                )?;
                 for delivery in &outbox {
                     insert_webhook_delivery(&transaction, delivery)?;
                 }
@@ -5311,6 +5315,12 @@ mod slug_claims_tests {
     async fn slug_claims_refuse_clashes_and_release_on_trash() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn unpublish_releases_the_published_slug() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_unpublish_releases_published_slug(&repo).await;
     }
 
     #[tokio::test]
