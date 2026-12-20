@@ -282,7 +282,7 @@ fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
     }
 }
 
-fn record_references(
+pub fn record_references(
     registry: &Registry,
     record_type: &str,
     data: &Value,
