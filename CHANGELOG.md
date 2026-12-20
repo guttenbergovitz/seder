@@ -86,6 +86,12 @@ to the product contract.
   where `data` was the only value.
 ### Fixed
 
+- Content import withdraws what the bundle does not publish: `published: false` on a record or
+  translation takes a live version down and keeps the draft. The import summary counts only
+  publications that succeeded.
+- `seder content import --prune` moves live records the bundle does not name to the trash, reports
+  them in a dry run, and refuses when a bundle record still points at one of them. The startup
+  import never prunes.
 - Content import writes relations between records of the same bundle. A relation to a record
   written later (forward, self, cyclic, or to a singleton) is left out of the first write and
   restored once every record exists. A required relation to such a record is refused before

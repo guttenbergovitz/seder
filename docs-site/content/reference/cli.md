@@ -88,11 +88,12 @@ seder content import --dir ./content --dry-run
 | `export --with-markdown` | Also write a Markdown view of each record. |
 | `import --dir <d>` | Source directory. |
 | `import --dry-run` | Validate and report without writing. |
+| `import --prune` | Move every live record the bundle does not name to the trash. Refused when a bundle record still points at one of them. |
 
 Export writes one canonical file per record, which is the form used for version control.
 Format version 2 keeps the draft in `data` and the live snapshot in `published_data`, present only
 when it differs from the draft; translations carry the same pair. Version 1 files still import.
-Import validates every file against the current schema before it writes anything. Each record
+A record or translation marked `published: false` in the bundle is withdrawn from the public API and keeps its draft. Import validates every file against the current schema before it writes anything. Each record
 keeps the ID it had in the export; a repeated or non-portable ID is refused. A file larger than
 16 MiB is refused.
 
