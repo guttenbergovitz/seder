@@ -90,6 +90,8 @@ seder content import --dir ./content --dry-run
 | `import --dry-run` | Validate and report without writing. |
 
 Export writes one canonical file per record, which is the form used for version control.
+Format version 2 keeps the draft in `data` and the live snapshot in `published_data`, present only
+when it differs from the draft; translations carry the same pair. Version 1 files still import.
 Import validates every file against the current schema before it writes anything. Each record
 keeps the ID it had in the export; a repeated or non-portable ID is refused. A file larger than
 16 MiB is refused.

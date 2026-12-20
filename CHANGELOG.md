@@ -80,6 +80,10 @@ to the product contract.
   or sending webhooks. Search index write failures are now reported by the rebuild, which lists
   every failed row.
 
+- Canonical content files are format version 2. An operator export keeps a record's draft and its
+  live snapshot apart in `data` and `published_data` (and the same for translations), so a draft that
+  has moved past its published version survives export and import. Import still reads version 1 files,
+  where `data` was the only value.
 ### Fixed
 
 - The singleton editor needs read rights on the singleton, like the collection editor. The design-system
