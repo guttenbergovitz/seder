@@ -16,6 +16,8 @@ to the product contract.
 - A dry run applies the whole chain of operations, so a conflict that appears only in a later
   operation is reported by the dry run as it is by a real run.
 
+- Discarding a draft clears a scheduled publish of that draft, so it no longer goes live after the
+  discard. A scheduled unpublish of the live revision is kept.
 ## [0.49.0] - 2026-12-20
 
 ### Added

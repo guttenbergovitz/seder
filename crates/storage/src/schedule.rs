@@ -78,5 +78,10 @@ pub(crate) const FAIL: &str =
     "UPDATE records SET schedule_error = ?3, schedule_version = schedule_version + 1
      WHERE id = ?1 AND schedule_version = ?2";
 
+/// Discarding the draft drops a scheduled publish of the discarded revision. A scheduled unpublish
+/// of the live revision stays, since discarding does not change what is live.
+pub(crate) const DROP_PUBLISH: &str = "publish_at = NULL, scheduled_revision = NULL,
+     schedule_version = schedule_version + 1, schedule_error = NULL";
+
 pub(crate) const CLEAR: &str = "publish_at = NULL, unpublish_at = NULL, scheduled_revision = NULL,
      schedule_version = schedule_version + 1, schedule_error = NULL";
