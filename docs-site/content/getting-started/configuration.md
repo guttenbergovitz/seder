@@ -68,7 +68,7 @@ The complete variable reference is in
 | `MEDIA_SCAN` | unset | `clamd://host:port` of a ClamAV daemon. Every upload is scanned before it is stored. If the daemon cannot be reached, uploads are refused. |
 | `MEDIA_PUBLIC_URL` | unset | Origin, such as `https://files.example.org`, from which published documents are linked. Images stay on this server's origin. The same instance must answer on that origin. |
 | `MEDIA_PRESETS` | unset | TOML file of `[presets.<name>]` tables. Replaces the built-in `thumb`, `card`, `large` and `lqip` presets. |
-| `MEDIA_S3_BUCKET` | unset | Turns on S3-compatible storage for originals. The other `MEDIA_S3_*` variables apply once it is set. |
+| `MEDIA_S3_BUCKET` | unset | Turns on S3-compatible storage for originals. The other `MEDIA_S3_*` variables apply once it is set. An original fetched from S3 is served only if it matches the checksum recorded at upload. A permanent delete of a media item fails, and the item stays in the trash, if S3 refuses the delete. |
 | `MEDIA_S3_ENDPOINT` | **required** with a bucket | API endpoint, for example `https://<account>.r2.cloudflarestorage.com`. Must use `https://`; `http://` is accepted for `localhost` only. No credentials, query or fragment. Signed requests are never redirected. |
 | `MEDIA_S3_ACCESS_KEY_ID`, `MEDIA_S3_SECRET_ACCESS_KEY` | **required** with a bucket | Credentials for the bucket. |
 | `MEDIA_S3_REGION` | `auto` | Signing region. `auto` suits Cloudflare R2. |

@@ -184,8 +184,9 @@ pub const MEDIA_TYPE: &str = "media";
 /// Parent relation of a hierarchical vocabulary.
 pub const TAXONOMY_PARENT: &str = "parent";
 
-/// Media fields that only an upload may set (ADR 0049).
-pub const MEDIA_FILE_FIELDS: [&str; 5] = ["filename", "mime", "bytes", "width", "height"];
+/// Media fields that only an upload may set (ADR 0049). `sha256` is the checksum of the
+/// original, so an edit cannot change what a stored original is checked against.
+pub const MEDIA_FILE_FIELDS: [&str; 6] = ["filename", "mime", "bytes", "width", "height", "sha256"];
 
 /// Format names a `file` or `image` field may list in `accept` (ADR 0086), with
 /// whether the format is an image. The names are the media extensions.
@@ -222,6 +223,7 @@ fields:
   bytes: {type: integer, required: true, min: 1}
   width: {type: integer, min: 1}
   height: {type: integer, min: 1}
+  sha256: {type: text, max_length: 64}
   folder: {type: text, max_length: 200}
 "#;
 
