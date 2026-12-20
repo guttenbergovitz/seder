@@ -635,6 +635,18 @@ pub async fn import_dir_with(
             None
         };
 
+        // Content the store already holds is left alone: no revision, no webhook delivery.
+        if let Some(id) = &existing_id {
+            if already_current(repo.as_ref(), id, &item).await? {
+                records_imported += 1;
+                if item.published {
+                    records_published += 1;
+                }
+                translations_imported += item.translations.len();
+                continue;
+            }
+        }
+
         // Publishing takes the draft, so a published item is written as its snapshot, published,
         // and then given its draft back when the two differ.
         let full = if item.published {
@@ -739,6 +751,48 @@ async fn prune_candidates(
         }
     }
     Ok(doomed)
+}
+
+/// True when the store already holds this item's draft, live snapshot and translations.
+/// Writing it again would only add revisions and webhook deliveries, so the import skips it.
+async fn already_current(
+    repo: &dyn storage::Repository,
+    id: &str,
+    item: &CanonicalRecordFile,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let Some(stored) = repo.read(id).await? else {
+        return Ok(false);
+    };
+    if canonicalize_json(&stored.data) != canonicalize_json(&item.data) {
+        return Ok(false);
+    }
+    match (item.published, repo.read_published(id).await?) {
+        (true, Some(live))
+            if canonicalize_json(&live.data) == canonicalize_json(snapshot_base(item)) => {}
+        (false, None) => {}
+        _ => return Ok(false),
+    }
+    let stored_translations = repo.list_translations(id).await?;
+    for (locale, tr) in &item.translations {
+        let Some(stored) = stored_translations.iter().find(|t| &t.locale == locale) else {
+            return Ok(false);
+        };
+        if canonicalize_json(&stored.data) != canonicalize_json(&tr.data) {
+            return Ok(false);
+        }
+        let same_live = match (tr.published, stored.published_data.as_ref()) {
+            (true, Some(live)) => {
+                canonicalize_json(live)
+                    == canonicalize_json(tr.published_data.as_ref().unwrap_or(&tr.data))
+            }
+            (false, None) => true,
+            _ => false,
+        };
+        if !same_live {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Bundle records not yet in the store, by ID and type. A relation to one of them cannot
@@ -1884,6 +1938,106 @@ collections:
         assert!(target.read(&victim.id).await.unwrap().is_some());
         assert!(target.read("aaa3").await.unwrap().is_none());
         let _ = fs::remove_dir_all(&pointing);
+    }
+
+    #[tokio::test]
+    async fn importing_unchanged_content_again_writes_no_revisions() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true}
+"#,
+            )
+            .unwrap(),
+        );
+        let source: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let source_service = ContentService::new(registry.clone(), source);
+        let record = source_service
+            .create_draft("articles", json!({"title": "A"}))
+            .await
+            .unwrap();
+        source_service.publish(&record.id).await.unwrap();
+        source_service
+            .update_draft(&record.id, json!({"title": "B"}))
+            .await
+            .unwrap();
+        source_service
+            .save_translation(&record.id, "pl", json!({"title": "Ai"}))
+            .await
+            .unwrap();
+        source_service
+            .publish_translation(&record.id, "pl")
+            .await
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("seder-boot-twice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        export_dir(
+            &source_service,
+            &registry,
+            &dir,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let target: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(registry.clone(), target.clone());
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+        let revisions = |repo: Arc<dyn Repository>| {
+            let id = record.id.clone();
+            async move {
+                let draft = repo.read(&id).await.unwrap().unwrap().revision;
+                let live = repo.read_published(&id).await.unwrap().unwrap().revision;
+                let translation = repo
+                    .list_translations(&id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|t| (t.revision, t.published_revision))
+                    .collect::<Vec<_>>();
+                (draft, live, translation)
+            }
+        };
+        let first = revisions(target.clone()).await;
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+        assert_eq!(
+            revisions(target.clone()).await,
+            first,
+            "importing unchanged content must not add revisions"
+        );
+
+        // A changed bundle is still written.
+        let file = fs::read_dir(dir.join("articles"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .next()
+            .unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace("title: B", "title: C")).unwrap();
+        import_dir(&service, &registry, &dir, false).await.unwrap();
+        let after = revisions(target.clone()).await;
+        assert!(after.0 > first.0, "a changed draft must be written");
+        assert_eq!(
+            target.read(&record.id).await.unwrap().unwrap().data["title"],
+            "C"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

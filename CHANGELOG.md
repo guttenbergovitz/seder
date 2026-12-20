@@ -92,6 +92,8 @@ to the product contract.
 - `seder content import --prune` moves live records the bundle does not name to the trash, reports
   them in a dry run, and refuses when a bundle record still points at one of them. The startup
   import never prunes.
+- Importing content the store already holds writes nothing: no new revisions and no webhook
+  deliveries. Boot with an unchanged `CONTENT_DIR` no longer republishes every record.
 - Content import writes relations between records of the same bundle. A relation to a record
   written later (forward, self, cyclic, or to a singleton) is left out of the first write and
   restored once every record exists. A required relation to such a record is refused before
