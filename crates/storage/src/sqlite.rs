@@ -1485,6 +1485,13 @@ impl Repository for SqliteRepository {
                  WHERE record_id = ?1 AND scope = 'record' AND source = 'published'",
                 params![&id],
             )?;
+            transaction.execute(
+                &format!(
+                    "UPDATE records SET {} WHERE id = ?1 AND publish_at IS NOT NULL",
+                    schedule::DROP_PUBLISH
+                ),
+                params![&id],
+            )?;
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(true)
         })
@@ -4310,6 +4317,7 @@ mod tests {
     #[tokio::test]
     async fn schedules_publish_pinned_revisions_and_expire_once() {
         crate::check_schedule_lifecycle(&test_repo().await).await;
+        crate::check_discard_drops_only_the_scheduled_publish(&test_repo().await).await;
     }
 
     #[tokio::test]

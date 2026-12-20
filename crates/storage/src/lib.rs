@@ -1502,6 +1502,74 @@ pub(crate) async fn check_publication_lifecycle(repo: &dyn Repository) {
         .is_empty());
 }
 
+/// Discarding the draft drops a scheduled publish of the discarded revision, and keeps a scheduled
+/// unpublish of the live revision.
+#[cfg(test)]
+pub(crate) async fn check_discard_drops_only_the_scheduled_publish(repo: &dyn Repository) {
+    use serde_json::json;
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Live"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let id = record.id.as_str();
+    assert!(repo.publish(id).await.unwrap());
+    let edited = repo
+        .update(
+            id,
+            &UpdateRecord {
+                data: json!({"title": "Pending"}),
+            },
+        )
+        .await
+        .unwrap();
+    let state = repo
+        .publication(&[id.to_string()])
+        .await
+        .unwrap()
+        .remove(id)
+        .unwrap();
+    assert!(repo
+        .change_schedule(
+            id,
+            ScheduleChange {
+                version: state.schedule.version,
+                revision: edited.revision,
+                publish_at: Some(500),
+                unpublish_at: Some(900),
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap());
+    assert!(repo.discard_draft(id).await.unwrap());
+    let after = repo
+        .publication(&[id.to_string()])
+        .await
+        .unwrap()
+        .remove(id)
+        .unwrap();
+    assert_eq!(
+        after.schedule.publish_at, None,
+        "discard left the scheduled publish"
+    );
+    assert_eq!(
+        after.schedule.revision, None,
+        "discard left the scheduled revision"
+    );
+    assert_eq!(
+        after.schedule.unpublish_at,
+        Some(900),
+        "discard dropped the live unpublish"
+    );
+    assert!(repo.due_publications(500, 10).await.unwrap().is_empty());
+}
+
 /// Shared scheduling check for both backends (ADR 0047).
 #[cfg(test)]
 pub(crate) async fn check_schedule_lifecycle(repo: &dyn Repository) {
