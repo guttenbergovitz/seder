@@ -12,6 +12,8 @@ to the product contract.
 
 ### Fixed
 
+- On PostgreSQL, a role deleted while a user was being assigned to it can no longer leave that user on a missing role. One of the two operations is refused, and the assignment names the missing role.
+
 - Concurrent password reset requests on PostgreSQL leave one usable token. Before, racing requests each kept a token, so several reset links worked at once.
 
 - Startup no longer recreates a deleted published revision from the current draft. The revision-row backfill runs once, on both backends. A record that points at a published revision with no stored row stops startup with a message, instead of being served with the draft in its place.
