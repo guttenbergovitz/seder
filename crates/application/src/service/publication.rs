@@ -290,12 +290,28 @@ impl ContentService {
                     }
                 };
                 let result = match (prepared, outbox) {
-                    (Ok((references, claims)), Ok(outbox)) => self
-                        .repository
-                        .apply_due_publication(&action, now, references, claims, outbox)
-                        .await
-                        .map_err(record_write_error)
-                        .map(|_| ()),
+                    (Ok((references, claims)), Ok(outbox)) => {
+                        let require_approval =
+                            !action.expires && self.requires_review(&action.record_type);
+                        self.repository
+                            .apply_due_publication(
+                                &action,
+                                now,
+                                references,
+                                claims,
+                                outbox,
+                                require_approval,
+                            )
+                            .await
+                            .map_err(record_write_error)
+                            .and_then(|applied| {
+                                if applied || !require_approval {
+                                    Ok(())
+                                } else {
+                                    Err(ApplicationError::ReviewRequired)
+                                }
+                            })
+                    }
                     (Err(error), _) | (_, Err(error)) => Err(error),
                 };
                 let message = match result {

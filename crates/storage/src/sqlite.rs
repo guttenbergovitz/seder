@@ -1642,8 +1642,10 @@ impl Repository for SqliteRepository {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let (id, version, expires) = (due.id.clone(), due.version, due.expires);
+        let scheduled_revision = due.revision;
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -1661,6 +1663,20 @@ impl Repository for SqliteRepository {
                 changed
             } else {
                 check_relation_targets(&transaction, references)?;
+                if require_approval {
+                    let approved = transaction
+                        .query_row(
+                            "SELECT 1 FROM record_reviews
+                             WHERE record_id = ?1 AND revision = ?2 AND status = 'approved'",
+                            params![&id, scheduled_revision],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    if !approved {
+                        return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                    }
+                }
                 let changed =
                     transaction.execute(schedule::PUBLISH, params![id, version, now.to_string()])?;
                 if let (true, Some(claims)) = (changed > 0, &claims) {
@@ -4318,6 +4334,7 @@ mod tests {
     async fn schedules_publish_pinned_revisions_and_expire_once() {
         crate::check_schedule_lifecycle(&test_repo().await).await;
         crate::check_discard_drops_only_the_scheduled_publish(&test_repo().await).await;
+        crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
     }
 
     #[tokio::test]
