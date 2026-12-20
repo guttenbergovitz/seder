@@ -8,6 +8,7 @@ to the product contract.
 
 ### Fixed
 
+- `record.unpublished` and `record.deleted` webhooks carry the published revision that is withdrawn, not the draft. A scheduled expiry does the same. A failed read now fails the withdrawal, so no event is lost to a silent read error.
 - Translation search rows follow their base. A base publish, edit, discard, restore or scheduled publish rebuilds them, and an unpublish or scheduled expiry removes all published rows of the record. Before, a Fields-mode translation kept the base text it was indexed with until a manual reindex.
 - Trashing a record clears its review. Restoring it needs a new review request, so an approval given before the trash does not carry over. A decision that races with the trash is refused and writes no decision or webhook.
 - A translation save, publish, unpublish or delete that races with a trash of its record is refused, so a trashed record's translations are no longer edited or deleted. The check is in the storage write, in the same transaction, on both SQLite and PostgreSQL.

@@ -18,7 +18,12 @@ impl ContentService {
         let outbox = if self.registry.webhooks.is_empty() {
             Vec::new()
         } else {
-            match self.preview(id).await? {
+            // A trash withdraws the published revision, so the event carries that when there is one.
+            let snapshot = match self.public_record(id).await? {
+                Some(published) => Some(published),
+                None => self.preview(id).await?,
+            };
+            match snapshot {
                 Some(record) => self.outbox(schema::WebhookEvent::RecordDeleted, &record)?,
                 None => Vec::new(),
             }
