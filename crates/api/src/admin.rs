@@ -476,6 +476,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .layer(middleware::from_fn_with_state(runtime, settings::snapshot))
         .merge(settings)
         .layer(middleware::from_fn(crate::cors::layer))
+        .layer(middleware::from_fn_with_state(
+            crate::limits::Limits::from_env(),
+            crate::limits::enforce,
+        ))
 }
 
 async fn actor_name(state: &AppState, session: &AuthenticatedSession) -> String {

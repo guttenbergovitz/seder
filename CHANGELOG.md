@@ -8,6 +8,7 @@ to the product contract.
 
 ### Added
 
+- `REQUEST_TIMEOUT_SECS` (default 30) bounds each request; a request over budget gets `503` with `Retry-After`. `MAX_CONCURRENT_READS` (default 256) bounds in-flight reads; reads beyond it get `429` with `Retry-After`.
 - GraphQL documents expose `status` (`draft`, `published` or `changed`) to callers who can read the draft, and `null` to everyone else, so public reads cannot see that unpublished changes exist.
 - REST record responses (create, update, authenticated read) include `revision` and `status` (`draft`, `published` or `changed`), so an update can send back the `expected_revision` it was given. Public responses keep `revision` and omit `status`.
 - Webhook events `translation.published` and `translation.unpublished`. Each publish or withdrawal of a translation queues one delivery per matching endpoint, in the same transaction as the change, and carries the `locale`. A withdrawal of a translation that is not live queues nothing.

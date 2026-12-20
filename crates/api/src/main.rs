@@ -13,6 +13,7 @@ mod content_sync;
 mod cors;
 mod graphql;
 mod init;
+mod limits;
 mod llms;
 mod mcp;
 mod migrate;

@@ -36,6 +36,8 @@ switched on. Everything else has a sensible default.
 | `ENABLE_SCHEMA_EDITOR` | `0` | Set `1` to enable the development-only YAML editor under **Settings**. Do not enable it in production. |
 | `ACCEPT_SCHEMA_CHANGE` | `0` | Set `1` to start despite a schema change that leaves removed fields or types in storage. Run `seder schema-plan` first. |
 | `TRASH_RETENTION_DAYS` | unset | Whole number of days, at least 1. An hourly sweep purges trashed records older than this. Unset keeps them until someone purges them by hand. |
+| `REQUEST_TIMEOUT_SECS` | `30` | Time budget for one request. A request that runs longer gets `503` with `Retry-After`. Covers media uploads too, so raise it when large files arrive over slow links. |
+| `MAX_CONCURRENT_READS` | `256` | Reads (`GET`, `HEAD`) in flight at once. Reads beyond this get `429` with `Retry-After`. Writes are not counted. |
 
 ## Accounts and sign-in
 
