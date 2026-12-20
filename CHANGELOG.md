@@ -8,6 +8,7 @@ to the product contract.
 
 ### Added
 
+- `seder restore <backup.db> [--force]` restores a backup over `DATABASE_URL`. The backup is checked first: a damaged or non-SQLite file is refused and nothing is written. An existing database is replaced only with `--force`, and its WAL and shared-memory files are removed so they cannot corrupt the restored file. Stop the server first.
 - Webhook deliveries carry `X-Seder-Timestamp` and `X-Seder-Signature-V2`, an HMAC over the time and the body, so a receiver can reject a replayed delivery. The receiver guide shows the check and the window. `X-Seder-Signature` is kept for existing receivers and will be removed in a later release.
 - `REQUEST_TIMEOUT_SECS` (default 30) bounds each request; a request over budget gets `503` with `Retry-After`. `MAX_CONCURRENT_READS` (default 256) bounds in-flight reads; reads beyond it get `429` with `Retry-After`.
 - GraphQL documents expose `status` (`draft`, `published` or `changed`) to callers who can read the draft, and `null` to everyone else, so public reads cannot see that unpublished changes exist.
@@ -21,6 +22,7 @@ to the product contract.
 
 ### Fixed
 
+- `seder backup` syncs the backup directory after the rename, so a completed backup survives a crash right after it.
 - A custom role granted create on the media type can upload. The upload gate used the built-in role rule, which refused every custom role.
 - The admin sidebar names only the collections the role may read.
 - Command search no longer offers a collection, its "New" entry or its records to a role without read access to it.

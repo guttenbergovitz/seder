@@ -85,11 +85,111 @@ pub fn backup_database(
     let partial = destination_parent.join(partial_name);
     let result = write_verified_snapshot(source, &partial)
         .and_then(|()| std::fs::rename(&partial, destination).map_err(Into::into))
+        // The rename is durable only once the directory entry is synced.
+        .and_then(|()| sync_directory(destination_parent).map_err(Into::into))
         .and_then(|()| Ok(std::fs::metadata(destination)?.len()));
     if result.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
     result
+}
+
+/// Restores a backup over the SQLite database at `database_url`. The backup is checked first: a
+/// damaged or non-SQLite file is refused and nothing is written. An existing database is replaced
+/// only with `force`. Stop the server first, so no connection writes during the swap.
+pub fn restore_database(
+    backup: &std::path::Path,
+    database_url: &str,
+    force: bool,
+) -> Result<u64, Box<dyn Error + Send + Sync>> {
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        return Err("seder restore supports SQLite databases only.".into());
+    }
+    let target_text = database_url
+        .strip_prefix("sqlite://")
+        .unwrap_or(database_url);
+    if target_text == ":memory:" {
+        return Err("cannot restore into an in-memory SQLite database".into());
+    }
+    if !backup.is_file() || std::fs::metadata(backup)?.len() == 0 {
+        return Err(format!("backup '{}' does not exist or is empty", backup.display()).into());
+    }
+    let verify = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let verdict: String = verify
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("backup is not a readable SQLite database: {error}"))?;
+    if verdict != "ok" {
+        return Err(format!("backup failed integrity check, nothing restored: {verdict}").into());
+    }
+    drop(verify);
+
+    let target = std::path::Path::new(target_text);
+    if target.exists() {
+        if !force {
+            return Err(format!(
+                "database '{}' already exists (pass --force to replace it)",
+                target.display()
+            )
+            .into());
+        }
+        if std::fs::canonicalize(target)? == std::fs::canonicalize(backup)? {
+            return Err("the backup is the live database".into());
+        }
+    }
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = target
+        .file_name()
+        .ok_or("restore target must name a file")?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let mut partial_name = name.to_owned();
+    partial_name.push(format!(".{}-{nonce}.restore-partial", std::process::id()));
+    let partial = parent.join(partial_name);
+
+    let copy = || -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(&partial)?;
+        std::io::copy(&mut std::fs::File::open(backup)?, &mut output)?;
+        output.sync_all()?;
+        // A stale WAL or shared-memory file belongs to the old database: applied to the restored
+        // file it would corrupt it. Removed before the swap; a crash here loses only the old
+        // database's un-checkpointed writes, which the restore replaces anyway.
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = target.as_os_str().to_owned();
+            sidecar.push(suffix);
+            match std::fs::remove_file(std::path::PathBuf::from(sidecar)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        std::fs::rename(&partial, target)?;
+        sync_directory(parent)?;
+        Ok(())
+    };
+    match copy() {
+        Ok(()) => Ok(std::fs::metadata(target)?.len()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(error)
+        }
+    }
+}
+
+/// Makes a rename or create in `dir` durable.
+fn sync_directory(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }
 
 fn write_verified_snapshot(
@@ -5931,4 +6031,106 @@ fn sqlite_scalar(value: &Value) -> Result<rusqlite::types::Value, Box<dyn Error 
         Value::String(text) => Sql::Text(text.clone()),
         other => return Err(format!("{other} cannot be compared in a query").into()),
     })
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{backup_database, restore_database};
+    use rusqlite::Connection;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "seder-restore-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn database_with(path: &Path, value: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS t (x TEXT);")
+            .unwrap();
+        conn.execute("DELETE FROM t", []).unwrap();
+        conn.execute("INSERT INTO t (x) VALUES (?1)", [value])
+            .unwrap();
+    }
+
+    fn value_in(path: &Path) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT x FROM t", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_backup_restores_to_a_new_database() {
+        let dir = scratch("round");
+        let live = dir.join("live.db");
+        database_with(&live, "kept");
+        let backup = dir.join("backup.db");
+        backup_database(live.to_str().unwrap(), &backup, false).unwrap();
+
+        let target = dir.join("restored.db");
+        restore_database(&backup, target.to_str().unwrap(), false).unwrap();
+        assert_eq!(value_in(&target), "kept");
+    }
+
+    #[test]
+    fn a_damaged_backup_is_refused_and_nothing_is_written() {
+        let dir = scratch("damaged");
+        let backup = dir.join("backup.db");
+        std::fs::write(
+            &backup,
+            b"this is not a database, just bytes padding it out",
+        )
+        .unwrap();
+        let target = dir.join("target.db");
+
+        assert!(restore_database(&backup, target.to_str().unwrap(), false).is_err());
+        assert!(
+            !target.exists(),
+            "a refused restore must not create the target"
+        );
+    }
+
+    #[test]
+    fn an_existing_database_is_replaced_only_with_force() {
+        let dir = scratch("force");
+        let backup = dir.join("backup.db");
+        database_with(&backup, "from-backup");
+        let target = dir.join("target.db");
+        database_with(&target, "current");
+
+        let refused = restore_database(&backup, target.to_str().unwrap(), false).unwrap_err();
+        assert!(refused.to_string().contains("--force"), "{refused}");
+        assert_eq!(
+            value_in(&target),
+            "current",
+            "a refused restore changed the target"
+        );
+
+        restore_database(&backup, target.to_str().unwrap(), true).unwrap();
+        assert_eq!(value_in(&target), "from-backup");
+    }
+
+    #[test]
+    fn a_stale_wal_of_the_old_database_is_removed_before_the_swap() {
+        let dir = scratch("wal");
+        let backup = dir.join("backup.db");
+        database_with(&backup, "restored");
+        let target = dir.join("target.db");
+        database_with(&target, "old");
+        let wal = dir.join("target.db-wal");
+        std::fs::write(&wal, b"stale write-ahead log").unwrap();
+
+        restore_database(&backup, target.to_str().unwrap(), true).unwrap();
+        assert!(!wal.exists(), "the old database's WAL survived the restore");
+        assert_eq!(value_in(&target), "restored");
+    }
 }
