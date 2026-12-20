@@ -121,7 +121,9 @@ than the request host.
 
 The Library section lists the built-in Media type with thumbnails. Choosing
 a file in Upload file posts it to `/admin/media/upload`; rejected files
-return to the list with the reason. The media editor shows the file, its
+return to the list with the reason. An upload from an image picker (`kind=image`)
+that is not an image is refused before anything is stored, so it leaves no record
+and no original. The media editor shows the file, its
 facts and public URL above the form, and a click on an image sets
 `focal_x` and `focal_y`. Upload-only fields are not editable
 ([ADR 0049](../adr/0049-media-uploads-and-original-delivery.md)). `file` and `image` fields

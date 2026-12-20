@@ -19,6 +19,19 @@ impl ContentService {
         filename: &str,
         bytes: &[u8],
     ) -> Result<Record, ApplicationError> {
+        self.upload_media_checked(folder, filename, bytes, false)
+            .await
+    }
+
+    /// Stores an upload. With `images_only`, a file that is not an image is refused before
+    /// anything is stored: no record and no original, not even a trashed one.
+    pub async fn upload_media_checked(
+        &self,
+        folder: Option<&str>,
+        filename: &str,
+        bytes: &[u8],
+        images_only: bool,
+    ) -> Result<Record, ApplicationError> {
         if folder.is_some_and(|folder| !schema::is_valid_folder(folder)) {
             return Err(upload_error(
                 "Folders use up to three lowercase segments of letters, digits, '-' or '_', separated by '/'."
@@ -40,6 +53,11 @@ impl ContentService {
         let kind = MediaKind::sniff(bytes).ok_or_else(|| {
             upload_error("This file type is not accepted. Upload an image, PDF, Word, Excel, PowerPoint, CSV or plain text file.".to_string())
         })?;
+        if images_only && !kind.mime.starts_with("image/") {
+            return Err(upload_error(
+                "Choose an image file (JPEG, PNG, GIF, WebP, AVIF or SVG).".to_string(),
+            ));
+        }
         // Refuse decompression bombs before anything is decoded or stored: the header
         // states the pixel count, and a huge canvas exhausts memory on every crop.
         // A raster whose header cannot be read has no size to check, so it is refused rather
