@@ -586,11 +586,42 @@ impl SqliteRepository {
                     ('editor', 'Editor', 'Creates, edits, and publishes content records.', 1, 0, '0', '0'),
                     ('viewer', 'Viewer', 'Read-only access to drafts and the editorial workspace.', 1, 0, '0', '0');",
             )?;
-            conn.execute(
-                "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
-                 SELECT id, revision, data, updated_at FROM records",
+            // Once only. Run on every start, it would recreate a deleted revision row from the
+            // current draft, and the draft would then be served as the published snapshot.
+            let revisions_backfilled: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM schema_metadata WHERE key = 'revision_rows_v1')",
+                    [],
+                    |row| row.get(0),
+                )?;
+            if !revisions_backfilled {
+                conn.execute(
+                    "INSERT OR IGNORE INTO record_revisions (record_id, revision, data, created_at)
+                     SELECT id, revision, data, updated_at FROM records",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO schema_metadata (key, value) VALUES ('revision_rows_v1', 'done')",
+                    [],
+                )?;
+            }
+
+            // A record that points at a published revision with no stored row is corrupt. Start
+            // stops rather than serve some other revision in its place.
+            let missing: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM records r
+                 WHERE r.published_revision IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM record_revisions v
+                                   WHERE v.record_id = r.id AND v.revision = r.published_revision)",
                 [],
+                |row| row.get(0),
             )?;
+            if missing > 0 {
+                return Err(format!(
+                    "{missing} record(s) point at a published revision that is not stored; restore the database from a backup"
+                )
+                .into());
+            }
 
             // Ensure `records_fts` includes the `locale` column (ADR 0019 + locale-aware search).
             // Since `records_fts` is a derived index rebuilt on startup, recreate if upgrading.
@@ -5438,6 +5469,85 @@ mod foreign_key_tests {
             for suffix in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_missing_published_revision_and_never_republishes_drafts() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-revision-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let path_text = path.to_str().unwrap().to_string();
+        let repo = SqliteRepository::connect(&path_text).await.unwrap();
+        let live = repo
+            .create(&CreateRecord {
+                record_type: "pages".into(),
+                data: serde_json::json!({"title": "Live"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.publish(&live.id).await.unwrap();
+        let withdrawn = repo
+            .create(&CreateRecord {
+                record_type: "pages".into(),
+                data: serde_json::json!({"title": "Withdrawn"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.publish(&withdrawn.id).await.unwrap();
+        repo.unpublish(&withdrawn.id).await.unwrap();
+        let revision: i64 = {
+            let conn = repo.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT revision FROM records WHERE id = ?1",
+                [&withdrawn.id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        drop(repo);
+
+        // The withdrawn record's stored revision is deleted. Startup must not bring it back as
+        // a published copy of the draft.
+        {
+            let conn = Connection::open(&path_text).unwrap();
+            conn.execute(
+                "DELETE FROM record_revisions WHERE record_id = ?1 AND revision = ?2",
+                params![&withdrawn.id, revision],
+            )
+            .unwrap();
+        }
+        let reopened = SqliteRepository::connect(&path_text).await.unwrap();
+        assert!(reopened
+            .read_published(&withdrawn.id)
+            .await
+            .unwrap()
+            .is_none());
+        drop(reopened);
+
+        // A live record whose published revision row is gone is corruption: start refuses.
+        {
+            let conn = Connection::open(&path_text).unwrap();
+            conn.execute(
+                "DELETE FROM record_revisions WHERE record_id = ?1 AND revision = (SELECT published_revision FROM records WHERE id = ?1)",
+                params![&live.id],
+            )
+            .unwrap();
+        }
+        let refused = SqliteRepository::connect(&path_text).await;
+        let error = refused
+            .err()
+            .expect("start must report the missing published revision");
+        assert!(error.to_string().contains("not stored"), "{error}");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
         }
     }
 
