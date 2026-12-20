@@ -901,7 +901,7 @@ collections:
             .unwrap();
         assert!(service.publish_translation(&record.id, "pl").await.unwrap());
 
-        let dir = std::env::temp_dir().join(format!("seder-migrate-chain-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("seder-migrate-chain-rerun-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
