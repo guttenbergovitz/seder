@@ -836,13 +836,20 @@ async fn rewrite_record_in(
         // A newer edit landed after the migration read the record; leave it alone.
         return Ok(false);
     }
-    // A rewrite is a new revision: approvals, review requests and schedules made for the old
-    // content no longer match, so they must be made again.
+    // A rewrite is a new revision: approvals and review requests made for the old content no
+    // longer match, so they must be made again. A schedule pinned to the old revision follows
+    // the rewrite, so the due publish takes the migrated draft rather than the old one.
     let next = revision + 1;
     transaction
         .execute(
             "UPDATE records SET data = $1, updated_at = $2, revision = $3 WHERE id = $4",
             &[&draft_json, &now, &next, &id],
+        )
+        .await?;
+    transaction
+        .execute(
+            "UPDATE records SET scheduled_revision = $1 WHERE id = $2 AND scheduled_revision = $3",
+            &[&next, &id, &revision],
         )
         .await?;
     transaction
