@@ -645,14 +645,50 @@ impl PostgresRepository {
             )
             .await?;
 
-        client
-            .execute(
-                "INSERT INTO record_revisions (record_id, revision, data, created_at)
-                 SELECT r.id, r.revision, r.data, r.updated_at FROM records r
-                 WHERE NOT EXISTS (SELECT 1 FROM record_revisions v WHERE v.record_id = r.id AND v.revision = r.revision)",
+        // Once only, as in SQLite: run on every start it would recreate a deleted revision row
+        // from the current draft, and that draft would then be served as the published copy.
+        let revisions_backfilled = client
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM schema_metadata WHERE key = 'revision_rows_v1')",
                 &[],
             )
-            .await?;
+            .await?
+            .get::<_, bool>(0);
+        if !revisions_backfilled {
+            client
+                .execute(
+                    "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                     SELECT r.id, r.revision, r.data, r.updated_at FROM records r
+                     WHERE NOT EXISTS (SELECT 1 FROM record_revisions v WHERE v.record_id = r.id AND v.revision = r.revision)",
+                    &[],
+                )
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO schema_metadata (key, value) VALUES ('revision_rows_v1', 'done')",
+                    &[],
+                )
+                .await?;
+        }
+
+        // A record that points at a published revision with no stored row is corrupt. Start
+        // stops rather than serve some other revision in its place.
+        let missing: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM records r
+                 WHERE r.published_revision IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM record_revisions v
+                                   WHERE v.record_id = r.id AND v.revision = r.published_revision)",
+                &[],
+            )
+            .await?
+            .get(0);
+        if missing > 0 {
+            return Err(format!(
+                "{missing} record(s) point at a published revision that is not stored; restore the database from a backup"
+            )
+            .into());
+        }
         let migration = client
             .query_opt(
                 "SELECT value FROM schema_metadata WHERE key = 'publication_migration_v1'",
@@ -4199,6 +4235,14 @@ mod tests {
         (conn_str, schema)
     }
 
+    async fn open_in_schema_result(
+        conn_str: &str,
+        schema: &str,
+    ) -> Result<PostgresRepository, Box<dyn Error + Send + Sync>> {
+        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        PostgresRepository::connect(&scoped).await
+    }
+
     async fn open_in_schema(conn_str: &str, schema: &str) -> PostgresRepository {
         let scoped = format!("{conn_str} options='-c search_path={schema}'");
         PostgresRepository::connect(&scoped)
@@ -4283,6 +4327,59 @@ mod tests {
     async fn translation_slug_claims_follow_draft_published_and_trash() {
         let repo = test_repo().await;
         crate::verify_translation_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn startup_refuses_a_missing_published_revision_and_never_republishes_drafts() {
+        let (conn_str, schema) = new_test_schema().await;
+        let repo = open_in_schema(&conn_str, &schema).await;
+        let live = repo
+            .create(&CreateRecord {
+                record_type: "pages".into(),
+                data: serde_json::json!({"title": "Live"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.publish(&live.id).await.unwrap();
+        let withdrawn = repo
+            .create(&CreateRecord {
+                record_type: "pages".into(),
+                data: serde_json::json!({"title": "Withdrawn"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        repo.publish(&withdrawn.id).await.unwrap();
+        repo.unpublish(&withdrawn.id).await.unwrap();
+        {
+            let client = repo.pool.get().await;
+            client
+                .execute(
+                    "DELETE FROM record_revisions WHERE record_id = $1 AND revision = (SELECT revision FROM records WHERE id = $1)",
+                    &[&withdrawn.id],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "DELETE FROM record_revisions WHERE record_id = $1 AND revision = (SELECT published_revision FROM records WHERE id = $1)",
+                    &[&live.id],
+                )
+                .await
+                .unwrap();
+        }
+        drop(repo);
+        let refused = open_in_schema_result(&conn_str, &schema).await;
+        let error = refused
+            .err()
+            .expect("start must report the missing published revision");
+        assert!(error.to_string().contains("not stored"), "{error}");
     }
 
     #[tokio::test]

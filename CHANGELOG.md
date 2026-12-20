@@ -12,6 +12,8 @@ to the product contract.
 
 ### Fixed
 
+- Startup no longer recreates a deleted published revision from the current draft. The revision-row backfill runs once, on both backends. A record that points at a published revision with no stored row stops startup with a message, instead of being served with the draft in its place.
+
 - Starting several processes on one SQLite file, fresh or upgraded from an older version, no longer fails with `duplicate column name`. The schema bootstrap runs in one immediate transaction.
 
 - SQLite databases open in WAL journal mode, so readers no longer wait for the writer. Startup removes sessions left behind for users that no longer exist, and reports how many.
