@@ -1700,6 +1700,8 @@ async fn a_decision_is_refused_when_the_review_already_moved_on() {
 
 #[tokio::test]
 async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers() {
+    // Their receivers listen on loopback; deliveries to private targets need this opt-in.
+    std::env::set_var("WEBHOOK_ALLOW_PRIVATE_HOSTS", "1");
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1927,6 +1929,8 @@ async fn webhook_payloads_leave_out_fields_hidden_from_the_public() {
 
 #[tokio::test]
 async fn an_unreachable_receiver_is_retried_with_backoff_and_survives_restart() {
+    // Their receivers listen on loopback; deliveries to private targets need this opt-in.
+    std::env::set_var("WEBHOOK_ALLOW_PRIVATE_HOSTS", "1");
     // Bind and drop to obtain a port that nothing listens on.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()

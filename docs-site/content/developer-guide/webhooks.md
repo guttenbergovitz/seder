@@ -104,7 +104,11 @@ nothing. A background worker sends queued deliveries and records each outcome.
 
 - Each attempt has a 10-second timeout.
 - A response in the `2xx` range is success. Any other status, or a network error,
-  counts as a failed attempt.
+  counts as a failed attempt. A redirect (`3xx`) is not followed; it is a failed attempt.
+- Targets on loopback, private, link-local, shared (CGNAT) and unspecified addresses
+  are refused, for IPv4 and IPv6, checked on each connection. A refused attempt counts as
+  a failed attempt. Set `WEBHOOK_ALLOW_PRIVATE_HOSTS=1` only for receivers on the same
+  machine or network.
 - A delivery makes up to six attempts: the first, then retries after 1, 5, 25, 125 and
   625 seconds. Failed attempts are logged with the webhook name and the error.
 - After the last failed attempt the delivery is marked `failed` and is kept, not

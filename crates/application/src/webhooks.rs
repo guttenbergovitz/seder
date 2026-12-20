@@ -250,13 +250,114 @@ fn deliver_once(
     signature: Option<&str>,
     delivery_id: i64,
 ) -> Result<(), String> {
+    deliver_once_to(
+        url,
+        event,
+        body,
+        signature,
+        delivery_id,
+        allow_private_targets(),
+    )
+}
+
+/// Whether deliveries may reach loopback and private addresses. Off unless the operator
+/// sets `WEBHOOK_ALLOW_PRIVATE_HOSTS=1`, for receivers on the same machine or network.
+fn allow_private_targets() -> bool {
+    std::env::var("WEBHOOK_ALLOW_PRIVATE_HOSTS").is_ok_and(|value| value.trim() == "1")
+}
+
+/// Whether an address is one a delivery must not reach by default: loopback, private,
+/// link-local, shared (CGNAT), documentation, multicast and unspecified ranges, for IPv4
+/// and IPv6, including IPv4 mapped into IPv6.
+pub fn is_private_target(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || (a == 100 && (b & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_target(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Resolves like the default resolver, then drops private addresses. A name whose only
+/// addresses are private fails here, so the connection is never opened.
+#[derive(Debug)]
+struct PublicTargetResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicTargetResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use ureq::unversioned::resolver::DefaultResolver;
+        let found = ureq::unversioned::resolver::Resolver::resolve(
+            &DefaultResolver::default(),
+            uri,
+            config,
+            timeout,
+        )?;
+        let mut public = found.clone();
+        public.truncate(0);
+        for addr in found.iter().filter(|addr| !is_private_target(addr.ip())) {
+            public.push(*addr);
+        }
+        if public.is_empty() {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "webhook target resolves only to private addresses",
+            )));
+        }
+        Ok(public)
+    }
+}
+
+fn deliver_once_to(
+    url: &str,
+    event: &str,
+    body: &[u8],
+    signature: Option<&str>,
+    delivery_id: i64,
+    allow_private: bool,
+) -> Result<(), String> {
     // No redirects: a 3xx would send the request to a target that was never checked.
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .max_redirects(0)
         .http_status_as_error(false)
         .build();
-    let agent: ureq::Agent = config.into();
+    let agent = if allow_private {
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::new(),
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        )
+    } else {
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::new(),
+            PublicTargetResolver,
+        )
+    };
     let mut req = agent
         .post(url)
         .header("Content-Type", "application/json")
@@ -270,9 +371,12 @@ fn deliver_once(
     if let Some(sig) = signature {
         req = req.header("X-Seder-Signature", sig);
     }
-    let response = req
-        .send(body)
-        .map_err(|e| format!("transport error: {e}"))?;
+    let response = req.send(body).map_err(|e| match e {
+        ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+            format!("target refused: {io}")
+        }
+        other => format!("transport error: {other}"),
+    })?;
     let status = response.status().as_u16();
     if (200..300).contains(&status) {
         Ok(())
@@ -475,12 +579,13 @@ mod redirect_tests {
             );
             stream.write_all(response.as_bytes()).unwrap();
         });
-        let result = deliver_once(
+        let result = deliver_once_to(
             &format!("http://127.0.0.1:{port}/hook"),
             "test",
             b"{}",
             None,
             1,
+            true,
         );
         server.join().unwrap();
         assert_eq!(result, Err("HTTP 302".to_string()));
@@ -488,6 +593,60 @@ mod redirect_tests {
         match target.accept() {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             other => panic!("the redirect target was contacted: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::net::IpAddr;
+
+    #[test]
+    fn private_and_reserved_addresses_are_recognised() {
+        for private in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.1",
+            "169.254.10.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            let ip: IpAddr = private.parse().unwrap();
+            assert!(is_private_target(ip), "{private} should be private");
+        }
+        for public in ["8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_private_target(ip), "{public} should be public");
+        }
+    }
+
+    /// A loopback receiver is refused by default: the connection is never opened.
+    #[test]
+    fn loopback_delivery_is_refused_without_opt_in() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let result = deliver_once_to(
+            &format!("http://127.0.0.1:{port}/hook"),
+            "test",
+            b"{}",
+            None,
+            1,
+            false,
+        );
+        let error = result.expect_err("loopback must be refused");
+        assert!(error.starts_with("target refused"), "{error}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        match listener.accept() {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("a connection reached the refused target: {other:?}"),
         }
     }
 }
