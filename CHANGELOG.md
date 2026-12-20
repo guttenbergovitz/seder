@@ -15,6 +15,7 @@ to the product contract.
 
 ### Fixed
 
+- GraphQL `listDocuments` and `searchDocuments` cost their effective `limit` times the selection, and `assets` costs 10 per document, so a wide page is refused by the complexity limit before it runs. Before, a page of 100 cost the same as a page of 1.
 - `?expand=` is checked against the schema: unknown fields, non-relation fields, paths deeper than two segments and empty segments return `400`, where they were skipped before. Expansion has a budget of 200 target resolves per request, shared across a list; when it runs out the response sets `x-expand-truncated: true`.
 - The publication schedule reports `draft_revision` (REST and GraphQL) and returns the current `draft_revision` and `version` in the `409` body when they are stale, so a client can retry from a schedule read. Before, the schedule reported the scheduled revision, which clients could not pass back as the draft revision.
 - A signed preview link is checked against its issuer as they are now. A deactivated or deleted issuer ends the link, and a reduced role limits what the link shows; before, the role recorded at minting applied for the link's whole lifetime.
