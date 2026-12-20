@@ -13,6 +13,12 @@ pub(super) struct RestAlternate {
 #[derive(Serialize)]
 pub(super) struct RestRecord {
     pub(super) id: String,
+    /// Draft revision. Send it back as `expected_revision` (or `If-Match`) to refuse a stale write.
+    pub(super) revision: i64,
+    /// `draft`, `published` or `changed`. Set on authenticated responses only: a public
+    /// response does not reveal whether a newer draft exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) status: Option<&'static str>,
     #[serde(rename = "type")]
     pub(super) record_type: String,
     pub(super) data: Value,
@@ -41,10 +47,31 @@ pub(super) struct RestRecord {
     pub(super) expanded: std::collections::BTreeMap<String, Value>,
 }
 
+/// The response for an authenticated caller: the record with its publication status.
+async fn authored_record(state: &AppState, resolved: ResolvedRecord) -> RestRecord {
+    let id = resolved.record.id.clone();
+    let mut rest = RestRecord::from(resolved);
+    rest.status = state
+        .service
+        .publication(std::slice::from_ref(&id))
+        .await
+        .ok()
+        .and_then(|map| {
+            map.get(&id).map(|publication| match publication.status {
+                storage::PublicationStatus::Draft => "draft",
+                storage::PublicationStatus::Published => "published",
+                storage::PublicationStatus::Changed => "changed",
+            })
+        });
+    rest
+}
+
 impl From<ResolvedRecord> for RestRecord {
     fn from(view: ResolvedRecord) -> Self {
         Self {
             id: view.record.id,
+            revision: view.record.revision,
+            status: None,
             record_type: view.record.record_type,
             data: view.record.data,
             derived_fields: view.derived_fields,
@@ -343,8 +370,11 @@ pub(super) async fn get_content(
                     );
                 }
                 let etag = format!("\"{}\"", resolved.record.revision);
-                let mut response =
-                    (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+                let mut response = (
+                    StatusCode::OK,
+                    Json(authored_record(&state, resolved).await),
+                )
+                    .into_response();
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("private, no-store"),
@@ -441,8 +471,11 @@ pub(super) async fn get_singleton(
                         false,
                     );
                 }
-                let mut response =
-                    (StatusCode::OK, Json(RestRecord::from(resolved))).into_response();
+                let mut response = (
+                    StatusCode::OK,
+                    Json(authored_record(&state, resolved).await),
+                )
+                    .into_response();
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("private, no-store"),
@@ -554,7 +587,11 @@ pub(super) async fn create_content(
     match state.service.resolve_record(record).await {
         Ok(mut resolved) => {
             resolved.record = policy.filter_read_record(resolved.record);
-            (StatusCode::CREATED, Json(RestRecord::from(resolved))).into_response()
+            (
+                StatusCode::CREATED,
+                Json(authored_record(&state, resolved).await),
+            )
+                .into_response()
         }
         Err(error) => map_app_error(error),
     }
@@ -666,7 +703,11 @@ pub(super) async fn update_content(
     match state.service.resolve_record(record).await {
         Ok(mut resolved) => {
             resolved.record = policy.filter_read_record(resolved.record);
-            (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
+            (
+                StatusCode::OK,
+                Json(authored_record(&state, resolved).await),
+            )
+                .into_response()
         }
         Err(error) => map_app_error(error),
     }
