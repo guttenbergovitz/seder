@@ -12,7 +12,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use storage::{AppliedMigration, MigrationRewrite, Repository};
+use storage::{AppliedMigration, MigrationRewrite, Record, Repository};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -452,6 +452,41 @@ impl MigrationOp {
     }
 }
 
+/// Adds one record and its translations to the staged state.
+async fn stage_record(
+    staged: &mut Staged,
+    repository: &dyn Repository,
+    record: Record,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let published = repository.read_published(&record.id).await?.map(|r| r.data);
+    let translations = repository.list_translations(&record.id).await?;
+    staged.records.push(StagedRecord {
+        id: record.id.clone(),
+        record_type: record.record_type.clone(),
+        revision: record.revision,
+        draft: record.data,
+        published,
+        changed: false,
+    });
+    for translation in translations {
+        let idx = staged.translations.len();
+        staged
+            .translations_by_record
+            .entry(record.id.clone())
+            .or_default()
+            .push(idx);
+        staged.translations.push(StagedTranslation {
+            record_id: translation.record_id,
+            locale: translation.locale,
+            revision: translation.revision,
+            data: translation.data,
+            published_data: translation.published_data,
+            changed: false,
+        });
+    }
+    Ok(())
+}
+
 /// Records read per page while staging a migration.
 const STAGE_PAGE: usize = 1000;
 
@@ -467,39 +502,29 @@ impl Staged {
         };
         for record_type in types {
             // Page through the whole type: a single capped read would leave every record past the
-            // cap unmigrated while the migration is still recorded as applied.
+            // cap unmigrated while the migration is still recorded as applied. Trashed records
+            // are migrated too, so a restore brings back data in the new shape.
             let mut offset = 0;
             loop {
                 let page = repository.list(record_type, STAGE_PAGE, offset).await?;
                 let fetched = page.len();
                 offset += fetched;
                 for record in page {
-                    let published = repository.read_published(&record.id).await?.map(|r| r.data);
-                    let translations = repository.list_translations(&record.id).await?;
-                    staged.records.push(StagedRecord {
-                        id: record.id.clone(),
-                        record_type: record.record_type.clone(),
-                        revision: record.revision,
-                        draft: record.data,
-                        published,
-                        changed: false,
-                    });
-                    for translation in translations {
-                        let idx = staged.translations.len();
-                        staged
-                            .translations_by_record
-                            .entry(record.id.clone())
-                            .or_default()
-                            .push(idx);
-                        staged.translations.push(StagedTranslation {
-                            record_id: translation.record_id,
-                            locale: translation.locale,
-                            revision: translation.revision,
-                            data: translation.data,
-                            published_data: translation.published_data,
-                            changed: false,
-                        });
-                    }
+                    stage_record(&mut staged, repository, record).await?;
+                }
+                if fetched < STAGE_PAGE {
+                    break;
+                }
+            }
+            let mut offset = 0;
+            loop {
+                let page = repository
+                    .list_trashed(Some(record_type), STAGE_PAGE, offset)
+                    .await?;
+                let fetched = page.len();
+                offset += fetched;
+                for trashed in page {
+                    stage_record(&mut staged, repository, trashed.record).await?;
                 }
                 if fetched < STAGE_PAGE {
                     break;
@@ -959,6 +984,95 @@ collections:
     }
 
     /// Staging reads every record of the type, not just the first page of it.
+    #[tokio::test]
+    async fn migration_reaches_trashed_and_scheduled_records() {
+        let v1_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      summary: {type: text}
+"#;
+        let v2_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      excerpt: {type: text}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
+            .await
+            .unwrap();
+        let service_v1 = ContentService::new(reg_v1, repo.clone());
+
+        let scheduled = service_v1
+            .create_draft("articles", json!({"title": "Later", "summary": "Old"}))
+            .await
+            .unwrap();
+        let now = application::publication_clock().unwrap();
+        service_v1
+            .change_schedule(
+                &scheduled.id,
+                application::ScheduleChange {
+                    version: 0,
+                    revision: scheduled.revision,
+                    publish_at: Some(now + 3600),
+                    unpublish_at: None,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let trashed = service_v1
+            .create_draft("articles", json!({"title": "Gone", "summary": "Kept"}))
+            .await
+            .unwrap();
+        service_v1.delete_draft(&trashed.id).await.unwrap();
+
+        let dir = std::env::temp_dir().join(format!("seder-migrate-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("0001_rename.yaml"),
+            "description: summary -> excerpt\noperations:\n  - op: rename_field\n    record_type: articles\n    from: summary\n    to: excerpt\n",
+        )
+        .unwrap();
+        let reg_v2 = Arc::new(Registry::from_yaml(v2_yaml).unwrap());
+        let migrations = load_migrations(&dir).unwrap();
+        run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let service = ContentService::new(reg_v2, repo.clone());
+        let trashed_now = repo.read_trashed(&trashed.id).await.unwrap().unwrap();
+        assert_eq!(
+            trashed_now.record.data["excerpt"], "Kept",
+            "the trashed record is migrated"
+        );
+        service.restore_record(&trashed.id).await.unwrap();
+        let restored = repo.read(&trashed.id).await.unwrap().unwrap();
+        assert_eq!(
+            restored.data["excerpt"], "Kept",
+            "restore brings back the migrated data"
+        );
+        assert!(restored.data.get("summary").is_none());
+
+        service.apply_due_schedules(now + 7200).await.unwrap();
+        let live = repo.read_published(&scheduled.id).await.unwrap().unwrap();
+        assert_eq!(
+            live.data["excerpt"], "Old",
+            "the due publish publishes the migrated draft, not the old one"
+        );
+    }
+
     #[tokio::test]
     async fn migration_rewrites_every_record_past_the_first_page() {
         let v1_yaml = r#"
