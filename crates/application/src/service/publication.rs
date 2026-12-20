@@ -49,6 +49,7 @@ impl ContentService {
         )
         .await?;
         let outbox = self.outbox(schema::WebhookEvent::RecordPublished, record)?;
+        let require_approval = self.requires_review(&record.record_type);
         if self
             .repository
             .publish_checked(
@@ -63,6 +64,7 @@ impl ContentService {
                     record.locale.as_deref(),
                 )),
                 outbox,
+                require_approval,
             )
             .await
             .map_err(record_write_error)?
@@ -74,6 +76,8 @@ impl ContentService {
                 record.record_type, record.id
             ));
             Ok(())
+        } else if require_approval {
+            Err(ApplicationError::ReviewRequired)
         } else {
             Err(ApplicationError::PublicationConflict)
         }

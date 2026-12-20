@@ -1407,6 +1407,7 @@ impl Repository for SqliteRepository {
         references: Vec<RelationReference>,
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let now = Self::now()?;
@@ -1417,6 +1418,20 @@ impl Repository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_relation_targets(&transaction, references)?;
+            if require_approval {
+                let approved = transaction
+                    .query_row(
+                        "SELECT 1 FROM record_reviews
+                         WHERE record_id = ?1 AND revision = ?2 AND status = 'approved'",
+                        params![&id, expected],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !approved {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                }
+            }
             let changed = transaction.execute(
                 &format!(
                     "UPDATE records SET published_revision = revision, last_published_at = ?2,
@@ -4335,6 +4350,7 @@ mod tests {
         crate::check_schedule_lifecycle(&test_repo().await).await;
         crate::check_discard_drops_only_the_scheduled_publish(&test_repo().await).await;
         crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
+        crate::check_publish_needs_approval_at_write(&test_repo().await).await;
     }
 
     #[tokio::test]
