@@ -5268,3 +5268,108 @@ singletons:
         .unwrap();
     assert_eq!(outsider.status(), StatusCode::FORBIDDEN, "media file");
 }
+
+/// A role without create rights cannot upload media, whatever the form carries: the role is
+/// checked before the multipart body is read, so the request has no CSRF token here.
+#[tokio::test]
+async fn custom_role_without_grants_cannot_upload_media() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let password_hash = auth::hash_password("secret".to_string()).await.unwrap();
+    repo.create_user(&storage::User {
+        email: None,
+        id: "u-reader".to_string(),
+        username: "reader".to_string(),
+        password_hash: password_hash.clone(),
+        role: Role::Custom("reader".to_string()),
+        active: true,
+        created_at: "1".to_string(),
+        updated_at: "1".to_string(),
+    })
+    .await
+    .unwrap();
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        Some(AdminCredentials {
+            username: "admin".to_string(),
+            password_hash,
+        }),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+
+    let login = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("username=reader&password=secret"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("reader signs in")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let body = "--b\r\ncontent-disposition: form-data; name=\"kind\"\r\n\r\nimage\r\n\
+        --b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\
+        content-type: image/png\r\n\r\nnot really a png\r\n--b--\r\n";
+    let response = router
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/admin/media/upload")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+                .header(header::ACCEPT, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let reply = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    // The role's message, not a CSRF refusal: only the permission check says this.
+    assert!(
+        String::from_utf8_lossy(&reply).contains("Insufficient permissions to upload media."),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+}
