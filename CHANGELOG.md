@@ -16,6 +16,7 @@ to the product contract.
 
 ### Fixed
 
+- Office uploads with a macro project are refused whatever the letter case of `vbaProject.bin` or the content type. Packages that list one entry name twice are refused too, since a reader could take either copy.
 - An upload from an image picker that is not an image (for example a PDF) is refused before anything is stored. It used to be stored and then moved to the trash, leaving the original on disk.
 - A raster image whose header cannot be read is refused at upload, instead of being stored with its size unchecked. The 50-megapixel budget now applies to crops and to Murklet derivatives as well as uploads. Previously a crop was refused above 20,000 pixels on one side, even for images that uploads accept.
 - Media originals in S3 are checked against a SHA-256 recorded at upload before they are served or cached, so an object replaced with another image of the same type is refused. Media uploaded before this release has no recorded checksum and is served as before.
