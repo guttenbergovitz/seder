@@ -1157,7 +1157,9 @@ impl Repository for SqliteRepository {
                     params![&id],
                 )?;
             }
-                        if changed > 0 {
+            if changed > 0 {
+                // A restored record needs a new review request: the approval does not carry over.
+                transaction.execute("DELETE FROM record_reviews WHERE record_id = ?1", params![&id])?;
                 transaction.execute(
                     "DELETE FROM slug_claims WHERE record_id = ?1 AND (scope = 'record' OR source = 'published')",
                     params![&id],
@@ -1322,7 +1324,9 @@ impl Repository for SqliteRepository {
             let changed = transaction.execute(
                 "UPDATE record_reviews
                     SET status = ?1, decided_by = ?2, note = ?3, updated_at = ?4
-                  WHERE record_id = ?5 AND revision = ?6 AND status = 'in_review'",
+                  WHERE record_id = ?5 AND revision = ?6 AND status = 'in_review'
+                    AND EXISTS (SELECT 1 FROM records r
+                                WHERE r.id = record_reviews.record_id AND r.deleted_at IS NULL)",
                 params![
                     review.status.as_str(),
                     review.decided_by,
@@ -4557,6 +4561,7 @@ mod tests {
         crate::check_scheduled_publish_needs_approval_at_apply(&test_repo().await).await;
         crate::check_publish_needs_approval_at_write(&test_repo().await).await;
         crate::check_request_review_is_conditional(&test_repo().await).await;
+        crate::check_trash_clears_review(&test_repo().await).await;
     }
 
     #[tokio::test]
