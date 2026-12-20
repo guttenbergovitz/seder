@@ -97,6 +97,9 @@ to the product contract.
 - A migration rewrites trashed records as well as live ones, so a restore brings back data in the new
   shape. A schedule follows a migrated record: its due publish publishes the migrated draft, not the
   revision the migration replaced.
+- A migration is refused, and nothing is recorded, when a record or translation was published,
+  withdrawn, or a record of its type was created or removed between the read and the commit. Before,
+  a record created in that window kept its old shape while the migration was recorded as applied.
 - Content import writes relations between records of the same bundle. A relation to a record
   written later (forward, self, cyclic, or to a singleton) is left out of the first write and
   restored once every record exists. A required relation to such a record is refused before

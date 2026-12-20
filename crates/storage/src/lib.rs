@@ -254,20 +254,27 @@ pub struct AppliedMigration {
 #[derive(Debug, Clone)]
 pub enum MigrationRewrite {
     /// A translation's draft and, when present, published data. The record's revision moves.
+    /// Refused unless the translation still has `expected_revision` and `expected_published`.
     Translation {
         record_id: String,
         locale: String,
         expected_revision: i64,
+        expected_published: Option<i64>,
         draft: Value,
         published: Option<Value>,
     },
-    /// A record's draft and, when present, published snapshot.
+    /// A record's draft and, when present, published snapshot. Refused unless the record still
+    /// has `expected_revision` and `expected_published`.
     Record {
         id: String,
         expected_revision: i64,
+        expected_published: Option<i64>,
         draft: Value,
         published: Option<Value>,
     },
+    /// Every stored record of a type, trashed ones included, as the migration read them. A record
+    /// created or removed since then would be missed by the migration, so it is refused.
+    TypeCount { record_type: String, expected: i64 },
 }
 
 /// An append-only editorial or administrative audit event (ADR 0072).
@@ -2443,12 +2450,14 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
         MigrationRewrite::Record {
             id: ids[0].0.clone(),
             expected_revision: ids[0].1,
+            expected_published: None,
             draft: json!({"title": "Renamed"}),
             published: None,
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
             expected_revision: ids[1].1 + 7,
+            expected_published: None,
             draft: json!({"title": "Stale"}),
             published: None,
         },
@@ -2464,12 +2473,14 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
         MigrationRewrite::Record {
             id: ids[0].0.clone(),
             expected_revision: ids[0].1,
+            expected_published: None,
             draft: json!({"title": "Renamed"}),
             published: None,
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
             expected_revision: ids[1].1,
+            expected_published: None,
             draft: json!({"title": "Also renamed"}),
             published: None,
         },
