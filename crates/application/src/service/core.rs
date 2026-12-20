@@ -24,6 +24,26 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// The deliveries for a translation event: the record's identity with the locale, and the
+    /// translation's own fields as `data`.
+    pub(crate) fn translation_outbox(
+        &self,
+        event: schema::WebhookEvent,
+        record: &storage::Record,
+        locale: &str,
+        data: &serde_json::Value,
+    ) -> Result<Vec<storage::WebhookDelivery>, ApplicationError> {
+        if self.registry.webhooks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let view = storage::Record {
+            data: data.clone(),
+            locale: Some(locale.to_owned()),
+            ..record.clone()
+        };
+        self.outbox(event, &view)
+    }
+
     /// Starts the background worker that delivers queued webhooks and retries failed
     /// attempts. Call once at startup. Deliveries left over from a previous run resume.
     pub fn spawn_webhook_worker(&self) {

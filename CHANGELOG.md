@@ -6,6 +6,10 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- Webhook events `translation.published` and `translation.unpublished`. Each publish or withdrawal of a translation queues one delivery per matching endpoint, in the same transaction as the change, and carries the `locale`. A withdrawal of a translation that is not live queues nothing.
+
 ### Fixed
 
 - `record.unpublished` and `record.deleted` webhooks carry the published revision that is withdrawn, not the draft. A scheduled expiry does the same. A failed read now fails the withdrawal, so no event is lost to a silent read error.

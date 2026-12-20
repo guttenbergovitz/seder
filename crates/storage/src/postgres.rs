@@ -3390,6 +3390,7 @@ impl Repository for PostgresRepository {
         locale: &str,
         references: Vec<RelationReference>,
         expected_revision: Option<i64>,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut client = self.pool.get().await;
@@ -3414,6 +3415,9 @@ impl Repository for PostgresRepository {
             .await?;
         if changed > 0 {
             copy_translation_claims(&transaction, record_id, locale).await?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
         }
         transaction.commit().await?;
         Ok(changed > 0)
@@ -3423,6 +3427,7 @@ impl Repository for PostgresRepository {
         &self,
         record_id: &str,
         locale: &str,
+        outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut client = self.pool.get().await;
@@ -3445,7 +3450,7 @@ impl Repository for PostgresRepository {
                      SET published_revision = NULL,
                          published_data = NULL,
                          updated_at = $3
-                     WHERE record_id = $1 AND locale = $2",
+                     WHERE record_id = $1 AND locale = $2 AND published_revision IS NOT NULL",
                     &[&record_id, &locale, &now],
                 )
                 .await?
@@ -3460,6 +3465,9 @@ impl Repository for PostgresRepository {
                     &[&record_id, &locale],
                 )
                 .await?;
+            for delivery in &outbox {
+                insert_webhook_delivery(&transaction, delivery).await?;
+            }
         }
         transaction.commit().await?;
         Ok(changed > 0)

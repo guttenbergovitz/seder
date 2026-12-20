@@ -2167,6 +2167,93 @@ webhooks:
 }
 
 #[tokio::test]
+async fn translation_publication_queues_one_event_per_change_with_the_locale() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: default
+    fields:
+      title: {type: text, localized: true}
+webhooks:
+  - name: hook
+    url: "https://hooks.example.test/hook"
+    events: [translation.published, translation.unpublished]
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repository.clone());
+    let article = service
+        .create_draft("articles", json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    service
+        .save_translation(&article.id, "pl", json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    let due = |event: &'static str| {
+        let repository = repository.clone();
+        async move {
+            repository
+                .due_webhook_deliveries(crate::webhooks::unix_now() + 3_600, 50)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|delivery| delivery.event == event)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    assert!(service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap());
+    let published = due("translation.published").await;
+    assert_eq!(published.len(), 1, "one delivery per publish");
+    assert!(
+        published[0].body.contains("Cześć") && published[0].body.contains("\"locale\":\"pl\""),
+        "{}",
+        published[0].body
+    );
+
+    // Withdrawing carries the live text, even after the draft moves on.
+    service
+        .save_translation(&article.id, "pl", json!({"title": "Nowy szkic"}))
+        .await
+        .unwrap();
+    assert!(service
+        .unpublish_translation(&article.id, "pl")
+        .await
+        .unwrap());
+    let withdrawn = due("translation.unpublished").await;
+    assert_eq!(withdrawn.len(), 1);
+    assert!(withdrawn[0].body.contains("Cześć"), "{}", withdrawn[0].body);
+    assert!(!withdrawn[0].body.contains("Nowy szkic"));
+
+    // Withdrawing nothing queues nothing.
+    assert!(!service
+        .unpublish_translation(&article.id, "pl")
+        .await
+        .unwrap());
+    assert_eq!(due("translation.unpublished").await.len(), 1);
+}
+
+#[tokio::test]
 async fn form_webhook_is_queued_durably_with_its_submission() {
     let repository = Arc::new(
         storage::sqlite::SqliteRepository::connect(":memory:")
