@@ -436,7 +436,8 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     }
     let _media_sweep = media_store.spawn_eviction_sweep();
     let service = Arc::new(
-        ContentService::new(registry.clone(), repository.clone()).with_media_store(media_store),
+        ContentService::new(Arc::clone(&registry), Arc::clone(&repository))
+            .with_media_store(media_store),
     );
     if args.get(1).map(String::as_str) == Some("reindex-search") {
         // Rebuilds the search index from stored data. Nothing is republished, and no
@@ -506,7 +507,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         .backfill_revision_references()
         .await
         .map_err(|error| format!("relation reference index backfill failed: {error}"))?;
-    let graphql_schema = build_schema(registry.clone(), service.clone());
+    let graphql_schema = build_schema(Arc::clone(&registry), Arc::clone(&service));
 
     let admin_credentials = match (env::var("ADMIN_USERNAME"), env::var("ADMIN_PASSWORD")) {
         (Ok(username), Ok(password)) => {
@@ -530,8 +531,9 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         }
     };
 
-    let git_mirror = content_sync::GitMirrorConfig::from_env()
-        .map(|cfg| content_sync::GitMirror::spawn(cfg, service.clone(), registry.clone()));
+    let git_mirror = content_sync::GitMirrorConfig::from_env().map(|cfg| {
+        content_sync::GitMirror::spawn(cfg, Arc::clone(&service), Arc::clone(&registry))
+    });
     if let Some(mirror) = &git_mirror {
         service.set_change_notifier(mirror.notifier());
     }
@@ -579,7 +581,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         None
     };
     let runtime = Arc::new(admin::settings::Runtime::new(app_state.clone(), editor));
-    let scheduler = runtime.clone();
+    let scheduler = Arc::clone(&runtime);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -593,7 +595,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     // TRASH_RETENTION_DAYS purges trashed records once they have been in the
     // Trash that long (ADR 0083). Unset keeps trashed records until purged by hand.
     if let Some(retention_days) = trash_retention_days {
-        let service = app_state.service.clone();
+        let service = Arc::clone(&app_state.service);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;

@@ -49,6 +49,13 @@ this repository.
 - Follow `.agents/skills/rust-idioms/SKILL.md`: production code must propagate
   expected failures instead of using `unwrap`, avoid clones and heap ownership
   added only to satisfy the borrow checker, and justify necessary exceptions.
+- Lints are enforced by the compiler (ADR 0092): `[workspace.lints]` in the root
+  `Cargo.toml` denies `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro`,
+  `clone_on_ref_ptr` and `unsafe_code`. Never add `#[allow]`; use
+  `#[expect(lint, reason = "...")]`. `task lint:ratchet` counts the `missing_docs`
+  and pedantic debt; a lint moves into the table once every crate is at zero
+  (beads epic `seder-ykn`). `crates/api/tests/architecture.rs` guards crate
+  layering and storage parity.
 
 ## Architecture and documentation
 

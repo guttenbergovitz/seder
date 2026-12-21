@@ -497,7 +497,10 @@ impl MediaStore {
     /// means there is no such variant: derivatives are off, the original is
     /// not a raster image, or the preset or format is unknown.
     // The checksum is the eighth input; grouping the request fields would only move it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "variant parameters are distinct transform inputs"
+    )]
     pub async fn variant(
         &self,
         id: &str,
@@ -585,15 +588,11 @@ impl MediaStore {
             if img_w == 0 || img_h == 0 {
                 return Err("empty image".to_string());
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let px = ((rect.x * f64::from(img_w)).round() as u32).min(img_w - 1);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let py = ((rect.y * f64::from(img_h)).round() as u32).min(img_h - 1);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let pw = ((rect.w * f64::from(img_w)).round() as u32)
                 .max(1)
                 .min(img_w - px);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let ph = ((rect.h * f64::from(img_h)).round() as u32)
                 .max(1)
                 .min(img_h - py);
@@ -963,7 +962,7 @@ mod tests {
         let id = "abcdef0123";
         let mut handles = Vec::new();
         for n in 0..8u8 {
-            let store = store.clone();
+            let store = std::sync::Arc::clone(&store);
             handles.push(tokio::spawn(async move {
                 store.write(id, kind, &[n; 64]).await
             }));

@@ -369,14 +369,14 @@ mod tests {
         );
         let repository: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = Arc::new(ContentService::new(registry.clone(), repository));
+        let service = Arc::new(ContentService::new(Arc::clone(&registry), repository));
         let graphql_schema = async_graphql::Schema::build(
             crate::graphql::QueryRoot,
             crate::graphql::MutationRoot,
             async_graphql::EmptySubscription,
         )
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .finish();
         let mut state = AppState::new(
             service,

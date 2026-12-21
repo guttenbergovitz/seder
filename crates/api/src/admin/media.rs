@@ -431,7 +431,6 @@ pub(super) fn preview(id: &str, data: &Value, public_base: Option<&str>) -> Stri
 
 fn human_bytes(bytes: u64) -> String {
     // Display only; precision loss above 2^53 bytes is irrelevant here.
-    #[allow(clippy::cast_precision_loss)]
     let value = bytes as f64;
     if bytes < 1024 {
         format!("{bytes} B")

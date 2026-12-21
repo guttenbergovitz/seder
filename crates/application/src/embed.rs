@@ -74,7 +74,10 @@ fn fetch(endpoint: &str, link: &str, options: &[(&str, &str)]) -> Result<Value, 
     // flags; these requests carry public metadata only, and ring avoids
     // aws-lc's C toolchain in release builds. Switch to aws-lc-rs when the
     // build image has it.
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "rustls ring provider constructor is deprecated upstream; no replacement in the pinned version"
+    )]
     let provider = rustls::crypto::ring::default_provider();
     let tls = ureq::tls::TlsConfig::builder()
         .unversioned_rustls_crypto_provider(Arc::new(provider))

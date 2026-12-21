@@ -118,7 +118,7 @@ pub async fn reverse_geocode(
 
 async fn fetch_photon(url: String) -> Result<Vec<GeocodeResult>, String> {
     tokio::task::spawn_blocking(move || {
-        #[allow(deprecated)]
+        #[expect(deprecated, reason = "rustls ring provider constructor is deprecated upstream; no replacement in the pinned version")]
         let provider = rustls::crypto::ring::default_provider();
         let tls = ureq::tls::TlsConfig::builder()
             .unversioned_rustls_crypto_provider(std::sync::Arc::new(provider))

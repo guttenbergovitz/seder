@@ -1,0 +1,44 @@
+# cargo-deny policy. Run: `task audit` (= `cargo deny check`).
+# Seder is MIT OR Apache-2.0; the allow-list below is taken from `cargo deny list`.
+[graph]
+all-features = false
+
+[advisories]
+# No ignores: every advisory must be fixed or ignored here with a written reason.
+
+[licenses]
+allow = [
+    "MIT",
+    "MIT-0",
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+# Workspace path deps and the murklet git dep carry no version, so "deny" would
+# flag them; crates are not marked publish = false. Registry wildcards still warn.
+wildcards = "warn"
+highlight = "all"
+deny = [
+    { name = "openssl-sys", reason = "Use rustls instead of OpenSSL for a static, C-TLS-free deployment." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/guttenbergovitz/murklet"]

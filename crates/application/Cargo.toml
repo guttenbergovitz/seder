@@ -28,3 +28,5 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 # Injects a storage failure into the role lookup; already in the lockfile via storage.
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+[lints]
+workspace = true

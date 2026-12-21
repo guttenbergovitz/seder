@@ -496,12 +496,12 @@ mod flow_tests {
             .await
             .unwrap();
         let service = Arc::new(application::ContentService::new(
-            registry.clone(),
-            repository.clone(),
+            Arc::clone(&registry),
+            Arc::clone(&repository),
         ));
         let graphql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-            .data(registry.clone())
-            .data(service.clone())
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
             .finish();
         let state = AppState::new(
             service,

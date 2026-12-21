@@ -294,7 +294,7 @@ pub async fn send_form_webhook(
         }
     });
     tokio::task::spawn_blocking(move || {
-        #[allow(deprecated)]
+        #[expect(deprecated, reason = "rustls ring provider constructor is deprecated upstream; no replacement in the pinned version")]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))

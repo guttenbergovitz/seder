@@ -1086,7 +1086,10 @@ collections:
     async fn test_app_with(yaml: &str) -> (Router, Arc<SqliteRepository>, String, String) {
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
         let repo = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = Arc::new(ContentService::new(registry.clone(), repo.clone()));
+        let service = Arc::new(ContentService::new(
+            Arc::clone(&registry),
+            Arc::<SqliteRepository>::clone(&repo),
+        ));
         let now = auth::now_timestamp();
         let hash = auth::hash_password("password123".to_string())
             .await
@@ -1201,7 +1204,7 @@ collections:
         save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
         let service = application::ContentService::new(
             Arc::new(Registry::from_yaml(yaml).unwrap()),
-            repo.clone(),
+            Arc::<SqliteRepository>::clone(&repo),
         );
         let record = service
             .create_draft("articles", json!({"title": "Secret Title"}))
@@ -1289,7 +1292,7 @@ collections:
         save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
         let service = application::ContentService::new(
             Arc::new(Registry::from_yaml(yaml).unwrap()),
-            repo.clone(),
+            Arc::<SqliteRepository>::clone(&repo),
         );
         let record = service
             .create_draft_by(
@@ -1477,7 +1480,7 @@ collections:
 "#;
         let (app, repo, _editor, viewer) = test_app_with(yaml).await;
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
-        let service = ContentService::new(registry, repo.clone());
+        let service = ContentService::new(registry, Arc::<SqliteRepository>::clone(&repo));
         let article = service
             .create_draft(
                 "articles",
@@ -1516,7 +1519,8 @@ collections:
         let (app, repo, editor_token, _viewer) = test_app_with(yaml).await;
         save_mode(repo.as_ref(), McpMode::DraftWrite).await.unwrap();
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
-        let service = application::ContentService::new(registry, repo.clone());
+        let service =
+            application::ContentService::new(registry, Arc::<SqliteRepository>::clone(&repo));
         let record = service
             .create_draft(
                 "articles",
@@ -1650,7 +1654,7 @@ collections:
             Arc::new(Registry::from_yaml(
                 "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: {type: text, required: true}\n",
             ).unwrap()),
-            repo.clone(),
+            Arc::<SqliteRepository>::clone(&repo),
         );
         let record = service
             .create_draft("articles", json!({"title": "One"}))
