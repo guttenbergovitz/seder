@@ -15,24 +15,39 @@ fn root() -> PathBuf {
 
 type Res<T> = io::Result<T>;
 
-/// Dependency names declared in `[dependencies]` and `[dev-dependencies]`.
-fn manifest_dependencies(krate: &str) -> Res<Vec<String>> {
-    let manifest = root().join("crates").join(krate).join("Cargo.toml");
+/// Dependency names declared in any `dependencies`, `dev-dependencies` or
+/// `build-dependencies` section: plain tables, `[dependencies.foo]` tables and
+/// `[target.<cfg>.*]` variants.
+fn dependency_names(manifest: &str) -> Vec<String> {
     let mut in_deps = false;
     let mut names = Vec::new();
-    for line in fs::read_to_string(manifest)?.lines() {
+    for line in manifest.lines() {
         let line = line.trim();
-        if line.starts_with('[') {
-            in_deps = line == "[dependencies]" || line == "[dev-dependencies]";
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header.trim_end_matches(']').trim_start_matches('[');
+            in_deps = false;
+            for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if header == kind || header.ends_with(&format!(".{kind}")) {
+                    in_deps = true;
+                } else if let Some(name) = header
+                    .strip_prefix(&format!("{kind}."))
+                    .or_else(|| header.rsplit_once(&format!(".{kind}.")).map(|(_, n)| n))
+                {
+                    names.push(name.trim_matches(['"', '\'']).to_owned());
+                }
+            }
         } else if in_deps && !line.starts_with('#') {
             if let Some(end) = line.find(['=', '.', ' ']).filter(|end| *end > 0) {
-                names.push(line[..end].to_owned());
+                names.push(line[..end].trim_matches(['"', '\'']).to_owned());
             }
         }
     }
-    Ok(names)
+    names
 }
-
+fn manifest_dependencies(krate: &str) -> Res<Vec<String>> {
+    let manifest = root().join("crates").join(krate).join("Cargo.toml");
+    Ok(dependency_names(&fs::read_to_string(manifest)?))
+}
 fn rust_sources(krate: &str) -> Res<Vec<(PathBuf, String)>> {
     fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Res<()> {
         for path in fs::read_dir(dir)?.flatten().map(|e| e.path()) {
@@ -99,22 +114,73 @@ fn schema_and_storage_are_framework_free() -> Res<()> {
     Ok(())
 }
 
+/// `axum` modules the application crate may use (ADR 0092).
+const ALLOWED_AXUM: [&str; 3] = ["http", "response", "body"];
+/// Items imported from `axum::` (also inside grouped `axum::{..}` imports) that
+/// are not in [`ALLOWED_AXUM`], as `(line, item)`. Comment lines are ignored.
+fn disallowed_axum_items(text: &str) -> Vec<(usize, String)> {
+    let code: String = text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("//") {
+                ""
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut found = Vec::new();
+    for (pos, _) in code.match_indices("axum::") {
+        let rest = &code[pos + "axum::".len()..];
+        let mut items = Vec::new();
+        if let Some(group) = rest.strip_prefix('{') {
+            let (mut depth, mut start) = (0_usize, 0);
+            for (i, c) in group.char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    ',' | '}' if depth == 0 => {
+                        items.push(&group[start..i]);
+                        start = i + 1;
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+        } else {
+            items.push(rest);
+        }
+        let line = code[..pos].matches('\n').count() + 1;
+        for item in items {
+            let module: String = item
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !module.is_empty() && !ALLOWED_AXUM.contains(&module.as_str()) {
+                found.push((line, format!("axum::{module}")));
+            }
+        }
+    }
+    found
+}
 #[test]
 fn application_uses_only_axum_http_types() -> Res<()> {
     // The media use cases and tests use axum::http, axum::response and axum::body
     // types only; routing, extractors and GraphQL belong to the api crate.
-    assert_sources_omit(
-        "application",
-        &[
-            "axum::Router",
-            "axum::extract",
-            "axum::routing",
-            "axum::{",
-            "async_graphql",
-        ],
-    )
+    for (path, text) in rust_sources("application")? {
+        let bad = disallowed_axum_items(&text);
+        assert!(
+            bad.is_empty(),
+            "{} uses {bad:?}, which is not allowed in the application crate (only axum::http, axum::response, axum::body)",
+            path.display()
+        );
+    }
+    assert_sources_omit("application", &["async_graphql"])
 }
-
 /// Function names declared inside `impl Repository for <ty>`, which ends at the
 /// first line that starts with `}`.
 fn repository_methods(file: &str, ty: &str) -> Res<BTreeSet<String>> {
@@ -153,4 +219,46 @@ fn storage_backends_implement_the_same_repository_methods() -> Res<()> {
         "Repository parity broken: only in sqlite.rs {only_sqlite:?}; only in postgres.rs {only_postgres:?}"
     );
     Ok(())
+}
+
+#[test]
+fn manifest_parser_reads_every_dependency_form() {
+    let manifest = r#"
+[package]
+name = "x"
+[dependencies]
+plain = "1"
+dotted.workspace = true
+[dev-dependencies.tabled]
+version = "1"
+[target.'cfg(unix)'.dependencies]
+unixy = "1"
+[target.'cfg(feature = "a.b")'.dev-dependencies.targeted]
+version = "1"
+[build-dependencies]
+builder = "1"
+[features]
+notdep = []
+"#;
+    assert_eq!(
+        dependency_names(manifest),
+        ["plain", "dotted", "tabled", "unixy", "targeted", "builder"]
+    );
+}
+#[test]
+fn axum_check_allows_http_and_rejects_the_rest() {
+    assert!(disallowed_axum_items("use axum::{http::StatusCode, response::Response};").is_empty());
+    assert!(
+        disallowed_axum_items("use axum::http::{self, HeaderMap};\n// axum::Router").is_empty()
+    );
+    let bad = disallowed_axum_items(
+        "use axum::{\n    http::StatusCode,\n    extract::Json,\n};\nlet r = axum::Router::new();",
+    );
+    assert_eq!(
+        bad,
+        [
+            (1, "axum::extract".to_owned()),
+            (5, "axum::Router".to_owned())
+        ]
+    );
 }

@@ -81,14 +81,15 @@ Option C.
      application nor api, application does not name api;
   2. schema and storage use no `axum`, `async_graphql`, `tower` or `hyper`;
   3. application uses `axum` only for `http`, `response` and `body` types, and never
-     `axum::Router`, `axum::extract`, `axum::routing`, grouped `axum::{` imports or `async_graphql`;
+     any other `axum` module (`Router`, `extract`, `routing`, also inside grouped `axum::{..}`
+     imports) or `async_graphql`;
   4. `SqliteRepository` and `PostgresRepository` declare the same `Repository` methods. The
      compiler enforces required methods; this catches a defaulted method overridden in one backend only.
 ## Consequences
 - New `unwrap`, `panic`, `todo`, `dbg!`, `unsafe` and `Rc`/`Arc` `.clone()` calls fail `task check`.
 - Production `expect` needs a `#[expect(clippy::expect_used, reason = "...")]`.
-- The architecture test is text-based. It does not parse `[dependencies.foo]` or
-  `[target.*.dependencies]` tables, and it rejects grouped `axum::{` imports even for allowed
-  modules. Tighten it if either form appears.
+- The architecture test is text-based. Manifest parsing covers plain, `[dependencies.foo]` and
+  `[target.*]` tables for dependencies, dev-dependencies and build-dependencies, but not renamed
+  packages (`package = "..."`).
 - Documentation and pedantic debt stays visible through `task lint:ratchet` and beads.
 - `cargo deny` is a local check until `seder-ykn.13` lands.
