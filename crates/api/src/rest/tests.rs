@@ -590,15 +590,15 @@ singletons:
     schema::validate::validate_registry(&registry).unwrap();
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
-        registry.clone(),
-        repo.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&repo),
     ));
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .finish();
     let state = AppState::new(
-        service.clone(),
+        Arc::clone(&service),
         registry,
         graphql_schema,
         None,
@@ -822,15 +822,15 @@ collections:
     schema::validate::validate_registry(&registry).unwrap();
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
-        registry.clone(),
-        repo.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&repo),
     ));
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .finish();
     let state = AppState::new(
-        service.clone(),
+        Arc::clone(&service),
         registry,
         graphql_schema,
         None,
@@ -1083,15 +1083,15 @@ collections:
     schema::validate::validate_registry(&registry).unwrap();
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
-        registry.clone(),
-        repo.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&repo),
     ));
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .finish();
     let state = AppState::new(
-        service.clone(),
+        Arc::clone(&service),
         registry,
         graphql_schema,
         None,
@@ -1248,15 +1248,15 @@ collections:
     schema::validate::validate_registry(&registry).unwrap();
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
-        registry.clone(),
-        repo.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&repo),
     ));
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .finish();
     let state = AppState::new(
-        service.clone(),
+        Arc::clone(&service),
         registry,
         graphql_schema,
         None,
@@ -1360,7 +1360,7 @@ collections:
     let repo = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
         Arc::clone(&registry),
-        repo.clone(),
+        Arc::<SqliteRepository>::clone(&repo),
     ));
     let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(Arc::clone(&registry))
@@ -1502,7 +1502,7 @@ forms:
     let repo = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
         Arc::clone(&registry),
-        repo.clone(),
+        Arc::<SqliteRepository>::clone(&repo),
     ));
     let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(Arc::clone(&registry))
@@ -2094,10 +2094,10 @@ collections:
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
-        registry.clone(),
-        repo.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&repo),
     ));
-    let graphql = crate::build_schema(registry.clone(), service.clone());
+    let graphql = crate::build_schema(Arc::clone(&registry), Arc::clone(&service));
     let state = crate::admin::AppState::new(
         service,
         registry,
@@ -2257,14 +2257,14 @@ collections:
         Arc::from(storage::create_repository(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
         Arc::new(registry.clone()),
-        repo.clone(),
+        Arc::clone(&repo),
     ));
     let schema = async_graphql::Schema::build(
         crate::graphql::QueryRoot,
         crate::graphql::MutationRoot,
         async_graphql::EmptySubscription,
     )
-    .data(service.clone())
+    .data(Arc::clone(&service))
     .finish();
     let state = AppState::new(
         service,
@@ -2858,14 +2858,14 @@ collections:
         Arc::from(storage::create_repository(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
         Arc::new(registry.clone()),
-        repo.clone(),
+        Arc::clone(&repo),
     ));
     let schema = async_graphql::Schema::build(
         crate::graphql::QueryRoot,
         crate::graphql::MutationRoot,
         async_graphql::EmptySubscription,
     )
-    .data(service.clone())
+    .data(Arc::clone(&service))
     .finish();
     let state = AppState::new(
         service,
@@ -4271,8 +4271,8 @@ async fn list_pages_report_has_next_at_the_last_page() {
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
-        registry.clone(),
-        repo.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&repo),
     ));
     for title in ["One", "Two", "Three"] {
         let draft = service
@@ -4281,7 +4281,7 @@ async fn list_pages_report_has_next_at_the_last_page() {
             .unwrap();
         service.publish_snapshot(&draft).await.unwrap();
     }
-    let graphql = crate::build_schema(registry.clone(), service.clone());
+    let graphql = crate::build_schema(Arc::clone(&registry), Arc::clone(&service));
     let state = crate::admin::AppState::new(
         service,
         registry,
@@ -4428,8 +4428,8 @@ async fn list_at_the_maximum_page_size_reports_has_next() {
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
-        registry.clone(),
-        repo.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&repo),
     ));
     for index in 0..101 {
         let draft = service
@@ -4438,7 +4438,7 @@ async fn list_at_the_maximum_page_size_reports_has_next() {
             .unwrap();
         service.publish_snapshot(&draft).await.unwrap();
     }
-    let graphql = crate::build_schema(registry.clone(), service.clone());
+    let graphql = crate::build_schema(Arc::clone(&registry), Arc::clone(&service));
     let state = crate::admin::AppState::new(
         service,
         registry,

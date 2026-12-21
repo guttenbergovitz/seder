@@ -276,7 +276,10 @@ async fn prepare(
     })
 }
 
-#[allow(clippy::too_many_arguments)] // one call site; each argument is a distinct check input
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site; each argument is a distinct check input"
+)]
 async fn commit(
     editor: &Editor,
     active: &RwLock<AppState>,
@@ -455,10 +458,10 @@ mod tests {
             .await
             .unwrap();
         let service = Arc::new(application::ContentService::new(
-            registry.clone(),
+            Arc::clone(&registry),
             repository,
         ));
-        let graphql = crate::build_schema(registry.clone(), service.clone());
+        let graphql = crate::build_schema(Arc::clone(&registry), Arc::clone(&service));
         let state = AppState::new(
             service,
             registry,
@@ -579,8 +582,8 @@ mod tests {
         let path = directory.join("schema.yaml");
         fs::write(&path, YAML).unwrap();
         let repository = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let editor = Editor::new(path.clone(), repository.clone());
-        let active = RwLock::new(state(repository.clone()).await);
+        let editor = Editor::new(path.clone(), Arc::<SqliteRepository>::clone(&repository));
+        let active = RwLock::new(state(Arc::<SqliteRepository>::clone(&repository)).await);
         let stored_before = repository.get_metadata("schema_hash").await.unwrap();
 
         // The check runs against the schema loaded now, without holding the state lock.
@@ -623,7 +626,7 @@ mod tests {
         let path = directory.join("schema.yaml");
         fs::write(&path, YAML).unwrap();
         let repository = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let state = state(repository.clone()).await;
+        let state = state(Arc::<SqliteRepository>::clone(&repository)).await;
         state
             .service
             .create_draft("articles", serde_json::json!({"title": "Existing"}))
@@ -631,7 +634,10 @@ mod tests {
             .unwrap();
         let runtime = Arc::new(Runtime::new(
             state.clone(),
-            Some(Editor::new(path.clone(), repository.clone())),
+            Some(Editor::new(
+                path.clone(),
+                Arc::<SqliteRepository>::clone(&repository),
+            )),
         ));
         let app = admin::router(state, runtime, false);
 
@@ -712,7 +718,7 @@ mod tests {
         fs::write(&entry, "imports: [articles.yaml]\n").unwrap();
         fs::write(&fragment, YAML).unwrap();
         let repository = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let state = state(repository.clone()).await;
+        let state = state(Arc::<SqliteRepository>::clone(&repository)).await;
         let runtime = Arc::new(Runtime::new(
             state.clone(),
             Some(Editor::new(entry.clone(), repository)),

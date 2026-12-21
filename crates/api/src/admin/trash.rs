@@ -353,7 +353,7 @@ mod tests {
         );
         let repository: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = Arc::new(ContentService::new(registry.clone(), repository));
+        let service = Arc::new(ContentService::new(Arc::clone(&registry), repository));
         let password_hash = {
             use argon2::{
                 password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
@@ -365,11 +365,11 @@ mod tests {
                 .to_string()
         };
         let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-            .data(registry.clone())
-            .data(service.clone())
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
             .finish();
         let state = AppState::new(
-            service.clone(),
+            Arc::clone(&service),
             registry,
             graphql_schema,
             None,

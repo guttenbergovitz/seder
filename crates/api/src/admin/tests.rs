@@ -18,15 +18,15 @@ async fn media_uploads_are_checked_and_originals_follow_publication() {
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(
-        application::ContentService::new(registry.clone(), repository).with_media_store(
+        application::ContentService::new(Arc::clone(&registry), repository).with_media_store(
             application::media::MediaStore::new(&root, 1024)
                 .with_derivatives(application::media::DEFAULT_PRESETS)
                 .unwrap(),
         ),
     );
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .finish();
     let password_hash = {
         use argon2::{
@@ -39,7 +39,7 @@ async fn media_uploads_are_checked_and_originals_follow_publication() {
             .to_string()
     };
     let state = AppState::new(
-        service.clone(),
+        Arc::clone(&service),
         registry,
         graphql_schema,
         None,
@@ -720,8 +720,8 @@ collections:
     let repository = SqliteRepository::connect(&database_url).await.unwrap();
     let repository: Arc<dyn Repository> = Arc::new(repository);
     let service = Arc::new(application::ContentService::new(
-        registry.clone(),
-        repository.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&repository),
     ));
     let author = service
         .create_draft("authors", serde_json::json!({"name": "Ada & <friends>"}))
@@ -733,8 +733,8 @@ collections:
         .unwrap();
     assert!(service.public_record(&author.id).await.unwrap().is_none());
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .finish();
     let password_hash = {
         use argon2::{
@@ -748,7 +748,7 @@ collections:
     };
     let state = AppState::new(
         service,
-        registry.clone(),
+        Arc::clone(&registry),
         graphql_schema,
         Some("write-token".to_string()),
         Some(AdminCredentials {
@@ -1478,8 +1478,8 @@ collections:
         ),
     );
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .finish();
     let password_hash = {
         use argon2::{
@@ -2291,7 +2291,7 @@ async fn ready_probe_reports_database_ok() {
         crate::graphql::MutationRoot,
         async_graphql::EmptySubscription,
     )
-    .data(service.clone())
+    .data(Arc::clone(&service))
     .finish();
     let state = AppState::new(
         service,
@@ -2341,8 +2341,8 @@ collections:
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
-        registry.clone(),
-        repository.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&repository),
     ));
     let draft = service
         .create_draft("articles", serde_json::json!({"title": "Review me"}))
@@ -2359,12 +2359,12 @@ collections:
             .to_string()
     };
     let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .finish();
     let state = AppState::new(
-        service.clone(),
-        registry.clone(),
+        Arc::clone(&service),
+        Arc::clone(&registry),
         graphql_schema,
         Some("write-token".to_string()),
         Some(AdminCredentials {

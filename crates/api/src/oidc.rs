@@ -390,7 +390,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let issuer = format!("http://{}", listener.local_addr().unwrap());
             let id_token = std::sync::Arc::new(Mutex::new(String::new()));
-            let (serve_issuer, serve_token) = (issuer.clone(), id_token.clone());
+            let (serve_issuer, serve_token) = (issuer.clone(), std::sync::Arc::clone(&id_token));
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     serve(stream, &serve_issuer, &serve_token);

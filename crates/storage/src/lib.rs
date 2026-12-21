@@ -2949,9 +2949,9 @@ pub(crate) async fn verify_concurrent_slug_create(
     let mut tasks = Vec::new();
     for attempt in 0..8 {
         let repo = if attempt % 2 == 0 {
-            first.clone()
+            std::sync::Arc::clone(&first)
         } else {
-            second.clone()
+            std::sync::Arc::clone(&second)
         };
         tasks.push(tokio::spawn(async move {
             repo.create_checked(

@@ -1048,7 +1048,10 @@ fn rewrite_record_in(
 /// Writes a translation snapshot inside an open transaction and bumps the record revision,
 /// since translation edits bump it too. `Ok(false)` when the translation is not at
 /// `expected_revision`; nothing is written then.
-#[allow(clippy::too_many_arguments)] // the migration check adds one expectation
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the migration check adds one expectation to an already wide parameter list"
+)]
 fn rewrite_translation_in(
     conn: &Connection,
     record_id: &str,
@@ -1116,7 +1119,7 @@ impl Repository for SqliteRepository {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.map(str::to_owned);
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -1144,7 +1147,7 @@ impl Repository for SqliteRepository {
     ) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
         let record_type = record_type.to_string();
         let needle = needle.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
         let conn = conn
             .lock()
@@ -1186,7 +1189,7 @@ impl Repository for SqliteRepository {
         let record_type = record.record_type.clone();
         let data = record.data.clone();
 
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let id_clone = id.clone();
         let record_type_clone = record_type.clone();
         let data_json_clone = data_json.clone();
@@ -1245,7 +1248,7 @@ impl Repository for SqliteRepository {
 
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
 
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
@@ -1279,7 +1282,7 @@ impl Repository for SqliteRepository {
         let id = id.to_string();
         let data = record.data.clone();
 
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let id_clone = id.clone();
         let data_json_clone = data_json.clone();
         let now_clone = now.clone();
@@ -1346,7 +1349,7 @@ impl Repository for SqliteRepository {
         vocabulary: &str,
         field: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let vocabulary = vocabulary.to_owned();
         let field = field.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -1365,7 +1368,7 @@ impl Repository for SqliteRepository {
         inspector: Option<ReferenceInspector>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
 
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -1411,7 +1414,7 @@ impl Repository for SqliteRepository {
         let id = id.to_string();
         let deleted_by = deleted_by.map(str::to_owned);
         let now = Self::now()?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -1462,7 +1465,7 @@ impl Repository for SqliteRepository {
         claims: Option<Vec<SlugClaim>>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -1511,7 +1514,7 @@ impl Repository for SqliteRepository {
         id: &str,
     ) -> Result<Option<TrashedRecord>, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -1536,7 +1539,7 @@ impl Repository for SqliteRepository {
         offset: usize,
     ) -> Result<Vec<TrashedRecord>, Box<dyn Error + Send + Sync>> {
         let record_type = record_type.map(str::to_owned);
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -1557,7 +1560,7 @@ impl Repository for SqliteRepository {
         &self,
         id: &str,
     ) -> Result<Option<ReviewState>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let id = id.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -1593,7 +1596,7 @@ impl Repository for SqliteRepository {
         review: &ReviewState,
         outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let review = review.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -1633,7 +1636,7 @@ impl Repository for SqliteRepository {
         expected: Option<&ReviewState>,
         outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let review = review.clone();
         let expected = expected.cloned();
         tokio::task::spawn_blocking(move || {
@@ -1694,7 +1697,7 @@ impl Repository for SqliteRepository {
         review: &ReviewState,
         outbox: Vec<WebhookDelivery>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let review = review.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -1734,7 +1737,7 @@ impl Repository for SqliteRepository {
 
     async fn purge_trashed(&self, id: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -1783,7 +1786,7 @@ impl Repository for SqliteRepository {
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let now = Self::now()?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -1836,7 +1839,7 @@ impl Repository for SqliteRepository {
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let now = Self::now()?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -1891,7 +1894,7 @@ impl Repository for SqliteRepository {
         ids: &[String],
     ) -> Result<HashMap<String, Publication>, Box<dyn Error + Send + Sync>> {
         let ids = ids.to_vec();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -1936,7 +1939,7 @@ impl Repository for SqliteRepository {
         outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -1972,7 +1975,7 @@ impl Repository for SqliteRepository {
         references: Vec<RelationReference>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_owned();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -2002,7 +2005,7 @@ impl Repository for SqliteRepository {
         now: i64,
         limit: i64,
     ) -> Result<Vec<DuePublication>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -2037,7 +2040,7 @@ impl Repository for SqliteRepository {
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let (id, version, expires) = (due.id.clone(), due.version, due.expires);
         let scheduled_revision = due.revision;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -2092,7 +2095,7 @@ impl Repository for SqliteRepository {
         error: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let (id, version, error) = (due.id.clone(), due.version, error.to_owned());
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -2108,7 +2111,7 @@ impl Repository for SqliteRepository {
         id: &str,
     ) -> Result<Option<Record>, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -2136,7 +2139,7 @@ impl Repository for SqliteRepository {
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let record_type = record_type.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -2208,7 +2211,7 @@ impl Repository for SqliteRepository {
         sql.push_str(" LIMIT ? OFFSET ?");
         args.push(Sql::Integer(select.limit as i64));
         args.push(Sql::Integer(select.offset as i64));
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -2229,7 +2232,7 @@ impl Repository for SqliteRepository {
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let record_type = record_type.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
 
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|error| format!("SQLite lock poisoned: {error}"))?;
@@ -2255,7 +2258,7 @@ impl Repository for SqliteRepository {
         key: &str,
     ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
         let key = key.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
 
         tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -2281,7 +2284,7 @@ impl Repository for SqliteRepository {
         definition: &str,
         forms: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let expected = expected.map(str::to_owned);
         let hash = hash.to_owned();
         let definition = definition.to_owned();
@@ -2321,7 +2324,7 @@ impl Repository for SqliteRepository {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let references = references.to_vec();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -2348,7 +2351,7 @@ impl Repository for SqliteRepository {
             Some((id, revision)) => (id.to_string(), revision),
             None => (String::new(), -1),
         };
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -2392,7 +2395,7 @@ impl Repository for SqliteRepository {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let key = key.to_string();
         let value = value.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
 
         tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -2409,7 +2412,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn count_users(&self) -> Result<i64, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
@@ -2420,7 +2423,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn list_users(&self) -> Result<Vec<User>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
@@ -2439,7 +2442,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn get_user_by_id(&self, id: &str) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let id = id.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -2461,7 +2464,7 @@ impl Repository for SqliteRepository {
         &self,
         username: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let username = username.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -2483,7 +2486,7 @@ impl Repository for SqliteRepository {
         &self,
         email: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let email = email.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -2507,7 +2510,7 @@ impl Repository for SqliteRepository {
         email: Option<&str>,
         updated_at: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let id = id.to_string();
         let email = email.map(str::to_string);
         let updated_at = updated_at.to_string();
@@ -2539,7 +2542,7 @@ impl Repository for SqliteRepository {
         issuer: &str,
         subject: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let issuer = issuer.to_string();
         let subject = subject.to_string();
         tokio::task::spawn_blocking(move || {
@@ -2566,7 +2569,7 @@ impl Repository for SqliteRepository {
         user_id: &str,
         linked_at: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let issuer = issuer.to_string();
         let subject = subject.to_string();
         let user_id = user_id.to_string();
@@ -2585,7 +2588,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn bootstrap_admin(&self, user: &User) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user = user.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|e| e.to_string())?;
@@ -2616,7 +2619,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn create_user(&self, user: &User) -> Result<User, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user = user.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -2662,7 +2665,7 @@ impl Repository for SqliteRepository {
         active: bool,
         updated_at: &str,
     ) -> Result<User, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let id = id.to_string();
         let updated_at = updated_at.to_string();
         tokio::task::spawn_blocking(move || {
@@ -2724,7 +2727,7 @@ impl Repository for SqliteRepository {
         password_hash: &str,
         updated_at: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let id = id.to_string();
         let password_hash = password_hash.to_string();
         let updated_at = updated_at.to_string();
@@ -2763,7 +2766,7 @@ impl Repository for SqliteRepository {
         password_hash: &str,
         now: &str,
     ) -> Result<User, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let id = id.to_string();
         let username = username.to_string();
         let password_hash = password_hash.to_string();
@@ -2822,7 +2825,7 @@ impl Repository for SqliteRepository {
         &self,
         user_id: &str,
     ) -> Result<Option<TotpRecord>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user_id = user_id.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -2858,7 +2861,7 @@ impl Repository for SqliteRepository {
         secret: &str,
         now: i64,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user_id = user_id.to_string();
         let secret = secret.to_string();
         tokio::task::spawn_blocking(move || {
@@ -2883,7 +2886,7 @@ impl Repository for SqliteRepository {
         step: i64,
         recovery_hashes: &[String],
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user_id = user_id.to_string();
         let recovery_hashes = recovery_hashes.to_vec();
         tokio::task::spawn_blocking(move || {
@@ -2920,7 +2923,7 @@ impl Repository for SqliteRepository {
         user_id: &str,
         step: i64,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user_id = user_id.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -2941,7 +2944,7 @@ impl Repository for SqliteRepository {
         code_hash: &str,
         now: i64,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user_id = user_id.to_string();
         let code_hash = code_hash.to_string();
         tokio::task::spawn_blocking(move || {
@@ -2958,7 +2961,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn delete_totp(&self, user_id: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user_id = user_id.to_string();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|e| e.to_string())?;
@@ -2981,7 +2984,7 @@ impl Repository for SqliteRepository {
         user_id: &str,
         expires_at: i64,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let token_hash = token_hash.to_string();
         let user_id = user_id.to_string();
         tokio::task::spawn_blocking(move || {
@@ -3000,7 +3003,7 @@ impl Repository for SqliteRepository {
         &self,
         delivery: &WebhookDelivery,
     ) -> Result<i64, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let d = delivery.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3036,7 +3039,7 @@ impl Repository for SqliteRepository {
         now: i64,
         limit: i64,
     ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
@@ -3060,7 +3063,7 @@ impl Repository for SqliteRepository {
         &self,
         delivery: &WebhookDelivery,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let d = delivery.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3090,7 +3093,7 @@ impl Repository for SqliteRepository {
         expected_next_attempt_at: i64,
         lease_until: i64,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let changed = conn.execute(
@@ -3108,7 +3111,7 @@ impl Repository for SqliteRepository {
         &self,
         limit: i64,
     ) -> Result<Vec<WebhookDelivery>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(
@@ -3130,7 +3133,7 @@ impl Repository for SqliteRepository {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let token_hash = token_hash.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3151,7 +3154,7 @@ impl Repository for SqliteRepository {
         &self,
         token_hash: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let token_hash = token_hash.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3169,7 +3172,7 @@ impl Repository for SqliteRepository {
         &self,
         reset: &PasswordReset,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let reset = reset.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3202,7 +3205,7 @@ impl Repository for SqliteRepository {
         password_hash: &str,
         updated_at: &str,
     ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let token_hash = token_hash.to_string();
         let password_hash = password_hash.to_string();
         let updated_at = updated_at.to_string();
@@ -3249,7 +3252,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn create_session(&self, session: &Session) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let session = session.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3275,7 +3278,7 @@ impl Repository for SqliteRepository {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<(Session, User)>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let token_hash = token_hash.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3324,7 +3327,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn delete_session(&self, token_hash: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let token_hash = token_hash.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3339,7 +3342,7 @@ impl Repository for SqliteRepository {
         &self,
         user_id: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user_id = user_id.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3351,7 +3354,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn create_api_token(&self, token: &ApiToken) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let token = token.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3377,7 +3380,7 @@ impl Repository for SqliteRepository {
         &self,
         user_id: &str,
     ) -> Result<Vec<ApiToken>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let user_id = user_id.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3409,7 +3412,7 @@ impl Repository for SqliteRepository {
         &self,
         token_hash: &str,
     ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let token_hash = token_hash.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| e.to_string())?;
@@ -3433,7 +3436,7 @@ impl Repository for SqliteRepository {
         id: &str,
         revoked_at: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let id = id.to_string();
         let revoked_at = revoked_at.to_string();
         tokio::task::spawn_blocking(move || {
@@ -3449,7 +3452,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn list_roles(&self) -> Result<Vec<RoleDefinition>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -3480,7 +3483,7 @@ impl Repository for SqliteRepository {
         &self,
         slug: &str,
     ) -> Result<Option<RoleDefinition>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let slug = slug.trim().to_ascii_lowercase();
         tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -3517,7 +3520,7 @@ impl Repository for SqliteRepository {
         if !Role::is_valid_slug(&role.slug) {
             return Err(Box::new(AuthError::RoleSlugInvalid(role.slug)));
         }
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let role_clone = role.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -3547,7 +3550,7 @@ impl Repository for SqliteRepository {
     }
 
     async fn delete_role(&self, slug: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let slug = slug.trim().to_ascii_lowercase();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -3588,7 +3591,7 @@ impl Repository for SqliteRepository {
         &self,
         role_slug: &str,
     ) -> Result<Vec<RolePermission>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let role_slug = role_slug.trim().to_ascii_lowercase();
         tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -3632,7 +3635,7 @@ impl Repository for SqliteRepository {
         role_slug: &str,
         record_type: &str,
     ) -> Result<Option<RolePermission>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let role_slug = role_slug.trim().to_ascii_lowercase();
         let record_type = record_type.to_string();
         tokio::task::spawn_blocking(move || {
@@ -3684,7 +3687,7 @@ impl Repository for SqliteRepository {
         &self,
         permission: RolePermission,
     ) -> Result<RolePermission, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let perm_clone = permission.clone();
         let rules_json = serde_json::to_string(&permission.field_rules)?;
         tokio::task::spawn_blocking(move || {
@@ -3728,7 +3731,7 @@ impl Repository for SqliteRepository {
         role_slug: &str,
         record_type: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         let role_slug = role_slug.trim().to_ascii_lowercase();
         let record_type = record_type.to_string();
         tokio::task::spawn_blocking(move || {
@@ -3750,7 +3753,7 @@ impl Repository for SqliteRepository {
         record_id: &str,
     ) -> Result<Vec<RecordTranslation>, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -3779,7 +3782,7 @@ impl Repository for SqliteRepository {
     ) -> Result<Option<RecordTranslation>, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -3811,7 +3814,7 @@ impl Repository for SqliteRepository {
         let locale = locale.to_string();
         let data_json = serde_json::to_string(data)?;
         let now = Self::now()?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -3867,7 +3870,7 @@ impl Repository for SqliteRepository {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
         let now = Self::now()?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -3907,7 +3910,7 @@ impl Repository for SqliteRepository {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
         let now = Self::now()?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -3947,7 +3950,7 @@ impl Repository for SqliteRepository {
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
         let locale = locale.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -3979,7 +3982,7 @@ impl Repository for SqliteRepository {
         record_id: &str,
     ) -> Result<Vec<RecordRevision>, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4007,7 +4010,7 @@ impl Repository for SqliteRepository {
         revision: i64,
     ) -> Result<Option<RecordRevision>, Box<dyn Error + Send + Sync>> {
         let record_id = record_id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4033,7 +4036,7 @@ impl Repository for SqliteRepository {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let event = event.clone();
         let details_json = serde_json::to_string(&event.details)?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4065,7 +4068,7 @@ impl Repository for SqliteRepository {
     ) -> Result<Vec<AuditEvent>, Box<dyn Error + Send + Sync>> {
         let limit = i64::try_from(limit).unwrap_or(100);
         let offset = i64::try_from(offset).unwrap_or(0);
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4113,7 +4116,7 @@ impl Repository for SqliteRepository {
         let locale = locale.to_string();
         let title = title.to_string();
         let body = body.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4142,7 +4145,7 @@ impl Repository for SqliteRepository {
         let id = id.to_string();
         let scope = scope.map(|s| s.as_str().to_string());
         let locale = locale.map(str::to_string);
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4192,7 +4195,7 @@ impl Repository for SqliteRepository {
         let locale = locale.map(str::to_string);
         let scope = scope.as_str().to_string();
         let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4247,7 +4250,7 @@ impl Repository for SqliteRepository {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let submission = submission.clone();
         let data = serde_json::to_string(&submission.data)?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -4286,7 +4289,7 @@ impl Repository for SqliteRepository {
         let status = status.map(str::to_string);
         let limit = i64::try_from(limit).unwrap_or(50);
         let offset = i64::try_from(offset).unwrap_or(0);
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4346,7 +4349,7 @@ impl Repository for SqliteRepository {
         form_key: &str,
     ) -> Result<(usize, usize), Box<dyn Error + Send + Sync>> {
         let form_key = form_key.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4376,7 +4379,7 @@ impl Repository for SqliteRepository {
         let form_key = form_key.to_string();
         let id = id.to_string();
         let status = status.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4398,7 +4401,7 @@ impl Repository for SqliteRepository {
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let form_key = form_key.to_string();
         let id = id.to_string();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -4423,7 +4426,7 @@ impl Repository for SqliteRepository {
         &self,
         updated_before: i64,
     ) -> Result<usize, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4442,7 +4445,7 @@ impl Repository for SqliteRepository {
     async fn list_applied_migrations(
         &self,
     ) -> Result<Vec<AppliedMigration>, Box<dyn Error + Send + Sync>> {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4470,7 +4473,7 @@ impl Repository for SqliteRepository {
         migration: &AppliedMigration,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let migration = migration.clone();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
@@ -4500,7 +4503,7 @@ impl Repository for SqliteRepository {
         let now = Self::now()?;
         let draft_references = draft_references.to_vec();
         let published_references = published_references.to_vec();
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -4539,7 +4542,7 @@ impl Repository for SqliteRepository {
         let draft_json = serde_json::to_string(draft)?;
         let published_json = published.map(serde_json::to_string).transpose()?;
         let now = Self::now()?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
@@ -4572,7 +4575,7 @@ impl Repository for SqliteRepository {
         let migration = migration.clone();
         let rewrites = rewrites.to_vec();
         let now = Self::now()?;
-        let conn = self.conn.clone();
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()

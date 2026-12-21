@@ -66,7 +66,10 @@ impl QueryRoot {
     /// Costs its effective limit times the selection, so a wide page is priced as the rows it returns.
     #[graphql(complexity = "limit.unwrap_or(20).clamp(1, 50) as usize * child_complexity")]
     // GraphQL arguments map one to one onto the fields of the query, so there are many.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GraphQL field arguments map one-to-one to the schema"
+    )]
     async fn search_documents(
         &self,
         ctx: &Context<'_>,
@@ -390,7 +393,6 @@ pub struct AuthenticatedRole {
 }
 
 impl AuthenticatedRole {
-    #[allow(dead_code)]
     pub fn for_user(user_id: String, role: Role) -> Self {
         Self {
             user_id: Some(user_id),

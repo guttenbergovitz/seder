@@ -5,6 +5,8 @@ Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
 ## [Unreleased]
+### Changed
+- Internal tooling only: a workspace lint policy (ADR 0092) denies `unwrap`, `expect`, `panic`, `todo`, `dbg!`, unsafe code and `Arc` method-call clones; `#[allow]` is replaced by `#[expect]` with a reason; an architecture test guards crate layering and storage backend parity; `task audit` runs `cargo deny check` (advisories still fail, tracked in `seder-ykn.13`); `task lint:ratchet` counts documentation and pedantic debt.
 
 ## [0.51.0] - 2026-12-20
 

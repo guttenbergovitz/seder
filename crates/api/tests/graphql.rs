@@ -9,6 +9,10 @@ mod graphql {
 }
 use graphql::{MutationAccess, MutationRoot, QueryRoot};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper: a failed fixture should abort the test"
+)]
 async fn create_test_schema() -> Schema<QueryRoot, MutationRoot, EmptySubscription> {
     let yaml = r#"
 locales:
@@ -127,7 +131,7 @@ components:
 
     let repo = SqliteRepository::connect(":memory:").await.unwrap();
     let repo: Arc<dyn Repository> = Arc::new(repo);
-    let service = Arc::new(ContentService::new(registry.clone(), repo));
+    let service = Arc::new(ContentService::new(Arc::clone(&registry), repo));
 
     Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
@@ -1332,7 +1336,7 @@ collections:
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repo = SqliteRepository::connect(":memory:").await.unwrap();
     let repo: Arc<dyn Repository> = Arc::new(repo);
-    let service = Arc::new(ContentService::new(registry.clone(), repo));
+    let service = Arc::new(ContentService::new(Arc::clone(&registry), repo));
 
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
@@ -1389,7 +1393,7 @@ collections:
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repo = SqliteRepository::connect(":memory:").await.unwrap();
     let repo: Arc<dyn Repository> = Arc::new(repo);
-    let service = Arc::new(ContentService::new(registry.clone(), repo));
+    let service = Arc::new(ContentService::new(Arc::clone(&registry), repo));
 
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
@@ -1836,10 +1840,13 @@ collections:
     assert!(schema::validate::validate_registry(&registry).is_ok());
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(service.clone())
+        .data(Arc::clone(&service))
         .data(MutationAccess(true))
         .finish();
     let execute = |query: String| async {
@@ -1966,10 +1973,13 @@ collections:
     assert!(schema::validate::validate_registry(&registry).is_ok());
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
     let graphql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(service.clone())
+        .data(Arc::clone(&service))
         .data(MutationAccess(true))
         .finish();
     let execute = |query: String| async {
@@ -2055,7 +2065,7 @@ async fn publication_schedule_requires_write_access_and_reports_utc_times() {
         .unwrap(),
     );
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repo));
+    let service = Arc::new(ContentService::new(Arc::clone(&registry), repo));
     let record = service
         .create_draft("pages", serde_json::json!({"title": "Soon"}))
         .await
@@ -2085,8 +2095,8 @@ async fn publication_schedule_requires_write_access_and_reports_utc_times() {
     );
     let schema = |access| {
         Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-            .data(registry.clone())
-            .data(service.clone())
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
             .data(MutationAccess(access))
             .finish()
     };
@@ -2131,12 +2141,12 @@ async fn media_records_are_created_by_upload_and_expose_their_url() {
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let root = std::env::temp_dir().join(format!("seder-graphql-media-{}", std::process::id()));
     let service = Arc::new(
-        ContentService::new(registry.clone(), repo)
+        ContentService::new(Arc::clone(&registry), repo)
             .with_media_store(application::media::MediaStore::new(&root, 1024)),
     );
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(service.clone())
+        .data(Arc::clone(&service))
         .data(MutationAccess(true))
         .finish();
 
@@ -2190,12 +2200,12 @@ async fn asset_fields_keep_ids_in_data_and_resolve_published_assets() {
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
     let root = std::env::temp_dir().join(format!("seder-graphql-assets-{}", std::process::id()));
     let service = Arc::new(
-        ContentService::new(registry.clone(), repo)
+        ContentService::new(Arc::clone(&registry), repo)
             .with_media_store(application::media::MediaStore::new(&root, 1024)),
     );
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(service.clone())
+        .data(Arc::clone(&service))
         .data(MutationAccess(true))
         .finish();
     let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
@@ -2258,10 +2268,10 @@ singletons:
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repository));
+    let service = Arc::new(ContentService::new(Arc::clone(&registry), repository));
     let graphql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(service.clone())
+        .data(Arc::clone(&service))
         .data(MutationAccess(true))
         .finish();
     let query = r#"{ getSingleton(type: "project_settings") { id data } }"#;
@@ -2311,15 +2321,15 @@ async fn set_publication_schedule_applies_versioned_changes_and_clears() {
         .unwrap(),
     );
     let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repo));
+    let service = Arc::new(ContentService::new(Arc::clone(&registry), repo));
     let record = service
         .create_draft("pages", serde_json::json!({"title": "Later"}))
         .await
         .unwrap();
     let schema = |access| {
         Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-            .data(registry.clone())
-            .data(service.clone())
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
             .data(MutationAccess(access))
             .finish()
     };
@@ -2528,7 +2538,10 @@ collections:
         })
         .await
         .unwrap();
-    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
     let record = service
         .create_draft_by(
             "articles",
@@ -2546,8 +2559,8 @@ collections:
 
     let schema_for = |user: &str| {
         Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-            .data(registry.clone())
-            .data(service.clone())
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
             .data(graphql::AuthenticatedRole::for_user(
                 user.to_string(),
                 Role::Custom("contributor".into()),
@@ -2652,7 +2665,10 @@ collections:
         })
         .await
         .unwrap();
-    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
     let record = service
         .create_draft(
             "articles",
@@ -2669,8 +2685,8 @@ collections:
         .await
         .unwrap();
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .data(graphql::AuthenticatedRole::for_user(
             "u-translator".to_string(),
             Role::Custom("translator".into()),
@@ -2735,7 +2751,10 @@ collections:
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
     let site = service
         .create_draft(
             "site",
@@ -2808,7 +2827,10 @@ collections:
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
     let draft = service
         .create_draft_by(
             "articles",
@@ -2821,7 +2843,7 @@ collections:
 
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(service.clone())
+        .data(Arc::clone(&service))
         .data(graphql::AuthenticatedRole::for_user(
             "u-author".to_string(),
             storage::Role::Admin,
@@ -2878,7 +2900,7 @@ async fn every_graphql_root_field_is_classified_for_policy() {
     let registry = Arc::new(Registry::from_yaml("collections: {}").unwrap());
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repository));
+    let service = Arc::new(ContentService::new(Arc::clone(&registry), repository));
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
         .data(service)
@@ -2935,14 +2957,17 @@ collections:
     let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
     let record = service
         .create_draft("articles", serde_json::json!({"title": "Secret Title"}))
         .await
         .unwrap();
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .data(graphql::AuthenticatedRole::for_user(
             "u-outsider".to_string(),
             Role::Custom("outsider".into()),
@@ -3056,7 +3081,10 @@ collections:
         })
         .await
         .unwrap();
-    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
     let record = service
         .create_draft_by(
             "articles",
@@ -3067,8 +3095,8 @@ collections:
         .unwrap();
     let schema_for = |user: &str| {
         Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-            .data(registry.clone())
-            .data(service.clone())
+            .data(Arc::clone(&registry))
+            .data(Arc::clone(&service))
             .data(graphql::AuthenticatedRole::for_user(
                 user.to_string(),
                 Role::Custom("copywriter".into()),
@@ -3146,15 +3174,18 @@ async fn document_status_is_shown_only_to_callers_who_can_read_the_draft() {
     );
     let repository: Arc<dyn Repository> =
         Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-    let service = Arc::new(ContentService::new(registry.clone(), repository.clone()));
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
     let authorised = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-        .data(registry.clone())
-        .data(service.clone())
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
         .data(MutationAccess(true))
         .finish();
     let anonymous = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
-        .data(service.clone())
+        .data(Arc::clone(&service))
         .finish();
     let execute = |schema: Schema<QueryRoot, MutationRoot, EmptySubscription>, query: String| async move {
         let response = schema.execute(query).await;

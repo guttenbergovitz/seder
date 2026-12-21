@@ -252,7 +252,10 @@ impl ContentService {
     /// One page of search results, starting at `offset`. `has_next` is true when results
     /// follow this page. A query over `MAX_SEARCH_TOKENS` terms or an offset over
     /// `MAX_SEARCH_OFFSET` is refused rather than cut short.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "search filters are distinct query inputs"
+    )]
     pub async fn search_page(
         &self,
         query: &str,

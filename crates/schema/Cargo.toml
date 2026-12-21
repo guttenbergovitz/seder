@@ -13,3 +13,5 @@ indexmap = { version = "2", features = ["serde"] }
 time = { version = "0.3", features = ["parsing", "formatting"] }
 deunicode = "1"
 url = "2.5"
+[lints]
+workspace = true

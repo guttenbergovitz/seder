@@ -49,7 +49,7 @@ fn env_number(name: &str, default: usize) -> usize {
 pub async fn enforce(State(limits): State<Limits>, request: Request, next: Next) -> Response {
     let is_read = matches!(*request.method(), Method::GET | Method::HEAD);
     let _permit = if is_read {
-        match limits.reads.clone().try_acquire_owned() {
+        match Arc::clone(&limits.reads).try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => {
                 return refused(
@@ -121,7 +121,7 @@ mod tests {
     #[tokio::test]
     async fn reads_beyond_the_limit_get_429_and_writes_are_not_counted() {
         let limits = Limits::new(Duration::from_secs(5), 1);
-        let held = limits.reads.clone().try_acquire_owned().unwrap();
+        let held = Arc::clone(&limits.reads).try_acquire_owned().unwrap();
         let app = Router::new()
             .route("/r", get(|| async { "ok" }).post(|| async { "written" }))
             .layer(axum::middleware::from_fn_with_state(limits, enforce));
