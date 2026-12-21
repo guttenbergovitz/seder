@@ -11,10 +11,12 @@ Use this guidance when writing or reviewing Rust code in Seder.
 
 - Return `Result` for fallible operations and propagate expected failures with
   `?`. Add useful context at application boundaries.
-- Do not use `unwrap()` or `expect()` in production paths. Tests may use them
-  when failure should fail the test. An `expect()` in production needs a nearby
-  explanation of the invariant that makes failure impossible and why a normal
-  error path is inappropriate.
+- `clippy::unwrap_used`, `clippy::expect_used` and `clippy::panic` are denied
+  workspace-wide (ADR 0092), so production code cannot use `unwrap()`,
+  `expect()` or `panic!`. Tests may, through `clippy.toml`. A helper outside
+  `#[test]`, or a production `expect` whose failure is impossible, needs
+  `#[expect(clippy::expect_used, reason = "...")]` that states the invariant.
+  Never use `#[allow]`. `task lint:ratchet` shows the lints not yet enforced.
 - Do not discard errors or replace them with defaults unless that is explicit
   product behaviour.
 

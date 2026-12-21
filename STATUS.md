@@ -1,6 +1,6 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-19
+**Last assessed:** 2026-12-21
 **Rust toolchain:** 1.100.1 (pinned)
 **Release:** 0.51.0
 
@@ -116,6 +116,12 @@ component catalogue (`/design-system`).
   `cargo doc`, and `task docs:build` (Zola handbook). The 0.47.0 baseline was run locally on
   macOS with PostgreSQL 17, which also passes `TEST_POSTGRES=1 cargo test -p storage -- --ignored`.
   The Playwright suite was not run for this release.
+- **Lint policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`, `unwrap_used`,
+  `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no `#[allow]` remains.
+  `task lint:ratchet` reports `missing_docs` and pedantic debt (beads epic `seder-ykn`).
+  `crates/api/tests/architecture.rs` guards layering and storage parity. `task audit`
+  (`cargo deny check`) on 2026-12-21: advisories FAILED (tokio, serde_json, libsqlite3-sys, rsa;
+  `seder-ykn.13`), bans, licences and sources ok. CI does not run it yet.
 - **Browser regression suite (`npm --prefix crates/api/frontend run test:browser`):**
   38 Playwright tests in Chromium covering editorial workflows, rich text,
   media & inline drawers, localisation, navigation & icon rail, root welcome
