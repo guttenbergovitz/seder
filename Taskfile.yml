@@ -50,6 +50,12 @@ tasks:
     desc: Run Clippy with warnings denied
     cmds: [cargo clippy --workspace --all-targets --locked -- -D warnings]
 
+  lint:ratchet:
+    desc: Count production lints not yet enforced (non-gating; never fails on violations)
+    cmds:
+      - |
+        cargo clippy --workspace --locked --message-format=short -- -W missing_docs -W clippy::pedantic 2>&1 \
+          | sed -nE 's#^crates/([^/]+)/.*: warning: (.*)#\1: \2#p' | sort | uniq -c | sort -rn
   check:
     desc: Run formatting, lint, tests and build checks
     cmds:
