@@ -34,7 +34,7 @@ pub(super) struct EditorLocaleContext {
 /// error and re-render path, not only to the first render.
 #[expect(
     clippy::too_many_arguments,
-    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+    reason = "editor page inputs are distinct request-scoped values"
 )]
 pub(super) async fn editor_response(
     state: &AppState,
@@ -65,7 +65,7 @@ pub(super) async fn editor_response(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+    reason = "editor page inputs are distinct request-scoped values"
 )]
 pub(super) async fn editor_response_with_policy(
     state: &AppState,
@@ -97,7 +97,7 @@ pub(super) async fn editor_response_with_policy(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+    reason = "editor page inputs are distinct request-scoped values"
 )]
 pub(super) async fn editor_response_with_schedule(
     state: &AppState,
@@ -129,7 +129,7 @@ pub(super) async fn editor_response_with_schedule(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+    reason = "editor page inputs are distinct request-scoped values"
 )]
 async fn editor_response_inner(
     state: &AppState,
@@ -470,7 +470,7 @@ pub(super) fn render_editor(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+    reason = "editor page inputs are distinct request-scoped values"
 )]
 pub(super) fn render_editor_with_policy(
     registry: &Registry,
@@ -1060,7 +1060,7 @@ fn inline_record_drawer() -> String {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+    reason = "editor page inputs are distinct request-scoped values"
 )]
 pub(super) async fn drawer_form_response(
     state: &AppState,
