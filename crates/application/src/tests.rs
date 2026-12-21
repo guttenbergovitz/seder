@@ -262,7 +262,10 @@ collections:
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(
+        registry,
+        Arc::<storage::sqlite::SqliteRepository>::clone(&repository),
+    );
     let author = service
         .create_draft("authors", json!({"name": "Secret Name"}))
         .await
@@ -1129,7 +1132,10 @@ async fn two_hosts_resolve_the_same_component_at_publication_without_losing_orde
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(
+        registry,
+        Arc::<storage::sqlite::SqliteRepository>::clone(&repository),
+    );
     let template = include_str!("../../../themes/default/templates/record.html");
     let component = service.create_draft("calls_to_action", json!({
             "title": "Registration", "label": "Join & learn", "destination": "https://example.com/signup"
@@ -1675,7 +1681,7 @@ async fn a_decision_is_refused_when_the_review_already_moved_on() {
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(registry, Arc::clone(&repository));
     let draft = service
         .create_draft("articles", json!({"title": "Hello"}))
         .await
@@ -1756,7 +1762,7 @@ async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(registry, Arc::clone(&repository));
     let draft = service
         .create_draft("articles", json!({"title": "Hello"}))
         .await
@@ -1970,7 +1976,7 @@ async fn webhook_payloads_leave_out_fields_hidden_from_the_public() {
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(registry, Arc::clone(&repository));
     let draft = service
         .create_draft(
             "articles",
@@ -2008,7 +2014,7 @@ async fn an_unreachable_receiver_is_retried_with_backoff_and_survives_restart() 
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(registry, Arc::clone(&repository));
     let draft = service
         .create_draft("articles", json!({"title": "Hello"}))
         .await
@@ -2202,7 +2208,10 @@ webhooks:
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(
+        registry,
+        Arc::<storage::sqlite::SqliteRepository>::clone(&repository),
+    );
     let article = service
         .create_draft("articles", json!({"title": "Published title"}))
         .await
@@ -2262,7 +2271,10 @@ webhooks:
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(
+        registry,
+        Arc::<storage::sqlite::SqliteRepository>::clone(&repository),
+    );
     let article = service
         .create_draft("articles", json!({"title": "Hello"}))
         .await
@@ -2273,7 +2285,7 @@ webhooks:
         .await
         .unwrap();
     let due = |event: &'static str| {
-        let repository = repository.clone();
+        let repository = Arc::clone(&repository);
         async move {
             repository
                 .due_webhook_deliveries(crate::webhooks::unix_now() + 3_600, 50)
@@ -2412,7 +2424,7 @@ async fn every_publication_reaches_the_change_notifier() {
     );
     let service = ContentService::new(registry, repository);
     let seen = Arc::new(AtomicUsize::new(0));
-    let counter = seen.clone();
+    let counter = Arc::clone(&seen);
     service.set_change_notifier(move |_| {
         counter.fetch_add(1, Ordering::SeqCst);
     });
@@ -2443,7 +2455,7 @@ async fn scheduled_publication_reaches_the_change_notifier() {
     );
     let service = ContentService::new(registry, repository);
     let seen = Arc::new(AtomicUsize::new(0));
-    let counter = seen.clone();
+    let counter = Arc::clone(&seen);
     service.set_change_notifier(move |_| {
         counter.fetch_add(1, Ordering::SeqCst);
     });
@@ -3145,7 +3157,10 @@ collections:
             .await
             .unwrap();
     }
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(
+        registry,
+        Arc::<storage::sqlite::SqliteRepository>::clone(&repository),
+    );
     let problems = service.backfill_slug_claims().await.unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
     // The claimed record now holds its slug: a new draft with it is refused.
@@ -3208,7 +3223,10 @@ collections:
             .await
             .unwrap();
     }
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(
+        registry,
+        Arc::<storage::sqlite::SqliteRepository>::clone(&repository),
+    );
     let problems = service.backfill_slug_claims().await.unwrap();
     assert_eq!(problems.len(), 1, "{problems:?}");
     // The first record in id order holds the Polish slug, so a third record cannot take it.
@@ -3334,7 +3352,7 @@ collections:
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(registry, Arc::clone(&repository));
     // Ids sort by value, and the record list is ordered by id: this one sorts last.
     let taken = service
         .create_draft_with_id(
@@ -3400,7 +3418,7 @@ async fn refused_publish_stores_no_webhook_delivery() {
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(registry, Arc::clone(&repository));
     let draft = service
         .create_draft("articles", json!({"title": "First"}))
         .await
@@ -3460,7 +3478,7 @@ async fn picker_options_reach_records_beyond_ten_thousand() {
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, repository.clone());
+    let service = ContentService::new(registry, Arc::clone(&repository));
     for n in 0..10_005 {
         repository
             .create(&storage::CreateRecord {
@@ -3499,8 +3517,11 @@ async fn pixel_bomb_headers_are_refused_at_upload() {
             .unwrap(),
     );
     let root = std::env::temp_dir().join(format!("seder-pixel-bomb-{}", std::process::id()));
-    let service = ContentService::new(registry, repository.clone())
-        .with_media_store(MediaStore::new(&root, 1 << 20));
+    let service = ContentService::new(
+        registry,
+        Arc::<storage::sqlite::SqliteRepository>::clone(&repository),
+    )
+    .with_media_store(MediaStore::new(&root, 1 << 20));
     // 10,000 x 10,000 declared: 100 million pixels, above the 50 million limit.
     let mut bomb = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
     bomb.extend_from_slice(&10_000u32.to_be_bytes());
@@ -3538,12 +3559,12 @@ fn spawn_fake_s3() -> FakeS3 {
         std::collections::HashMap::<String, Vec<u8>>::new(),
     ));
     let fail_delete = Arc::new(AtomicBool::new(false));
-    let (objects_for_server, fail_for_server) = (objects.clone(), fail_delete.clone());
+    let (objects_for_server, fail_for_server) = (Arc::clone(&objects), Arc::clone(&fail_delete));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let objects = objects_for_server.clone();
-            let fail = fail_for_server.clone();
+            let objects = Arc::clone(&objects_for_server);
+            let fail = Arc::clone(&fail_for_server);
             std::thread::spawn(move || {
                 let mut data = Vec::new();
                 let mut chunk = [0u8; 4096];

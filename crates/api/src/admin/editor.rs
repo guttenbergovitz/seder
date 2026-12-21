@@ -32,7 +32,10 @@ pub(super) struct EditorLocaleContext {
 
 /// Renders the editor for `role`: hidden and read-only rules apply to every
 /// error and re-render path, not only to the first render.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+)]
 pub(super) async fn editor_response(
     state: &AppState,
     record_type: &str,
@@ -60,7 +63,10 @@ pub(super) async fn editor_response(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+)]
 pub(super) async fn editor_response_with_policy(
     state: &AppState,
     role: &Role,
@@ -89,7 +95,10 @@ pub(super) async fn editor_response_with_policy(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+)]
 pub(super) async fn editor_response_with_schedule(
     state: &AppState,
     record_type: &str,
@@ -118,7 +127,10 @@ pub(super) async fn editor_response_with_schedule(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+)]
 async fn editor_response_inner(
     state: &AppState,
     role: &Role,
@@ -456,7 +468,10 @@ pub(super) fn render_editor(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+)]
 pub(super) fn render_editor_with_policy(
     registry: &Registry,
     role: &Role,
@@ -1043,7 +1058,10 @@ fn inline_record_drawer() -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "editor page inputs are distinct request-scoped values; a context struct is tracked separately"
+)]
 pub(super) async fn drawer_form_response(
     state: &AppState,
     record_type: &str,

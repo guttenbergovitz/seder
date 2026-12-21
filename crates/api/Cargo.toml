@@ -35,3 +35,5 @@ data-encoding = "2"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 tower = { version = "0.5.3", features = ["util"] }
+[lints]
+workspace = true

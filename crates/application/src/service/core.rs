@@ -92,9 +92,9 @@ impl ContentService {
     pub fn with_registry(&self, registry: Arc<Registry>) -> Self {
         Self {
             registry,
-            repository: self.repository.clone(),
+            repository: Arc::clone(&self.repository),
             media: self.media.clone(),
-            change_notifier: self.change_notifier.clone(),
+            change_notifier: Arc::clone(&self.change_notifier),
         }
     }
 

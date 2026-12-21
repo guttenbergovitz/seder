@@ -1242,15 +1242,18 @@ mod tests {
         );
         let repository: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = Arc::new(ContentService::new(before.clone(), repository.clone()));
+        let service = Arc::new(ContentService::new(
+            Arc::clone(&before),
+            Arc::clone(&repository),
+        ));
         let (tx, _rx) = mpsc::unbounded_channel::<String>();
         let mirror = GitMirror {
             tx,
-            current: Arc::new(std::sync::RwLock::new((service, before.clone()))),
+            current: Arc::new(std::sync::RwLock::new((service, Arc::clone(&before)))),
         };
         assert!(Arc::ptr_eq(&mirror.current_registry(), &before));
-        let reloaded = Arc::new(ContentService::new(after.clone(), repository));
-        mirror.follow_schema(reloaded, after.clone());
+        let reloaded = Arc::new(ContentService::new(Arc::clone(&after), repository));
+        mirror.follow_schema(reloaded, Arc::clone(&after));
         assert!(
             Arc::ptr_eq(&mirror.current_registry(), &after),
             "the mirror kept the schema it started with"
@@ -1270,7 +1273,7 @@ collections:
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
         let source: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let source_service = ContentService::new(registry.clone(), source);
+        let source_service = ContentService::new(Arc::clone(&registry), source);
         let original = source_service
             .create_draft("articles", json!({"title": "Kept"}))
             .await
@@ -1290,7 +1293,7 @@ collections:
 
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let target_service = ContentService::new(registry.clone(), target.clone());
+        let target_service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         import_dir(&target_service, &registry, &tmp, false)
             .await
             .unwrap();
@@ -1333,7 +1336,7 @@ collections:
         }
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         let result = import_dir(&service, &registry, &dir, false).await;
         let _ = fs::remove_dir_all(&dir);
         assert!(result.is_err(), "a bad translation must refuse the import");
@@ -1347,7 +1350,7 @@ collections:
     async fn exported_article(registry: &Arc<Registry>, tag: &str) -> (PathBuf, String) {
         let source: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), source);
+        let service = ContentService::new(Arc::clone(registry), source);
         let record = service
             .create_draft("articles", json!({"title": "Kept"}))
             .await
@@ -1405,7 +1408,7 @@ collections:
 
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         service
             .create_draft_with_id(&id, "articles", json!({"title": "Hello", "slug": "hello"}))
             .await
@@ -1448,7 +1451,7 @@ collections:
         fs::write(&file, edited).unwrap();
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         service
             .create_draft("articles", json!({"title": "Other"}))
             .await
@@ -1487,7 +1490,7 @@ collections:
         let (dir, id) = exported_article(&registry, "type").await;
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         service
             .create_draft_with_id(&id, "notes", json!({"title": "Other"}))
             .await
@@ -1502,7 +1505,7 @@ collections:
         let (dir, id) = exported_article(&registry, "trashed").await;
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         service
             .create_draft_with_id(&id, "articles", json!({"title": "Old"}))
             .await
@@ -1542,7 +1545,7 @@ collections:
 
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         assert!(import_dir(&service, &registry, &dir, true).await.is_err());
         assert!(import_dir(&service, &registry, &dir, false).await.is_err());
         assert!(target.list("articles", 10, 0).await.unwrap().is_empty());
@@ -1577,7 +1580,7 @@ singletons:
         // The bundle's slug equals the stored one, so validation must ignore the stored record.
         let source: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let source_service = ContentService::new(registry.clone(), source);
+        let source_service = ContentService::new(Arc::clone(&registry), source);
         source_service
             .create_draft("home", json!({"title": "Home", "slug": "home"}))
             .await
@@ -1597,7 +1600,7 @@ singletons:
         .unwrap();
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         let stored = service
             .create_draft("home", json!({"title": "Old", "slug": "home"}))
             .await
@@ -1623,7 +1626,7 @@ singletons:
         // Approval type: publishing in the bundle cannot succeed, so refuse before any write.
         let source: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let source_service = ContentService::new(registry.clone(), source);
+        let source_service = ContentService::new(Arc::clone(&registry), source);
         source_service
             .create_draft("reviewed_notes", json!({"title": "Note"}))
             .await
@@ -1652,7 +1655,7 @@ singletons:
         fs::write(&file, text.replace("published: false", "published: true")).unwrap();
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         assert!(import_dir(&service, &registry, &dir, true).await.is_err());
         assert!(import_dir(&service, &registry, &dir, false).await.is_err());
         assert!(
@@ -1734,7 +1737,7 @@ collections:
             fs::write(dir.join(type_dir).join("item.yaml"), body).unwrap();
             let target: Arc<dyn Repository> =
                 Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-            let service = ContentService::new(registry.clone(), target.clone());
+            let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
             let dry = import_dir(&service, &registry, &dir, true).await;
             let real = import_dir(&service, &registry, &dir, false).await;
             assert_eq!(dry.is_ok(), accepted, "dry run for {tag}: {dry:?}");
@@ -1776,7 +1779,7 @@ collections:
         // does the same.
         let source: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let source_service = ContentService::new(registry.clone(), source.clone());
+        let source_service = ContentService::new(Arc::clone(&registry), Arc::clone(&source));
         let record = source_service
             .create_draft("articles", json!({"title": "A"}))
             .await
@@ -1814,7 +1817,7 @@ collections:
 
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         import_dir(&service, &registry, &first, false)
             .await
             .unwrap();
@@ -1888,7 +1891,7 @@ singletons:
         let registry = Arc::new(Registry::from_yaml(RELATION_SCHEMA).unwrap());
         let source: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let source_service = ContentService::new(registry.clone(), source);
+        let source_service = ContentService::new(Arc::clone(&registry), source);
         let a = source_service
             .create_draft("articles", json!({"title": "A"}))
             .await
@@ -1929,7 +1932,7 @@ singletons:
 
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         import_dir(&service, &registry, &dir, true)
             .await
             .expect("the dry run must accept relations between bundle records");
@@ -1964,7 +1967,7 @@ singletons:
         let registry = Arc::new(Registry::from_yaml(&schema).unwrap());
         let source: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let source_service = ContentService::new(registry.clone(), source);
+        let source_service = ContentService::new(Arc::clone(&registry), source);
         let article = source_service
             .create_draft("articles", json!({"title": "A"}))
             .await
@@ -1987,7 +1990,7 @@ singletons:
         .unwrap();
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         assert!(import_dir(&service, &registry, &dir, true).await.is_err());
         assert!(import_dir(&service, &registry, &dir, false).await.is_err());
         assert!(target.list("reviews", 10, 0).await.unwrap().is_empty());
@@ -2030,7 +2033,7 @@ collections:
         let withdrawn = "id: aaa1\ntype: articles\npublished: false\ndata:\n  title: Hello\ntranslations:\n  pl:\n    published: false\n    data:\n      title: Cze\u{15b}\u{107}\n";
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         let dir = write_bundle("withdraw-live", &[("articles", "a.yaml", live)]);
         import_dir(&service, &registry, &dir, false).await.unwrap();
         assert!(target.read_published("aaa1").await.unwrap().is_some());
@@ -2079,7 +2082,7 @@ collections:
         );
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         let old = service
             .create_draft("articles", json!({"title": "Old"}))
             .await
@@ -2175,7 +2178,7 @@ collections:
         );
         let source: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let source_service = ContentService::new(registry.clone(), source);
+        let source_service = ContentService::new(Arc::clone(&registry), source);
         let record = source_service
             .create_draft("articles", json!({"title": "A"}))
             .await
@@ -2208,7 +2211,7 @@ collections:
 
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), target.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         import_dir(&service, &registry, &dir, false).await.unwrap();
         let revisions = |repo: Arc<dyn Repository>| {
             let id = record.id.clone();
@@ -2225,10 +2228,10 @@ collections:
                 (draft, live, translation)
             }
         };
-        let first = revisions(target.clone()).await;
+        let first = revisions(Arc::clone(&target)).await;
         import_dir(&service, &registry, &dir, false).await.unwrap();
         assert_eq!(
-            revisions(target.clone()).await,
+            revisions(Arc::clone(&target)).await,
             first,
             "importing unchanged content must not add revisions"
         );
@@ -2243,7 +2246,7 @@ collections:
         let text = fs::read_to_string(&file).unwrap();
         fs::write(&file, text.replace("title: B", "title: C")).unwrap();
         import_dir(&service, &registry, &dir, false).await.unwrap();
-        let after = revisions(target.clone()).await;
+        let after = revisions(Arc::clone(&target)).await;
         assert!(after.0 > first.0, "a changed draft must be written");
         assert_eq!(
             target.read(&record.id).await.unwrap().unwrap().data["title"],
@@ -2269,7 +2272,7 @@ collections:
         );
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry, target.clone());
+        let service = ContentService::new(registry, Arc::clone(&target));
         for bad in ["../escape", "has space", ""] {
             let result = service
                 .create_draft_with_id(bad, "articles", json!({"title": "x"}))
@@ -2292,7 +2295,7 @@ collections:
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
         let source: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let source_service = ContentService::new(registry.clone(), source);
+        let source_service = ContentService::new(Arc::clone(&registry), source);
         source_service
             .create_draft("articles", json!({"title": "Good"}))
             .await
@@ -2324,7 +2327,7 @@ collections:
 
         let target: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let target_service = ContentService::new(registry.clone(), target.clone());
+        let target_service = ContentService::new(Arc::clone(&registry), Arc::clone(&target));
         let result = import_dir(&target_service, &registry, &tmp, false).await;
         let _ = fs::remove_dir_all(&tmp);
         assert!(result.is_err(), "a bad item must refuse the import");
@@ -2357,7 +2360,7 @@ collections:
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
         let repo: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = ContentService::new(registry.clone(), repo);
+        let service = ContentService::new(Arc::clone(&registry), repo);
         let created = service
             .create_draft(
                 "articles",
@@ -2412,7 +2415,7 @@ collections:
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
         let src_repo: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let src_service = ContentService::new(registry.clone(), src_repo);
+        let src_service = ContentService::new(Arc::clone(&registry), src_repo);
 
         let created = src_service
             .create_draft(
@@ -2482,7 +2485,7 @@ collections:
         // Boot a brand-new ephemeral :memory: SQLite database from the exported directory!
         let dst_repo: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let dst_service = ContentService::new(registry.clone(), dst_repo);
+        let dst_service = ContentService::new(Arc::clone(&registry), dst_repo);
 
         let dry = import_dir(&dst_service, &registry, &tmp, true)
             .await

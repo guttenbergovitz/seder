@@ -73,6 +73,10 @@ pub fn encode_secret(secret: &[u8]) -> String {
 }
 
 /// The six-digit code for a 30-second step.
+#[expect(
+    clippy::expect_used,
+    reason = "HMAC accepts keys of any length, so construction cannot fail"
+)]
 pub fn code_at(secret: &[u8], step: i64) -> String {
     let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(&(step as u64).to_be_bytes());

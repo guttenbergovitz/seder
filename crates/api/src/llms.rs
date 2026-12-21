@@ -443,10 +443,13 @@ collections:
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
         let repo: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = Arc::new(ContentService::new(registry.clone(), repo.clone()));
-        let graphql = build_schema(registry.clone(), service.clone());
+        let service = Arc::new(ContentService::new(
+            Arc::clone(&registry),
+            Arc::clone(&repo),
+        ));
+        let graphql = build_schema(Arc::clone(&registry), Arc::clone(&service));
         let state = admin::AppState::new(
-            service.clone(),
+            Arc::clone(&service),
             registry,
             graphql,
             None,

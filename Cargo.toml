@@ -7,3 +7,12 @@ version = "0.51.0"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
+[workspace.lints.rust]
+unsafe_code = "forbid"
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+clone_on_ref_ptr = "deny"

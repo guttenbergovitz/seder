@@ -919,7 +919,7 @@ collections:
         schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
             .await
             .unwrap();
-        let service = ContentService::new(reg_v1, repo.clone());
+        let service = ContentService::new(reg_v1, Arc::clone(&repo));
         let record = service
             .create_draft(
                 "articles",
@@ -1018,7 +1018,7 @@ collections:
         schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
             .await
             .unwrap();
-        let service = ContentService::new(reg_v1, repo.clone());
+        let service = ContentService::new(reg_v1, Arc::clone(&repo));
         service
             .create_draft("articles", json!({"title": "Hello", "headline": "Lead"}))
             .await
@@ -1063,7 +1063,7 @@ collections:
         let repo: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
-        let service = ContentService::new(registry, repo.clone());
+        let service = ContentService::new(registry, Arc::clone(&repo));
         let record = service
             .create_draft("articles", json!({"title": "Old"}))
             .await
@@ -1176,7 +1176,7 @@ collections:
         schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
             .await
             .unwrap();
-        let service_v1 = ContentService::new(reg_v1, repo.clone());
+        let service_v1 = ContentService::new(reg_v1, Arc::clone(&repo));
 
         let scheduled = service_v1
             .create_draft("articles", json!({"title": "Later", "summary": "Old"}))
@@ -1217,7 +1217,7 @@ collections:
             .unwrap();
         let _ = fs::remove_dir_all(&dir);
 
-        let service = ContentService::new(reg_v2, repo.clone());
+        let service = ContentService::new(reg_v2, Arc::clone(&repo));
         let trashed_now = repo.read_trashed(&trashed.id).await.unwrap().unwrap();
         assert_eq!(
             trashed_now.record.data["excerpt"], "Kept",
@@ -1265,7 +1265,7 @@ collections:
         schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
             .await
             .unwrap();
-        let service = ContentService::new(reg_v1, repo.clone());
+        let service = ContentService::new(reg_v1, Arc::clone(&repo));
         let total = STAGE_PAGE + 200;
         for index in 0..total {
             service
@@ -1320,7 +1320,7 @@ collections:
         schema_change::check(repo.as_ref(), &registry, yaml, false)
             .await
             .unwrap();
-        let service = ContentService::new(registry.clone(), repo.clone());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&repo));
         let record = service
             .create_draft("articles", json!({"title": "Hello", "views": "42"}))
             .await
@@ -1397,7 +1397,7 @@ collections:
             .await
             .unwrap();
 
-        let service = ContentService::new(reg_v1, repo.clone());
+        let service = ContentService::new(reg_v1, Arc::clone(&repo));
         let record = service
             .create_draft(
                 "articles",

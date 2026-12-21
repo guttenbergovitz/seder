@@ -1031,7 +1031,10 @@ async fn rewrite_record_in(
 /// Writes a translation snapshot inside an open transaction and bumps the record revision,
 /// since translation edits bump it too. `Ok(false)` when the translation is not at
 /// `expected_revision`; nothing is written then.
-#[allow(clippy::too_many_arguments)] // the migration check adds one expectation
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the SQLite implementation; the migration check adds one expectation"
+)]
 async fn rewrite_translation_in(
     transaction: &Transaction<'_>,
     record_id: &str,
@@ -4535,7 +4538,7 @@ mod tests {
         let repo = std::sync::Arc::new(test_repo().await);
         let mut handles = Vec::new();
         for n in 0..16 {
-            let repo = repo.clone();
+            let repo = std::sync::Arc::clone(&repo);
             handles.push(tokio::spawn(async move {
                 repo.create(&CreateRecord {
                     record_type: "articles".into(),
@@ -4664,9 +4667,9 @@ mod tests {
         let mut tasks = Vec::new();
         for attempt in 0..8 {
             let repo = if attempt % 2 == 0 {
-                first.clone()
+                std::sync::Arc::clone(&first)
             } else {
-                second.clone()
+                std::sync::Arc::clone(&second)
             };
             tasks.push(tokio::spawn(async move {
                 repo.create_password_reset(&PasswordReset {
@@ -4713,7 +4716,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let assigner = second.clone();
+            let assigner = std::sync::Arc::clone(&second);
             let assign_slug = slug.clone();
             let assign = tokio::spawn(async move {
                 assigner
@@ -4730,7 +4733,7 @@ mod tests {
                     .await
                     .map_err(|error| error.to_string())
             });
-            let deleter = first.clone();
+            let deleter = std::sync::Arc::clone(&first);
             let delete_slug = slug.clone();
             let delete = tokio::spawn(async move {
                 deleter
@@ -4778,7 +4781,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let writer = second.clone();
+            let writer = std::sync::Arc::clone(&second);
             let id = record.id.clone();
             let write = tokio::spawn(async move {
                 writer
@@ -4793,7 +4796,7 @@ mod tests {
                     .map(drop)
                     .map_err(|error| error.to_string())
             });
-            let purger = first.clone();
+            let purger = std::sync::Arc::clone(&first);
             let id = record.id.clone();
             let purge = tokio::spawn(async move {
                 purger

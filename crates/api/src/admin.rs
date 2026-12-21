@@ -151,18 +151,17 @@ impl AppState {
         self
     }
 
-    #[allow(dead_code)]
     #[cfg(test)]
     pub fn with_preview(mut self, preview: crate::preview_token::PreviewConfig) -> Self {
         self.preview = preview;
         self
     }
     fn replace_schema(&mut self, registry: Arc<Registry>) {
-        let service = Arc::new(self.service.with_registry(registry.clone()));
-        self.graphql_schema = crate::build_schema(registry.clone(), service.clone());
+        let service = Arc::new(self.service.with_registry(Arc::clone(&registry)));
+        self.graphql_schema = crate::build_schema(Arc::clone(&registry), Arc::clone(&service));
         self.registry = Arc::new(editor_registry(&registry));
         if let Some(mirror) = &self.git_mirror {
-            mirror.follow_schema(service.clone(), registry.clone());
+            mirror.follow_schema(Arc::clone(&service), Arc::clone(&registry));
         }
         self.content_registry = registry;
         self.service = service;
@@ -431,7 +430,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             get(ai_settings::page).post(ai_settings::update),
         )
         .route_layer(middleware::from_fn_with_state(
-            state.service.repository().clone(),
+            Arc::clone(state.service.repository()),
             require_authentication,
         ));
 
@@ -458,7 +457,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         router.route(
             "/design-system",
             get(catalogue::page).route_layer(middleware::from_fn_with_state(
-                state.service.repository().clone(),
+                Arc::clone(state.service.repository()),
                 require_authentication,
             )),
         )
@@ -471,10 +470,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             get(settings::page).post(settings::apply),
         )
         .route_layer(middleware::from_fn_with_state(
-            state.service.repository().clone(),
+            Arc::clone(state.service.repository()),
             require_authentication,
         ))
-        .with_state(runtime.clone());
+        .with_state(Arc::clone(&runtime));
     router
         .layer(middleware::from_fn_with_state(runtime, settings::snapshot))
         .merge(settings)

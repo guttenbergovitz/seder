@@ -1191,7 +1191,10 @@ pub(super) fn keep_stored_values(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct input of the write-error page; one shared call path"
+)]
 pub(super) async fn render_write_error(
     state: &AppState,
     record_type: &str,
