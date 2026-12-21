@@ -56,6 +56,9 @@ tasks:
       - |
         cargo clippy --workspace --locked --message-format=short -- -W missing_docs -W clippy::pedantic 2>&1 \
           | sed -nE 's#^crates/([^/]+)/.*: warning: (.*)#\1: \2#p' | sort | uniq -c | sort -rn
+  audit:
+    desc: Check dependency advisories, licences, bans and sources with cargo-deny
+    cmds: [cargo deny check]
   check:
     desc: Run formatting, lint, tests and build checks
     cmds:
