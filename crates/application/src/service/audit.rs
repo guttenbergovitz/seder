@@ -3,7 +3,40 @@
 use crate::*;
 
 impl ContentService {
-    /// Appends an audit event best-effort (ADR 0072).
+    /// Builds an [`AuditEvent`] with a fresh collision-resistant ID suitable for passing
+    /// into a transactional `*_audited` mutation.
+    pub fn build_audit_event(
+        &self,
+        actor_id: Option<&str>,
+        actor_username: &str,
+        action: &str,
+        resource_type: &str,
+        resource_id: &str,
+        details: Value,
+    ) -> Result<AuditEvent, ApplicationError> {
+        // The suffix is random, so two processes or a restart cannot reuse an ID.
+        let mut random = [0_u8; 8];
+        getrandom::fill(&mut random).map_err(|error| {
+            ApplicationError::Storage(format!("failed to generate audit event ID: {error}").into())
+        })?;
+        let now = publication_clock().unwrap_or(0);
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let id = format!("{now:010}-{suffix}");
+        Ok(AuditEvent {
+            id,
+            timestamp: now.to_string(),
+            actor_id: actor_id.map(str::to_owned),
+            actor_username: actor_username.to_owned(),
+            action: action.to_owned(),
+            resource_type: resource_type.to_owned(),
+            resource_id: resource_id.to_owned(),
+            details,
+        })
+    }
+
+    /// Appends an audit event best-effort (ADR 0072). Core content mutations use the
+    /// transactional `*_audited` service methods instead so an audit failure rolls back
+    /// the write.
     pub async fn record_audit(
         &self,
         actor_id: Option<&str>,
@@ -13,24 +46,19 @@ impl ContentService {
         resource_id: &str,
         details: Value,
     ) {
-        // The suffix is random, so two processes or a restart cannot reuse an ID.
-        let mut random = [0_u8; 8];
-        if let Err(error) = getrandom::fill(&mut random) {
-            eprintln!("Warning: audit event not recorded: {error}");
-            return;
-        }
-        let now = publication_clock().unwrap_or(0);
-        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let id = format!("{now:010}-{suffix}");
-        let event = AuditEvent {
-            id,
-            timestamp: now.to_string(),
-            actor_id: actor_id.map(str::to_owned),
-            actor_username: actor_username.to_owned(),
-            action: action.to_owned(),
-            resource_type: resource_type.to_owned(),
-            resource_id: resource_id.to_owned(),
+        let event = match self.build_audit_event(
+            actor_id,
+            actor_username,
+            action,
+            resource_type,
+            resource_id,
             details,
+        ) {
+            Ok(event) => event,
+            Err(error) => {
+                eprintln!("Warning: audit event not recorded: {error}");
+                return;
+            }
         };
         if let Err(error) = self.repository.append_audit_event(&event).await {
             eprintln!("Warning: audit event {} not recorded: {error}", event.id);

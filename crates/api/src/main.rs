@@ -115,6 +115,7 @@ fn validate_server_env() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     switch_from_env("COOKIE_SECURE", true)?;
     switch_from_env("ENABLE_PUBLIC_HTML", true)?;
+    storage::postgres::validate_pool_env()?;
     oidc::OidcConfig::from_env()?;
     Ok(())
 }

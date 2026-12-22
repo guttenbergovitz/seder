@@ -4,16 +4,16 @@ use crate::*;
 
 impl ContentService {
     pub async fn publish(&self, id: &str) -> Result<bool, ApplicationError> {
-        let Some(record) = self
-            .repository
-            .read(id)
-            .await
-            .map_err(ApplicationError::Storage)?
-        else {
-            return Ok(false);
-        };
-        self.publish_snapshot(&record).await?;
-        Ok(true)
+        self.publish_inner(id, None, None).await
+    }
+
+    /// Publishes the record and persists `audit` in the same storage transaction.
+    pub async fn publish_audited(
+        &self,
+        id: &str,
+        audit: &AuditEvent,
+    ) -> Result<bool, ApplicationError> {
+        self.publish_inner(id, None, Some(audit)).await
     }
 
     /// Publishes the draft only if it is still at `expected_revision`. A client that
@@ -23,6 +23,27 @@ impl ContentService {
         id: &str,
         expected_revision: i64,
     ) -> Result<bool, ApplicationError> {
+        self.publish_inner(id, Some(expected_revision), None).await
+    }
+
+    /// Same as [`ContentService::publish_expected`], persisting `audit` in the same
+    /// storage transaction.
+    pub async fn publish_expected_audited(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        audit: &AuditEvent,
+    ) -> Result<bool, ApplicationError> {
+        self.publish_inner(id, Some(expected_revision), Some(audit))
+            .await
+    }
+
+    async fn publish_inner(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+        audit: Option<&AuditEvent>,
+    ) -> Result<bool, ApplicationError> {
         let Some(record) = self
             .repository
             .read(id)
@@ -31,14 +52,33 @@ impl ContentService {
         else {
             return Ok(false);
         };
-        if record.revision != expected_revision {
-            return Err(ApplicationError::PublicationConflict);
+        if let Some(expected) = expected_revision {
+            if record.revision != expected {
+                return Err(ApplicationError::PublicationConflict);
+            }
         }
-        self.publish_snapshot(&record).await?;
+        self.publish_snapshot_inner(&record, audit).await?;
         Ok(true)
     }
 
     pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
+        self.publish_snapshot_inner(record, None).await
+    }
+
+    /// Publishes `record` and persists `audit` in the same storage transaction.
+    pub async fn publish_snapshot_audited(
+        &self,
+        record: &Record,
+        audit: &AuditEvent,
+    ) -> Result<(), ApplicationError> {
+        self.publish_snapshot_inner(record, Some(audit)).await
+    }
+
+    async fn publish_snapshot_inner(
+        &self,
+        record: &Record,
+        audit: Option<&AuditEvent>,
+    ) -> Result<(), ApplicationError> {
         self.ensure_publishable(record).await?;
         let references = self.validate_shape(&record.record_type, &record.data)?;
         self.check_slug_uniqueness(
@@ -52,7 +92,7 @@ impl ContentService {
         let require_approval = self.requires_review(&record.record_type);
         if self
             .repository
-            .publish_checked(
+            .publish_checked_audited(
                 &record.id,
                 Some(record.revision),
                 references,
@@ -65,6 +105,7 @@ impl ContentService {
                 )),
                 outbox,
                 require_approval,
+                audit,
             )
             .await
             .map_err(record_write_error)?
@@ -87,6 +128,24 @@ impl ContentService {
     // ponytail: published hosts that embed an unpublished component omit it;
     // a guard like ADR 0040's deletion check is the upgrade if that matters.
     pub async fn unpublish(&self, id: &str) -> Result<bool, ApplicationError> {
+        self.unpublish_inner(id, None).await
+    }
+
+    /// Same as [`ContentService::unpublish`], persisting `audit` in the same storage
+    /// transaction.
+    pub async fn unpublish_audited(
+        &self,
+        id: &str,
+        audit: &AuditEvent,
+    ) -> Result<bool, ApplicationError> {
+        self.unpublish_inner(id, Some(audit)).await
+    }
+
+    async fn unpublish_inner(
+        &self,
+        id: &str,
+        audit: Option<&AuditEvent>,
+    ) -> Result<bool, ApplicationError> {
         // The event carries the revision being withdrawn. A failed read fails the withdrawal.
         let record_snapshot = self
             .repository
@@ -99,7 +158,7 @@ impl ContentService {
         };
         let unpublished = self
             .repository
-            .unpublish_with_outbox(id, outbox)
+            .unpublish_with_outbox_audited(id, outbox, audit)
             .await
             .map_err(ApplicationError::Storage)?;
         if unpublished {
