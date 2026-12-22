@@ -3757,6 +3757,228 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    async fn export_roles_snapshot(
+        &self,
+    ) -> Result<Vec<(RoleDefinition, Vec<RolePermission>)>, Box<dyn Error + Send + Sync>> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let roles: Vec<RoleDefinition> = {
+                let mut stmt = tx.prepare(
+                    "SELECT slug, name, description, is_system, is_admin, created_at, updated_at
+                     FROM roles
+                     ORDER BY slug ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(RoleDefinition {
+                        slug: row.get(0)?,
+                        name: row.get(1)?,
+                        description: row.get(2)?,
+                        is_system: row.get::<_, i64>(3)? != 0,
+                        is_admin: row.get::<_, i64>(4)? != 0,
+                        created_at: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let all_perms: Vec<RolePermission> = {
+                let mut stmt = tx.prepare(
+                    "SELECT role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, approve_scope, request_review_scope, field_rules
+                     FROM role_permissions
+                     ORDER BY role_slug ASC, record_type ASC",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    let rules_json: String = row.get(9)?;
+                    let field_rules: BTreeMap<String, FieldAccess> =
+                        serde_json::from_str(&rules_json).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                9,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                    Ok(RolePermission {
+                        role_slug: row.get(0)?,
+                        record_type: row.get(1)?,
+                        create_scope: AccessScope::parse(&row.get::<_, String>(2)?)
+                            .unwrap_or_default(),
+                        read_scope: AccessScope::parse(&row.get::<_, String>(3)?)
+                            .unwrap_or_default(),
+                        update_scope: AccessScope::parse(&row.get::<_, String>(4)?)
+                            .unwrap_or_default(),
+                        delete_scope: AccessScope::parse(&row.get::<_, String>(5)?)
+                            .unwrap_or_default(),
+                        publish_scope: AccessScope::parse(&row.get::<_, String>(6)?)
+                            .unwrap_or_default(),
+                        approve_scope: AccessScope::parse(&row.get::<_, String>(7)?)
+                            .unwrap_or_default(),
+                        request_review_scope: AccessScope::parse(&row.get::<_, String>(8)?)
+                            .unwrap_or_default(),
+                        field_rules,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut by_role: HashMap<String, Vec<RolePermission>> = HashMap::new();
+            for perm in all_perms {
+                by_role.entry(perm.role_slug.clone()).or_default().push(perm);
+            }
+            let out = roles
+                .into_iter()
+                .map(|role| {
+                    let perms = by_role.remove(&role.slug).unwrap_or_default();
+                    (role, perms)
+                })
+                .collect();
+            Ok::<_, Box<dyn Error + Send + Sync>>(out)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn apply_roles_bundle(
+        &self,
+        roles: &[RoleDefinition],
+        permissions: &[RolePermission],
+        prune_permissions: &[(String, String)],
+        prune_roles: &[String],
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let conn = Arc::clone(&self.conn);
+        let roles = roles.to_vec();
+        let permissions = permissions.to_vec();
+        let prune_permissions = prune_permissions.to_vec();
+        let prune_roles = prune_roles.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for role in &roles {
+                let slug = role.slug.trim().to_ascii_lowercase();
+                let existing_system: Option<i64> = tx
+                    .query_row(
+                        "SELECT is_system FROM roles WHERE slug = ?1",
+                        [&slug],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if existing_system.is_some_and(|v| v != 0) || role.is_system || role.is_admin {
+                    return Err(Box::new(AuthError::SystemRoleImmutable(slug))
+                        as Box<dyn Error + Send + Sync>);
+                }
+                tx.execute(
+                    "INSERT INTO roles (slug, name, description, is_system, is_admin, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 0, 0, ?4, ?5)
+                     ON CONFLICT(slug) DO UPDATE SET
+                        name = excluded.name,
+                        description = excluded.description,
+                        updated_at = excluded.updated_at",
+                    params![&slug, &role.name, &role.description, &role.created_at, &role.updated_at],
+                )?;
+            }
+            for perm in &permissions {
+                let role_slug = perm.role_slug.trim().to_ascii_lowercase();
+                let role_row: Option<i64> = tx
+                    .query_row(
+                        "SELECT is_system FROM roles WHERE slug = ?1",
+                        [&role_slug],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match role_row {
+                    None => {
+                        return Err(format!(
+                            "cannot grant permission on missing role '{role_slug}'"
+                        )
+                        .into());
+                    }
+                    Some(v) if v != 0 => {
+                        return Err(Box::new(AuthError::SystemRoleImmutable(role_slug)));
+                    }
+                    Some(_) => {}
+                }
+                let rules_json = serde_json::to_string(&perm.field_rules)?;
+                tx.execute(
+                    "INSERT INTO role_permissions
+                        (role_slug, record_type, create_scope, read_scope, update_scope, delete_scope, publish_scope, approve_scope, request_review_scope, field_rules)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(role_slug, record_type) DO UPDATE SET
+                        create_scope = excluded.create_scope,
+                        read_scope = excluded.read_scope,
+                        update_scope = excluded.update_scope,
+                        delete_scope = excluded.delete_scope,
+                        publish_scope = excluded.publish_scope,
+                        approve_scope = excluded.approve_scope,
+                        request_review_scope = excluded.request_review_scope,
+                        field_rules = excluded.field_rules",
+                    params![
+                        &role_slug,
+                        &perm.record_type,
+                        perm.create_scope.as_str(),
+                        perm.read_scope.as_str(),
+                        perm.update_scope.as_str(),
+                        perm.delete_scope.as_str(),
+                        perm.publish_scope.as_str(),
+                        perm.approve_scope.as_str(),
+                        perm.request_review_scope.as_str(),
+                        &rules_json,
+                    ],
+                )?;
+            }
+            for (role_slug, record_type) in &prune_permissions {
+                let role_slug = role_slug.trim().to_ascii_lowercase();
+                let is_system: Option<i64> = tx
+                    .query_row(
+                        "SELECT is_system FROM roles WHERE slug = ?1",
+                        [&role_slug],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if is_system.is_some_and(|v| v != 0) {
+                    return Err(Box::new(AuthError::SystemRoleImmutable(role_slug)));
+                }
+                tx.execute(
+                    "DELETE FROM role_permissions WHERE role_slug = ?1 AND record_type = ?2",
+                    params![&role_slug, record_type],
+                )?;
+            }
+            for slug in &prune_roles {
+                let slug = slug.trim().to_ascii_lowercase();
+                let is_system: Option<i64> = tx
+                    .query_row(
+                        "SELECT is_system FROM roles WHERE slug = ?1",
+                        [&slug],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(is_system) = is_system else {
+                    continue;
+                };
+                if is_system != 0 {
+                    return Err(Box::new(AuthError::SystemRoleImmutable(slug)));
+                }
+                let assigned: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM users WHERE role = ?1",
+                    [&slug],
+                    |row| row.get(0),
+                )?;
+                if assigned > 0 {
+                    return Err(Box::new(AuthError::RoleInUse(slug)));
+                }
+                tx.execute("DELETE FROM role_permissions WHERE role_slug = ?1", [&slug])?;
+                tx.execute("DELETE FROM roles WHERE slug = ?1", [&slug])?;
+            }
+            tx.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     async fn list_translations(
         &self,
         record_id: &str,
@@ -4806,6 +5028,284 @@ impl Repository for SqliteRepository {
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn apply_content_bundle(
+        &self,
+        records: &[crate::ImportBundleRecord],
+        prune_ids: &[String],
+    ) -> Result<crate::ImportBundleOutcome, Box<dyn Error + Send + Sync>> {
+        let records = records.to_vec();
+        let prune_ids = prune_ids.to_vec();
+        let now = Self::now()?;
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut outcome = crate::ImportBundleOutcome::default();
+            let mut all_references: Vec<RelationReference> = Vec::new();
+            let mut pending_claims: Vec<(
+                String,
+                &'static str,
+                Option<String>,
+                Vec<SlugClaim>,
+                Vec<SlugClaim>,
+            )> = Vec::new();
+
+            for item in &records {
+                let existing: Option<(String, i64, Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT type, revision, first_published_at, deleted_at FROM records WHERE id = ?1",
+                        params![&item.id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                let (record_id, base_revision, existing_first_pub) = match existing {
+                    Some((_, _, _, Some(_))) => {
+                        return Err(format!(
+                            "import record id '{}' is held by a trashed record; restore or purge it first",
+                            item.id
+                        )
+                        .into());
+                    }
+                    Some((existing_type, rev, first_pub, None)) => {
+                        if existing_type != item.record_type {
+                            return Err(format!(
+                                "record '{}' is a '{}' here but the import declares '{}'",
+                                item.id, existing_type, item.record_type
+                            )
+                            .into());
+                        }
+                        (item.id.clone(), Some(rev), first_pub)
+                    }
+                    None => {
+                        if item.singleton {
+                            let existing_singleton: Option<(String, i64, Option<String>)> = tx
+                                .query_row(
+                                    "SELECT id, revision, first_published_at FROM records
+                                     WHERE type = ?1 AND deleted_at IS NULL LIMIT 1",
+                                    params![&item.record_type],
+                                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                                )
+                                .optional()?;
+                            if let Some((sid, srev, sfirst)) = existing_singleton {
+                                (sid, Some(srev), sfirst)
+                            } else {
+                                (item.id.clone(), None, None)
+                            }
+                        } else {
+                            (item.id.clone(), None, None)
+                        }
+                    }
+                };
+
+                let draft_json = serde_json::to_string(&item.draft_data)?;
+                let distinct_pub_json = if item.published {
+                    item.published_data
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?
+                } else {
+                    None
+                };
+
+                let (final_rev, pub_rev): (i64, Option<i64>) = match (base_revision, item.published, &distinct_pub_json) {
+                    (None, true, Some(_)) => (2, Some(1)),
+                    (None, true, None) => (1, Some(1)),
+                    (None, false, _) => (1, None),
+                    (Some(rev), true, Some(_)) => (rev + 2, Some(rev + 1)),
+                    (Some(rev), true, None) => (rev + 1, Some(rev + 1)),
+                    (Some(rev), false, _) => (rev + 1, None),
+                };
+                let first_pub = if item.published {
+                    Some(existing_first_pub.unwrap_or_else(|| now.clone()))
+                } else {
+                    existing_first_pub
+                };
+                let last_pub = if item.published { Some(now.clone()) } else { None };
+
+                if base_revision.is_none() {
+                    tx.execute(
+                        "INSERT INTO records
+                            (id, type, data, created_at, updated_at, locale, base_id, revision, published_revision, first_published_at, last_published_at, created_by)
+                         VALUES (?1, ?2, ?3, ?4, ?4, ?5, NULL, ?6, ?7, ?8, ?9, NULL)",
+                        params![
+                            &record_id,
+                            &item.record_type,
+                            &draft_json,
+                            &now,
+                            &item.locale,
+                            final_rev,
+                            pub_rev,
+                            &first_pub,
+                            &last_pub,
+                        ],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE records
+                         SET data = ?1, updated_at = ?2, locale = COALESCE(?3, locale),
+                             revision = ?4, published_revision = ?5,
+                             first_published_at = COALESCE(?6, first_published_at),
+                             last_published_at = CASE WHEN ?7 IS NOT NULL THEN ?7 ELSE last_published_at END
+                         WHERE id = ?8",
+                        params![
+                            &draft_json,
+                            &now,
+                            &item.locale,
+                            final_rev,
+                            pub_rev,
+                            &first_pub,
+                            &last_pub,
+                            &record_id,
+                        ],
+                    )?;
+                }
+
+                if let (Some(p_rev), Some(p_json)) = (pub_rev, &distinct_pub_json) {
+                    tx.execute(
+                        "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![&record_id, p_rev, p_json, &now],
+                    )?;
+                    write_revision_references(&tx, &record_id, p_rev, &item.published_references)?;
+                    all_references.extend(item.published_references.iter().cloned());
+                }
+                tx.execute(
+                    "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![&record_id, final_rev, &draft_json, &now],
+                )?;
+                write_revision_references(&tx, &record_id, final_rev, &item.draft_references)?;
+                all_references.extend(item.draft_references.iter().cloned());
+
+                // Clear record-scoped claims now; new claims are written after all records & prunes.
+                tx.execute(
+                    "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'record'",
+                    params![&record_id],
+                )?;
+                pending_claims.push((
+                    record_id.clone(),
+                    "record",
+                    None,
+                    item.draft_claims.clone(),
+                    if item.published {
+                        item.published_claims.clone()
+                    } else {
+                        Vec::new()
+                    },
+                ));
+
+                for tr in &item.translations {
+                    let tr_draft_json = serde_json::to_string(&tr.draft_data)?;
+                    let tr_pub_json = if tr.published {
+                        Some(match &tr.published_data {
+                            Some(val) => serde_json::to_string(val)?,
+                            None => tr_draft_json.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    let existing_tr_rev: Option<i64> = tx
+                        .query_row(
+                            "SELECT revision FROM record_translations WHERE record_id = ?1 AND locale = ?2",
+                            params![&record_id, &tr.locale],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let next_tr_rev = existing_tr_rev.map_or(1, |r| r + 1);
+                    let tr_pub_rev = tr.published.then_some(next_tr_rev);
+                    tx.execute(
+                        "INSERT INTO record_translations
+                            (record_id, locale, data, revision, published_revision, published_data, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(record_id, locale) DO UPDATE SET
+                            data = excluded.data,
+                            revision = excluded.revision,
+                            published_revision = excluded.published_revision,
+                            published_data = excluded.published_data,
+                            updated_at = excluded.updated_at",
+                        params![
+                            &record_id,
+                            &tr.locale,
+                            &tr_draft_json,
+                            next_tr_rev,
+                            tr_pub_rev,
+                            &tr_pub_json,
+                            &now,
+                        ],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
+                        params![&record_id, &tr.locale],
+                    )?;
+                    pending_claims.push((
+                        record_id.clone(),
+                        "translation",
+                        Some(tr.locale.clone()),
+                        tr.draft_claims.clone(),
+                        if tr.published {
+                            tr.published_claims.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    ));
+                    outcome.translations_written += 1;
+                }
+
+                outcome.records_written += 1;
+                if item.published {
+                    outcome.records_published += 1;
+                }
+            }
+
+            for prune_id in &prune_ids {
+                let changed = tx.execute(
+                    &format!(
+                        "UPDATE records SET deleted_at = ?2, deleted_by = NULL, published_revision = NULL, {}
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                        schedule::CLEAR
+                    ),
+                    params![prune_id, &now],
+                )?;
+                if changed > 0 {
+                    tx.execute(
+                        "UPDATE record_translations SET published_revision = NULL, published_data = NULL
+                         WHERE record_id = ?1",
+                        params![prune_id],
+                    )?;
+                    tx.execute("DELETE FROM record_reviews WHERE record_id = ?1", params![prune_id])?;
+                    tx.execute(
+                        "DELETE FROM slug_claims WHERE record_id = ?1 AND (scope = 'record' OR source = 'published')",
+                        params![prune_id],
+                    )?;
+                    outcome.records_pruned += 1;
+                }
+            }
+
+            // Check every relation target after all records exist and pruned records are trashed.
+            check_relation_targets(&tx, all_references)?;
+
+            // Write every slug claim atomically; any conflict rolls back the whole bundle.
+            for (record_id, scope, locale, draft_claims, published_claims) in &pending_claims {
+                write_slug_claims(&tx, record_id, scope, locale.as_deref(), "draft", draft_claims)?;
+                write_slug_claims(
+                    &tx,
+                    record_id,
+                    scope,
+                    locale.as_deref(),
+                    "published",
+                    published_claims,
+                )?;
+            }
+
+            tx.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(outcome)
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -5960,6 +6460,18 @@ mod slug_claims_tests {
     async fn migration_lock_and_single_revision_bump_with_claims() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_migration_lock_and_single_bump(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn roles_bundle_applies_atomically_and_exports_snapshot() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_roles_bundle_atomicity_and_snapshot(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn content_bundle_applies_atomically_in_one_transaction() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_content_bundle_atomicity(&repo).await;
     }
 
     #[tokio::test]

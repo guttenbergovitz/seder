@@ -624,6 +624,44 @@ pub struct WebhookDelivery {
     pub updated_at: i64,
 }
 
+/// One translation entry in a transactional content bundle import (`seder content import`).
+#[derive(Debug, Clone)]
+pub struct ImportBundleTranslation {
+    pub locale: String,
+    pub draft_data: Value,
+    pub draft_claims: Vec<SlugClaim>,
+    pub published: bool,
+    pub published_data: Option<Value>,
+    pub published_claims: Vec<SlugClaim>,
+}
+
+/// One record entry in a transactional content bundle import (`seder content import`).
+#[derive(Debug, Clone)]
+pub struct ImportBundleRecord {
+    pub id: String,
+    pub record_type: String,
+    pub locale: Option<String>,
+    pub draft_data: Value,
+    pub draft_references: Vec<RelationReference>,
+    pub draft_claims: Vec<SlugClaim>,
+    pub published: bool,
+    /// When `published` is true and the live snapshot differs from `draft_data`.
+    pub published_data: Option<Value>,
+    pub published_references: Vec<RelationReference>,
+    pub published_claims: Vec<SlugClaim>,
+    pub translations: Vec<ImportBundleTranslation>,
+    pub singleton: bool,
+}
+
+/// Counts returned by [`Repository::apply_content_bundle`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportBundleOutcome {
+    pub records_written: usize,
+    pub records_published: usize,
+    pub translations_written: usize,
+    pub records_pruned: usize,
+}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
     async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
@@ -1111,6 +1149,20 @@ pub trait Repository: Send + Sync {
         role_slug: &str,
         record_type: &str,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Reads all roles and their permissions in a single consistent snapshot transaction.
+    async fn export_roles_snapshot(
+        &self,
+    ) -> Result<Vec<(RoleDefinition, Vec<RolePermission>)>, Box<dyn Error + Send + Sync>>;
+    /// Applies a roles bundle (upserts + optional permission/role prunes) in one transaction.
+    /// Refuses modifying or pruning system roles and pruning roles still assigned to users;
+    /// any failure rolls back the entire bundle.
+    async fn apply_roles_bundle(
+        &self,
+        roles: &[RoleDefinition],
+        permissions: &[RolePermission],
+        prune_permissions: &[(String, String)],
+        prune_roles: &[String],
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
     async fn list_translations(
         &self,
         record_id: &str,
@@ -1283,6 +1335,14 @@ pub trait Repository: Send + Sync {
         draft: &Value,
         published: Option<&Value>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Applies a content import bundle (record creates/updates, publication snapshots,
+    /// translations, relation checks, optional prunes, and slug claims) in one transaction.
+    /// Any error on any item rolls back the entire bundle.
+    async fn apply_content_bundle(
+        &self,
+        records: &[ImportBundleRecord],
+        prune_ids: &[String],
+    ) -> Result<ImportBundleOutcome, Box<dyn Error + Send + Sync>>;
     /// Distinct `record_type` keys present among non-trashed records, sorted ascending.
     async fn list_record_types(&self) -> Result<Vec<String>, Box<dyn Error + Send + Sync>>;
     /// Every persisted row in `slug_claims`, sorted deterministically for offline verification.
@@ -3571,4 +3631,249 @@ pub(crate) async fn verify_migration_lock_and_single_bump(repo: &dyn Repository)
         3,
         "expected 3 updated slug claims: {claims:?}"
     );
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_roles_bundle_atomicity_and_snapshot(repo: &dyn Repository) {
+    let custom_role = |slug: &str, name: &str| RoleDefinition {
+        slug: slug.into(),
+        name: name.into(),
+        description: String::new(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    };
+    let perm = |role_slug: &str, record_type: &str| RolePermission {
+        role_slug: role_slug.into(),
+        record_type: record_type.into(),
+        create_scope: AccessScope::All,
+        read_scope: AccessScope::All,
+        update_scope: AccessScope::Own,
+        delete_scope: AccessScope::None,
+        publish_scope: AccessScope::None,
+        approve_scope: AccessScope::None,
+        request_review_scope: AccessScope::None,
+        field_rules: std::collections::BTreeMap::new(),
+    };
+
+    // 1. Failure on the last permission (unknown role slug) rolls back the entire bundle.
+    let bad = repo
+        .apply_roles_bundle(
+            &[custom_role("writer", "Writer")],
+            &[perm("writer", "articles"), perm("ghost_role", "articles")],
+            &[],
+            &[],
+        )
+        .await;
+    assert!(bad.is_err(), "unknown role permission must fail the bundle");
+    assert!(
+        repo.get_role("writer").await.unwrap().is_none(),
+        "rolled-back bundle must not leave 'writer' behind"
+    );
+
+    // 2. Attempting to overwrite a system role ('editor') rolls back the entire bundle.
+    let sys_attempt = repo
+        .apply_roles_bundle(
+            &[
+                custom_role("writer", "Writer"),
+                custom_role("editor", "Hijacked Editor"),
+            ],
+            &[],
+            &[],
+            &[],
+        )
+        .await;
+    assert!(
+        sys_attempt.is_err(),
+        "mutating built-in system role must fail"
+    );
+    assert!(repo.get_role("writer").await.unwrap().is_none());
+
+    // 3. Valid bundle commits atomically, and snapshot export reads roles + permissions together.
+    repo.apply_roles_bundle(
+        &[custom_role("writer", "Writer"), custom_role("old", "Old")],
+        &[
+            perm("writer", "articles"),
+            perm("writer", "pages"),
+            perm("old", "articles"),
+        ],
+        &[],
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let snap = repo.export_roles_snapshot().await.unwrap();
+    let writer_snap = snap.iter().find(|(r, _)| r.slug == "writer").unwrap();
+    assert_eq!(writer_snap.1.len(), 2);
+
+    // 4. Prune revokes omitted permissions and omitted custom roles in one transaction.
+    repo.apply_roles_bundle(
+        &[custom_role("writer", "Writer Updated")],
+        &[perm("writer", "articles")],
+        &[("writer".into(), "pages".into())],
+        &["old".into()],
+    )
+    .await
+    .unwrap();
+    assert!(repo.get_role("old").await.unwrap().is_none());
+    let writer_perms = repo.list_role_permissions("writer").await.unwrap();
+    assert_eq!(writer_perms.len(), 1);
+    assert_eq!(writer_perms[0].record_type, "articles");
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_content_bundle_atomicity(repo: &dyn Repository) {
+    use serde_json::json;
+
+    // 1. Failure on the last item (dangling relation target) rolls back the entire bundle.
+    let bad_bundle = vec![
+        ImportBundleRecord {
+            id: "rec-ok".into(),
+            record_type: "articles".into(),
+            locale: None,
+            draft_data: json!({"title": "First", "slug": "first"}),
+            draft_references: Vec::new(),
+            draft_claims: vec![SlugClaim {
+                scope: ClaimScope::Record,
+                field: "slug".into(),
+                locale: String::new(),
+                value: "first".into(),
+                source: ClaimSource::Draft,
+            }],
+            published: true,
+            published_data: None,
+            published_references: Vec::new(),
+            published_claims: vec![SlugClaim {
+                scope: ClaimScope::Record,
+                field: "slug".into(),
+                locale: String::new(),
+                value: "first".into(),
+                source: ClaimSource::Published,
+            }],
+            translations: Vec::new(),
+            singleton: false,
+        },
+        ImportBundleRecord {
+            id: "rec-bad".into(),
+            record_type: "articles".into(),
+            locale: None,
+            draft_data: json!({"title": "Second", "author": "missing-author"}),
+            draft_references: vec![RelationReference {
+                path: "author".into(),
+                target_type: "authors".into(),
+                target_id: "missing-author".into(),
+                filter: serde_json::Map::new(),
+            }],
+            draft_claims: Vec::new(),
+            published: false,
+            published_data: None,
+            published_references: Vec::new(),
+            published_claims: Vec::new(),
+            translations: Vec::new(),
+            singleton: false,
+        },
+    ];
+    let err = repo.apply_content_bundle(&bad_bundle, &[]).await;
+    assert!(
+        err.is_err(),
+        "broken relation on last item must fail bundle"
+    );
+    assert!(
+        repo.read("rec-ok").await.unwrap().is_none(),
+        "first item must be rolled back when last item fails"
+    );
+    assert!(repo.list_slug_claims().await.unwrap().is_empty());
+
+    // 2. Valid bundle with forward relation + translation + draft/published split commits atomically.
+    let good_bundle = vec![
+        ImportBundleRecord {
+            id: "article-1".into(),
+            record_type: "articles".into(),
+            locale: None,
+            draft_data: json!({"title": "Draft title", "slug": "draft-slug", "author": "author-1"}),
+            draft_references: vec![RelationReference {
+                path: "author".into(),
+                target_type: "authors".into(),
+                target_id: "author-1".into(),
+                filter: serde_json::Map::new(),
+            }],
+            draft_claims: vec![SlugClaim {
+                scope: ClaimScope::Record,
+                field: "slug".into(),
+                locale: String::new(),
+                value: "draft-slug".into(),
+                source: ClaimSource::Draft,
+            }],
+            published: true,
+            published_data: Some(
+                json!({"title": "Live title", "slug": "live-slug", "author": "author-1"}),
+            ),
+            published_references: vec![RelationReference {
+                path: "author".into(),
+                target_type: "authors".into(),
+                target_id: "author-1".into(),
+                filter: serde_json::Map::new(),
+            }],
+            published_claims: vec![SlugClaim {
+                scope: ClaimScope::Record,
+                field: "slug".into(),
+                locale: String::new(),
+                value: "live-slug".into(),
+                source: ClaimSource::Published,
+            }],
+            translations: vec![ImportBundleTranslation {
+                locale: "pl".into(),
+                draft_data: json!({"title": "Szkic", "slug": "szkic"}),
+                draft_claims: vec![SlugClaim {
+                    scope: ClaimScope::Translation,
+                    field: "slug".into(),
+                    locale: "pl".into(),
+                    value: "szkic".into(),
+                    source: ClaimSource::Draft,
+                }],
+                published: true,
+                published_data: None,
+                published_claims: vec![SlugClaim {
+                    scope: ClaimScope::Translation,
+                    field: "slug".into(),
+                    locale: "pl".into(),
+                    value: "szkic".into(),
+                    source: ClaimSource::Published,
+                }],
+            }],
+            singleton: false,
+        },
+        ImportBundleRecord {
+            id: "author-1".into(),
+            record_type: "authors".into(),
+            locale: None,
+            draft_data: json!({"name": "Ada"}),
+            draft_references: Vec::new(),
+            draft_claims: Vec::new(),
+            published: true,
+            published_data: None,
+            published_references: Vec::new(),
+            published_claims: Vec::new(),
+            translations: Vec::new(),
+            singleton: false,
+        },
+    ];
+    let outcome = repo.apply_content_bundle(&good_bundle, &[]).await.unwrap();
+    assert_eq!(outcome.records_written, 2);
+    assert_eq!(outcome.records_published, 2);
+    assert_eq!(outcome.translations_written, 1);
+
+    let draft = repo.read("article-1").await.unwrap().unwrap();
+    let live = repo.read_published("article-1").await.unwrap().unwrap();
+    assert_eq!(draft.data["title"], "Draft title");
+    assert_eq!(live.data["title"], "Live title");
+    let tr = repo
+        .get_translation("article-1", "pl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tr.data["title"], "Szkic");
+    assert!(tr.published_data.is_some());
 }
