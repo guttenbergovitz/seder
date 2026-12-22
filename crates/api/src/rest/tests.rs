@@ -914,8 +914,8 @@ collections:
     assert_eq!(status, StatusCode::CREATED);
     let id = created["id"].as_str().unwrap().to_string();
 
-    // 2. Read draft returns ETag "1".
-    let (status, headers, _) = send_json(
+    // 2. Read draft returns revision 1 in body and a strong body-hash ETag.
+    let (status, headers, draft_body) = send_json(
         &app,
         Request::builder()
             .uri(format!("/api/v1/content/press_releases/{id}?draft=true"))
@@ -925,7 +925,12 @@ collections:
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers.get(header::ETAG).unwrap(), "\"1\"");
+    assert_eq!(draft_body["revision"], 1);
+    let draft_etag = headers.get(header::ETAG).unwrap().to_str().unwrap();
+    assert!(
+        draft_etag.starts_with('"') && draft_etag.ends_with('"') && draft_etag.len() == 66,
+        "draft ETag should be a quoted SHA-256 body digest, got {draft_etag}"
+    );
 
     // 3. Optimistic concurrency: stale If-Match "99" fails with 409 Conflict; matching "1" succeeds -> rev 2.
     let (status, _, _) = send_json(
@@ -2593,7 +2598,7 @@ async fn publication_schedule_rest_contract() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "body: {created}");
     let id = created["id"].as_str().unwrap().to_string();
-    let (_, draft_headers, _) = send_json(
+    let (_, _, draft_body) = send_json(
         &app,
         Request::builder()
             .uri(format!("/api/v1/content/articles/{id}?draft=true"))
@@ -2602,12 +2607,9 @@ async fn publication_schedule_rest_contract() {
             .unwrap(),
     )
     .await;
-    let revision: i64 = draft_headers
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim_matches('"'))
-        .and_then(|value| value.parse().ok())
-        .expect("draft revision in ETag");
+    let revision: i64 = draft_body["revision"]
+        .as_i64()
+        .expect("draft revision in response body");
     let schedule_uri = format!("/api/v1/content/articles/{id}/schedule");
 
     let (status, _, current) = send_json(
@@ -3906,10 +3908,7 @@ async fn refused_on_gated_routes(
     published: bool,
     own_create: bool,
 ) -> Vec<String> {
-    let public_reads = [
-        "GET /api/v1/content/articles?draft=true",
-        "GET /api/v1/content/articles/by-slug/secret-title",
-    ];
+    let public_reads = ["GET /api/v1/content/articles/by-slug/secret-title"];
     let mut failures = Vec::new();
     for (method, uri, body) in gated_content_routes(id) {
         let response = app
@@ -3928,10 +3927,14 @@ async fn refused_on_gated_routes(
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let public_read = public_reads.contains(&format!("{method} {uri}").as_str());
+        let own_draft_list =
+            own_create && method == "GET" && uri == "/api/v1/content/articles?draft=true";
         let leaked =
             String::from_utf8_lossy(&bytes).contains("Secret Title") && !(public_read && published);
         let expected_ok = if public_read {
             status.is_success() || status == StatusCode::NOT_FOUND
+        } else if own_draft_list {
+            status == StatusCode::OK
         } else if own_create && method == "POST" && uri == "/api/v1/content/articles" {
             status == StatusCode::CREATED
         } else {
@@ -4801,5 +4804,668 @@ async fn api_errors_are_problem_json_with_a_stable_code() {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], expected_code, "{uri}: {body}");
         assert_eq!(body["status"], expected_status.as_u16(), "{uri}: {body}");
+    }
+}
+
+/// Contract test (ADR 0094, `seder-gri.12`): every route declared in `rest::router()` is
+/// represented in `/api/v1/openapi.json` with accurate defaults, required fields, and
+/// matching live envelopes.
+#[tokio::test]
+async fn openapi_spec_covers_every_rest_route_and_matches_live_envelopes() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+      slug: { type: slug, uses: title }
+singletons:
+  site:
+    name: Site
+    singular_name: Site
+    fields:
+      brand: { type: text, required: true }
+forms:
+  contact:
+    name: Contact
+    fields:
+      email: { type: email, required: true }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let (app, editor_tok) = app_with_editor(registry, repo, service).await;
+
+    let (status, _, spec) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/openapi.json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(spec["openapi"], "3.1.0");
+
+    // Verify every route pattern in `rest.rs::router()` is covered in OpenAPI paths.
+    let rest_src = include_str!("../rest.rs");
+    let paths = spec["paths"].as_object().unwrap();
+    for line in rest_src.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix(".route(\"") else {
+            continue;
+        };
+        let Some((route, _)) = rest.split_once('"') else {
+            continue;
+        };
+        let concrete = format!(
+            "/api/v1{}",
+            route
+                .replace(
+                    "{record_type}",
+                    if route.starts_with("/singletons") {
+                        "site"
+                    } else {
+                        "articles"
+                    }
+                )
+                .replace("{form_key}", "contact")
+        );
+        assert!(
+            paths.contains_key(&concrete),
+            "OpenAPI spec is missing REST route '{route}' (expected path '{concrete}')"
+        );
+    }
+
+    // Verify key contract invariants in schemas and parameters.
+    let problem_req = spec["components"]["schemas"]["SederProblemDetails"]["required"]
+        .as_array()
+        .unwrap();
+    assert!(problem_req.iter().any(|v| v == "code"));
+    let envelope_req = spec["components"]["schemas"]["SederRecordEnvelope"]["required"]
+        .as_array()
+        .unwrap();
+    assert!(envelope_req.iter().any(|v| v == "revision"));
+
+    let list_get = &spec["paths"]["/api/v1/content/articles"]["get"];
+    let limit_param = list_get["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "limit")
+        .unwrap();
+    assert_eq!(limit_param["schema"]["default"], 10);
+    assert_eq!(limit_param["schema"]["minimum"], 1);
+    assert_eq!(limit_param["schema"]["maximum"], 100);
+    let meta_req = list_get["responses"]["200"]["content"]["application/json"]["schema"]
+        ["properties"]["meta"]["required"]
+        .as_array()
+        .unwrap();
+    assert!(meta_req.iter().any(|v| v == "has_next"));
+
+    // Verify live POST + GET + 400 responses contain every required OpenAPI field.
+    let (status, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"data":{"title":"Spec Check"},"publish":true}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    for field in envelope_req {
+        let key = field.as_str().unwrap();
+        assert!(
+            created.get(key).is_some(),
+            "live record missing OpenAPI required field '{key}': {created}"
+        );
+    }
+
+    let (status, _, bad) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=999")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for field in problem_req {
+        let key = field.as_str().unwrap();
+        assert!(
+            bad.get(key).is_some(),
+            "live problem missing OpenAPI required field '{key}': {bad}"
+        );
+    }
+}
+
+async fn app_with_editor(
+    registry: Arc<Registry>,
+    repo: Arc<dyn storage::Repository>,
+    service: Arc<application::ContentService>,
+) -> (Router, String) {
+    let editor = User {
+        id: "u-editor-contract".into(),
+        username: "contract_editor".into(),
+        email: None,
+        role: Role::Editor,
+        active: true,
+        password_hash: "unused".into(),
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    };
+    repo.create_user(&editor).await.unwrap();
+    let (_, raw) = auth::create_user_api_token(repo.as_ref(), &editor.id, "rest")
+        .await
+        .unwrap();
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(service, registry, gql, None, None, PathBuf::new(), false);
+    let app = auth_router(state, false);
+    (app, raw)
+}
+
+/// Contract tests for `seder-gri.3`, `seder-gri.11`, `seder-gri.14`, `seder-gri.15`,
+/// `seder-gri.16`, `seder-gri.17`, and `seder-gri.13` (ADR 0094).
+#[tokio::test]
+async fn api_contract_etags_idempotency_write_parity_locale_matrix_and_query_params() {
+    let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl, de, fr]
+  fallbacks:
+    fr: [de, en]
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    localisation:
+      mode: shared
+    fields:
+      name: { type: text, required: true }
+      slug: { type: slug, uses: name }
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+      fallback: chain
+      public_fallback: chain
+    fields:
+      title: { type: text, required: true, localized: true }
+      subtitle: { type: text, localized: true }
+      slug: { type: slug, uses: title, localized: true }
+      secret_note: { type: text }
+      author: { type: relation, to: authors }
+webhooks:
+  - name: hook
+    url: https://example.invalid/hook
+    events: [record.published]
+    secret: test-secret
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let (app, editor_tok) = app_with_editor(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+        Arc::clone(&service),
+    )
+    .await;
+
+    // Create a second role that hides `secret_note` to verify role-sensitive draft ETags.
+    repo.upsert_role(storage::RoleDefinition {
+        slug: "limited".into(),
+        name: "Limited".into(),
+        description: "Cannot see secret_note".into(),
+        is_system: false,
+        is_admin: false,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    })
+    .await
+    .unwrap();
+    repo.upsert_role_permission(storage::RolePermission {
+        role_slug: "limited".into(),
+        record_type: "articles".into(),
+        read_scope: storage::AccessScope::All,
+        create_scope: storage::AccessScope::None,
+        update_scope: storage::AccessScope::None,
+        publish_scope: storage::AccessScope::None,
+        delete_scope: storage::AccessScope::None,
+        approve_scope: storage::AccessScope::None,
+        request_review_scope: storage::AccessScope::None,
+        field_rules: std::collections::BTreeMap::from([(
+            "secret_note".into(),
+            storage::FieldAccess::Hidden,
+        )]),
+    })
+    .await
+    .unwrap();
+    repo.create_user(&User {
+        id: "u-limited".into(),
+        username: "limited_reader".into(),
+        email: None,
+        role: Role::Custom("limited".into()),
+        active: true,
+        password_hash: "unused".into(),
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    })
+    .await
+    .unwrap();
+    let (_, limited_tok) = auth::create_user_api_token(repo.as_ref(), "u-limited", "rest")
+        .await
+        .unwrap();
+
+    // Create an author (shared mode) + publish.
+    let (status, _, author) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/authors")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"data":{"name":"Ada","slug":"ada"},"publish":true}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let author_id = author["id"].as_str().unwrap().to_string();
+
+    // 1. Idempotency-Key on POST create: exact retry returns same record with replayed header;
+    // different body with same key returns 409 idempotency_conflict.
+    let create_payload = json!({
+        "data": {
+            "title": "English Title",
+            "subtitle": "English Subtitle",
+            "slug": "english-title",
+            "secret_note": "eyes-only",
+            "author": author_id
+        }
+    })
+    .to_string();
+    let (s1, h1, c1) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "create-article-1")
+            .body(Body::from(create_payload.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::CREATED);
+    assert!(h1.get("idempotency-replayed").is_none());
+    let (s2, h2, c2) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "create-article-1")
+            .body(Body::from(create_payload))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::CREATED);
+    assert_eq!(h2.get("idempotency-replayed").unwrap(), "true");
+    assert_eq!(c1["id"], c2["id"]);
+    assert_eq!(repo.list("articles", 10, 0).await.unwrap().len(), 1);
+
+    let (s_conflict, _, conflict_body) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "create-article-1")
+            .body(Body::from(r#"{"data":{"title":"Different Payload"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_conflict, StatusCode::CONFLICT);
+    assert_eq!(conflict_body["code"], "idempotency_conflict");
+
+    let article_id = c1["id"].as_str().unwrap().to_string();
+
+    // 2. Write response matches subsequent GET ?draft=true (seder-gri.16).
+    let (s_get, _, draft_after_create) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{article_id}?draft=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_get, StatusCode::OK);
+    assert_eq!(c1, draft_after_create);
+
+    let (s_put, _, updated) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/content/articles/{article_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"data":{"title":"English Title v2"}}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_put, StatusCode::OK);
+    let (s_get2, _, draft_after_update) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{article_id}?draft=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_get2, StatusCode::OK);
+    assert_eq!(updated, draft_after_update);
+    assert!(!updated["created_at"].as_str().unwrap().is_empty());
+
+    // 3. Double publish is idempotent: one webhook, one publish audit event (seder-gri.11).
+    for _ in 0..2 {
+        let (sp, _, _) = send_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/content/articles/{article_id}/publish"))
+                .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(sp, StatusCode::OK);
+    }
+    let publish_webhooks: Vec<_> = repo
+        .recent_webhook_deliveries(20)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.event == "record.published" && d.body.contains(&article_id))
+        .collect();
+    assert_eq!(publish_webhooks.len(), 1);
+    let publish_audits: Vec<_> = repo
+        .list_audit_events(50, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.action == "publish" && a.resource_id == article_id)
+        .collect();
+    assert_eq!(publish_audits.len(), 1);
+
+    // 4. Localisation priority & explicit null clearing in fields mode (seder-gri.15).
+    // `de` translates only `subtitle`; `fr` falls back `fr -> de -> en`, so `resolved_locale`
+    // must be `de` (higher priority than `en`, regardless of alphabetical field order!).
+    service
+        .save_translation(
+            &article_id,
+            "de",
+            json!({ "subtitle": "Deutscher Untertitel" }),
+        )
+        .await
+        .unwrap();
+    service
+        .publish_translation(&article_id, "de")
+        .await
+        .unwrap();
+    let (_, _, fr_view) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{article_id}?locale=fr"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(fr_view["resolved_locale"], "de");
+    assert_eq!(fr_view["data"]["subtitle"], "Deutscher Untertitel");
+    assert_eq!(fr_view["data"]["title"], "English Title v2");
+
+    // Explicit `null` clears optional `subtitle` in `pl` instead of falling back to English.
+    service
+        .save_translation(
+            &article_id,
+            "pl",
+            json!({ "title": "Polski", "subtitle": null }),
+        )
+        .await
+        .unwrap();
+    service
+        .publish_translation(&article_id, "pl")
+        .await
+        .unwrap();
+    let (_, _, pl_view) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{article_id}?locale=pl"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(pl_view["resolved_locale"], "pl");
+    assert!(
+        pl_view["data"].get("subtitle").is_none(),
+        "explicit null in fields overlay must clear optional field instead of falling back: {pl_view}"
+    );
+    // Explicit `null` on a required field (`title`) must be rejected.
+    assert!(service
+        .save_translation(&article_id, "pl", json!({ "title": null }))
+        .await
+        .is_err());
+
+    // 5. Consistent locale behaviour on `shared` type across list, get, and slug (seder-gri.14).
+    let (sl, _, list_shared) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/authors?locale=pl")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let (sg, _, get_shared) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/authors/{author_id}?locale=pl"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let (ss, _, slug_shared) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/authors/by-slug/ada?locale=pl")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sl, StatusCode::OK);
+    assert_eq!(sg, StatusCode::OK);
+    assert_eq!(ss, StatusCode::OK);
+    assert_eq!(list_shared["items"][0]["resolved_locale"], "en");
+    assert_eq!(get_shared["resolved_locale"], "en");
+    assert_eq!(slug_shared["resolved_locale"], "en");
+    assert_eq!(list_shared["items"][0]["id"], author_id);
+    assert_eq!(slug_shared["id"], author_id);
+
+    // 6. Body-hash ETags for drafts across locales/roles and for lists with 304 (seder-gri.3).
+    let (_, h_en, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/content/articles/{article_id}?draft=true&locale=en"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let (_, h_pl, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/content/articles/{article_id}?draft=true&locale=pl"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let (_, h_limited, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/content/articles/{article_id}?draft=true&locale=en"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {limited_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_ne!(h_en[header::ETAG], h_pl[header::ETAG]);
+    assert_ne!(h_en[header::ETAG], h_limited[header::ETAG]);
+
+    let (s_list, h_list, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_list, StatusCode::OK);
+    let list_etag = h_list[header::ETAG].to_str().unwrap().to_string();
+    let resp_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/content/articles")
+                .header(header::IF_NONE_MATCH, &list_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 7. Strict query parameters: draft expand works; markdown+expand and unknown params -> 400 (seder-gri.17).
+    let (s_exp, _, draft_expanded) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/content/articles/{article_id}?draft=true&expand=author"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_exp, StatusCode::OK);
+    assert_eq!(draft_expanded["_expanded"]["author"]["data"]["name"], "Ada");
+
+    let (s_md_exp, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/content/articles/{article_id}?format=markdown&expand=author"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_md_exp, StatusCode::BAD_REQUEST);
+
+    let (s_unknown, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?not_a_real_param=1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_unknown, StatusCode::BAD_REQUEST);
+}
+
+/// Contract test (`seder-gri.13`): `/llms.txt` and `/llms-full.txt` return 500 instead of
+/// silently returning 200 with missing content when reading a type fails.
+#[tokio::test]
+async fn llms_endpoints_return_500_on_storage_error() {
+    let empty_registry = Arc::new(Registry::from_yaml("collections: {}").unwrap());
+    let populated_registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: { type: text }\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    // Service holds the empty registry while AppState exposes `articles`, forcing `all_published`
+    // to return an error for `articles` so we can verify neither endpoint swallows it.
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&empty_registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&populated_registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        populated_registry,
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = Router::new()
+        .merge(crate::llms::router())
+        .layer(Extension(state));
+
+    for path in ["/llms.txt", "/llms-full.txt"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{path} must return 500 rather than silently swallowing a type error"
+        );
     }
 }

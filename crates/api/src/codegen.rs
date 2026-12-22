@@ -263,9 +263,23 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                 "type": { "type": "string" },
                 "title": { "type": "string" },
                 "status": { "type": "integer" },
-                "detail": { "type": "string" }
+                "code": { "type": "string" },
+                "detail": { "type": "string" },
+                "errors": {}
             },
-            "required": ["title", "status"]
+            "required": ["type", "title", "status", "code", "detail"]
+        }),
+    );
+    schemas.insert(
+        "SederAlternate".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "locale": { "type": "string" },
+                "slug": { "type": ["string", "null"] },
+                "is_default": { "type": "boolean" }
+            },
+            "required": ["locale", "is_default"]
         }),
     );
     schemas.insert(
@@ -274,20 +288,48 @@ pub fn generate_openapi(registry: &Registry) -> Value {
             "type": "object",
             "properties": {
                 "id": { "type": "string" },
+                "revision": { "type": "integer", "minimum": 1 },
+                "status": { "type": "string", "enum": ["draft", "published", "changed"] },
                 "type": { "type": "string" },
                 "data": { "type": "object" },
-                "created_at": { "type": "string", "format": "date-time" },
-                "updated_at": { "type": "string", "format": "date-time" },
+                "derived_fields": { "type": "array", "items": { "type": "string" } },
+                "seo_overridden_fields": { "type": "array", "items": { "type": "string" } },
+                "created_at": { "type": "string" },
+                "updated_at": { "type": "string" },
                 "locale": { "type": ["string", "null"] },
+                "base_id": { "type": ["string", "null"] },
+                "requested_locale": { "type": ["string", "null"] },
                 "resolved_locale": { "type": ["string", "null"] },
+                "field_locales": { "type": "object", "additionalProperties": { "type": "string" } },
+                "alternates": { "type": "array", "items": { "$ref": "#/components/schemas/SederAlternate" } },
                 "constants": { "type": "object", "additionalProperties": true },
                 "_expanded": { "type": "object", "additionalProperties": true }
             },
-            "required": ["id", "type", "data", "created_at", "updated_at"]
+            "required": [
+                "id",
+                "revision",
+                "type",
+                "data",
+                "derived_fields",
+                "seo_overridden_fields",
+                "created_at",
+                "updated_at"
+            ]
         }),
     );
 
     let mut paths = Map::new();
+    let problem_content = json!({
+        "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/SederProblemDetails" }
+        }
+    });
+    let draft_param = json!({
+        "name": "draft",
+        "in": "query",
+        "description": "Set to true with bearer authentication to read unpublished draft state.",
+        "schema": { "type": "boolean", "default": false }
+    });
     let expand_param = json!({
         "name": "expand",
         "in": "query",
@@ -305,6 +347,36 @@ pub fn generate_openapi(registry: &Registry) -> Value {
         "in": "query",
         "description": "Set to 'markdown' to receive canonical Markdown with YAML frontmatter.",
         "schema": { "type": "string", "enum": ["json", "markdown"] }
+    });
+    let if_match_param = json!({
+        "name": "If-Match",
+        "in": "header",
+        "description": "Quoted revision number (for example \"3\") or * for optimistic concurrency.",
+        "schema": { "type": "string" }
+    });
+    let idempotency_key_param = json!({
+        "name": "Idempotency-Key",
+        "in": "header",
+        "description": "Optional caller-supplied key (1-255 visible ASCII characters) to make retries idempotent.",
+        "schema": { "type": "string", "minLength": 1, "maxLength": 255 }
+    });
+    let id_path_param = json!({
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" }
+    });
+    let locale_path_param = json!({
+        "name": "locale",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" }
+    });
+    let revision_path_param = json!({
+        "name": "revision",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "integer", "minimum": 1 }
     });
 
     for (key, def) in registry.all_types() {
@@ -336,11 +408,11 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                 format!("/api/v1/singletons/{key}"),
                 json!({
                     "get": {
-                        "summary": format!("Get published {} singleton", def.name),
-                        "parameters": [locale_param, format_param, expand_param],
+                        "summary": format!("Get {} singleton", def.name),
+                        "parameters": [draft_param, locale_param, format_param, expand_param],
                         "responses": {
                             "200": {
-                                "description": "Published singleton record",
+                                "description": "Singleton record",
                                 "content": {
                                     "application/json": {
                                         "schema": { "$ref": format!("#/components/schemas/{record_schema_name}") }
@@ -348,7 +420,10 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                                 }
                             },
                             "304": { "description": "Not Modified (matching If-None-Match ETag)" },
-                            "404": { "description": "Not Found" }
+                            "400": { "description": "Bad Request", "content": problem_content },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
                         }
                     }
                 }),
@@ -358,16 +433,21 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                 format!("/api/v1/content/{key}"),
                 json!({
                     "get": {
-                        "summary": format!("List published {}", def.name),
+                        "summary": format!("List {}", def.name),
                         "parameters": [
-                            { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 20 } },
-                            { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0 } },
+                            draft_param,
+                            { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 10, "minimum": 1, "maximum": 100 } },
+                            { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0, "minimum": 0 } },
                             locale_param,
+                            { "name": "sort", "in": "query", "schema": { "type": "string" } },
+                            { "name": "references_id", "in": "query", "schema": { "type": "string" } },
+                            { "name": "filter", "in": "query", "schema": { "type": "string" } },
+                            { "name": "predicates", "in": "query", "schema": { "type": "string" } },
                             expand_param,
                         ],
                         "responses": {
                             "200": {
-                                "description": "Paginated list of published records",
+                                "description": "Paginated list of records",
                                 "content": {
                                     "application/json": {
                                         "schema": {
@@ -385,19 +465,22 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                                                         "count": { "type": "integer" },
                                                         "has_next": { "type": "boolean" }
                                                     },
-                                                    "required": ["limit", "offset", "count"]
+                                                    "required": ["limit", "offset", "count", "has_next"]
                                                 }
                                             },
                                             "required": ["items", "meta"]
                                         }
                                     }
                                 }
-                            }
+                            },
+                            "304": { "description": "Not Modified (matching If-None-Match ETag)" },
+                            "400": { "description": "Bad Request", "content": problem_content }
                         }
                     },
                     "post": {
                         "summary": format!("Create a draft {}", def.singular_name),
                         "security": [{ "bearerAuth": [] }],
+                        "parameters": [idempotency_key_param],
                         "requestBody": {
                             "required": true,
                             "content": {
@@ -405,7 +488,10 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                                     "schema": {
                                         "type": "object",
                                         "properties": {
-                                            "data": { "$ref": format!("#/components/schemas/{data_schema_name}") }
+                                            "data": { "$ref": format!("#/components/schemas/{data_schema_name}") },
+                                            "locale": { "type": ["string", "null"] },
+                                            "base_id": { "type": ["string", "null"] },
+                                            "publish": { "type": "boolean", "default": false }
                                         },
                                         "required": ["data"]
                                     }
@@ -413,9 +499,19 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                             }
                         },
                         "responses": {
-                            "201": { "description": "Draft created" },
-                            "401": { "description": "Unauthorized" },
-                            "422": { "description": "Validation error" }
+                            "201": {
+                                "description": "Draft created",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": format!("#/components/schemas/{record_schema_name}") }
+                                    }
+                                }
+                            },
+                            "400": { "description": "Bad Request", "content": problem_content },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "409": { "description": "Conflict", "content": problem_content },
+                            "422": { "description": "Validation error", "content": problem_content }
                         }
                     }
                 }),
@@ -424,16 +520,17 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                 format!("/api/v1/content/{key}/{{id}}"),
                 json!({
                     "get": {
-                        "summary": format!("Get published {} by ID", def.singular_name),
+                        "summary": format!("Get {} by ID", def.singular_name),
                         "parameters": [
-                            { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                            id_path_param,
+                            draft_param,
                             locale_param,
                             format_param,
                             expand_param,
                         ],
                         "responses": {
                             "200": {
-                                "description": "Published record",
+                                "description": "Record",
                                 "content": {
                                     "application/json": {
                                         "schema": { "$ref": format!("#/components/schemas/{record_schema_name}") }
@@ -441,7 +538,59 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                                 }
                             },
                             "304": { "description": "Not Modified (matching If-None-Match ETag)" },
-                            "404": { "description": "Not Found" }
+                            "400": { "description": "Bad Request", "content": problem_content },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
+                        }
+                    },
+                    "put": {
+                        "summary": format!("Update a draft {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param, if_match_param],
+                        "requestBody": {
+                            "required": true,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "data": { "$ref": format!("#/components/schemas/{data_schema_name}") },
+                                            "publish": { "type": "boolean", "default": false },
+                                            "expected_revision": { "type": ["integer", "null"] }
+                                        },
+                                        "required": ["data"]
+                                    }
+                                }
+                            }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "Draft updated",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": format!("#/components/schemas/{record_schema_name}") }
+                                    }
+                                }
+                            },
+                            "400": { "description": "Bad Request", "content": problem_content },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content },
+                            "409": { "description": "Conflict", "content": problem_content },
+                            "422": { "description": "Validation error", "content": problem_content }
+                        }
+                    },
+                    "delete": {
+                        "summary": format!("Move {} to Trash", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param],
+                        "responses": {
+                            "204": { "description": "Moved to Trash" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content },
+                            "409": { "description": "Record is still referenced", "content": problem_content }
                         }
                     }
                 }),
@@ -467,7 +616,203 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                                 }
                             },
                             "304": { "description": "Not Modified (matching If-None-Match ETag)" },
-                            "404": { "description": "Not Found" }
+                            "400": { "description": "Bad Request", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
+                        }
+                    }
+                }),
+            );
+            paths.insert(
+                format!("/api/v1/content/{key}/{{id}}/publish"),
+                json!({
+                    "post": {
+                        "summary": format!("Publish {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param, if_match_param, idempotency_key_param],
+                        "responses": {
+                            "200": { "description": "Published" },
+                            "400": { "description": "Bad Request", "content": problem_content },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content },
+                            "409": { "description": "Conflict", "content": problem_content }
+                        }
+                    }
+                }),
+            );
+            paths.insert(
+                format!("/api/v1/content/{key}/{{id}}/unpublish"),
+                json!({
+                    "post": {
+                        "summary": format!("Unpublish {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param, idempotency_key_param],
+                        "responses": {
+                            "200": { "description": "Unpublished" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content },
+                            "409": { "description": "Conflict", "content": problem_content }
+                        }
+                    }
+                }),
+            );
+            paths.insert(
+                format!("/api/v1/content/{key}/{{id}}/schedule"),
+                json!({
+                    "get": {
+                        "summary": format!("Get publication schedule for {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param],
+                        "responses": {
+                            "200": { "description": "Publication schedule" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
+                        }
+                    },
+                    "put": {
+                        "summary": format!("Set or clear publication schedule for {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param],
+                        "responses": {
+                            "200": { "description": "Schedule updated" },
+                            "400": { "description": "Bad Request", "content": problem_content },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content },
+                            "409": { "description": "Conflict", "content": problem_content }
+                        }
+                    }
+                }),
+            );
+            for (suffix, action_label) in [
+                ("review/request", "Request editorial review"),
+                ("review/approve", "Approve pending editorial review"),
+                ("review/reject", "Reject pending editorial review"),
+            ] {
+                paths.insert(
+                    format!("/api/v1/content/{key}/{{id}}/{suffix}"),
+                    json!({
+                        "post": {
+                            "summary": format!("{action_label} for {}", def.singular_name),
+                            "security": [{ "bearerAuth": [] }],
+                            "parameters": [id_path_param],
+                            "responses": {
+                                "200": { "description": "Review state updated" },
+                                "401": { "description": "Unauthorised", "content": problem_content },
+                                "403": { "description": "Forbidden", "content": problem_content },
+                                "404": { "description": "Not Found", "content": problem_content },
+                                "409": { "description": "Conflict", "content": problem_content }
+                            }
+                        }
+                    }),
+                );
+            }
+            paths.insert(
+                format!("/api/v1/content/{key}/{{id}}/translations/{{locale}}"),
+                json!({
+                    "put": {
+                        "summary": format!("Save locale translation for {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param, locale_path_param],
+                        "responses": {
+                            "200": { "description": "Translation saved" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content },
+                            "422": { "description": "Validation error", "content": problem_content }
+                        }
+                    },
+                    "delete": {
+                        "summary": format!("Delete locale translation for {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param, locale_path_param],
+                        "responses": {
+                            "204": { "description": "Translation deleted" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
+                        }
+                    }
+                }),
+            );
+            paths.insert(
+                format!("/api/v1/content/{key}/{{id}}/translations/{{locale}}/publish"),
+                json!({
+                    "post": {
+                        "summary": format!("Publish locale translation for {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param, locale_path_param],
+                        "responses": {
+                            "200": { "description": "Translation published" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
+                        }
+                    }
+                }),
+            );
+            paths.insert(
+                format!("/api/v1/content/{key}/{{id}}/translations/{{locale}}/unpublish"),
+                json!({
+                    "post": {
+                        "summary": format!("Unpublish locale translation for {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param, locale_path_param],
+                        "responses": {
+                            "200": { "description": "Translation unpublished" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
+                        }
+                    }
+                }),
+            );
+            paths.insert(
+                format!("/api/v1/content/{key}/{{id}}/revisions"),
+                json!({
+                    "get": {
+                        "summary": format!("List revisions for {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param],
+                        "responses": {
+                            "200": { "description": "Revision list" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
+                        }
+                    }
+                }),
+            );
+            paths.insert(
+                format!("/api/v1/content/{key}/{{id}}/revisions/{{revision}}/restore"),
+                json!({
+                    "post": {
+                        "summary": format!("Restore a historical revision for {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param, revision_path_param],
+                        "responses": {
+                            "200": { "description": "Revision restored as new draft" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
+                        }
+                    }
+                }),
+            );
+            paths.insert(
+                format!("/api/v1/content/{key}/{{id}}/preview-token"),
+                json!({
+                    "post": {
+                        "summary": format!("Mint a signed preview token for {}", def.singular_name),
+                        "security": [{ "bearerAuth": [] }],
+                        "parameters": [id_path_param],
+                        "responses": {
+                            "200": { "description": "Signed preview token" },
+                            "401": { "description": "Unauthorised", "content": problem_content },
+                            "403": { "description": "Forbidden", "content": problem_content },
+                            "404": { "description": "Not Found", "content": problem_content }
                         }
                     }
                 }),
@@ -480,6 +825,18 @@ pub fn generate_openapi(registry: &Registry) -> Value {
         schemas.insert(
             form_schema.clone(),
             fields_to_openapi_object(&form.fields, registry),
+        );
+        paths.insert(
+            format!("/api/v1/forms/{form_key}"),
+            json!({
+                "get": {
+                    "summary": format!("Get '{}' form definition", form.name),
+                    "responses": {
+                        "200": { "description": "Form definition" },
+                        "404": { "description": "Not Found", "content": problem_content }
+                    }
+                }
+            }),
         );
         paths.insert(
             format!("/api/v1/forms/{form_key}/submissions"),
@@ -502,14 +859,33 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                     },
                     "responses": {
                         "201": { "description": "Submission accepted" },
-                        "422": { "description": "Validation error" },
-                        "429": { "description": "Rate limited" }
+                        "422": { "description": "Validation error", "content": problem_content },
+                        "429": { "description": "Rate limited", "content": problem_content }
                     }
                 }
             }),
         );
     }
 
+    paths.insert(
+        "/api/v1/preview/{token}".into(),
+        json!({
+            "get": {
+                "summary": "Redeem a signed consumer draft preview token",
+                "parameters": [
+                    { "name": "token", "in": "path", "required": true, "schema": { "type": "string" } },
+                    locale_param,
+                    format_param,
+                    expand_param
+                ],
+                "responses": {
+                    "200": { "description": "Draft preview record" },
+                    "401": { "description": "Expired or invalid preview token", "content": problem_content },
+                    "404": { "description": "Not Found", "content": problem_content }
+                }
+            }
+        }),
+    );
     paths.insert(
         "/api/v1/search".into(),
         json!({
@@ -519,9 +895,60 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                     { "name": "q", "in": "query", "required": true, "schema": { "type": "string" } },
                     { "name": "type", "in": "query", "schema": { "type": "string" } },
                     locale_param,
-                    { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 20 } }
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 20, "minimum": 1, "maximum": 50 } },
+                    { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0, "minimum": 0, "maximum": 1000 } }
                 ],
-                "responses": { "200": { "description": "Search results" } }
+                "responses": {
+                    "200": { "description": "Search results" },
+                    "400": { "description": "Bad Request", "content": problem_content }
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/v1/search/suggest".into(),
+        json!({
+            "get": {
+                "summary": "Prefix autocomplete suggestions across published records",
+                "parameters": [
+                    { "name": "q", "in": "query", "required": true, "schema": { "type": "string" } },
+                    { "name": "type", "in": "query", "schema": { "type": "string" } },
+                    locale_param,
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 8, "minimum": 1, "maximum": 20 } }
+                ],
+                "responses": {
+                    "200": { "description": "Autocomplete suggestions" },
+                    "400": { "description": "Bad Request", "content": problem_content }
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/v1/openapi.json".into(),
+        json!({
+            "get": {
+                "summary": "OpenAPI 3.1.0 specification generated from the active YAML schema",
+                "responses": {
+                    "200": { "description": "OpenAPI 3.1.0 JSON document" }
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/v1/audit".into(),
+        json!({
+            "get": {
+                "summary": "List recent audit events (administrators only)",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 } },
+                    { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0, "minimum": 0 } }
+                ],
+                "responses": {
+                    "200": { "description": "Audit events" },
+                    "401": { "description": "Unauthorised", "content": problem_content },
+                    "403": { "description": "Forbidden", "content": problem_content }
+                }
             }
         }),
     );

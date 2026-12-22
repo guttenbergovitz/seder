@@ -66,8 +66,15 @@ pub(super) async fn public_record_response(
     expand_param: Option<&str>,
 ) -> Response {
     let is_markdown = crate::llms::wants_markdown(headers, format_param);
+    if is_markdown && expand_param.is_some_and(|raw| !raw.trim().is_empty()) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid expand",
+            "expand is not supported with Markdown responses.",
+            None,
+        );
+    }
     let cache_control = public_cache_control(state, Some(&resolved.record.record_type));
-    // Markdown ignores `expand`, so only the JSON representation can carry related data.
     let expand_specs = if is_markdown {
         Vec::new()
     } else {
@@ -125,7 +132,7 @@ pub(super) async fn public_record_response(
     with_cache_headers(response, cache_control, &etag)
 }
 
-fn not_modified_response(cache_control: HeaderValue, etag: &str) -> Response {
+pub(super) fn not_modified_response(cache_control: HeaderValue, etag: &str) -> Response {
     with_cache_headers(
         StatusCode::NOT_MODIFIED.into_response(),
         cache_control,
@@ -133,7 +140,11 @@ fn not_modified_response(cache_control: HeaderValue, etag: &str) -> Response {
     )
 }
 
-fn with_cache_headers(mut response: Response, cache_control: HeaderValue, etag: &str) -> Response {
+pub(super) fn with_cache_headers(
+    mut response: Response,
+    cache_control: HeaderValue,
+    etag: &str,
+) -> Response {
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, cache_control);
     h.insert(header::VARY, HeaderValue::from_static("Accept"));
@@ -144,7 +155,7 @@ fn with_cache_headers(mut response: Response, cache_control: HeaderValue, etag: 
 }
 
 /// A strong ETag: SHA-256 of the exact bytes sent.
-fn body_etag(body: &[u8]) -> String {
+pub(super) fn body_etag(body: &[u8]) -> String {
     let digest = <sha2::Sha256 as sha2::Digest>::digest(body);
     format!(
         "\"{}\"",

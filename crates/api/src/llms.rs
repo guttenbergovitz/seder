@@ -306,13 +306,14 @@ pub async fn build_llms_index(state: &AppState) -> Result<String, String> {
         if key == MEDIA_TYPE {
             continue;
         }
-        let Ok(records) = state.service.all_published(key).await.map(|list| {
-            list.into_iter()
-                .map(|r| state.service.public_resolved_view(r))
-                .collect::<Vec<_>>()
-        }) else {
-            continue;
-        };
+        let records = state
+            .service
+            .all_published(key)
+            .await
+            .map_err(|error| format!("failed to read published '{key}' records: {error}"))?
+            .into_iter()
+            .map(|r| state.service.public_resolved_view(r))
+            .collect::<Vec<_>>();
         if records.is_empty() {
             continue;
         }
@@ -368,15 +369,22 @@ async fn llms_full(Extension(state): Extension<AppState>) -> Response {
         if key == MEDIA_TYPE {
             continue;
         }
-        if let Ok(records) = state.service.all_published(key).await.map(|list| {
-            list.into_iter()
+        let records = match state.service.all_published(key).await {
+            Ok(list) => list
+                .into_iter()
                 .map(|r| state.service.public_resolved_view(r))
-                .collect::<Vec<_>>()
-        }) {
-            for resolved in &records {
-                let (doc, _) = render_record_markdown(&state.content_registry, resolved);
-                docs.push(doc);
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to read published '{key}' records: {error}"),
+                )
+                    .into_response();
             }
+        };
+        for resolved in &records {
+            let (doc, _) = render_record_markdown(&state.content_registry, resolved);
+            docs.push(doc);
         }
     }
     let body = if docs.is_empty() {

@@ -179,11 +179,24 @@ are implemented.
   and added Dependabot (`seder-ykn.13`, `seder-k9s.18`); and added the 1:1
   guarantees verification matrix (`crates/api/tests/guarantees_matrix.rs`,
   `seder-msq.3`).
-- **Planned (next horizon):**
-  - **Stable API contracts and incremental consumer primitives:** contract
-    regression checks for OpenAPI/TypeScript/GraphQL (`seder-gri`) and backend
-    change/hash primitives for incremental static builds (without maintaining
-    generator-specific plugins).
+- **Implemented (API contract & standards — Wave 1, [ADR 0094](adr/0094-api-contract-idempotency-and-standards-alignment.md), `seder-gri`):**
+  strong body-hash `ETag` / `304` on REST lists and drafts (`seder-gri.3`);
+  `Idempotency-Key` persistence on SQLite and PostgreSQL plus idempotent publish
+  without duplicate webhooks/audits (`seder-gri.11`); full OpenAPI 3.1.0 parity
+  against `rest::router()` guarded by automated contract tests (`seder-gri.12`);
+  honest `/llms.txt` and `/llms-full.txt` error propagation (`seder-gri.13`);
+  consistent `locale` / `resolvedLocale` / explicit-`null` fields-mode
+  localisation, write/read envelope parity, and strict query parameters
+  (`seder-gri.14`–`.17`); and GraphQL `extensions.code` error codes,
+  `listDocumentsPage` / `searchDocumentsPage` (`hasNext`), and batched
+  `assets`/`publication` preloading (`seder-gri.7`, `.19`, `.20`).
+- **Planned (API standards & SSG primitives — Wave 2):**
+  - Standalone **JSON Schema Draft 2020-12** generation (`seder codegen json-schema`
+    for records/forms and `contenttypes.yaml` editor validation schema).
+  - Deterministic **GraphQL SDL** export (`seder codegen graphql`) for CI
+    breaking-change diffs and client codegen.
+  - Backend **incremental change/hash manifest primitives** for static site
+    generators (Hugo, Zola, Astro) without maintaining generator-specific plugins.
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 
