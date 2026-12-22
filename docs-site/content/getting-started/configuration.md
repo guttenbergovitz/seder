@@ -25,7 +25,10 @@ switched on. Everything else has a sensible default.
 | `HOST` | `0.0.0.0` | Address to bind. Use `127.0.0.1` to accept local connections only. |
 | `PORT` | `3000` | Listen port. |
 | `DATABASE_URL` | `./data/seder.db` | A `postgres://` or `postgresql://` URL selects PostgreSQL. Any other value is a SQLite file path. `:memory:` gives an ephemeral database. |
-| `SEDER_POSTGRES_POOL_SIZE` | `4` | Connections the PostgreSQL pool keeps open. Requests share them; a value below 1 is ignored. |
+| `SEDER_POSTGRES_POOL_SIZE` | `4` | Connections the PostgreSQL pool keeps open (`1`–`128`). Invalid or out-of-range values stop startup. Closed connections are replaced automatically on checkout. |
+| `SEDER_POSTGRES_CONNECT_TIMEOUT_MS` | `10000` | TCP/TLS connect timeout per PostgreSQL connection in milliseconds (`100`–`120000`). |
+| `SEDER_POSTGRES_LOCK_TIMEOUT_MS` | `10000` | Session `lock_timeout` applied to each PostgreSQL connection in milliseconds (`50`–`600000`). |
+| `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS` | `30000` | Session `statement_timeout` applied to each PostgreSQL connection in milliseconds (`100`–`600000`). |
 | `SCHEMA_PATH` | `./contenttypes.yaml` | Root schema file. It may `imports:` other files. |
 | `COOKIE_SECURE` | `1` | Adds `Secure` to the session cookie. Set `0` only for plain HTTP on a local machine. `0`, `false`, `no` and `off` turn it off; any other value stops startup. |
 | `CORS_ALLOWED_ORIGINS` | unset | Comma-separated origins allowed to call `/api/v1`, `/graphql`, `/llms*.txt` and `/media` from a browser. `*` allows any origin. CORS never applies to `/admin`. |

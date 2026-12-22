@@ -28,7 +28,19 @@ pub(super) async fn unpublish_record(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match state.service.unpublish(&id).await {
+    let actor = actor_name(&state, &session).await;
+    let audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "unpublish",
+        &record.record_type,
+        &id,
+        serde_json::json!({}),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
+    match state.service.unpublish_audited(&id, &audit).await {
         Ok(true) => {
             Redirect::to(&format!("/admin/records/{id}/edit?notice=unpublished")).into_response()
         }
@@ -163,30 +175,31 @@ pub(super) async fn duplicate_record(
             }
         }
     }
+    let actor = actor_name(&state, &session).await;
+    let audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "record_duplicated",
+        &record.record_type,
+        "",
+        serde_json::json!({ "source_id": id }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
     match state
         .service
-        .create_draft_by(
+        .create_draft_audited(
             &record.record_type,
             cloned_data,
+            None,
+            None,
             Some(session.user_id.clone()),
+            &audit,
         )
         .await
     {
-        Ok(created) => {
-            let actor = actor_name(&state, &session).await;
-            state
-                .service
-                .record_audit(
-                    Some(&session.user_id),
-                    &actor,
-                    "record_duplicated",
-                    &record.record_type,
-                    &created.id,
-                    serde_json::json!({ "source_id": id }),
-                )
-                .await;
-            Redirect::to(&format!("/admin/records/{}/edit", created.id)).into_response()
-        }
+        Ok(created) => Redirect::to(&format!("/admin/records/{}/edit", created.id)).into_response(),
         Err(error) => internal_error(error),
     }
 }
@@ -247,29 +260,37 @@ pub(super) async fn bulk_records(
             skipped += 1;
             continue;
         }
+        let Ok(audit) = state.service.build_audit_event(
+            Some(&session.user_id),
+            &actor,
+            &format!("bulk_{bulk_action}"),
+            &record_type,
+            &id,
+            serde_json::json!({}),
+        ) else {
+            skipped += 1;
+            continue;
+        };
         let ok = match bulk_action.as_str() {
-            "publish" => state.service.publish(&id).await.unwrap_or(false),
-            "unpublish" => state.service.unpublish(&id).await.unwrap_or(false),
+            "publish" => state
+                .service
+                .publish_audited(&id, &audit)
+                .await
+                .unwrap_or(false),
+            "unpublish" => state
+                .service
+                .unpublish_audited(&id, &audit)
+                .await
+                .unwrap_or(false),
             "delete" => state
                 .service
-                .delete_draft_by(&id, Some(&session.user_id))
+                .delete_draft_audited(&id, Some(&session.user_id), &audit)
                 .await
                 .unwrap_or(false),
             _ => false,
         };
         if ok {
             succeeded += 1;
-            state
-                .service
-                .record_audit(
-                    Some(&session.user_id),
-                    &actor,
-                    &format!("bulk_{bulk_action}"),
-                    &record_type,
-                    &id,
-                    serde_json::json!({}),
-                )
-                .await;
         } else {
             skipped += 1;
         }
@@ -315,22 +336,20 @@ pub(super) async fn publish_record(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match state.service.publish(&id).await {
-        Ok(true) => {
-            let actor = actor_name(&state, &session).await;
-            state
-                .service
-                .record_audit(
-                    Some(&session.user_id),
-                    &actor,
-                    "publish",
-                    &record_type,
-                    &id,
-                    serde_json::json!({}),
-                )
-                .await;
-            Redirect::to(&format!("/admin/records/{id}/edit")).into_response()
-        }
+    let actor = actor_name(&state, &session).await;
+    let audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "publish",
+        &record_type,
+        &id,
+        serde_json::json!({}),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
+    match state.service.publish_audited(&id, &audit).await {
+        Ok(true) => Redirect::to(&format!("/admin/records/{id}/edit")).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => {
             record_action_error(
@@ -377,20 +396,24 @@ pub(super) async fn restore_record_revision(
         .service
         .resolve_policy(&record_type, &session.role)
         .await;
-    match state.service.restore_revision(&id, revision, &policy).await {
-        Ok(restored) => {
-            let actor = actor_name(&state, &session).await;
-            state
-                .service
-                .record_audit(
-                    Some(&session.user_id),
-                    &actor,
-                    "restore",
-                    &record_type,
-                    &id,
-                    serde_json::json!({ "restored_from": revision, "revision": restored.revision }),
-                )
-                .await;
+    let actor = actor_name(&state, &session).await;
+    let audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "restore",
+        &record_type,
+        &id,
+        serde_json::json!({ "restored_from": revision, "revision": null }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
+    match state
+        .service
+        .restore_revision_audited(&id, revision, &policy, &audit)
+        .await
+    {
+        Ok(_restored) => {
             Redirect::to(&format!("/admin/records/{id}/edit?notice=saved")).into_response()
         }
         Err(error) => {

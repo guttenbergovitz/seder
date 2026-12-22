@@ -36,25 +36,28 @@ pub(super) async fn publish_content(
         Ok(expected) => expected,
         Err(response) => return *response,
     };
-    let outcome = match expected {
-        Some(revision) => state.service.publish_expected(&id, revision).await,
-        None => state.service.publish(&id).await,
+    let audit = match state.service.build_audit_event(
+        Some(&user.id),
+        &user.username,
+        "publish",
+        &record_type,
+        &id,
+        json!({}),
+    ) {
+        Ok(event) => event,
+        Err(error) => return map_app_error(error),
     };
-    match outcome {
-        Ok(true) => {
+    let outcome = match expected {
+        Some(revision) => {
             state
                 .service
-                .record_audit(
-                    Some(&user.id),
-                    &user.username,
-                    "publish",
-                    &record_type,
-                    &id,
-                    json!({}),
-                )
-                .await;
-            (StatusCode::OK, Json(json!({ "id": id, "published": true }))).into_response()
+                .publish_expected_audited(&id, revision, &audit)
+                .await
         }
+        None => state.service.publish_audited(&id, &audit).await,
+    };
+    match outcome {
+        Ok(true) => (StatusCode::OK, Json(json!({ "id": id, "published": true }))).into_response(),
         Ok(false) => problem(
             StatusCode::NOT_FOUND,
             "Not found",
@@ -94,7 +97,18 @@ pub(super) async fn unpublish_content(
     ) {
         return forbidden_ownership_response(&user.role, &record_type);
     }
-    match state.service.unpublish(&id).await {
+    let audit = match state.service.build_audit_event(
+        Some(&user.id),
+        &user.username,
+        "unpublish",
+        &record_type,
+        &id,
+        json!({}),
+    ) {
+        Ok(event) => event,
+        Err(error) => return map_app_error(error),
+    };
+    match state.service.unpublish_audited(&id, &audit).await {
         Ok(true) => (
             StatusCode::OK,
             Json(json!({ "id": id, "published": false })),
@@ -139,7 +153,22 @@ pub(super) async fn delete_content(
     ) {
         return forbidden_ownership_response(&user.role, &record_type);
     }
-    match state.service.delete_draft(&id).await {
+    let audit = match state.service.build_audit_event(
+        Some(&user.id),
+        &user.username,
+        "delete",
+        &record_type,
+        &id,
+        json!({}),
+    ) {
+        Ok(event) => event,
+        Err(error) => return map_app_error(error),
+    };
+    match state
+        .service
+        .delete_draft_audited(&id, Some(&user.id), &audit)
+        .await
+    {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => problem(
             StatusCode::NOT_FOUND,
@@ -220,21 +249,25 @@ pub(super) async fn restore_revision(
     ) {
         return forbidden_ownership_response(&user.role, &record_type);
     }
-    let restored = match state.service.restore_revision(&id, revision, &policy).await {
+    let audit = match state.service.build_audit_event(
+        Some(&user.id),
+        &user.username,
+        "restore",
+        &record_type,
+        &id,
+        json!({ "restored_from": revision, "revision": null }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return map_app_error(error),
+    };
+    let restored = match state
+        .service
+        .restore_revision_audited(&id, revision, &policy, &audit)
+        .await
+    {
         Ok(record) => record,
         Err(error) => return map_app_error(error),
     };
-    state
-        .service
-        .record_audit(
-            Some(&user.id),
-            &user.username,
-            "restore",
-            &record_type,
-            &id,
-            json!({ "restored_from": revision, "revision": restored.revision }),
-        )
-        .await;
     match state.service.resolve_record(restored).await {
         Ok(resolved) => (StatusCode::OK, Json(RestRecord::from(resolved))).into_response(),
         Err(error) => map_app_error(error),

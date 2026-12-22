@@ -39,12 +39,13 @@ For full command flags and exit codes, see [Command line](@/reference/cli.md) an
 | Atomic bundle imports | Role and content imports commit all-or-nothing and protect system roles | `seder roles import` and `seder content import` validate against `SCHEMA_PATH` in dry-run and apply all upserts, relation checks, slug claims and `--prune` removals inside one database transaction on SQLite and PostgreSQL. See [Environment promotion](@/developer-guide/promotion.md). |
 | Draft isolation | Saving a draft never alters the live published snapshot | Draft and published snapshots are stored separately; publishing is explicit on Admin, REST and GraphQL, and disabled on MCP. |
 | Concurrency | Stale writes and stale publishes are rejected | Optimistic concurrency via `ETag` / `If-Match` and `expected_revision`; revision-pinned publishing on REST and GraphQL. |
-| Slug uniqueness | Duplicate slugs cannot slip through under concurrent writes | Record and translation slugs are claimed in `slug_claims` inside the write transaction. |
+| Slug uniqueness | Duplicate slugs cannot slip through under concurrent writes | Record and translation slugs are enforced by literal `UNIQUE` / `PRIMARY KEY` constraints (`slug_claims` + `slug_claim_owners`) inside the write transaction without table-wide locking. |
 | Referential integrity | Referenced records cannot be deleted silently | SQLite foreign keys are enabled; deletion protection checks relation references; `seder content import --prune` refuses to trash records still referenced by the bundle. |
 | Visibility & access | Hidden fields and role rules hold across every interface | `hidden_from_public` and custom `TypePolicy` rules (`all`/`own`/`none`, `editable`/`readonly`/`hidden`) live in `application` and apply to Admin, REST, GraphQL, MCP, webhooks and exports. |
+| Transactional audit trail | Core content mutations never succeed without an audit row | Create, update, publish, unpublish, restore-revision and trash writes persist their `audit_events` row inside the same database transaction; an audit insert failure rolls back the mutation. |
 | Outbox durability | Refused changes never queue webhooks or form e-mails | Webhook and form-notification deliveries are written in the same transaction as the triggering change; retries reuse `X-Seder-Delivery`. |
 | SQLite backup & restore | Backups and restores are integrity-checked before replacing files | `seder backup` uses `VACUUM INTO` to a temp file, verifies integrity, renames atomically and sets mode `0600`; `seder restore` checks integrity and clears old `-wal`/`-shm` files. |
-| Storage parity | SQLite and PostgreSQL expose matching repository semantics | Shared `Repository` trait guarded by architecture tests and PostgreSQL integration tests in CI. |
+| Storage parity | SQLite and PostgreSQL expose matching repository semantics | Shared `Repository` trait guarded by `crates/api/tests/architecture.rs`, the 1:1 guarantees suite (`crates/api/tests/guarantees_matrix.rs`), and live PostgreSQL integration tests in CI (including lock timeouts and dead-connection pool recovery). |
 
 ## Schema evolution and migrations
 
@@ -94,9 +95,16 @@ classification table and YAML migration syntax.
 - **Consistent SQLite recovery:** take backups online with `seder backup`. Stop
   the server before running `seder restore`. See
   [Deployment](@/developer-guide/deployment.md#backups).
-- **Compile-time safety baseline:** the Rust workspace forbids `unsafe_code` and
-  denies `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and
-  `clone_on_ref_ptr` in production code.
+- **Compile-time & supply-chain safety baseline:** the Rust workspace forbids
+  `unsafe_code` and denies `unwrap_used`, `expect_used`, `panic`, `todo`,
+  `dbg_macro` and `clone_on_ref_ptr` in production code. CI gates every pull
+  request and branch push on `cargo-deny` (`deny.toml`) covering advisories,
+  licences, bans and sources.
+- **PostgreSQL pool bounds and recovery:** the PostgreSQL pool validates its
+  size (`SEDER_POSTGRES_POOL_SIZE`, 1..=128) and per-session timeouts
+  (`SEDER_POSTGRES_CONNECT_TIMEOUT_MS`, `SEDER_POSTGRES_LOCK_TIMEOUT_MS`,
+  `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS`) at startup, and automatically replaces
+  closed connections on checkout without restarting the server.
 
 ## Explicit boundaries and non-guarantees
 
@@ -109,11 +117,9 @@ Knowing where a guarantee stops is as important as knowing what is guaranteed:
 - **Multi-file migrations are not atomic across files:** each migration file
   commits in its own transaction. If the second file in a directory fails, the
   first remains applied and the failed file is retried as a whole.
-- **PostgreSQL backup and connection recovery:** `seder backup`, `seder restore`
-  and `seder migrate --backup` apply to SQLite only; use standard PostgreSQL
-  tools (`pg_dump` or database snapshots) for PostgreSQL backups before
-  migrating. The current PostgreSQL adapter uses a fixed connection pool that
-  does not replace a broken connection until restart.
+- **PostgreSQL backups:** `seder backup`, `seder restore` and
+  `seder migrate --backup` apply to SQLite only; use standard PostgreSQL tools
+  (`pg_dump` or database snapshots) for PostgreSQL backups before migrating.
 - **Two-factor scope:** TOTP two-factor sign-in applies to local password
   sign-in only; OpenID Connect SSO sessions and personal API tokens are not
   covered by TOTP. See [Security](@/developer-guide/security.md).

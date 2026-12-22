@@ -1,6 +1,6 @@
 # ADR 0093: Content Engineering contract and verifiable system guarantees
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
 
 ## Context

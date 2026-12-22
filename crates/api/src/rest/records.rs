@@ -573,46 +573,53 @@ pub(super) async fn create_content(
     if let Err(fields) = policy.check_write_data(&payload.data, None) {
         return forbidden_fields_response(&fields);
     }
+    let create_audit = match state.service.build_audit_event(
+        Some(&user.id),
+        &user.username,
+        "create",
+        &record_type,
+        "",
+        json!({ "revision": 1 }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return map_app_error(error),
+    };
     let record = match state
         .service
-        .create_draft_localized_by(
+        .create_draft_audited(
             &record_type,
             payload.data,
             payload.locale,
             payload.base_id,
             Some(user.id.clone()),
+            &create_audit,
         )
         .await
     {
         Ok(record) => record,
         Err(error) => return map_app_error(error),
     };
-    state
-        .service
-        .record_audit(
+    if payload.publish {
+        let publish_audit = match state.service.build_audit_event(
             Some(&user.id),
             &user.username,
-            "create",
+            "publish",
             &record_type,
             &record.id,
             json!({ "revision": record.revision }),
-        )
-        .await;
-    if payload.publish {
-        if let Err(error) = state.service.publish_snapshot(&record).await {
+        ) {
+            Ok(event) => event,
+            Err(error) => {
+                return super::publish_after_save_error(record.revision, &record.id, error)
+            }
+        };
+        if let Err(error) = state
+            .service
+            .publish_snapshot_audited(&record, &publish_audit)
+            .await
+        {
             return super::publish_after_save_error(record.revision, &record.id, error);
         }
-        state
-            .service
-            .record_audit(
-                Some(&user.id),
-                &user.username,
-                "publish",
-                &record_type,
-                &record.id,
-                json!({ "revision": record.revision }),
-            )
-            .await;
     }
     match state.service.resolve_record(record).await {
         Ok(mut resolved) => {
@@ -695,40 +702,46 @@ pub(super) async fn update_content(
         }
     }
     let expected_revision = payload.expected_revision.or(if_match_revision);
+    let update_audit = match state.service.build_audit_event(
+        Some(&user.id),
+        &user.username,
+        "update",
+        &record_type,
+        &id,
+        json!({ "revision": null }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return map_app_error(error),
+    };
     let record = match state
         .service
-        .update_draft_checked(&id, merged_data, expected_revision)
+        .update_draft_audited(&id, merged_data, expected_revision, &update_audit)
         .await
     {
         Ok(record) => record,
         Err(error) => return map_app_error(error),
     };
-    state
-        .service
-        .record_audit(
+    if payload.publish {
+        let publish_audit = match state.service.build_audit_event(
             Some(&user.id),
             &user.username,
-            "update",
+            "publish",
             &record_type,
             &record.id,
             json!({ "revision": record.revision }),
-        )
-        .await;
-    if payload.publish {
-        if let Err(error) = state.service.publish_snapshot(&record).await {
+        ) {
+            Ok(event) => event,
+            Err(error) => {
+                return super::publish_after_save_error(record.revision, &record.id, error)
+            }
+        };
+        if let Err(error) = state
+            .service
+            .publish_snapshot_audited(&record, &publish_audit)
+            .await
+        {
             return super::publish_after_save_error(record.revision, &record.id, error);
         }
-        state
-            .service
-            .record_audit(
-                Some(&user.id),
-                &user.username,
-                "publish",
-                &record_type,
-                &record.id,
-                json!({ "revision": record.revision }),
-            )
-            .await;
     }
     match state.service.resolve_record(record).await {
         Ok(mut resolved) => {

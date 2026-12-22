@@ -684,6 +684,20 @@ pub trait Repository: Send + Sync {
         singleton: bool,
         claims: Option<Vec<SlugClaim>>,
         fixed_id: Option<String>,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        self.create_checked_audited(record, references, singleton, claims, fixed_id, None)
+            .await
+    }
+    /// Same as [`Repository::create_checked`], also writing `audit` inside the same
+    /// transaction. An empty `audit.resource_id` is populated with the created record's ID.
+    async fn create_checked_audited(
+        &self,
+        record: &CreateRecord,
+        references: Vec<RelationReference>,
+        singleton: bool,
+        claims: Option<Vec<SlugClaim>>,
+        fixed_id: Option<String>,
+        audit: Option<&AuditEvent>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>>;
     async fn update(
@@ -719,6 +733,34 @@ pub trait Repository: Send + Sync {
         parent: Option<HierarchyParent>,
         expected_revision: Option<i64>,
         claims: Option<Vec<SlugClaim>>,
+    ) -> Result<Record, Box<dyn Error + Send + Sync>> {
+        self.update_checked_revision_audited(
+            id,
+            record,
+            references,
+            parent,
+            expected_revision,
+            claims,
+            None,
+        )
+        .await
+    }
+    /// Same as [`Repository::update_checked_revision`], also writing `audit` inside the
+    /// same transaction. A `"revision": null` entry in `audit.details` is filled with the
+    /// new revision number before committing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors update_checked_revision with an optional transactional audit event"
+    )]
+    async fn update_checked_revision_audited(
+        &self,
+        id: &str,
+        record: &UpdateRecord,
+        references: Vec<RelationReference>,
+        parent: Option<HierarchyParent>,
+        expected_revision: Option<i64>,
+        claims: Option<Vec<SlugClaim>>,
+        audit: Option<&AuditEvent>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn check_vocabulary_hierarchy(
         &self,
@@ -742,6 +784,19 @@ pub trait Repository: Send + Sync {
         deleted_by: Option<&str>,
         inspector: Option<ReferenceInspector>,
         outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        self.trash_checked_audited(id, deleted_by, inspector, outbox, None)
+            .await
+    }
+    /// Same as [`Repository::trash_checked`], also writing `audit` inside the same
+    /// transaction when the record is moved to the Trash.
+    async fn trash_checked_audited(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+        inspector: Option<ReferenceInspector>,
+        outbox: Vec<WebhookDelivery>,
+        audit: Option<&AuditEvent>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Returns a trashed record to the active set as an unpublished draft after
     /// confirming its relation targets still exist. A singleton type refuses the
@@ -845,6 +900,33 @@ pub trait Repository: Send + Sync {
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
         require_approval: bool,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        self.publish_checked_audited(
+            id,
+            expected,
+            references,
+            claims,
+            outbox,
+            require_approval,
+            None,
+        )
+        .await
+    }
+    /// Same as [`Repository::publish_checked`], also writing `audit` inside the same
+    /// transaction when the publish applies.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors publish_checked with an optional transactional audit event"
+    )]
+    async fn publish_checked_audited(
+        &self,
+        id: &str,
+        expected: Option<i64>,
+        references: Vec<RelationReference>,
+        claims: Option<Vec<SlugClaim>>,
+        outbox: Vec<WebhookDelivery>,
+        require_approval: bool,
+        audit: Option<&AuditEvent>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Replaces one unit of claims: a record's (`locale` of `None`) or a translation's
     /// for `locale`, in one source. Used by the startup backfill.
@@ -880,6 +962,16 @@ pub trait Repository: Send + Sync {
         &self,
         id: &str,
         outbox: Vec<WebhookDelivery>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        self.unpublish_with_outbox_audited(id, outbox, None).await
+    }
+    /// Same as [`Repository::unpublish_with_outbox`], also writing `audit` inside the same
+    /// transaction when the record is unpublished.
+    async fn unpublish_with_outbox_audited(
+        &self,
+        id: &str,
+        outbox: Vec<WebhookDelivery>,
+        audit: Option<&AuditEvent>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn change_schedule(
         &self,
@@ -3876,4 +3968,297 @@ pub(crate) async fn verify_content_bundle_atomicity(repo: &dyn Repository) {
         .unwrap();
     assert_eq!(tr.data["title"], "Szkic");
     assert!(tr.published_data.is_some());
+}
+
+/// Serialises an audit event's `details` JSON, substituting a `null` `"revision"` field
+/// with `resolved_revision` when the transaction determines the new revision number.
+pub(crate) fn resolve_audit_details(
+    details: &Value,
+    resolved_revision: Option<i64>,
+) -> Result<String, serde_json::Error> {
+    if let (Some(revision), Some(object)) = (resolved_revision, details.as_object()) {
+        if object.get("revision") == Some(&Value::Null) {
+            let mut updated = object.clone();
+            updated.insert("revision".to_string(), Value::from(revision));
+            return serde_json::to_string(&Value::Object(updated));
+        }
+    }
+    serde_json::to_string(details)
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_audit_commits_with_mutation(repo: &dyn Repository) {
+    use serde_json::json;
+    let make_event = |id: &str, action: &str, resource_id: &str, details: Value| AuditEvent {
+        id: id.to_string(),
+        timestamp: "1700000000".to_string(),
+        actor_id: Some("user-1".to_string()),
+        actor_username: "editor".to_string(),
+        action: action.to_string(),
+        resource_type: "articles".to_string(),
+        resource_id: resource_id.to_string(),
+        details,
+    };
+
+    // Pre-insert a sentinel audit event so reusing its ID triggers a PRIMARY KEY failure
+    // inside the mutation transaction.
+    let sentinel_id = "audit-sentinel-collision";
+    repo.append_audit_event(&make_event(
+        sentinel_id,
+        "sentinel",
+        "sentinel-resource",
+        json!({}),
+    ))
+    .await
+    .unwrap();
+
+    // 1. Create: audit failure rolls back record creation.
+    let create_fail = repo
+        .create_checked_audited(
+            &CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Should roll back"}),
+                locale: None,
+                base_id: None,
+                created_by: Some("user-1".into()),
+            },
+            Vec::new(),
+            false,
+            None,
+            Some("rolled-back-create".into()),
+            Some(&make_event(
+                sentinel_id,
+                "create",
+                "",
+                json!({"revision": 1}),
+            )),
+        )
+        .await;
+    assert!(
+        create_fail.is_err(),
+        "audit insert failure must fail create_checked_audited"
+    );
+    assert!(
+        repo.read("rolled-back-create").await.unwrap().is_none(),
+        "failed audit insert must roll back the created record"
+    );
+
+    // 1b. Create: happy path commits record and populates empty resource_id.
+    let created = repo
+        .create_checked_audited(
+            &CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Audited create"}),
+                locale: None,
+                base_id: None,
+                created_by: Some("user-1".into()),
+            },
+            Vec::new(),
+            false,
+            None,
+            None,
+            Some(&make_event(
+                "audit-create-ok",
+                "create",
+                "",
+                json!({"revision": 1}),
+            )),
+        )
+        .await
+        .unwrap();
+    let events = repo.list_audit_events(50, 0).await.unwrap();
+    let create_audit = events
+        .iter()
+        .find(|e| e.id == "audit-create-ok")
+        .expect("create audit event must commit with the record");
+    assert_eq!(create_audit.resource_id, created.id);
+
+    // 2. Update: audit failure rolls back the update and revision bump.
+    let update_fail = repo
+        .update_checked_revision_audited(
+            &created.id,
+            &UpdateRecord {
+                data: json!({"title": "Should not persist"}),
+            },
+            Vec::new(),
+            None,
+            Some(1),
+            None,
+            Some(&make_event(
+                sentinel_id,
+                "update",
+                &created.id,
+                json!({"revision": null}),
+            )),
+        )
+        .await;
+    assert!(
+        update_fail.is_err(),
+        "audit insert failure must fail update_checked_revision_audited"
+    );
+    let after_failed_update = repo.read(&created.id).await.unwrap().unwrap();
+    assert_eq!(after_failed_update.revision, 1);
+    assert_eq!(after_failed_update.data["title"], "Audited create");
+
+    // 2b. Update: happy path fills null revision with the new revision number.
+    let updated = repo
+        .update_checked_revision_audited(
+            &created.id,
+            &UpdateRecord {
+                data: json!({"title": "Audited update"}),
+            },
+            Vec::new(),
+            None,
+            Some(1),
+            None,
+            Some(&make_event(
+                "audit-update-ok",
+                "update",
+                &created.id,
+                json!({"revision": null}),
+            )),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.revision, 2);
+    let events = repo.list_audit_events(50, 0).await.unwrap();
+    let update_audit = events
+        .iter()
+        .find(|e| e.id == "audit-update-ok")
+        .expect("update audit event must commit with the revision");
+    assert_eq!(update_audit.details["revision"], 2);
+
+    // 3. Publish: audit failure rolls back publication.
+    let publish_fail = repo
+        .publish_checked_audited(
+            &created.id,
+            Some(2),
+            Vec::new(),
+            None,
+            Vec::new(),
+            false,
+            Some(&make_event(
+                sentinel_id,
+                "publish",
+                &created.id,
+                json!({"revision": 2}),
+            )),
+        )
+        .await;
+    assert!(
+        publish_fail.is_err(),
+        "audit insert failure must fail publish_checked_audited"
+    );
+    assert!(
+        repo.read_published(&created.id).await.unwrap().is_none(),
+        "failed audit insert must roll back publication"
+    );
+
+    // 3b. Publish: happy path commits publication and audit row.
+    assert!(repo
+        .publish_checked_audited(
+            &created.id,
+            Some(2),
+            Vec::new(),
+            None,
+            Vec::new(),
+            false,
+            Some(&make_event(
+                "audit-publish-ok",
+                "publish",
+                &created.id,
+                json!({"revision": 2}),
+            )),
+        )
+        .await
+        .unwrap());
+    assert!(repo.read_published(&created.id).await.unwrap().is_some());
+
+    // 4. Unpublish: audit failure leaves the record published.
+    let unpublish_fail = repo
+        .unpublish_with_outbox_audited(
+            &created.id,
+            Vec::new(),
+            Some(&make_event(
+                sentinel_id,
+                "unpublish",
+                &created.id,
+                json!({}),
+            )),
+        )
+        .await;
+    assert!(
+        unpublish_fail.is_err(),
+        "audit insert failure must fail unpublish_with_outbox_audited"
+    );
+    assert!(
+        repo.read_published(&created.id).await.unwrap().is_some(),
+        "failed audit insert must roll back unpublish"
+    );
+
+    // 4b. Unpublish: happy path commits unpublish and audit row.
+    assert!(repo
+        .unpublish_with_outbox_audited(
+            &created.id,
+            Vec::new(),
+            Some(&make_event(
+                "audit-unpublish-ok",
+                "unpublish",
+                &created.id,
+                json!({}),
+            )),
+        )
+        .await
+        .unwrap());
+    assert!(repo.read_published(&created.id).await.unwrap().is_none());
+
+    // 5. Trash: audit failure leaves the record active.
+    let trash_fail = repo
+        .trash_checked_audited(
+            &created.id,
+            Some("user-1"),
+            None,
+            Vec::new(),
+            Some(&make_event(sentinel_id, "delete", &created.id, json!({}))),
+        )
+        .await;
+    assert!(
+        trash_fail.is_err(),
+        "audit insert failure must fail trash_checked_audited"
+    );
+    assert!(
+        repo.read(&created.id).await.unwrap().is_some(),
+        "failed audit insert must roll back trash"
+    );
+
+    // 5b. Trash: happy path moves record to trash and commits audit row.
+    assert!(repo
+        .trash_checked_audited(
+            &created.id,
+            Some("user-1"),
+            None,
+            Vec::new(),
+            Some(&make_event(
+                "audit-trash-ok",
+                "delete",
+                &created.id,
+                json!({}),
+            )),
+        )
+        .await
+        .unwrap());
+    assert!(repo.read(&created.id).await.unwrap().is_none());
+    let events = repo.list_audit_events(50, 0).await.unwrap();
+    for expected_id in [
+        "audit-create-ok",
+        "audit-update-ok",
+        "audit-publish-ok",
+        "audit-unpublish-ok",
+        "audit-trash-ok",
+    ] {
+        assert!(
+            events.iter().any(|e| e.id == expected_id),
+            "expected audit event {expected_id} to be persisted"
+        );
+    }
 }

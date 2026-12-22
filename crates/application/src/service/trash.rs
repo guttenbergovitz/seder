@@ -15,6 +15,25 @@ impl ContentService {
         id: &str,
         deleted_by: Option<&str>,
     ) -> Result<bool, ApplicationError> {
+        self.delete_draft_inner(id, deleted_by, None).await
+    }
+
+    /// Moves a record to the Trash and persists `audit` in the same storage transaction.
+    pub async fn delete_draft_audited(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+        audit: &AuditEvent,
+    ) -> Result<bool, ApplicationError> {
+        self.delete_draft_inner(id, deleted_by, Some(audit)).await
+    }
+
+    async fn delete_draft_inner(
+        &self,
+        id: &str,
+        deleted_by: Option<&str>,
+        audit: Option<&AuditEvent>,
+    ) -> Result<bool, ApplicationError> {
         let outbox = if self.registry.webhooks.is_empty() {
             Vec::new()
         } else {
@@ -28,7 +47,7 @@ impl ContentService {
                 None => Vec::new(),
             }
         };
-        let trashed = self.trash_record(id, deleted_by, outbox).await?;
+        let trashed = self.trash_record(id, deleted_by, outbox, audit).await?;
         if trashed {
             let _ = self.repository.delete_search_document(id, None, None).await;
         }
@@ -177,11 +196,12 @@ impl ContentService {
         id: &str,
         deleted_by: Option<&str>,
         outbox: Vec<storage::WebhookDelivery>,
+        audit: Option<&AuditEvent>,
     ) -> Result<bool, ApplicationError> {
         let target_id = id.to_string();
         let registry = Arc::clone(&self.registry);
         self.repository
-            .trash_checked(
+            .trash_checked_audited(
                 id,
                 deleted_by,
                 Some(Box::new(move |target_type, source_type, data| {
@@ -193,6 +213,7 @@ impl ContentService {
                         .map(|reference| reference.path)
                 })),
                 outbox,
+                audit,
             )
             .await
             .map_err(record_write_error)

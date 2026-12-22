@@ -1134,26 +1134,24 @@ pub(super) async fn update_record(
         .expected_revision
         .as_deref()
         .and_then(|raw| raw.trim().parse::<i64>().ok());
+    let actor = actor_name(&state, &session).await;
+    let audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "update",
+        &current.record_type,
+        &id,
+        serde_json::json!({ "revision": null }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
     match state
         .service
-        .update_draft_checked(&id, data, expected_revision)
+        .update_draft_audited(&id, data, expected_revision, &audit)
         .await
     {
-        Ok(record) => {
-            let actor = actor_name(&state, &session).await;
-            state
-                .service
-                .record_audit(
-                    Some(&session.user_id),
-                    &actor,
-                    "update",
-                    &record.record_type,
-                    &record.id,
-                    serde_json::json!({ "revision": record.revision }),
-                )
-                .await;
-            finish_write(&state, &session, &record, &form.intent).await
-        }
+        Ok(record) => finish_write(&state, &session, &record, &form.intent).await,
         Err(error) => {
             render_write_error(
                 &state,
@@ -1277,7 +1275,23 @@ pub(super) async fn finish_write(
     if intent != "publish" {
         return Redirect::to(&format!("/admin/records/{id}/edit?notice=saved")).into_response();
     }
-    match state.service.publish_snapshot(record).await {
+    let actor = actor_name(state, session).await;
+    let publish_audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "publish",
+        &record.record_type,
+        id,
+        serde_json::json!({ "revision": record.revision }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
+    match state
+        .service
+        .publish_snapshot_audited(record, &publish_audit)
+        .await
+    {
         Ok(()) => {
             Redirect::to(&format!("/admin/records/{id}/edit?notice=published")).into_response()
         }
