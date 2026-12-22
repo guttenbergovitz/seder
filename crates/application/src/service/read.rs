@@ -127,8 +127,31 @@ impl ContentService {
             }
             return Ok(None);
         }
+        let shared_locale_meta = if let Some(locales) = self.registry.locales.as_ref() {
+            if definition.localisation_policy().mode
+                == schema::localisation::LocalisationMode::Shared
+            {
+                let requested = match locale {
+                    Some(loc) => {
+                        if !locales.is_supported(loc) {
+                            return Err(ApplicationError::InvalidQuery(format!(
+                                "unsupported locale '{loc}'"
+                            )));
+                        }
+                        loc.to_owned()
+                    }
+                    None => locales.default.clone(),
+                };
+                Some((requested, locales.default.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut offset = 0;
         const PAGE: usize = 200;
+        let mut shared_fallback: Option<Record> = None;
         loop {
             let records = self
                 .repository
@@ -137,17 +160,38 @@ impl ContentService {
                 .map_err(ApplicationError::Storage)?;
             let count = records.len();
             for record in records.into_iter().map(|r| self.public_record_view(r)) {
-                if record.locale.as_deref() == locale
-                    && record.data.get(slug_field).and_then(Value::as_str) == Some(slug)
+                if record.data.get(slug_field).and_then(Value::as_str) != Some(slug) {
+                    continue;
+                }
+                if record.locale.as_deref() == locale {
+                    let mut resolved = self.resolve_record(record).await?;
+                    if let Some((requested, default_locale)) = shared_locale_meta {
+                        resolved.requested_locale = Some(requested);
+                        resolved.resolved_locale = Some(default_locale);
+                    }
+                    return Ok(Some(resolved));
+                }
+                if shared_locale_meta.is_some()
+                    && record.locale.is_none()
+                    && shared_fallback.is_none()
                 {
-                    return self.resolve_record(record).await.map(Some);
+                    shared_fallback = Some(record);
                 }
             }
             if count < PAGE {
-                return Ok(None);
+                break;
             }
             offset += PAGE;
         }
+        if let (Some(record), Some((requested, default_locale))) =
+            (shared_fallback, shared_locale_meta)
+        {
+            let mut resolved = self.resolve_record(record).await?;
+            resolved.requested_locale = Some(requested);
+            resolved.resolved_locale = Some(default_locale);
+            return Ok(Some(resolved));
+        }
+        Ok(None)
     }
 
     /// Every published record of a type, read page by page through the public query. Used where
@@ -596,6 +640,60 @@ impl ContentService {
         Ok(assets)
     }
 
+    /// Resolves published or draft media assets for a batch of records in a constant number
+    /// of storage queries (ADR 0094, `seder-gri.7`).
+    pub async fn referenced_media_batch(
+        &self,
+        records: &[(String, Value)],
+        mode: RenderMode,
+    ) -> Result<Vec<BTreeMap<String, Value>>, ApplicationError> {
+        let mut per_record_ids: Vec<Vec<String>> = Vec::with_capacity(records.len());
+        let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (record_type, data) in records {
+            let mut ids = Vec::new();
+            for reference in record_references(&self.registry, record_type, data) {
+                if reference.target_type == MEDIA_TYPE && !ids.contains(&reference.target_id) {
+                    needed.insert(reference.target_id.clone());
+                    ids.push(reference.target_id);
+                }
+            }
+            per_record_ids.push(ids);
+        }
+        if needed.is_empty() {
+            return Ok(vec![BTreeMap::new(); records.len()]);
+        }
+        let published = mode == RenderMode::Published;
+        let presets = self
+            .media
+            .as_ref()
+            .map_or(&[][..], MediaStore::preset_names);
+        let public_base = self.media.as_ref().and_then(MediaStore::public_base);
+        let media_records = self.all_records(MEDIA_TYPE, published).await?;
+        let mut by_id: HashMap<String, Value> = HashMap::new();
+        for record in media_records {
+            if !needed.contains(&record.id) {
+                continue;
+            }
+            if let Some(asset) =
+                media::asset_json(&record.id, &record.data, published, presets, public_base)
+            {
+                by_id.insert(record.id, asset);
+            }
+        }
+        Ok(per_record_ids
+            .into_iter()
+            .map(|ids| {
+                let mut map = BTreeMap::new();
+                for id in ids {
+                    if let Some(asset) = by_id.get(&id) {
+                        map.insert(id, asset.clone());
+                    }
+                }
+                map
+            })
+            .collect())
+    }
+
     /// Labels for the records that `data` references, keyed by record ID, as `role` may see
     /// them: a target the role cannot read, or a label field it cannot read, is left out.
     /// Missing records are omitted.
@@ -657,15 +755,47 @@ impl ContentService {
             },
             None => None,
         };
+        let shared_locale_meta = if let Some(locales) = self.registry.locales.as_ref() {
+            if definition.localisation_policy().mode
+                == schema::localisation::LocalisationMode::Shared
+            {
+                let requested = match query.locale {
+                    Some(loc) => {
+                        if !locales.is_supported(loc) {
+                            return Err(ApplicationError::InvalidQuery(format!(
+                                "unsupported locale '{loc}'"
+                            )));
+                        }
+                        loc.to_owned()
+                    }
+                    None => locales.default.clone(),
+                };
+                Some((requested, locales.default.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let uses_policy_localisation = self.registry.locales.is_some()
             && definition.localisation_policy().mode
                 != schema::localisation::LocalisationMode::Shared;
-        if pushdown && !uses_policy_localisation {
+        if pushdown
+            && !uses_policy_localisation
+            && !(shared_locale_meta.is_some() && query.locale.is_some())
+        {
             let references_to = target
                 .as_ref()
                 .map(|record| (record.record_type.clone(), record.id.clone()));
             if let Some(select) = plain_select(definition, &query, legacy_filter, references_to) {
-                return self.published_from_storage(record_type, &select).await;
+                let mut rows = self.published_from_storage(record_type, &select).await?;
+                if let Some((requested, default_locale)) = shared_locale_meta {
+                    for resolved in &mut rows {
+                        resolved.requested_locale = Some(requested.clone());
+                        resolved.resolved_locale = Some(default_locale.clone());
+                    }
+                }
+                return Ok(rows);
             }
         }
         let mut records: Vec<ResolvedRecord> = if uses_policy_localisation {
@@ -699,7 +829,18 @@ impl ContentService {
                 .map(|record| self.public_record_view(record))
                 .collect();
             if let Some(locale) = query.locale {
-                raw.retain(|record| record.locale.as_deref() == Some(locale));
+                if shared_locale_meta.is_some() {
+                    let has_explicit = raw
+                        .iter()
+                        .any(|record| record.locale.as_deref() == Some(locale));
+                    if has_explicit {
+                        raw.retain(|record| record.locale.as_deref() == Some(locale));
+                    } else {
+                        raw.retain(|record| record.locale.is_none());
+                    }
+                } else {
+                    raw.retain(|record| record.locale.as_deref() == Some(locale));
+                }
             }
             if let Some(target) = target {
                 raw.retain(|source| {
@@ -724,7 +865,12 @@ impl ContentService {
             raw.into_iter()
                 .map(|record| {
                     let publication = publications.get(&record.id);
-                    self.resolve_with_publication(record, publication)
+                    let mut resolved = self.resolve_with_publication(record, publication);
+                    if let Some((requested, default_locale)) = &shared_locale_meta {
+                        resolved.requested_locale = Some(requested.clone());
+                        resolved.resolved_locale = Some(default_locale.clone());
+                    }
+                    resolved
                 })
                 .collect()
         };

@@ -247,45 +247,44 @@ impl ContentService {
                     }
                 }
 
-                let mut primary_resolved: Option<String> = None;
                 for (field_name, field_def) in &definition.fields {
                     if !field_def.is_localized() {
                         continue;
                     }
                     for candidate in &candidates {
-                        let source_value = if *candidate == locales.default {
-                            base_obj.get(field_name).filter(|v| !v.is_null())
-                        } else {
-                            translations_by_locale
-                                .get(candidate)
-                                .and_then(|t| match mode {
-                                    RenderMode::Draft => Some(&t.data),
-                                    RenderMode::Published => t.published_data.as_ref(),
-                                })
-                                .and_then(Value::as_object)
-                                .and_then(|obj| obj.get(field_name))
-                                .filter(|v| !v.is_null())
-                        };
-                        if let Some(value) = source_value {
-                            merged.insert(field_name.clone(), value.clone());
-                            field_locales.insert(field_name.clone(), (*candidate).to_owned());
-                            if primary_resolved.is_none() && *candidate == target_locale {
-                                primary_resolved = Some((*candidate).to_owned());
+                        if *candidate == locales.default {
+                            if let Some(value) = base_obj.get(field_name).filter(|v| !v.is_null()) {
+                                merged.insert(field_name.clone(), value.clone());
+                                field_locales.insert(field_name.clone(), (*candidate).to_owned());
+                                break;
                             }
+                        } else if let Some(value) = translations_by_locale
+                            .get(candidate)
+                            .and_then(|t| match mode {
+                                RenderMode::Draft => Some(&t.data),
+                                RenderMode::Published => t.published_data.as_ref(),
+                            })
+                            .and_then(Value::as_object)
+                            .and_then(|obj| obj.get(field_name))
+                        {
+                            // An explicit `null` in a locale overlay clears an optional field
+                            // rather than falling back to lower-priority locales.
+                            if !value.is_null() {
+                                merged.insert(field_name.clone(), value.clone());
+                            }
+                            field_locales.insert(field_name.clone(), (*candidate).to_owned());
                             break;
                         }
                     }
                 }
 
-                let resolved_locale = primary_resolved.unwrap_or_else(|| {
-                    if target_locale == locales.default {
-                        locales.default.clone()
-                    } else if let Some(first_source) = field_locales.values().next() {
-                        first_source.clone()
-                    } else {
-                        locales.default.clone()
-                    }
-                });
+                // Pick the highest-priority locale in `candidates` that contributed at least one
+                // localised field, falling back to the default locale when none did.
+                let resolved_locale = candidates
+                    .iter()
+                    .find(|candidate| field_locales.values().any(|loc| loc == **candidate))
+                    .map(|candidate| (*candidate).to_owned())
+                    .unwrap_or_else(|| locales.default.clone());
 
                 record.data = Value::Object(merged);
                 record.locale = Some(resolved_locale.clone());
@@ -576,10 +575,10 @@ impl ContentService {
                 for (key, value) in incoming {
                     match definition.fields.get(key) {
                         Some(field) if field.is_localized() => {
-                            // Null clears an override so the field inherits from fallback.
-                            if !value.is_null() {
-                                overlay.insert(key.clone(), value.clone());
-                            }
+                            // Keep explicit `null` in the overlay so an optional field is
+                            // cleared for this locale rather than falling back; required fields
+                            // with `null` fail validation below.
+                            overlay.insert(key.clone(), value.clone());
                         }
                         Some(_) => {
                             errors.push(FieldError {
@@ -606,7 +605,11 @@ impl ContentService {
                 let base_obj = current.data.as_object().cloned().unwrap_or_default();
                 let mut merged = base_obj;
                 for (key, value) in &overlay {
-                    merged.insert(key.clone(), value.clone());
+                    if value.is_null() {
+                        merged.remove(key);
+                    } else {
+                        merged.insert(key.clone(), value.clone());
+                    }
                 }
                 let merged_val = Value::Object(merged);
                 validate(&current.record_type, &merged_val, &self.registry)

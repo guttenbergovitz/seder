@@ -2888,6 +2888,8 @@ const POLICY_GATED_ROOTS: &[&str] = &[
 /// `tableGrid`). A new root field must be listed in one of the two lists.
 const PUBLIC_ROOTS: &[&str] = &[
     "searchDocuments",
+    "searchDocumentsPage",
+    "listDocumentsPage",
     "getSingleton",
     "validateDocument",
     "tableGrid",
@@ -3290,4 +3292,171 @@ async fn list_and_search_cost_follows_their_limit() {
         .execute(r#"{ searchDocuments(query: "x", limit: 50) { id } }"#)
         .await;
     assert!(!complex(&search.errors), "{:?}", search.errors);
+}
+
+/// Contract test (ADR 0094, `seder-gri.20`): GraphQL errors carry stable `extensions.code`
+/// values matching REST error categories.
+#[tokio::test]
+async fn graphql_errors_carry_stable_extension_codes() {
+    let schema = create_test_schema().await;
+
+    let bad_limit = schema
+        .execute(r#"{ listDocuments(type: "articles", options: { limit: 0 }) { id } }"#)
+        .await;
+    assert_eq!(
+        bad_limit.errors[0]
+            .extensions
+            .as_ref()
+            .and_then(|e| e.get("code"))
+            .and_then(|v| v.clone().into_json().ok()),
+        Some(serde_json::json!("BAD_USER_INPUT"))
+    );
+
+    let unauth = schema
+        .execute(
+            Request::new(r#"mutation { deleteDocument(id: "missing") }"#)
+                .data(MutationAccess(false)),
+        )
+        .await;
+    assert_eq!(
+        unauth.errors[0]
+            .extensions
+            .as_ref()
+            .and_then(|e| e.get("code"))
+            .and_then(|v| v.clone().into_json().ok()),
+        Some(serde_json::json!("UNAUTHENTICATED"))
+    );
+
+    let created = schema
+        .execute(
+            Request::new(r#"mutation { createDocument(type: "articles", data: { title: "Conflict" }) { id } }"#)
+                .data(MutationAccess(true)),
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let created_id = created["createDocument"]["id"].as_str().unwrap();
+    let stale_pub = schema
+        .execute(
+            Request::new(format!(
+                r#"mutation {{ publishDocument(id: "{created_id}", expectedRevision: 99) }}"#
+            ))
+            .data(MutationAccess(true)),
+        )
+        .await;
+    assert_eq!(
+        stale_pub.errors[0]
+            .extensions
+            .as_ref()
+            .and_then(|e| e.get("code"))
+            .and_then(|v| v.clone().into_json().ok()),
+        Some(serde_json::json!("CONFLICT"))
+    );
+
+    let not_found = schema
+        .execute(
+            Request::new(
+                r#"mutation { updateDocument(id: "no-such-id", data: { title: "X" }) { id } }"#,
+            )
+            .data(MutationAccess(true)),
+        )
+        .await;
+    assert_eq!(
+        not_found.errors[0]
+            .extensions
+            .as_ref()
+            .and_then(|e| e.get("code"))
+            .and_then(|v| v.clone().into_json().ok()),
+        Some(serde_json::json!("NOT_FOUND"))
+    );
+}
+
+/// Contract test (ADR 0094, `seder-gri.19` and `seder-gri.7`): `listDocumentsPage` and
+/// `searchDocumentsPage` return `{ items, hasNext }`, and selecting `assets`,
+/// `firstPublishedAt`, and `lastPublishedAt` resolves cleanly via batched preloading.
+#[tokio::test]
+async fn graphql_pages_report_has_next_and_resolve_batched_assets_and_timestamps() {
+    let schema = create_test_schema().await;
+    for i in 1..=3 {
+        let mutation = format!(
+            r#"mutation {{ createDocument(type: "articles", publish: true, data: {{ title: "Page Item {i}" }}) {{ id }} }}"#
+        );
+        schema
+            .execute(Request::new(mutation).data(MutationAccess(true)))
+            .await
+            .into_result()
+            .unwrap();
+    }
+
+    let page1 = schema
+        .execute(
+            r#"{
+                listDocumentsPage(type: "articles", options: { limit: 2, offset: 0 }) {
+                    hasNext
+                    items { id assets firstPublishedAt lastPublishedAt }
+                }
+            }"#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(page1["listDocumentsPage"]["hasNext"], true);
+    let items = page1["listDocumentsPage"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items[0]["firstPublishedAt"].is_string());
+    assert!(items[0]["lastPublishedAt"].is_string());
+
+    let page2 = schema
+        .execute(
+            r#"{
+                listDocumentsPage(type: "articles", options: { limit: 2, offset: 2 }) {
+                    hasNext
+                    items { id }
+                }
+            }"#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(page2["listDocumentsPage"]["hasNext"], false);
+    assert_eq!(
+        page2["listDocumentsPage"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let search_page = schema
+        .execute(
+            r#"{
+                searchDocumentsPage(query: "Page Item", limit: 2, offset: 0) {
+                    hasNext
+                    items { id title }
+                }
+            }"#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(search_page["searchDocumentsPage"]["hasNext"], true);
+    assert_eq!(
+        search_page["searchDocumentsPage"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
