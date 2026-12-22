@@ -12,6 +12,7 @@ seder                                 Start the HTTP server
 seder init [dir] [--force]            Scaffold a starter project
 seder migrate [--dir <d>] [--dry-run] Run ordered YAML data migrations
 seder schema-plan                     Compare the schema with stored data
+seder verify [--json]                 Verify records, slugs, relations, media and search index
 seder content export|import           Export or import canonical content files
 seder codegen ts|openapi              Generate TypeScript types or an OpenAPI 3.1 document
 seder backup <out.db> [--force]       Take a consistent SQLite backup
@@ -72,6 +73,33 @@ Compares the current `SCHEMA_PATH` with the stored schema and with stored values
 writes nothing. It prints `The stored schema matches.` when there is no change, or a
 report of what startup would do. Exit status is `2` when startup would need
 `ACCEPT_SCHEMA_CHANGE=1`.
+
+## `seder verify`
+
+```sh
+seder verify
+seder verify --json
+```
+
+Reads `SCHEMA_PATH` and the database without writing anything, and checks five integrity
+categories:
+
+- **Schema and structure:** validates every draft, published snapshot and translation
+  against `SCHEMA_PATH`, flags live records of removed types, duplicate singletons,
+  hierarchy cycles and missing published revisions.
+- **Slug claims:** compares `slug_claims` against live records, published snapshots and
+  translations (including retained draft translation claims for trashed records), flagging
+  missing, orphaned or duplicate claims.
+- **Relations:** confirms every relation target exists, is not trashed and matches the
+  declared target type.
+- **Media references:** confirms every media reference points to a live media record that
+  satisfies the field's image and `accept` format rules.
+- **Search index:** compares stored full-text search rows against expected rows for all
+  drafts, published snapshots and translations, flagging missing, stale or orphaned rows.
+
+Exits `0` when zero issues are found and `1` when any check fails. Pass `--json` for
+machine-readable output in CI or cutover scripts. See
+[System guarantees](@/developer-guide/guarantees.md).
 
 ## `seder content`
 

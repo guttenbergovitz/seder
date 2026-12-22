@@ -18,11 +18,12 @@ Seder separates inspection, data migration, backup and recovery into distinct
 commands so changes can be checked before they reach production:
 
 ```sh
-seder backup ./backups/before-change.db   # 1. Consistent SQLite snapshot
-seder schema-plan                         # 2. Plan schema impact without writing
+seder backup ./backups/before-change.db    # 1. Consistent SQLite snapshot
+seder schema-plan                          # 2. Plan schema impact without writing
 seder migrate --dir ./migrations --dry-run # 3. Preview explicit data transforms
-seder migrate --dir ./migrations          # 4. Apply transforms transactionally
-seder                                     # 5. Start (rechecks schema & data)
+seder migrate --dir ./migrations           # 4. Apply transforms transactionally
+seder verify                               # 5. Verify full store integrity
+seder                                      # 6. Start (rechecks schema & data)
 ```
 
 For full command flags and exit codes, see [Command line](@/reference/cli.md) and
@@ -33,6 +34,7 @@ For full command flags and exit codes, see [Command line](@/reference/cli.md) an
 | Area | Implemented guarantee | Enforcement mechanism |
 | --- | --- | --- |
 | Schema drift | Incompatible stored data never starts silently | Startup compares normalised `SCHEMA_PATH` against the stored schema and validates every draft and published snapshot before binding traffic. |
+| Offline verification | Full store integrity can be verified read-only before cutover | `seder verify [--json]` validates drafts, published snapshots, translations, `slug_claims`, relation/media references and full-text search rows without writing, exiting `0` when clean and `1` on drift. |
 | Multi-instance schema | Two instances cannot silently overwrite each other's schema checkpoint | Schema checkpoint writes use compare-and-swap against the previously read checkpoint. |
 | Data migrations | Each migration file commits atomically and rejects concurrent drift | One database transaction per file; aborts and records nothing if a record was published, withdrawn, created or removed mid-run. |
 | Draft isolation | Saving a draft never alters the live published snapshot | Draft and published snapshots are stored separately; publishing is explicit on Admin, REST and GraphQL, and disabled on MCP. |
@@ -104,10 +106,8 @@ Knowing where a guarantee stops is as important as knowing what is guaranteed:
   first remains applied and the failed file is retried as a whole.
 - **Post-migration slug claims:** `seder migrate` rewrites record data, while
   rebuilding `slug_claims` for rewritten records happens on the next server
-  start rather than inside `migrate` itself.
-- **No standalone `verify` command yet:** full-store validation currently runs
-  through `seder schema-plan` and server startup rather than a dedicated offline
-  integrity verifier.
+  start rather than inside `migrate` itself (running `seder verify` immediately
+  after a slug-rewriting migration reports those missing claims until rebuilt).
 - **PostgreSQL backup and connection recovery:** `seder backup` and
   `seder restore` apply to SQLite only; use standard PostgreSQL tools for
   PostgreSQL backups. The current PostgreSQL adapter uses a fixed connection

@@ -121,6 +121,7 @@ impl ContentService {
             .publish(&record.id)
             .await
             .map_err(ApplicationError::Storage)?;
+        self.index_record(&record, SearchScope::Published).await;
         Ok(record)
     }
 

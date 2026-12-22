@@ -4380,6 +4380,79 @@ impl Repository for PostgresRepository {
         transaction.commit().await?;
         Ok(true)
     }
+
+    async fn list_record_types(&self) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await;
+        let rows = client
+            .query(
+                "SELECT DISTINCT type FROM records WHERE deleted_at IS NULL ORDER BY type",
+                &[],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn list_slug_claims(
+        &self,
+    ) -> Result<Vec<crate::StoredSlugClaim>, Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await;
+        let rows = client
+            .query(
+                "SELECT record_type, scope, locale, field, value, source, record_id
+                 FROM slug_claims
+                 ORDER BY record_type, scope, locale, field, value, source, record_id",
+                &[],
+            )
+            .await?;
+        let mut claims = Vec::with_capacity(rows.len());
+        for row in rows {
+            let scope_str: String = row.get(1);
+            let source_str: String = row.get(5);
+            let scope = crate::ClaimScope::parse(&scope_str)
+                .ok_or_else(|| format!("unknown slug claim scope '{scope_str}'"))?;
+            let source = crate::ClaimSource::parse(&source_str)
+                .ok_or_else(|| format!("unknown slug claim source '{source_str}'"))?;
+            claims.push(crate::StoredSlugClaim {
+                record_type: row.get(0),
+                scope,
+                locale: row.get(2),
+                field: row.get(3),
+                value: row.get(4),
+                source,
+                record_id: row.get(6),
+            });
+        }
+        Ok(claims)
+    }
+
+    async fn list_search_index_entries(
+        &self,
+    ) -> Result<Vec<crate::StoredSearchEntry>, Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await;
+        let rows = client
+            .query(
+                "SELECT record_id, record_type, scope, locale, title, body
+                 FROM records_search
+                 ORDER BY record_id, scope, locale",
+                &[],
+            )
+            .await?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let scope_str: String = row.get(2);
+            let scope = crate::SearchScope::parse(&scope_str)
+                .ok_or_else(|| format!("unknown search index scope '{scope_str}'"))?;
+            entries.push(crate::StoredSearchEntry {
+                record_id: row.get(0),
+                record_type: row.get(1),
+                scope,
+                locale: row.get(3),
+                title: row.get(4),
+                body: row.get(5),
+            });
+        }
+        Ok(entries)
+    }
 }
 
 fn revision_from_pg_row(
@@ -4584,6 +4657,13 @@ mod tests {
     async fn slug_claims_refuse_clashes_and_release_on_trash() {
         let repo = test_repo().await;
         crate::verify_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn inspection_queries_report_live_types_claims_and_search_entries() {
+        let repo = test_repo().await;
+        crate::verify_inspection_queries(&repo).await;
     }
 
     #[tokio::test]

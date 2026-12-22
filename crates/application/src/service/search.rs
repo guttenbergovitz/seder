@@ -52,27 +52,70 @@ impl ContentService {
         }
     }
 
-    pub(crate) async fn index_record_checked(
+    pub(crate) fn expected_record_search_doc(
         &self,
         record: &Record,
         scope: SearchScope,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let Some(definition) = self.registry.get_type(&record.record_type) else {
-            return Ok(());
-        };
-        let locale = self.base_search_locale(record);
+    ) -> Option<(String, String, String)> {
+        let definition = self.registry.get_type(&record.record_type)?;
+        let locale = self.base_search_locale(record).to_owned();
         let data = if scope == SearchScope::Published {
             self.public_record_view(record.clone()).data
         } else {
             record.data.clone()
         };
         let (title, body) = schema::search::extract_searchable_document(definition, &data);
+        Some((locale, title, body))
+    }
+
+    pub(crate) fn expected_translation_search_doc(
+        &self,
+        base_record: &Record,
+        translation_data: &Value,
+        scope: SearchScope,
+    ) -> Option<(String, String)> {
+        let definition = self.registry.get_type(&base_record.record_type)?;
+        let effective = if definition.localisation_policy().mode
+            == schema::localisation::LocalisationMode::Fields
+        {
+            let mut merged = base_record.data.as_object().cloned().unwrap_or_default();
+            if let Some(overlay) = translation_data.as_object() {
+                for (key, value) in overlay {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            Value::Object(merged)
+        } else {
+            translation_data.clone()
+        };
+        let effective = if scope == SearchScope::Published {
+            self.public_record_view(Record {
+                data: effective,
+                ..base_record.clone()
+            })
+            .data
+        } else {
+            effective
+        };
+        Some(schema::search::extract_searchable_document(
+            definition, &effective,
+        ))
+    }
+
+    pub(crate) async fn index_record_checked(
+        &self,
+        record: &Record,
+        scope: SearchScope,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Some((locale, title, body)) = self.expected_record_search_doc(record, scope) else {
+            return Ok(());
+        };
         self.repository
             .upsert_search_document(
                 &record.id,
                 &record.record_type,
                 scope,
-                locale,
+                &locale,
                 &title,
                 &body,
             )
@@ -119,32 +162,11 @@ impl ContentService {
         } else {
             base_record
         };
-        let Some(definition) = self.registry.get_type(&base_record.record_type) else {
+        let Some((title, body)) =
+            self.expected_translation_search_doc(base_record, translation_data, scope)
+        else {
             return Ok(());
         };
-        let effective = if definition.localisation_policy().mode
-            == schema::localisation::LocalisationMode::Fields
-        {
-            let mut merged = base_record.data.as_object().cloned().unwrap_or_default();
-            if let Some(overlay) = translation_data.as_object() {
-                for (key, value) in overlay {
-                    merged.insert(key.clone(), value.clone());
-                }
-            }
-            Value::Object(merged)
-        } else {
-            translation_data.clone()
-        };
-        let effective = if scope == SearchScope::Published {
-            self.public_record_view(Record {
-                data: effective,
-                ..base_record.clone()
-            })
-            .data
-        } else {
-            effective
-        };
-        let (title, body) = schema::search::extract_searchable_document(definition, &effective);
         self.repository
             .upsert_search_document(
                 &base_record.id,

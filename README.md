@@ -146,6 +146,7 @@ Useful commands:
 | `seder` | Start the server. |
 | `seder init [dir]` | Scaffold a starter schema and `.env.example`. |
 | `seder schema-plan` | Report what the next start does with schema changes. |
+| `seder verify [--json]` | Verify stored records, slugs, relations, media and search index without writing. |
 | `seder migrate [--dir d] [--dry-run]` | Run explicit data migrations, or report what they would change. |
 | `seder backup <file> [--force]` | Take a consistent online SQLite backup. |
 | `seder content export\|import` | Move content to and from canonical YAML or JSON files. |

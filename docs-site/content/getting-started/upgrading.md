@@ -23,7 +23,15 @@ data stops the server before it serves a single request.
    It reports what startup would do, and writes nothing.
 4. **Apply data migrations**, if the release or your own change needs them. See
    [Data migrations](#data-migrations).
-5. **Start the new version.** Watch the first lines of output. A refused start prints
+5. **Verify store integrity** (read-only):
+
+   ```sh
+   seder verify
+   ```
+
+   Confirms records, translations, slug claims, relations, media references and search
+   rows match `SCHEMA_PATH` before serving traffic.
+6. **Start the new version.** Watch the first lines of output. A refused start prints
    the reason and exits.
 
 ## What startup checks

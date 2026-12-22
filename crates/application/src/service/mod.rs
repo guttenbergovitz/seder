@@ -15,3 +15,7 @@ pub use drafts::is_portable_record_id;
 pub use review::ReviewDecision;
 mod search;
 mod trash;
+mod verify;
+pub use verify::{
+    VerificationCategory, VerificationIssue, VerificationReport, VerificationSummary,
+};

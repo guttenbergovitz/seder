@@ -195,7 +195,7 @@ pub struct FormSubmission {
 }
 
 /// Search visibility scope for full-text search indexes (ADR 0019).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchScope {
     Published,
     Draft,
@@ -208,6 +208,25 @@ impl SearchScope {
             Self::Draft => "draft",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "published" => Some(Self::Published),
+            "draft" => Some(Self::Draft),
+            _ => None,
+        }
+    }
+}
+
+/// One row stored in the full-text search index (`records_fts` / `records_search`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSearchEntry {
+    pub record_id: String,
+    pub record_type: String,
+    pub scope: SearchScope,
+    pub locale: String,
+    pub title: String,
+    pub body: String,
 }
 
 /// One ranked full-text search hit returned by a repository backend.
@@ -433,7 +452,7 @@ pub struct SlugClaim {
 
 /// Whose slug a claim is: the record's own fields, or one of its translations.
 /// The two never conflict with each other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClaimScope {
     Record,
     Translation,
@@ -446,9 +465,17 @@ impl ClaimScope {
             Self::Translation => "translation",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "record" => Some(Self::Record),
+            "translation" => Some(Self::Translation),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClaimSource {
     Draft,
     Published,
@@ -461,6 +488,26 @@ impl ClaimSource {
             Self::Published => "published",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "draft" => Some(Self::Draft),
+            "published" => Some(Self::Published),
+            _ => None,
+        }
+    }
+}
+
+/// One row persisted in `slug_claims`, including its owning record and type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StoredSlugClaim {
+    pub record_type: String,
+    pub scope: ClaimScope,
+    pub locale: String,
+    pub field: String,
+    pub value: String,
+    pub source: ClaimSource,
+    pub record_id: String,
 }
 
 /// Raised when a slug claim is already held by another record. The write that
@@ -1219,6 +1266,14 @@ pub trait Repository: Send + Sync {
         draft: &Value,
         published: Option<&Value>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Distinct `record_type` keys present among non-trashed records, sorted ascending.
+    async fn list_record_types(&self) -> Result<Vec<String>, Box<dyn Error + Send + Sync>>;
+    /// Every persisted row in `slug_claims`, sorted deterministically for offline verification.
+    async fn list_slug_claims(&self) -> Result<Vec<StoredSlugClaim>, Box<dyn Error + Send + Sync>>;
+    /// Every persisted row in the full-text search index, sorted deterministically for verification.
+    async fn list_search_index_entries(
+        &self,
+    ) -> Result<Vec<StoredSearchEntry>, Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(
@@ -3273,4 +3328,86 @@ pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
     )
     .await
     .expect("deleted translation releases its slug");
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_inspection_queries(repo: &dyn Repository) {
+    use serde_json::json;
+
+    let article = repo
+        .create_checked(
+            &CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Hello", "slug": "hello"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            },
+            Vec::new(),
+            false,
+            Some(vec![SlugClaim {
+                scope: ClaimScope::Record,
+                field: "slug".into(),
+                locale: String::new(),
+                value: "hello".into(),
+                source: ClaimSource::Draft,
+            }]),
+            None,
+        )
+        .await
+        .unwrap();
+    let trashed = repo
+        .create(&CreateRecord {
+            record_type: "obsolete".into(),
+            data: json!({"title": "Gone"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    assert!(repo
+        .trash_checked(&trashed.id, None, None, Vec::new())
+        .await
+        .unwrap());
+    repo.upsert_search_document(
+        &article.id,
+        "articles",
+        SearchScope::Draft,
+        "",
+        "Hello",
+        "Body text",
+    )
+    .await
+    .unwrap();
+
+    let types = repo.list_record_types().await.unwrap();
+    assert_eq!(types, vec!["articles".to_string()]);
+
+    let claims = repo.list_slug_claims().await.unwrap();
+    assert_eq!(
+        claims,
+        vec![StoredSlugClaim {
+            record_type: "articles".into(),
+            scope: ClaimScope::Record,
+            locale: String::new(),
+            field: "slug".into(),
+            value: "hello".into(),
+            source: ClaimSource::Draft,
+            record_id: article.id.clone(),
+        }]
+    );
+
+    let search_entries = repo.list_search_index_entries().await.unwrap();
+    assert_eq!(
+        search_entries,
+        vec![StoredSearchEntry {
+            record_id: article.id,
+            record_type: "articles".into(),
+            scope: SearchScope::Draft,
+            locale: String::new(),
+            title: "Hello".into(),
+            body: "Body text".into(),
+        }]
+    );
 }

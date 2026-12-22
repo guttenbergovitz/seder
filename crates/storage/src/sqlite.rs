@@ -4656,6 +4656,114 @@ impl Repository for SqliteRepository {
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
+
+    async fn list_record_types(&self) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT type FROM records WHERE deleted_at IS NULL ORDER BY type",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_slug_claims(
+        &self,
+    ) -> Result<Vec<crate::StoredSlugClaim>, Box<dyn Error + Send + Sync>> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT record_type, scope, locale, field, value, source, record_id
+                 FROM slug_claims
+                 ORDER BY record_type, scope, locale, field, value, source, record_id",
+            )?;
+            let raw_rows: Vec<(String, String, String, String, String, String, String)> = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut claims = Vec::with_capacity(raw_rows.len());
+            for (record_type, scope_str, locale, field, value, source_str, record_id) in raw_rows {
+                let scope = crate::ClaimScope::parse(&scope_str)
+                    .ok_or_else(|| format!("unknown slug claim scope '{scope_str}'"))?;
+                let source = crate::ClaimSource::parse(&source_str)
+                    .ok_or_else(|| format!("unknown slug claim source '{source_str}'"))?;
+                claims.push(crate::StoredSlugClaim {
+                    record_type,
+                    scope,
+                    locale,
+                    field,
+                    value,
+                    source,
+                    record_id,
+                });
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(claims)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn list_search_index_entries(
+        &self,
+    ) -> Result<Vec<crate::StoredSearchEntry>, Box<dyn Error + Send + Sync>> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT record_id, record_type, scope, locale, title, body
+                 FROM records_fts
+                 ORDER BY record_id, scope, locale",
+            )?;
+            let raw_rows: Vec<(String, String, String, String, String, String)> = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut entries = Vec::with_capacity(raw_rows.len());
+            for (record_id, record_type, scope_str, locale, title, body) in raw_rows {
+                let scope = crate::SearchScope::parse(&scope_str)
+                    .ok_or_else(|| format!("unknown search index scope '{scope_str}'"))?;
+                entries.push(crate::StoredSearchEntry {
+                    record_id,
+                    record_type,
+                    scope,
+                    locale,
+                    title,
+                    body,
+                });
+            }
+            Ok::<_, Box<dyn Error + Send + Sync>>(entries)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
 }
 
 fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordRevision> {
@@ -5686,6 +5794,12 @@ mod slug_claims_tests {
     async fn slug_claims_refuse_clashes_and_release_on_trash() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn inspection_queries_report_live_types_claims_and_search_entries() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_inspection_queries(&repo).await;
     }
 
     #[tokio::test]

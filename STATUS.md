@@ -30,10 +30,12 @@ component catalogue (`/design-system`).
   `constants` (ADR 0073), plus opt-in `seo` preset (ADR 0045) and Mastodon
   oEmbed allowlist (ADR 0076).
 - **Schema safety & migrations:** semantic schema comparison and stored-data
-  validation on startup and via `seder schema-plan` (ADR 0055), opt-in
-  development schema editor in Settings (ADR 0063), and explicit data
-  migrations (`seder migrate`) for renames, conversions, and localisation
-  toggles (ADR 0016).
+  validation on startup and via `seder schema-plan` (ADR 0055), read-only
+  store integrity verification via `seder verify [--json]` (checking records,
+  published snapshots, translations, `slug_claims`, relation/media references,
+  and full-text search index parity), opt-in development schema editor in
+  Settings (ADR 0063), and explicit data migrations (`seder migrate`) for
+  renames, conversions, and localisation toggles (ADR 0016).
 
 ### Localisation, publishing, and search
 
