@@ -148,8 +148,31 @@ are enforced by the database (ADR 0089); the translation-key index that would sp
 localised lookups is not done.
 
 All four pillars of [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)
-are implemented. Future tasks and priorities are tracked in [Beads](guides/beads.md)
-(`bd ready`).
+are implemented.
+
+### Proposed horizon — Content Engineering & verifiable guarantees ([ADR 0093](adr/0093-content-engineering-guarantees-contract.md))
+
+Proposed direction (not yet implemented beyond the verified foundations listed
+above): shift focus from expanding field/UI checklists to closing and proving
+Seder's correctness contract:
+
+- **Closed-loop lifecycle (`Plan → Validate → Apply → Verify → Rollback`):**
+  standalone `seder verify`, immediate `slug_claims` and reference rebuilds in
+  `seder migrate`, explicit multi-migration boundary semantics, and pre-apply
+  SQLite snapshot hooks.
+- **Failure and concurrency proof suite:** systematic tests for concurrent
+  writes, slug races, multi-instance scheduling/outbox claims, interrupted
+  migrations, and SQLite/PostgreSQL parity, plus gating CI on `task audit`.
+- **Environment promotion (`dev → staging → prod`):** a unified, CI-friendly
+  workflow tying together schema checks, migrations, roles, and content bundles.
+- **Stable API contracts and incremental consumer primitives:** contract
+  regression checks for OpenAPI/TypeScript/GraphQL and backend change/hash
+  primitives for incremental static builds (without maintaining
+  generator-specific plugins).
+- **Operational reliability:** health-checked PostgreSQL connection pooling and
+  clearer failure diagnostics.
+
+Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 
 ## Governance
 

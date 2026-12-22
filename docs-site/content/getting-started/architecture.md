@@ -48,6 +48,8 @@ Several deliberate limits protect editorial data and operators:
 - **Guarded agent access:** `/mcp` defaults to read-only and never auto-publishes records, even in `draft_write` mode.
 - **Short-lived preview tokens:** decoupled draft previews use stateless HMAC-SHA256 tokens scoped to a single record and locale instead of exposing admin credentials to browsers.
 
+For the full list of implemented guarantees and explicit operational limits, see [System guarantees](@/developer-guide/guarantees.md).
+
 ## Workspace layout
 
 The Rust workspace is split into four crates with a strict one-way dependency flow (`api → application → storage` and `schema`):

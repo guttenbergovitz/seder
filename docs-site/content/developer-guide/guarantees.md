@@ -1,0 +1,123 @@
++++
+title = "System guarantees"
+description = "What Seder guarantees today across schema evolution, migrations, concurrency, visibility, delivery and recovery — and where the explicit boundaries lie."
+weight = 1
++++
+
+Seder treats content models and stored data as an engineered contract rather than
+best-effort configuration. This page states what the current release guarantees,
+how each guarantee is enforced, and which limits remain your operational
+responsibility.
+
+Every guarantee below describes implemented behaviour. Planned extensions are
+tracked separately in the repository roadmap and ADRs.
+
+## Content lifecycle in practice
+
+Seder separates inspection, data migration, backup and recovery into distinct
+commands so changes can be checked before they reach production:
+
+```sh
+seder backup ./backups/before-change.db   # 1. Consistent SQLite snapshot
+seder schema-plan                         # 2. Plan schema impact without writing
+seder migrate --dir ./migrations --dry-run # 3. Preview explicit data transforms
+seder migrate --dir ./migrations          # 4. Apply transforms transactionally
+seder                                     # 5. Start (rechecks schema & data)
+```
+
+For full command flags and exit codes, see [Command line](@/reference/cli.md) and
+[Upgrading and migrations](@/getting-started/upgrading.md).
+
+## Guarantee summary
+
+| Area | Implemented guarantee | Enforcement mechanism |
+| --- | --- | --- |
+| Schema drift | Incompatible stored data never starts silently | Startup compares normalised `SCHEMA_PATH` against the stored schema and validates every draft and published snapshot before binding traffic. |
+| Multi-instance schema | Two instances cannot silently overwrite each other's schema checkpoint | Schema checkpoint writes use compare-and-swap against the previously read checkpoint. |
+| Data migrations | Each migration file commits atomically and rejects concurrent drift | One database transaction per file; aborts and records nothing if a record was published, withdrawn, created or removed mid-run. |
+| Draft isolation | Saving a draft never alters the live published snapshot | Draft and published snapshots are stored separately; publishing is explicit on Admin, REST and GraphQL, and disabled on MCP. |
+| Concurrency | Stale writes and stale publishes are rejected | Optimistic concurrency via `ETag` / `If-Match` and `expected_revision`; revision-pinned publishing on REST and GraphQL. |
+| Slug uniqueness | Duplicate slugs cannot slip through under concurrent writes | Record and translation slugs are claimed in `slug_claims` inside the write transaction. |
+| Referential integrity | Referenced records cannot be deleted silently | SQLite foreign keys are enabled; deletion protection checks relation references; `seder content import --prune` refuses to trash records still referenced by the bundle. |
+| Visibility & access | Hidden fields and role rules hold across every interface | `hidden_from_public` and custom `TypePolicy` rules (`all`/`own`/`none`, `editable`/`readonly`/`hidden`) live in `application` and apply to Admin, REST, GraphQL, MCP, webhooks and exports. |
+| Outbox durability | Refused changes never queue webhooks or form e-mails | Webhook and form-notification deliveries are written in the same transaction as the triggering change; retries reuse `X-Seder-Delivery`. |
+| SQLite backup & restore | Backups and restores are integrity-checked before replacing files | `seder backup` uses `VACUUM INTO` to a temp file, verifies integrity, renames atomically and sets mode `0600`; `seder restore` checks integrity and clears old `-wal`/`-shm` files. |
+| Storage parity | SQLite and PostgreSQL expose matching repository semantics | Shared `Repository` trait guarded by architecture tests and PostgreSQL integration tests in CI. |
+
+## Schema evolution and migrations
+
+- **Dry-run before start:** `seder schema-plan` reads `SCHEMA_PATH` and the
+  database without writing. It exits `0` when startup would proceed, `2` when
+  startup requires `ACCEPT_SCHEMA_CHANGE=1`, and non-zero when startup would be
+  refused.
+- **No override for invalid data:** `ACCEPT_SCHEMA_CHANGE=1` only acknowledges
+  removed fields or types that still hold stored values, record kinds moved
+  between collection, singleton, taxonomy and component, removed or changed
+  locales, or changed forms. Stored values that fail the new validation rules
+  always block startup.
+- **Explicit data transforms:** `seder migrate --dry-run` validates migration
+  files and reports affected records without writing. During apply, each file
+  commits its data changes and migration record in one transaction.
+
+See [Upgrading and migrations](@/getting-started/upgrading.md) for the exact
+classification table and YAML migration syntax.
+
+## Concurrency, publishing and visibility
+
+- **Explicit publishing:** omitting `publish` saves a draft; publishing requires
+  an explicit action. Scheduled publications recheck approval status and slug
+  constraints before going live.
+- **Partial updates:** writes update only the fields included in the payload;
+  omitted fields keep their stored values, and `null` clears a field.
+- **Soft delete and recovery:** deleting a record moves it to the Trash, hiding
+  it from public and admin read paths while releasing its slug. Restoring a
+  trashed record brings it back as a draft, never directly live.
+- **Guarded agent access:** `/mcp` defaults to read-only. Even when draft
+  authoring is enabled in Admin, MCP cannot publish records. See
+  [MCP agent server](@/developer-guide/mcp-agent-server.md).
+- **Private fields:** fields marked `hidden_from_public` are excluded from
+  anonymous API responses, derived values, translations, webhook payloads,
+  canonical exports and MCP schema views.
+
+## Delivery, backups and code safety
+
+- **At-least-once webhooks:** queued deliveries survive restarts because they
+  are committed with the triggering write. Receivers should deduplicate on the
+  `X-Seder-Delivery` header. See [Webhooks](@/developer-guide/webhooks.md).
+- **Consistent SQLite recovery:** take backups online with `seder backup`. Stop
+  the server before running `seder restore`. See
+  [Deployment](@/developer-guide/deployment.md#backups).
+- **Compile-time safety baseline:** the Rust workspace forbids `unsafe_code` and
+  denies `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and
+  `clone_on_ref_ptr` in production code.
+
+## Explicit boundaries and non-guarantees
+
+Knowing where a guarantee stops is as important as knowing what is guaranteed:
+
+- **No automatic migration rollback:** Seder does not reverse applied data
+  migrations. Rolling back a migration or destructive schema change requires
+  restoring a pre-change backup (`seder restore` on SQLite, or your database
+  backup tool on PostgreSQL).
+- **Multi-file migrations are not atomic across files:** each migration file
+  commits in its own transaction. If the second file in a directory fails, the
+  first remains applied and the failed file is retried as a whole.
+- **Post-migration slug claims:** `seder migrate` rewrites record data, while
+  rebuilding `slug_claims` for rewritten records happens on the next server
+  start rather than inside `migrate` itself.
+- **No standalone `verify` command yet:** full-store validation currently runs
+  through `seder schema-plan` and server startup rather than a dedicated offline
+  integrity verifier.
+- **PostgreSQL backup and connection recovery:** `seder backup` and
+  `seder restore` apply to SQLite only; use standard PostgreSQL tools for
+  PostgreSQL backups. The current PostgreSQL adapter uses a fixed connection
+  pool that does not replace a broken connection until restart.
+- **Two-factor scope:** TOTP two-factor sign-in applies to local password
+  sign-in only; OpenID Connect SSO sessions and personal API tokens are not
+  covered by TOTP. See [Security](@/developer-guide/security.md).
+
+{% notice() %}
+Treat this page as a contract for the current release. Before relying on any
+workflow in production, test your backup, schema plan and migration sequence
+against a copy of your database.
+{% end %}
