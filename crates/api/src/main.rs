@@ -36,6 +36,7 @@ const SUBCOMMANDS: &[&str] = &[
     "init",
     "migrate",
     "schema-plan",
+    "verify",
     "content",
     "codegen",
     "backup",
@@ -175,6 +176,119 @@ fn parse_backup_args(args: &[String]) -> Result<(PathBuf, bool), String> {
         .ok_or_else(|| USAGE.to_string())
 }
 
+/// `seder migrate [--dir <d>] [--dry-run] [--backup <path>]`.
+#[derive(Debug, PartialEq, Eq)]
+struct MigrateArgs {
+    dir: PathBuf,
+    dry_run: bool,
+    backup: Option<PathBuf>,
+}
+
+fn parse_migrate_args(args: &[String], default_dir: PathBuf) -> Result<MigrateArgs, String> {
+    const USAGE: &str = "usage: seder migrate [--dir <d>] [--dry-run] [--backup <path>]";
+    let mut dir = default_dir;
+    let mut dry_run = false;
+    let mut backup: Option<PathBuf> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--dry-run" => dry_run = true,
+            "--dir" => {
+                idx += 1;
+                let path = args
+                    .get(idx)
+                    .filter(|value| !value.starts_with('-'))
+                    .ok_or_else(|| format!("--dir needs a directory; {USAGE}"))?;
+                dir = PathBuf::from(path);
+            }
+            "--backup" => {
+                idx += 1;
+                let path = args
+                    .get(idx)
+                    .filter(|value| !value.starts_with('-'))
+                    .ok_or_else(|| format!("--backup needs an output file path; {USAGE}"))?;
+                backup = Some(PathBuf::from(path));
+            }
+            other => return Err(format!("unknown migrate argument '{other}'; {USAGE}")),
+        }
+        idx += 1;
+    }
+    Ok(MigrateArgs {
+        dir,
+        dry_run,
+        backup,
+    })
+}
+
+/// `seder verify [--json]`. An unknown option or positional argument is an error.
+fn parse_verify_args(args: &[String]) -> Result<bool, String> {
+    const USAGE: &str = "usage: seder verify [--json]";
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}'; {USAGE}"));
+            }
+            other => return Err(format!("unexpected argument '{other}'; {USAGE}")),
+        }
+    }
+    Ok(json)
+}
+
+/// Renders a plain-text summary of a store verification report (ADR 0093).
+fn format_verify_report(report: &application::VerificationReport) -> String {
+    use std::fmt::Write as _;
+    const LISTED_PER_CATEGORY: usize = 20;
+
+    let mut out = String::new();
+    let s = &report.summary;
+    let _ = writeln!(
+        out,
+        "Verified {} record(s), {} published snapshot(s), {} translation(s), {} slug claim(s), and {} search row(s).",
+        s.records_checked,
+        s.published_checked,
+        s.translations_checked,
+        s.slug_claims_checked,
+        s.search_entries_checked,
+    );
+    if report.is_ok() {
+        out.push_str("Store verification passed with 0 issues.\n");
+        return out;
+    }
+    let _ = writeln!(out, "Found {} issue(s):", s.issues_found);
+    for category in application::VerificationCategory::ALL {
+        let items = report.issues_in(category);
+        if items.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "\n{} ({}):", category.label(), items.len());
+        for issue in items.iter().take(LISTED_PER_CATEGORY) {
+            let mut location = issue.record_type.clone();
+            if let Some(id) = &issue.record_id {
+                if !location.is_empty() {
+                    location.push(' ');
+                }
+                location.push_str(id);
+            }
+            if let Some(path) = &issue.path {
+                if !path.is_empty() {
+                    let _ = write!(location, " at '{path}'");
+                }
+            }
+            if location.is_empty() {
+                let _ = writeln!(out, "  - {}", issue.message);
+            } else {
+                let _ = writeln!(out, "  - {location}: {}", issue.message);
+            }
+        }
+        if items.len() > LISTED_PER_CATEGORY {
+            let _ = writeln!(out, "  … and {} more", items.len() - LISTED_PER_CATEGORY);
+        }
+    }
+    out
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
@@ -186,7 +300,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder restore <backup.db> [--force] Restore a verified backup over DATABASE_URL (stop the server first)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run] [--backup <path>]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder verify [--json]             Verify stored records, slugs, relations, media and search index\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi          Generate TypeScript types or OpenAPI 3.1 from YAML schema\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder restore <backup.db> [--force] Restore a verified backup over DATABASE_URL (stop the server first)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -308,35 +422,50 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let schema_yaml = fs::read_to_string(&schema_path)?;
     let registry = Arc::new(schema_files::load(std::path::Path::new(&schema_path), None)?.registry);
     if args.get(1).map(String::as_str) == Some("migrate") {
-        let mut dir = PathBuf::from(
+        let default_dir = PathBuf::from(
             env::var("MIGRATIONS_DIR").unwrap_or_else(|_| "./migrations".to_string()),
         );
-        let mut dry_run = false;
-        let mut idx = 2;
-        while idx < args.len() {
-            match args[idx].as_str() {
-                "--dry-run" => dry_run = true,
-                "--dir" => {
-                    idx += 1;
-                    let path = args.get(idx).ok_or("--dir needs a directory")?;
-                    dir = PathBuf::from(path);
-                }
-                other => return Err(format!("unknown migrate argument '{other}'").into()),
+        let opts = parse_migrate_args(&args[2..], default_dir)?;
+        if !opts.dir.is_dir() {
+            return Err(format!(
+                "migrations directory '{}' does not exist",
+                opts.dir.display()
+            )
+            .into());
+        }
+        let migrations = migrate::load_migrations(&opts.dir)?;
+        if let Some(backup_path) = &opts.backup {
+            if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://")
+            {
+                return Err(
+                    "--backup is supported for SQLite only; back up PostgreSQL with pg_dump or your database snapshot tool before running `seder migrate`"
+                        .into(),
+                );
             }
-            idx += 1;
+            if opts.dry_run {
+                println!(
+                    "Dry run: would write verified SQLite backup to '{}' before applying.",
+                    backup_path.display()
+                );
+            } else {
+                let bytes = storage::sqlite::backup_database(&database_url, backup_path, false)?;
+                println!(
+                    "Created pre-migration SQLite backup at '{}' ({bytes} bytes).",
+                    backup_path.display()
+                );
+            }
         }
-        if !dir.is_dir() {
-            return Err(format!("migrations directory '{}' does not exist", dir.display()).into());
-        }
-        let migrations = migrate::load_migrations(&dir)?;
         let summary = migrate::run_migrations(
             repository.as_ref(),
             &migrations,
             &registry,
             &schema_yaml,
-            dry_run,
+            opts.dry_run,
         )
         .await?;
+        if summary.dry_run {
+            print!("{}", migrate::format_dry_run_plan(&summary));
+        }
         let mode = if summary.dry_run {
             "Dry run"
         } else {
@@ -385,6 +514,18 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         };
         println!("{summary}");
         std::process::exit(code);
+    }
+    if args.get(1).map(String::as_str) == Some("verify") {
+        // Offline / pre-cutover read-only integrity verifier (ADR 0093).
+        let json = parse_verify_args(&args[2..])?;
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&repository));
+        let report = service.verify_store().await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+        } else {
+            print!("{}", format_verify_report(&report));
+        }
+        std::process::exit(if report.is_ok() { 0 } else { 1 });
     }
     match schema_change::check(
         repository.as_ref(),
@@ -803,6 +944,74 @@ mod cli_arg_tests {
         assert!(typo.contains("unknown option '--forc'"), "{typo}");
         assert!(parse_restore_args(&args(&[])).is_err());
         assert!(parse_restore_args(&args(&["a.db", "b.db"])).is_err());
+    }
+
+    #[test]
+    fn verify_accepts_optional_json_and_refuses_unknown_args() {
+        assert!(!parse_verify_args(&args(&[])).unwrap());
+        assert!(parse_verify_args(&args(&["--json"])).unwrap());
+        let typo = parse_verify_args(&args(&["--jsn"])).unwrap_err();
+        assert!(typo.contains("unknown option '--jsn'"), "{typo}");
+        assert!(parse_verify_args(&args(&["extra"])).is_err());
+    }
+
+    #[test]
+    fn migrate_parses_dir_dry_run_and_backup_and_refuses_unknown_args() {
+        let parsed = parse_migrate_args(
+            &args(&["--dir", "migs", "--dry-run", "--backup", "snap.db"]),
+            PathBuf::from("./migrations"),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            MigrateArgs {
+                dir: PathBuf::from("migs"),
+                dry_run: true,
+                backup: Some(PathBuf::from("snap.db")),
+            }
+        );
+        assert!(parse_migrate_args(&args(&["--backup"]), PathBuf::from("./m")).is_err());
+        assert!(
+            parse_migrate_args(&args(&["--backup", "--dry-run"]), PathBuf::from("./m")).is_err()
+        );
+        assert!(parse_migrate_args(&args(&["--unknown"]), PathBuf::from("./m")).is_err());
+    }
+
+    #[test]
+    fn verify_report_formatter_prints_clean_and_grouped_failure_output() {
+        let clean = application::VerificationReport {
+            summary: application::VerificationSummary {
+                records_checked: 2,
+                published_checked: 1,
+                translations_checked: 1,
+                slug_claims_checked: 3,
+                search_entries_checked: 4,
+                issues_found: 0,
+            },
+            issues: Vec::new(),
+        };
+        let text = format_verify_report(&clean);
+        assert!(
+            text.contains("Store verification passed with 0 issues."),
+            "{text}"
+        );
+
+        let broken = application::VerificationReport {
+            summary: application::VerificationSummary {
+                issues_found: 1,
+                ..clean.summary
+            },
+            issues: vec![application::VerificationIssue {
+                category: application::VerificationCategory::Slugs,
+                record_type: "articles".into(),
+                record_id: Some("rec-1".into()),
+                path: Some("slug".into()),
+                message: "missing record draft slug claim 'hello'".into(),
+            }],
+        };
+        let text = format_verify_report(&broken);
+        assert!(text.contains("Slug claims (1):"), "{text}");
+        assert!(text.contains("articles rec-1 at 'slug'"), "{text}");
     }
 }
 

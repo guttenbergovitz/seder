@@ -148,8 +148,33 @@ are enforced by the database (ADR 0089); the translation-key index that would sp
 localised lookups is not done.
 
 All four pillars of [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)
-are implemented. Future tasks and priorities are tracked in [Beads](guides/beads.md)
-(`bd ready`).
+are implemented.
+
+### Horizon — Content Engineering & verifiable guarantees ([ADR 0093](adr/0093-content-engineering-guarantees-contract.md))
+
+- **Implemented (Wave 1 — closed-loop `Plan → Validate → Apply → Verify → Rollback`):**
+  read-only `seder verify [--json]` across schema, `slug_claims`, relations,
+  media rules, and FTS parity (`seder-msq.1`); canonical migration checksums
+  and history/ordering checks (`seder-9nx.13`); exclusive SQLite/PostgreSQL
+  migrator lock (`seder-9nx.18`); single revision bump per record across
+  translations with atomic `slug_claims` and live search refresh (`seder-9nx.20`);
+  and pre-apply SQLite snapshots (`seder migrate --backup <path>`) with
+  lossless/destructive dry-run classification (`seder-msq.2`).
+- **Planned (Waves 2–3):**
+  - **Environment promotion (`dev → staging → prod`):** atomic `content import`
+    and `roles import` (`seder-9nx.9`–`.10`, `.26`–`.30`) unified into a
+    CI-friendly promotion guide and end-to-end test (`seder-msq.4`).
+  - **Failure and concurrency proof suite:** systematic tests mapped 1:1 to the
+    guarantees contract on SQLite and PostgreSQL (`seder-msq.3`), plus gating CI
+    on `task audit` (`seder-ykn.13`).
+  - **Stable API contracts and incremental consumer primitives:** contract
+    regression checks for OpenAPI/TypeScript/GraphQL (`seder-gri`) and backend
+    change/hash primitives for incremental static builds (without maintaining
+    generator-specific plugins).
+  - **Operational reliability:** health-checked PostgreSQL connection pooling
+    (`seder-l58.12`, `seder-l58.13`) and clearer failure diagnostics.
+
+Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 
 ## Governance
 

@@ -195,7 +195,7 @@ pub struct FormSubmission {
 }
 
 /// Search visibility scope for full-text search indexes (ADR 0019).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchScope {
     Published,
     Draft,
@@ -208,6 +208,25 @@ impl SearchScope {
             Self::Draft => "draft",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "published" => Some(Self::Published),
+            "draft" => Some(Self::Draft),
+            _ => None,
+        }
+    }
+}
+
+/// One row stored in the full-text search index (`records_fts` / `records_search`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSearchEntry {
+    pub record_id: String,
+    pub record_type: String,
+    pub scope: SearchScope,
+    pub locale: String,
+    pub title: String,
+    pub body: String,
 }
 
 /// One ranked full-text search hit returned by a repository backend.
@@ -287,7 +306,8 @@ pub struct AppliedMigration {
 /// One snapshot write of a schema data migration, committed with the rest of that migration.
 #[derive(Debug, Clone)]
 pub enum MigrationRewrite {
-    /// A translation's draft and, when present, published data. The record's revision moves.
+    /// A translation's draft and, when present, published data. The record's revision moves
+    /// once per migration even when several translations and the base record change together.
     /// Refused unless the translation still has `expected_revision` and `expected_published`.
     Translation {
         record_id: String,
@@ -296,6 +316,8 @@ pub enum MigrationRewrite {
         expected_published: Option<i64>,
         draft: Value,
         published: Option<Value>,
+        draft_claims: Vec<SlugClaim>,
+        published_claims: Vec<SlugClaim>,
     },
     /// A record's draft and, when present, published snapshot. Refused unless the record still
     /// has `expected_revision` and `expected_published`.
@@ -309,6 +331,8 @@ pub enum MigrationRewrite {
         /// reads them from those values.
         draft_references: Vec<RelationReference>,
         published_references: Vec<RelationReference>,
+        draft_claims: Vec<SlugClaim>,
+        published_claims: Vec<SlugClaim>,
     },
     /// Every stored record of a type, trashed ones included, as the migration read them. A record
     /// created or removed since then would be missed by the migration, so it is refused.
@@ -433,7 +457,7 @@ pub struct SlugClaim {
 
 /// Whose slug a claim is: the record's own fields, or one of its translations.
 /// The two never conflict with each other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClaimScope {
     Record,
     Translation,
@@ -446,9 +470,17 @@ impl ClaimScope {
             Self::Translation => "translation",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "record" => Some(Self::Record),
+            "translation" => Some(Self::Translation),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClaimSource {
     Draft,
     Published,
@@ -461,6 +493,26 @@ impl ClaimSource {
             Self::Published => "published",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "draft" => Some(Self::Draft),
+            "published" => Some(Self::Published),
+            _ => None,
+        }
+    }
+}
+
+/// One row persisted in `slug_claims`, including its owning record and type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StoredSlugClaim {
+    pub record_type: String,
+    pub scope: ClaimScope,
+    pub locale: String,
+    pub field: String,
+    pub value: String,
+    pub source: ClaimSource,
+    pub record_id: String,
 }
 
 /// Raised when a slug claim is already held by another record. The write that
@@ -1197,6 +1249,18 @@ pub trait Repository: Send + Sync {
         migration: &AppliedMigration,
         rewrites: &[MigrationRewrite],
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Acquires an exclusive migration lease for `owner` until `expires_at` (Unix seconds).
+    /// Returns `Ok(true)` if the lease was free or expired at `now`; `Ok(false)` if another
+    /// live runner currently holds it.
+    async fn acquire_migration_lock(
+        &self,
+        owner: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Releases the migration lease only if `owner` still holds it.
+    async fn release_migration_lock(&self, owner: &str)
+        -> Result<(), Box<dyn Error + Send + Sync>>;
     /// Rewrites a record's draft data and (when present) its published revision snapshot
     /// in place during an explicit schema data migration (ADR 0016). Returns `false`
     /// without writing when the record is no longer at `expected_revision`.
@@ -1219,6 +1283,14 @@ pub trait Repository: Send + Sync {
         draft: &Value,
         published: Option<&Value>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
+    /// Distinct `record_type` keys present among non-trashed records, sorted ascending.
+    async fn list_record_types(&self) -> Result<Vec<String>, Box<dyn Error + Send + Sync>>;
+    /// Every persisted row in `slug_claims`, sorted deterministically for offline verification.
+    async fn list_slug_claims(&self) -> Result<Vec<StoredSlugClaim>, Box<dyn Error + Send + Sync>>;
+    /// Every persisted row in the full-text search index, sorted deterministically for verification.
+    async fn list_search_index_entries(
+        &self,
+    ) -> Result<Vec<StoredSearchEntry>, Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(
@@ -2735,6 +2807,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             published: None,
             draft_references: Vec::new(),
             published_references: Vec::new(),
+            draft_claims: Vec::new(),
+            published_claims: Vec::new(),
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
@@ -2744,6 +2818,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             published: None,
             draft_references: Vec::new(),
             published_references: Vec::new(),
+            draft_claims: Vec::new(),
+            published_claims: Vec::new(),
         },
     ];
     assert!(!repo.apply_migration(&applied, &stale).await.unwrap());
@@ -2762,6 +2838,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             published: None,
             draft_references: Vec::new(),
             published_references: Vec::new(),
+            draft_claims: Vec::new(),
+            published_claims: Vec::new(),
         },
         MigrationRewrite::Record {
             id: ids[1].0.clone(),
@@ -2771,6 +2849,8 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             published: None,
             draft_references: Vec::new(),
             published_references: Vec::new(),
+            draft_claims: Vec::new(),
+            published_claims: Vec::new(),
         },
     ];
     assert!(repo.apply_migration(&applied, &current).await.unwrap());
@@ -3273,4 +3353,222 @@ pub(crate) async fn verify_translation_slug_claims(repo: &dyn Repository) {
     )
     .await
     .expect("deleted translation releases its slug");
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_inspection_queries(repo: &dyn Repository) {
+    use serde_json::json;
+
+    let article = repo
+        .create_checked(
+            &CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Hello", "slug": "hello"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            },
+            Vec::new(),
+            false,
+            Some(vec![SlugClaim {
+                scope: ClaimScope::Record,
+                field: "slug".into(),
+                locale: String::new(),
+                value: "hello".into(),
+                source: ClaimSource::Draft,
+            }]),
+            None,
+        )
+        .await
+        .unwrap();
+    let trashed = repo
+        .create(&CreateRecord {
+            record_type: "obsolete".into(),
+            data: json!({"title": "Gone"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    assert!(repo
+        .trash_checked(&trashed.id, None, None, Vec::new())
+        .await
+        .unwrap());
+    repo.upsert_search_document(
+        &article.id,
+        "articles",
+        SearchScope::Draft,
+        "",
+        "Hello",
+        "Body text",
+    )
+    .await
+    .unwrap();
+
+    let types = repo.list_record_types().await.unwrap();
+    assert_eq!(types, vec!["articles".to_string()]);
+
+    let claims = repo.list_slug_claims().await.unwrap();
+    assert_eq!(
+        claims,
+        vec![StoredSlugClaim {
+            record_type: "articles".into(),
+            scope: ClaimScope::Record,
+            locale: String::new(),
+            field: "slug".into(),
+            value: "hello".into(),
+            source: ClaimSource::Draft,
+            record_id: article.id.clone(),
+        }]
+    );
+
+    let search_entries = repo.list_search_index_entries().await.unwrap();
+    assert_eq!(
+        search_entries,
+        vec![StoredSearchEntry {
+            record_id: article.id,
+            record_type: "articles".into(),
+            scope: SearchScope::Draft,
+            locale: String::new(),
+            title: "Hello".into(),
+            body: "Body text".into(),
+        }]
+    );
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_migration_lock_and_single_bump(repo: &dyn Repository) {
+    use serde_json::json;
+
+    // 1. Lock exclusivity, expiry takeover, and owner-checked release.
+    assert!(repo
+        .acquire_migration_lock("runner-a", 200, 100)
+        .await
+        .unwrap());
+    assert!(!repo
+        .acquire_migration_lock("runner-b", 250, 150)
+        .await
+        .unwrap());
+    // Wrong owner cannot release runner-a's lock.
+    repo.release_migration_lock("runner-b").await.unwrap();
+    assert!(!repo
+        .acquire_migration_lock("runner-b", 250, 150)
+        .await
+        .unwrap());
+    // Expired lock can be taken over by runner-b.
+    assert!(repo
+        .acquire_migration_lock("runner-b", 300, 200)
+        .await
+        .unwrap());
+    // runner-a releasing must not drop runner-b's lease.
+    repo.release_migration_lock("runner-a").await.unwrap();
+    assert!(!repo
+        .acquire_migration_lock("runner-c", 400, 250)
+        .await
+        .unwrap());
+    repo.release_migration_lock("runner-b").await.unwrap();
+    assert!(repo
+        .acquire_migration_lock("runner-c", 400, 250)
+        .await
+        .unwrap());
+    repo.release_migration_lock("runner-c").await.unwrap();
+
+    // 2. One record + 2 translations rewritten together bump revision by exactly +1
+    //    and update slug_claims atomically.
+    let base = repo
+        .create(&CreateRecord {
+            record_type: "articles".into(),
+            data: json!({"title": "Old", "slug": "old-en"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let pl = repo
+        .upsert_translation(
+            &base.id,
+            "pl",
+            &json!({"slug": "stary-pl"}),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let de = repo
+        .upsert_translation(&base.id, "de", &json!({"slug": "alt-de"}), Vec::new(), None)
+        .await
+        .unwrap();
+    let rev_before = repo.read(&base.id).await.unwrap().unwrap().revision;
+
+    let applied = AppliedMigration {
+        id: "0002_single_bump".into(),
+        checksum: "sum".into(),
+        applied_at: "100".into(),
+    };
+    let rewrites = vec![
+        MigrationRewrite::Record {
+            id: base.id.clone(),
+            expected_revision: rev_before,
+            expected_published: None,
+            draft: json!({"title": "New", "slug": "new-en"}),
+            published: None,
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
+            draft_claims: vec![SlugClaim {
+                scope: ClaimScope::Record,
+                field: "slug".into(),
+                locale: String::new(),
+                value: "new-en".into(),
+                source: ClaimSource::Draft,
+            }],
+            published_claims: Vec::new(),
+        },
+        MigrationRewrite::Translation {
+            record_id: base.id.clone(),
+            locale: "pl".into(),
+            expected_revision: pl.revision,
+            expected_published: None,
+            draft: json!({"slug": "nowy-pl"}),
+            published: None,
+            draft_claims: vec![SlugClaim {
+                scope: ClaimScope::Translation,
+                field: "slug".into(),
+                locale: "pl".into(),
+                value: "nowy-pl".into(),
+                source: ClaimSource::Draft,
+            }],
+            published_claims: Vec::new(),
+        },
+        MigrationRewrite::Translation {
+            record_id: base.id.clone(),
+            locale: "de".into(),
+            expected_revision: de.revision,
+            expected_published: None,
+            draft: json!({"slug": "neu-de"}),
+            published: None,
+            draft_claims: vec![SlugClaim {
+                scope: ClaimScope::Translation,
+                field: "slug".into(),
+                locale: "de".into(),
+                value: "neu-de".into(),
+                source: ClaimSource::Draft,
+            }],
+            published_claims: Vec::new(),
+        },
+    ];
+    assert!(repo.apply_migration(&applied, &rewrites).await.unwrap());
+    let rev_after = repo.read(&base.id).await.unwrap().unwrap().revision;
+    assert_eq!(
+        rev_after,
+        rev_before + 1,
+        "base + 2 translations must bump revision exactly once"
+    );
+    let claims = repo.list_slug_claims().await.unwrap();
+    assert_eq!(
+        claims.len(),
+        3,
+        "expected 3 updated slug claims: {claims:?}"
+    );
 }

@@ -6,6 +6,37 @@ use crate::*;
 const REVISION_REFERENCES_METADATA_KEY: &str = "revision_references_version";
 const REVISION_REFERENCES_VERSION: &str = "1";
 
+/// Slug values a record or translation claims in storage: one claim per non-empty slug field.
+pub fn extract_slug_claims(
+    registry: &Registry,
+    record_type: &str,
+    data: &Value,
+    scope: storage::ClaimScope,
+    source: storage::ClaimSource,
+    locale: Option<&str>,
+) -> Vec<storage::SlugClaim> {
+    let Some(definition) = registry.get_type(record_type) else {
+        return Vec::new();
+    };
+    definition
+        .fields
+        .iter()
+        .filter(|(_, field)| matches!(field, Field::Slug { .. }))
+        .filter_map(|(name, _)| {
+            data.get(name)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| storage::SlugClaim {
+                    scope,
+                    field: name.clone(),
+                    locale: locale.unwrap_or("").to_owned(),
+                    value: value.to_owned(),
+                    source,
+                })
+        })
+        .collect()
+}
+
 impl ContentService {
     pub async fn create_draft(
         &self,
@@ -497,26 +528,7 @@ impl ContentService {
         source: storage::ClaimSource,
         locale: Option<&str>,
     ) -> Vec<storage::SlugClaim> {
-        let Some(definition) = self.registry.get_type(record_type) else {
-            return Vec::new();
-        };
-        definition
-            .fields
-            .iter()
-            .filter(|(_, field)| matches!(field, Field::Slug { .. }))
-            .filter_map(|(name, _)| {
-                data.get(name)
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .map(|value| storage::SlugClaim {
-                        scope,
-                        field: name.clone(),
-                        locale: locale.unwrap_or("").to_owned(),
-                        value: value.to_owned(),
-                        source,
-                    })
-            })
-            .collect()
+        extract_slug_claims(&self.registry, record_type, data, scope, source, locale)
     }
 
     /// Fills the relation reference index for revisions written before it existed. Runs once:

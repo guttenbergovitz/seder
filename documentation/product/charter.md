@@ -19,17 +19,26 @@ accessibility and maintainability associated with Bob den Otter's work.
 
 ## Product principles
 
+- **Guarantees over feature checklists:** Seder competes on verifiable
+  correctness — safe schema evolution, transactional integrity, explicit
+  publishing, and honest recovery boundaries — rather than accumulating endless
+  field widgets or plugins.
+- **Content Engineering for developers, calm for editors:** content models and
+  data changes follow an inspectable `Plan → Validate → Apply → Verify → Rollback`
+  discipline for engineers and operators, while the editorial workspace remains
+  approachable and protective of human work.
 - Self-hosted and operable without external SaaS services.
 - Content-first, configuration-driven and headless-first.
 - Consumers own public presentation. The built-in theme serves the admin.
-- Predictable for developers and approachable for editors.
 - Lightweight enough for small and medium websites.
 - SQLite and one executable form the default installation; PostgreSQL remains
-  supported. Redis, Node.js, external queues, search services and
-  orchestration remain optional.
-- Configuration defines the content model. Consumers integrate through the
-  content APIs.
-- Rust domain rules and application services are shared by every interface.
+  supported with matching semantics. Redis, Node.js, external queues, search
+  services and orchestration remain optional.
+- Configuration defines the content model. Consumers integrate through stable,
+  typed content APIs and clean backend primitives rather than CMS-maintained
+  frontend plugins.
+- Rust domain rules and application services are shared by every interface, and
+  every published guarantee is backed by automated verification.
 
 ## Target website workflow
 

@@ -59,10 +59,38 @@ pub enum ConvertTarget {
     SingleString,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationSafety {
+    /// Reversible by an inverse transform without losing stored values.
+    Lossless,
+    /// Discards values or precision; restoring a pre-apply backup is the only rollback path.
+    Destructive,
+}
+
+impl MigrationSafety {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
+            Self::Destructive => "destructive",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedOperation {
+    pub migration_id: String,
+    pub description: String,
+    pub safety: MigrationSafety,
+    pub rollback_note: &'static str,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedMigration {
     pub id: String,
+    /// Canonical SHA-256 over the parsed migration structure (invariant to YAML formatting).
     pub checksum: String,
+    /// Raw file SHA-256 accepted for legacy migrations applied before canonical checksums.
+    pub raw_checksum: String,
     pub spec: MigrationFile,
 }
 
@@ -73,6 +101,13 @@ pub struct MigrationSummary {
     pub records_updated: usize,
     pub translations_updated: usize,
     pub dry_run: bool,
+    pub planned_operations: Vec<PlannedOperation>,
+}
+
+/// Computes a formatting-independent SHA-256 checksum over a parsed migration spec.
+fn canonical_checksum(spec: &MigrationFile) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let canonical = serde_json::to_string(spec)?;
+    Ok(hex_sha256(canonical.as_bytes()))
 }
 
 /// Loads all `*.yaml` / `*.yml` migration files in `dir`, ordered lexicographically by filename.
@@ -101,10 +136,16 @@ pub fn load_migrations(dir: &Path) -> Result<Vec<LoadedMigration>, Box<dyn Error
             .ok_or("invalid migration filename")?
             .to_owned();
         let raw = schema::read_document(&path)?;
-        let checksum = hex_sha256(raw.as_bytes());
+        let raw_checksum = hex_sha256(raw.as_bytes());
         let spec: MigrationFile = schema::parse_yaml(&raw)
             .map_err(|error| format!("failed to parse migration '{id}': {error}"))?;
-        loaded.push(LoadedMigration { id, checksum, spec });
+        let checksum = canonical_checksum(&spec)?;
+        loaded.push(LoadedMigration {
+            id,
+            checksum,
+            raw_checksum,
+            spec,
+        });
     }
     Ok(loaded)
 }
@@ -119,11 +160,87 @@ fn hex_sha256(bytes: &[u8]) -> String {
     out
 }
 
+/// Lease duration (in seconds) for the exclusive migrator lock.
+const MIGRATION_LOCK_TTL_SECS: i64 = 600;
+
+fn generate_lock_owner() -> Result<String, Box<dyn Error + Send + Sync>> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| format!("failed to generate lock token: {error}"))?;
+    let mut token = format!("pid-{}-", std::process::id());
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut token, "{byte:02x}");
+    }
+    Ok(token)
+}
+
+/// Formats planned operations and their lossless/destructive rollback classification for dry-run output.
+pub fn format_dry_run_plan(summary: &MigrationSummary) -> String {
+    use std::fmt::Write as _;
+    if summary.planned_operations.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Planned operations:\n");
+    for item in &summary.planned_operations {
+        let _ = writeln!(
+            out,
+            "  [{}] {}: {} ({})",
+            item.safety.as_str(),
+            item.migration_id,
+            item.description,
+            item.rollback_note
+        );
+    }
+    if summary
+        .planned_operations
+        .iter()
+        .any(|op| op.safety == MigrationSafety::Destructive)
+    {
+        out.push_str(
+            "Warning: destructive operations detected. Take a verified backup (for SQLite, pass `--backup <path>`) before applying.\n",
+        );
+    }
+    out
+}
+
 /// Runs pending migrations from `dir` against `repository`.
 /// When `dry_run` is true, simulates every transformation without mutating storage.
-/// When `dry_run` is false, applies migrations, records them in `schema_migrations`,
+/// When `dry_run` is false, acquires an exclusive migrator lock, applies migrations,
+/// updates slug claims and search index entries, records them in `schema_migrations`,
 /// and verifies that the resulting data passes `schema_change::check` against `registry`.
 pub async fn run_migrations(
+    repository: &dyn Repository,
+    migrations: &[LoadedMigration],
+    registry: &Registry,
+    schema_yaml: &str,
+    dry_run: bool,
+) -> Result<MigrationSummary, Box<dyn Error + Send + Sync>> {
+    if dry_run {
+        return run_migrations_inner(repository, migrations, registry, schema_yaml, true).await;
+    }
+
+    let owner = generate_lock_owner()?;
+    let now = publication_clock()?;
+    let acquired = repository
+        .acquire_migration_lock(&owner, now + MIGRATION_LOCK_TTL_SECS, now)
+        .await?;
+    if !acquired {
+        return Err(
+            "another migration is already in progress; wait for it to finish before running `seder migrate`"
+                .into(),
+        );
+    }
+    let result = run_migrations_inner(repository, migrations, registry, schema_yaml, false).await;
+    let release_result = repository.release_migration_lock(&owner).await;
+    match (result, release_result) {
+        (Ok(summary), Ok(())) => Ok(summary),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(release_error)) => Err(release_error),
+    }
+}
+
+async fn run_migrations_inner(
     repository: &dyn Repository,
     migrations: &[LoadedMigration],
     registry: &Registry,
@@ -133,6 +250,24 @@ pub async fn run_migrations(
     let applied = repository.list_applied_migrations().await?;
     let applied_map: HashMap<&str, &AppliedMigration> =
         applied.iter().map(|m| (m.id.as_str(), m)).collect();
+    let loaded_ids: BTreeSet<&str> = migrations.iter().map(|m| m.id.as_str()).collect();
+
+    // Every previously applied migration must still exist on disk: a missing file breaks history.
+    let mut missing: Vec<&str> = applied
+        .iter()
+        .map(|m| m.id.as_str())
+        .filter(|id| !loaded_ids.contains(id))
+        .collect();
+    missing.sort_unstable();
+    if !missing.is_empty() {
+        return Err(format!(
+            "applied migration file(s) missing from migrations directory: {}",
+            missing.join(", ")
+        )
+        .into());
+    }
+
+    let last_applied = applied.iter().map(|m| m.id.as_str()).max();
 
     let mut pending = Vec::new();
     let mut summary = MigrationSummary {
@@ -142,7 +277,10 @@ pub async fn run_migrations(
 
     for migration in migrations {
         if let Some(existing) = applied_map.get(migration.id.as_str()) {
-            if existing.checksum != migration.checksum {
+            // Accept both canonical checksum and legacy raw-file checksum from earlier versions.
+            if existing.checksum != migration.checksum
+                && existing.checksum != migration.raw_checksum
+            {
                 return Err(format!(
                     "migration '{}' was modified after being applied (expected checksum {}, found {})",
                     migration.id, existing.checksum, migration.checksum
@@ -151,6 +289,15 @@ pub async fn run_migrations(
             }
             summary.skipped_ids.push(migration.id.clone());
         } else {
+            if let Some(latest) = last_applied {
+                if migration.id.as_str() < latest {
+                    return Err(format!(
+                        "pending migration '{}' sorts before already-applied migration '{}'; migrations must be added in order",
+                        migration.id, latest
+                    )
+                    .into());
+                }
+            }
             pending.push(migration);
         }
     }
@@ -160,6 +307,13 @@ pub async fn run_migrations(
     for migration in &pending {
         for op in &migration.spec.operations {
             check_operation_in(registry, op, &migration.spec.operations)?;
+            let (safety, rollback_note) = op.rollback_classification();
+            summary.planned_operations.push(PlannedOperation {
+                migration_id: migration.id.clone(),
+                description: op.describe(),
+                safety,
+                rollback_note,
+            });
         }
     }
 
@@ -198,6 +352,21 @@ pub async fn run_migrations(
                 .await?
             {
                 return Err(changed_during_migration(&migration.id).into());
+            }
+            // Keep the live full-text search index consistent with every touched live record.
+            for record_id in staged.touched_live_record_ids() {
+                if let Some(draft) = repository.read(&record_id).await? {
+                    let published = repository.read_published(&record_id).await?;
+                    let translations = repository.list_translations(&record_id).await?;
+                    application::reindex_migrated_record(
+                        repository,
+                        registry,
+                        &draft,
+                        published.as_ref(),
+                        &translations,
+                    )
+                    .await?;
+                }
             }
         }
         summary.applied_ids.push(migration.id.clone());
@@ -419,6 +588,8 @@ struct Staged {
 struct StagedRecord {
     id: String,
     record_type: String,
+    locale: Option<String>,
+    trashed: bool,
     /// Revision as read when the migration started.
     revision: i64,
     draft: Value,
@@ -455,6 +626,68 @@ impl MigrationOp {
             | MigrationOp::ToggleLocalized { record_type, .. } => record_type.as_str(),
         }
     }
+
+    /// Classifies whether an operation can be reversed without losing information or needs
+    /// a pre-apply backup to roll back (ADR 0093).
+    pub fn rollback_classification(&self) -> (MigrationSafety, &'static str) {
+        match self {
+            MigrationOp::RenameField { .. } => (
+                MigrationSafety::Lossless,
+                "reversible by inverse rename when target name does not collide",
+            ),
+            MigrationOp::ConvertField {
+                to: ConvertTarget::Text | ConvertTarget::StringList,
+                ..
+            } => (
+                MigrationSafety::Lossless,
+                "widening conversion preserves original values",
+            ),
+            MigrationOp::ConvertField {
+                to:
+                    ConvertTarget::Integer
+                    | ConvertTarget::Number
+                    | ConvertTarget::Boolean
+                    | ConvertTarget::SingleString,
+                ..
+            } => (
+                MigrationSafety::Destructive,
+                "narrowing conversion; restore pre-apply backup to roll back",
+            ),
+            MigrationOp::ToggleLocalized {
+                localized: true, ..
+            } => (
+                MigrationSafety::Lossless,
+                "enabling localisation leaves stored values intact",
+            ),
+            MigrationOp::ToggleLocalized {
+                localized: false, ..
+            } => (
+                MigrationSafety::Destructive,
+                "removes per-locale overlay values; restore pre-apply backup to roll back",
+            ),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            MigrationOp::RenameField {
+                record_type,
+                from,
+                to,
+            } => format!("rename_field {record_type}.{from} -> {to}"),
+            MigrationOp::ConvertField {
+                record_type,
+                field,
+                to,
+            } => format!("convert_field {record_type}.{field} -> {to:?}").to_ascii_lowercase(),
+            MigrationOp::ToggleLocalized {
+                record_type,
+                field,
+                localized,
+                ..
+            } => format!("toggle_localized {record_type}.{field} = {localized}"),
+        }
+    }
 }
 
 /// Adds one record and its translations to the staged state.
@@ -462,14 +695,21 @@ async fn stage_record(
     staged: &mut Staged,
     repository: &dyn Repository,
     record: Record,
+    trashed: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let live = repository.read_published(&record.id).await?;
+    let live = if trashed {
+        None
+    } else {
+        repository.read_published(&record.id).await?
+    };
     let published_revision = live.as_ref().map(|r| r.revision);
     let published = live.map(|r| r.data);
     let translations = repository.list_translations(&record.id).await?;
     staged.records.push(StagedRecord {
         id: record.id.clone(),
         record_type: record.record_type.clone(),
+        locale: record.locale,
+        trashed,
         revision: record.revision,
         draft: record.data,
         published,
@@ -523,7 +763,7 @@ impl Staged {
                 let fetched = page.len();
                 offset += fetched;
                 for record in page {
-                    stage_record(&mut staged, repository, record).await?;
+                    stage_record(&mut staged, repository, record, false).await?;
                 }
                 if fetched < STAGE_PAGE {
                     break;
@@ -537,7 +777,7 @@ impl Staged {
                 let fetched = page.len();
                 offset += fetched;
                 for trashed in page {
-                    stage_record(&mut staged, repository, trashed.record).await?;
+                    stage_record(&mut staged, repository, trashed.record, true).await?;
                 }
                 if fetched < STAGE_PAGE {
                     break;
@@ -584,29 +824,73 @@ impl Staged {
         record.changed = true;
     }
 
-    /// The writes that make the staged state real. Each translation rewrite bumps its record's
-    /// revision, so a record rewrite expects the revision its translations leave behind.
+    /// Live (non-trashed) record IDs whose base data or any translation changed during staging.
+    fn touched_live_record_ids(&self) -> Vec<String> {
+        let mut ids: BTreeSet<String> = self
+            .records
+            .iter()
+            .filter(|r| !r.trashed && r.changed)
+            .map(|r| r.id.clone())
+            .collect();
+        let trashed_ids: BTreeSet<&str> = self
+            .records
+            .iter()
+            .filter(|r| r.trashed)
+            .map(|r| r.id.as_str())
+            .collect();
+        for translation in self.translations.iter().filter(|t| t.changed) {
+            if !trashed_ids.contains(translation.record_id.as_str()) {
+                ids.insert(translation.record_id.clone());
+            }
+        }
+        ids.into_iter().collect()
+    }
+
+    /// The writes that make the staged state real. Records run before translations so storage
+    /// bumps each touched record's revision once per migration and updates slug claims atomically.
     fn rewrites(&self, registry: &Registry) -> Vec<MigrationRewrite> {
         let mut rewrites = Vec::new();
-        let mut bumps: HashMap<&str, i64> = HashMap::new();
-        for translation in self.translations.iter().filter(|t| t.changed) {
-            *bumps.entry(translation.record_id.as_str()).or_default() += 1;
-            rewrites.push(MigrationRewrite::Translation {
-                record_id: translation.record_id.clone(),
-                locale: translation.locale.clone(),
-                expected_revision: translation.revision,
-                expected_published: translation.published_revision,
-                draft: translation.data.clone(),
-                published: translation.published_data.clone(),
-            });
-        }
+        let record_by_id: HashMap<&str, &StagedRecord> = self
+            .records
+            .iter()
+            .map(|record| (record.id.as_str(), record))
+            .collect();
+
         for record in self.records.iter().filter(|r| r.changed) {
-            // The reference index follows the rewritten data, so each revision's references are
-            // read from the values being written.
+            // Live records carry draft/published slug claims; trashed records hold no record claims.
+            let draft_claims = if record.trashed {
+                Vec::new()
+            } else {
+                application::extract_slug_claims(
+                    registry,
+                    &record.record_type,
+                    &record.draft,
+                    storage::ClaimScope::Record,
+                    storage::ClaimSource::Draft,
+                    record.locale.as_deref(),
+                )
+            };
+            let published_claims = if record.trashed {
+                Vec::new()
+            } else {
+                record
+                    .published
+                    .as_ref()
+                    .map(|published| {
+                        application::extract_slug_claims(
+                            registry,
+                            &record.record_type,
+                            published,
+                            storage::ClaimScope::Record,
+                            storage::ClaimSource::Published,
+                            record.locale.as_deref(),
+                        )
+                    })
+                    .unwrap_or_default()
+            };
             rewrites.push(MigrationRewrite::Record {
                 id: record.id.clone(),
-                expected_revision: record.revision
-                    + bumps.get(record.id.as_str()).copied().unwrap_or(0),
+                expected_revision: record.revision,
                 expected_published: record.published_revision,
                 draft: record.draft.clone(),
                 published: record.published.clone(),
@@ -622,6 +906,49 @@ impl Staged {
                         application::record_references(registry, &record.record_type, published)
                     })
                     .unwrap_or_default(),
+                draft_claims,
+                published_claims,
+            });
+        }
+        for translation in self.translations.iter().filter(|t| t.changed) {
+            let parent = record_by_id.get(translation.record_id.as_str());
+            let record_type = parent.map_or("", |r| r.record_type.as_str());
+            let trashed = parent.is_some_and(|r| r.trashed);
+            let draft_claims = application::extract_slug_claims(
+                registry,
+                record_type,
+                &translation.data,
+                storage::ClaimScope::Translation,
+                storage::ClaimSource::Draft,
+                Some(&translation.locale),
+            );
+            let published_claims = if trashed {
+                Vec::new()
+            } else {
+                translation
+                    .published_data
+                    .as_ref()
+                    .map(|published| {
+                        application::extract_slug_claims(
+                            registry,
+                            record_type,
+                            published,
+                            storage::ClaimScope::Translation,
+                            storage::ClaimSource::Published,
+                            Some(&translation.locale),
+                        )
+                    })
+                    .unwrap_or_default()
+            };
+            rewrites.push(MigrationRewrite::Translation {
+                record_id: translation.record_id.clone(),
+                locale: translation.locale.clone(),
+                expected_revision: translation.revision,
+                expected_published: translation.published_revision,
+                draft: translation.data.clone(),
+                published: translation.published_data.clone(),
+                draft_claims,
+                published_claims,
             });
         }
         // A record created or removed since the migration read the store would be missed, so
@@ -1085,6 +1412,8 @@ collections:
             published: None,
             draft_references: Vec::new(),
             published_references: Vec::new(),
+            draft_claims: Vec::new(),
+            published_claims: Vec::new(),
         };
 
         // Unpublished between the read and the commit: refused, nothing recorded.
@@ -1142,6 +1471,8 @@ collections:
                         published: None,
                         draft_references: Vec::new(),
                         published_references: Vec::new(),
+                        draft_claims: Vec::new(),
+                        published_claims: Vec::new(),
                     },
                 ],
             )
@@ -1615,5 +1946,360 @@ collections:
         };
         assert!(check_operation(&registry, &locale("pl")).is_ok());
         assert!(check_operation(&registry, &locale("de")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod guarantee_tests {
+    use super::*;
+    use application::ContentService;
+    use serde_json::json;
+    use std::sync::Arc;
+    use storage::sqlite::SqliteRepository;
+
+    #[tokio::test]
+    async fn history_rejects_missing_file_and_back_insertion_and_reformatting_keeps_checksum() {
+        let v1_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      subtitle: {type: text}
+"#;
+        let v2_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+      standfirst: {type: text}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        let reg_v2 = Arc::new(Registry::from_yaml(v2_yaml).unwrap());
+        let svc = ContentService::new(Arc::clone(&reg_v1), Arc::clone(&repo));
+        svc.create_draft("articles", json!({"title": "A", "subtitle": "Sub"}))
+            .await
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "seder-mig-history-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("0002_rename.yaml"),
+            "description: Rename\noperations:\n  - op: rename_field\n    record_type: articles\n    from: subtitle\n    to: standfirst\n",
+        )
+        .unwrap();
+
+        let loaded = load_migrations(&dir).unwrap();
+        let first = run_migrations(repo.as_ref(), &loaded, &reg_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        assert_eq!(first.applied_ids, vec!["0002_rename.yaml"]);
+
+        // Reformatting YAML (comments, blank lines, reordered keys) keeps the canonical checksum.
+        fs::write(
+            dir.join("0002_rename.yaml"),
+            "# comment added\noperations:\n  - to: standfirst\n    from: subtitle\n    record_type: articles\n    op: rename_field\ndescription: Rename\n",
+        )
+        .unwrap();
+        let reformatted = load_migrations(&dir).unwrap();
+        let skipped = run_migrations(repo.as_ref(), &reformatted, &reg_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        assert_eq!(skipped.skipped_ids, vec!["0002_rename.yaml"]);
+        assert!(skipped.applied_ids.is_empty());
+
+        // Inserting a migration that sorts before an already-applied migration must fail.
+        fs::write(
+            dir.join("0001_backdated.yaml"),
+            "description: Late insert\noperations: []\n",
+        )
+        .unwrap();
+        let backdated = load_migrations(&dir).unwrap();
+        let err = run_migrations(repo.as_ref(), &backdated, &reg_v2, v2_yaml, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("sorts before already-applied"),
+            "{err}"
+        );
+        fs::remove_file(dir.join("0001_backdated.yaml")).unwrap();
+
+        // Removing an already-applied migration file must fail.
+        fs::remove_file(dir.join("0002_rename.yaml")).unwrap();
+        let empty = load_migrations(&dir).unwrap();
+        let err = run_migrations(repo.as_ref(), &empty, &reg_v2, v2_yaml, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing from migrations directory"),
+            "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_migrator_lock_refuses_second_runner_explicitly() {
+        let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+
+        let now = publication_clock().unwrap();
+        assert!(repo
+            .acquire_migration_lock("other-runner", now + 600, now)
+            .await
+            .unwrap());
+        let err = run_migrations(repo.as_ref(), &[], &registry, yaml, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already in progress"), "{err}");
+
+        repo.release_migration_lock("other-runner").await.unwrap();
+        assert!(run_migrations(repo.as_ref(), &[], &registry, yaml, false)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn migration_bumps_revision_once_for_two_translations_and_leaves_store_verified() {
+        let v1_yaml = r#"
+locales:
+  default: en
+  supported: [en, pl, de]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation: {mode: fields}
+    fields:
+      title: {type: text, required: true, localized: true, searchable: true}
+      old_slug: {type: text, localized: true}
+"#;
+        let v2_yaml = r#"
+locales:
+  default: en
+  supported: [en, pl, de]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation: {mode: fields}
+    fields:
+      title: {type: text, required: true, localized: true, searchable: true}
+      slug: {type: slug, uses: title, localized: true}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        let reg_v2 = Arc::new(Registry::from_yaml(v2_yaml).unwrap());
+        let svc_v1 = ContentService::new(Arc::clone(&reg_v1), Arc::clone(&repo));
+
+        let record = svc_v1
+            .create_draft(
+                "articles",
+                json!({"title": "Harbour", "old_slug": "harbour-en"}),
+            )
+            .await
+            .unwrap();
+        assert!(svc_v1.publish(&record.id).await.unwrap());
+        svc_v1
+            .save_translation(
+                &record.id,
+                "pl",
+                json!({"title": "Port", "old_slug": "port-pl"}),
+            )
+            .await
+            .unwrap();
+        assert!(svc_v1.publish_translation(&record.id, "pl").await.unwrap());
+        svc_v1
+            .save_translation(
+                &record.id,
+                "de",
+                json!({"title": "Hafen", "old_slug": "hafen-de"}),
+            )
+            .await
+            .unwrap();
+        let rev_before = repo.read(&record.id).await.unwrap().unwrap().revision;
+
+        let dir = std::env::temp_dir().join(format!(
+            "seder-mig-verify-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("0001_rename_slug.yaml"),
+            "description: Rename old_slug to slug\noperations:\n  - op: rename_field\n    record_type: articles\n    from: old_slug\n    to: slug\n",
+        )
+        .unwrap();
+        let migrations = load_migrations(&dir).unwrap();
+        let summary = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        assert_eq!(summary.records_updated, 1);
+        assert_eq!(summary.translations_updated, 2);
+
+        // Base + 2 translations must bump the record's revision by exactly +1.
+        let rev_after = repo.read(&record.id).await.unwrap().unwrap().revision;
+        assert_eq!(rev_after, rev_before + 1);
+
+        // Immediately after `migrate`, slug_claims and live search are already consistent:
+        // `verify_store()` must pass with 0 issues without restarting the server.
+        let svc_v2 = ContentService::new(Arc::clone(&reg_v2), Arc::clone(&repo));
+        let report = svc_v2.verify_store().await.unwrap();
+        assert!(
+            report.is_ok(),
+            "store must be clean immediately after migrate: {:?}",
+            report.issues
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dry_run_classifies_lossless_vs_destructive_and_sqlite_backup_restores_bad_migration() {
+        let v1_yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation: {mode: fields}
+    fields:
+      title: {type: text, required: true, localized: true, searchable: true}
+      note: {type: text, localized: true}
+"#;
+        let v2_yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation: {mode: fields}
+    fields:
+      title: {type: text, required: true, localized: true, searchable: true}
+      note: {type: text}
+"#;
+        let dir = std::env::temp_dir().join(format!(
+            "seder-mig-rollback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("seder.db");
+        let backup_path = dir.join("before-migrate.db");
+        let db_str = db_path.to_str().unwrap();
+
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        let reg_v2 = Arc::new(Registry::from_yaml(v2_yaml).unwrap());
+        let record_id = {
+            let repo: Arc<dyn Repository> =
+                Arc::new(SqliteRepository::connect(db_str).await.unwrap());
+            let svc = ContentService::new(Arc::clone(&reg_v1), Arc::clone(&repo));
+            let rec = svc
+                .create_draft("articles", json!({"title": "Post", "note": "EN note"}))
+                .await
+                .unwrap();
+            assert!(svc.publish(&rec.id).await.unwrap());
+            svc.save_translation(
+                &rec.id,
+                "pl",
+                json!({"title": "Wpis", "note": "Notatka PL"}),
+            )
+            .await
+            .unwrap();
+            rec.id
+        };
+
+        let mig_dir = dir.join("migrations");
+        fs::create_dir_all(&mig_dir).unwrap();
+        fs::write(
+            mig_dir.join("0001_drop_localized_note.yaml"),
+            "description: Disable localisation on note\noperations:\n  - op: toggle_localized\n    record_type: articles\n    field: note\n    localized: false\n",
+        )
+        .unwrap();
+        let migrations = load_migrations(&mig_dir).unwrap();
+
+        // Dry run reports destructive classification.
+        {
+            let repo: Arc<dyn Repository> =
+                Arc::new(SqliteRepository::connect(db_str).await.unwrap());
+            let dry = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, true)
+                .await
+                .unwrap();
+            assert_eq!(dry.planned_operations.len(), 1);
+            assert_eq!(
+                dry.planned_operations[0].safety,
+                MigrationSafety::Destructive
+            );
+            let plan_text = format_dry_run_plan(&dry);
+            assert!(plan_text.contains("[destructive]"), "{plan_text}");
+            assert!(plan_text.contains("--backup"), "{plan_text}");
+        }
+
+        // Pre-apply verified SQLite backup, then apply the destructive migration (drops `pl` note).
+        storage::sqlite::backup_database(db_str, &backup_path, false).unwrap();
+        {
+            let repo: Arc<dyn Repository> =
+                Arc::new(SqliteRepository::connect(db_str).await.unwrap());
+            run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, false)
+                .await
+                .unwrap();
+            let pl = repo
+                .get_translation(&record_id, "pl")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(pl.data.get("note").is_none(), "pl note should be removed");
+        }
+
+        // Roll back via `restore_database` and verify original `pl` note & store integrity.
+        storage::sqlite::restore_database(&backup_path, db_str, true).unwrap();
+        {
+            let repo: Arc<dyn Repository> =
+                Arc::new(SqliteRepository::connect(db_str).await.unwrap());
+            let pl = repo
+                .get_translation(&record_id, "pl")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pl.data["note"], json!("Notatka PL"));
+            let svc = ContentService::new(Arc::clone(&reg_v1), Arc::clone(&repo));
+            let report = svc.verify_store().await.unwrap();
+            assert!(
+                report.is_ok(),
+                "restored store must verify clean: {:?}",
+                report.issues
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
