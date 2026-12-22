@@ -387,6 +387,37 @@ fn insert_webhook_delivery(
     Ok(())
 }
 
+/// Stores one audit event inside the caller's transaction so an audit insert failure
+/// rolls back the mutation that produced it.
+fn insert_audit_event(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &AuditEvent,
+    fallback_resource_id: Option<&str>,
+    resolved_revision: Option<i64>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let resource_id = if event.resource_id.is_empty() {
+        fallback_resource_id.unwrap_or("")
+    } else {
+        event.resource_id.as_str()
+    };
+    let details_json = crate::resolve_audit_details(&event.details, resolved_revision)?;
+    transaction.execute(
+        "INSERT INTO audit_events (id, timestamp, actor_id, actor_username, action, resource_type, resource_id, details)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            &event.id,
+            &event.timestamp,
+            &event.actor_id,
+            &event.actor_username,
+            &event.action,
+            &event.resource_type,
+            resource_id,
+            &details_json,
+        ],
+    )?;
+    Ok(())
+}
+
 fn write_slug_claims(
     conn: &Connection,
     record_id: &str,
@@ -406,21 +437,24 @@ fn write_slug_claims(
         params![record_id, scope, source, locale],
     )?;
     for claim in claims {
-        let held: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM slug_claims
-             WHERE record_type = ?1 AND scope = ?2 AND locale = ?3 AND field = ?4 AND value = ?5
-               AND record_id <> ?6)",
+        conn.execute(
+            "INSERT OR IGNORE INTO slug_claim_owners (record_type, scope, locale, field, value, record_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&record_type, scope, &claim.locale, &claim.field, &claim.value, record_id],
+        )?;
+        let owner: String = conn.query_row(
+            "SELECT record_id FROM slug_claim_owners
+             WHERE record_type = ?1 AND scope = ?2 AND locale = ?3 AND field = ?4 AND value = ?5",
             params![
                 &record_type,
                 scope,
                 &claim.locale,
                 &claim.field,
-                &claim.value,
-                record_id
+                &claim.value
             ],
             |row| row.get(0),
         )?;
-        if held {
+        if owner != record_id {
             return Err(Box::new(SlugConflict {
                 field: claim.field.clone(),
                 value: claim.value.clone(),
@@ -658,6 +692,37 @@ impl SqliteRepository {
                     PRIMARY KEY (record_type, scope, locale, field, value, source, record_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_slug_claims_record ON slug_claims(record_id);
+                CREATE TABLE IF NOT EXISTS slug_claim_owners (
+                    record_type TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    locale TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    PRIMARY KEY (record_type, scope, locale, field, value)
+                );
+                CREATE INDEX IF NOT EXISTS idx_slug_claim_owners_record
+                    ON slug_claim_owners(record_id);
+                CREATE TRIGGER IF NOT EXISTS slug_claims_ad_owner
+                AFTER DELETE ON slug_claims
+                BEGIN
+                    DELETE FROM slug_claim_owners
+                    WHERE record_type = OLD.record_type
+                      AND scope = OLD.scope
+                      AND locale = OLD.locale
+                      AND field = OLD.field
+                      AND value = OLD.value
+                      AND record_id = OLD.record_id
+                      AND NOT EXISTS (
+                          SELECT 1 FROM slug_claims c
+                          WHERE c.record_type = OLD.record_type
+                            AND c.scope = OLD.scope
+                            AND c.locale = OLD.locale
+                            AND c.field = OLD.field
+                            AND c.value = OLD.value
+                            AND c.record_id = OLD.record_id
+                      );
+                END;
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id TEXT PRIMARY KEY,
                     timestamp TEXT NOT NULL,
@@ -914,7 +979,12 @@ impl SqliteRepository {
 
             // Content rows must belong to a record. SQLite cannot add a foreign key to an existing
             // table, so triggers refuse orphaned writes, and leftover rows are removed first.
-            for table in ["record_revisions", "record_translations", "record_reviews", "slug_claims"] {
+            for table in [
+                "record_revisions",
+                "record_translations",
+                "record_reviews",
+                "slug_claims",
+            ] {
                 conn.execute(
                     &format!("DELETE FROM {table} WHERE record_id NOT IN (SELECT id FROM records)"),
                     [],
@@ -930,6 +1000,54 @@ impl SqliteRepository {
                      BEGIN SELECT RAISE(ABORT, 'content row refers to a missing record'); END;"
                 ))?;
             }
+
+            // Deduplicate any legacy cross-record slug_claims before enforcing the unique index.
+            let duplicates: Vec<(String, String, String, String, String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT c.record_type, c.scope, c.locale, c.field, c.value, c.record_id
+                     FROM slug_claims c
+                     WHERE c.record_id <> (
+                         SELECT MIN(c2.record_id) FROM slug_claims c2
+                         WHERE c2.record_type = c.record_type
+                           AND c2.scope = c.scope
+                           AND c2.locale = c.locale
+                           AND c2.field = c.field
+                           AND c2.value = c.value
+                     )",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (rt, sc, loc, fld, val, rid) in &duplicates {
+                eprintln!(
+                    "Deduplicated legacy slug_claim on {rt}.{fld}='{val}' ({sc}, locale='{loc}'): dropped record '{rid}'"
+                );
+                conn.execute(
+                    "DELETE FROM slug_claims
+                     WHERE record_type = ?1 AND scope = ?2 AND locale = ?3
+                       AND field = ?4 AND value = ?5 AND record_id = ?6",
+                    params![rt, sc, loc, fld, val, rid],
+                )?;
+            }
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_slug_claims_unique_source
+                    ON slug_claims (record_type, scope, locale, field, value, source);
+                 DELETE FROM slug_claim_owners WHERE record_id NOT IN (SELECT id FROM records);
+                 INSERT OR IGNORE INTO slug_claim_owners
+                    (record_type, scope, locale, field, value, record_id)
+                 SELECT record_type, scope, locale, field, value, MIN(record_id)
+                 FROM slug_claims
+                 GROUP BY record_type, scope, locale, field, value;",
+            )?;
 
             conn.execute_batch("COMMIT")?;
 
@@ -1181,13 +1299,14 @@ impl Repository for SqliteRepository {
         .await?
     }
 
-    async fn create_checked(
+    async fn create_checked_audited(
         &self,
         record: &CreateRecord,
         references: Vec<RelationReference>,
         singleton: bool,
         claims: Option<Vec<SlugClaim>>,
         fixed_id: Option<String>,
+        audit: Option<&AuditEvent>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let id = match fixed_id {
             Some(id) => id,
@@ -1197,6 +1316,7 @@ impl Repository for SqliteRepository {
         let data_json = serde_json::to_string(&record.data)?;
         let record_type = record.record_type.clone();
         let data = record.data.clone();
+        let audit = audit.cloned();
 
         let conn = Arc::clone(&self.conn);
         let id_clone = id.clone();
@@ -1233,8 +1353,11 @@ impl Repository for SqliteRepository {
                 params![&id_clone, &data_json_clone, &now_clone],
             )?;
             write_revision_references(&transaction, &id_clone, 1, &references)?;
-                        if let Some(claims) = &claims {
+            if let Some(claims) = &claims {
                 write_slug_claims(&transaction, &id_clone, "record", None, "draft", claims)?;
+            }
+            if let Some(event) = &audit {
+                insert_audit_event(&transaction, event, Some(&id_clone), Some(1))?;
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
@@ -1277,7 +1400,7 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn update_checked_revision(
+    async fn update_checked_revision_audited(
         &self,
         id: &str,
         record: &UpdateRecord,
@@ -1285,11 +1408,13 @@ impl Repository for SqliteRepository {
         parent: Option<HierarchyParent>,
         expected_revision: Option<i64>,
         claims: Option<Vec<SlugClaim>>,
+        audit: Option<&AuditEvent>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let data_json = serde_json::to_string(&record.data)?;
         let id = id.to_string();
         let data = record.data.clone();
+        let audit = audit.cloned();
 
         let conn = Arc::clone(&self.conn);
         let id_clone = id.clone();
@@ -1330,8 +1455,11 @@ impl Repository for SqliteRepository {
                 params![&id_clone, next_revision, &data_json_clone, &now_clone],
             )?;
             write_revision_references(&transaction, &id_clone, next_revision, &references)?;
-                        if let Some(claims) = &claims {
+            if let Some(claims) = &claims {
                 write_slug_claims(&transaction, &id_clone, "record", None, "draft", claims)?;
+            }
+            if let Some(event) = &audit {
+                insert_audit_event(&transaction, event, Some(&id_clone), Some(next_revision))?;
             }
             transaction.commit()?;
 
@@ -1413,15 +1541,17 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn trash_checked(
+    async fn trash_checked_audited(
         &self,
         id: &str,
         deleted_by: Option<&str>,
         inspector: Option<ReferenceInspector>,
         outbox: Vec<WebhookDelivery>,
+        audit: Option<&AuditEvent>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let deleted_by = deleted_by.map(str::to_owned);
+        let audit = audit.cloned();
         let now = Self::now()?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
@@ -1457,6 +1587,9 @@ impl Repository for SqliteRepository {
                 )?;
                 for delivery in &outbox {
                     insert_webhook_delivery(&transaction, delivery)?;
+                }
+                if let Some(event) = &audit {
+                    insert_audit_event(&transaction, event, Some(&id), None)?;
                 }
             }
             transaction.commit()?;
@@ -1548,6 +1681,8 @@ impl Repository for SqliteRepository {
         offset: usize,
     ) -> Result<Vec<TrashedRecord>, Box<dyn Error + Send + Sync>> {
         let record_type = record_type.map(str::to_owned);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -1784,7 +1919,7 @@ impl Repository for SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn publish_checked(
+    async fn publish_checked_audited(
         &self,
         id: &str,
         expected: Option<i64>,
@@ -1792,8 +1927,10 @@ impl Repository for SqliteRepository {
         claims: Option<Vec<SlugClaim>>,
         outbox: Vec<WebhookDelivery>,
         require_approval: bool,
+        audit: Option<&AuditEvent>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
+        let audit = audit.cloned();
         let now = Self::now()?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
@@ -1831,6 +1968,9 @@ impl Repository for SqliteRepository {
             if changed > 0 {
                 for delivery in &outbox {
                     insert_webhook_delivery(&transaction, delivery)?;
+                }
+                if let Some(event) = &audit {
+                    insert_audit_event(&transaction, event, Some(&id), expected)?;
                 }
             }
             transaction.commit()?;
@@ -1942,12 +2082,14 @@ impl Repository for SqliteRepository {
         .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)?
     }
 
-    async fn unpublish_with_outbox(
+    async fn unpublish_with_outbox_audited(
         &self,
         id: &str,
         outbox: Vec<WebhookDelivery>,
+        audit: Option<&AuditEvent>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
+        let audit = audit.cloned();
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -1968,6 +2110,9 @@ impl Repository for SqliteRepository {
                 )?;
                 for delivery in &outbox {
                     insert_webhook_delivery(&transaction, delivery)?;
+                }
+                if let Some(event) = &audit {
+                    insert_audit_event(&transaction, event, Some(&id), None)?;
                 }
             }
             transaction.commit()?;
@@ -2148,6 +2293,8 @@ impl Repository for SqliteRepository {
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let record_type = record_type.to_string();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -2241,6 +2388,8 @@ impl Repository for SqliteRepository {
         offset: usize,
     ) -> Result<Vec<Record>, Box<dyn Error + Send + Sync>> {
         let record_type = record_type.to_string();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let conn = Arc::clone(&self.conn);
 
         tokio::task::spawn_blocking(move || {
@@ -6472,6 +6621,82 @@ mod slug_claims_tests {
     async fn content_bundle_applies_atomically_in_one_transaction() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_content_bundle_atomicity(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn audit_events_commit_and_roll_back_with_mutations() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_audit_commits_with_mutation(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn startup_deduplicates_legacy_slug_claims_and_enforces_unique_constraint() {
+        let path = std::env::temp_dir().join(format!(
+            "seder-slug-dedup-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let path_str = path.to_str().unwrap();
+        {
+            let conn = Connection::open(path_str).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE records (
+                    id TEXT PRIMARY KEY,
+                    type TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    locale TEXT,
+                    base_id TEXT,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    published_revision INTEGER,
+                    first_published_at TEXT,
+                    last_published_at TEXT,
+                    created_by TEXT,
+                    deleted_at TEXT,
+                    deleted_by TEXT,
+                    scheduled_publish_at TEXT,
+                    scheduled_unpublish_at TEXT,
+                    scheduled_revision INTEGER
+                );
+                CREATE TABLE slug_claims (
+                    record_type TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    locale TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    PRIMARY KEY (record_type, scope, locale, field, value, source, record_id)
+                );
+                INSERT INTO records (id, type, data, created_at, updated_at) VALUES
+                    ('rec-a', 'articles', '{}', '1', '1'),
+                    ('rec-b', 'articles', '{}', '1', '1');
+                INSERT INTO slug_claims VALUES
+                    ('articles', 'record', '', 'slug', 'shared', 'draft', 'rec-a'),
+                    ('articles', 'record', '', 'slug', 'shared', 'draft', 'rec-b');",
+            )
+            .unwrap();
+        }
+        let repo = SqliteRepository::connect(path_str).await.unwrap();
+        let claims = repo.list_slug_claims().await.unwrap();
+        assert_eq!(
+            claims.len(),
+            1,
+            "duplicate claim must be deduplicated on connect"
+        );
+        assert_eq!(claims[0].record_id, "rec-a");
+
+        // Literal UNIQUE constraint refuses a second owner directly at SQL level.
+        let direct = Connection::open(path_str).unwrap();
+        let err = direct.execute(
+            "INSERT INTO slug_claims VALUES ('articles', 'record', '', 'slug', 'shared', 'draft', 'rec-b')",
+            [],
+        );
+        assert!(
+            err.is_err(),
+            "UNIQUE index on slug_claims must reject duplicate owner"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

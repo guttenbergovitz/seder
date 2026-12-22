@@ -1,8 +1,8 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-21
+**Last assessed:** 2026-12-22
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.51.0
+**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3 on `develop`)
 
 ## Verified implementation
 
@@ -115,31 +115,32 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.47.0`)
+## Verification baseline (`v0.51.0` + Content Engineering Waves 1–3)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (334 passing tests across the workspace, 18 ignored
-  live-database tests), `cargo check --workspace --all-targets --locked`,
-  `cargo doc`, and `task docs:build` (Zola handbook). The 0.47.0 baseline was run locally on
-  macOS with PostgreSQL 17, which also passes `TEST_POSTGRES=1 cargo test -p storage -- --ignored`.
-  The Playwright suite was not run for this release.
-- **Lint policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`, `unwrap_used`,
-  `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no `#[allow]` remains.
-  `task lint:ratchet` reports `missing_docs` and pedantic debt (beads epic `seder-ykn`).
-  `crates/api/tests/architecture.rs` guards layering and storage parity. `task audit`
-  (`cargo deny check`) on 2026-12-21: advisories FAILED (tokio, serde_json, libsqlite3-sys, rsa;
-  `seder-ykn.13`), bans, licences and sources ok. CI does not run it yet.
+  `cargo test --workspace --locked` (538 passing tests across the workspace, 43 ignored
+  live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
+  0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 39 passing
+  tests). The Playwright suite was not run for this backend/CLI-only wave.
+- **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
+  `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
+  `#[allow]` remains. `task lint:ratchet` reports `missing_docs` and pedantic debt (beads
+  epic `seder-ykn`). `crates/api/tests/architecture.rs` guards layering and storage parity,
+  and `crates/api/tests/guarantees_matrix.rs` verifies every guarantee row in
+  `docs-site/content/developer-guide/guarantees.md`. `task audit` (`cargo deny --locked check`)
+  passes cleanly and gates CI via pinned `EmbarkStudios/cargo-deny-action` alongside weekly
+  Dependabot updates (`.github/dependabot.yml`).
 - **Browser regression suite (`npm --prefix crates/api/frontend run test:browser`):**
   38 Playwright tests in Chromium covering editorial workflows, rich text,
   media & inline drawers, localisation, navigation & icon rail, root welcome
   page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
   `/design-system` catalogue across light and dark themes.
-- **PostgreSQL integration tests:** 13 PostgreSQL tests in `crates/storage`
-  (`TEST_POSTGRES=1 cargo test -p storage -- --ignored --test-threads=1`) run
+- **PostgreSQL integration tests:** 39 PostgreSQL tests in `crates/storage`
+  (`TEST_POSTGRES=1 cargo test -p storage --locked -- --ignored --test-threads=1`) run
   automatically against a live `postgres:16-alpine` service container in GitHub
   Actions (`.github/workflows/ci.yml`), while remaining `#[ignore]` for offline
-  local runs alongside 1 live oEmbed provider test in `crates/application`.
+  local runs alongside 4 live network/oEmbed tests in `crates/application`.
 
 ## Remaining work
 
@@ -156,9 +157,13 @@ Known gaps after 0.47.0:
   holds an exclusive migrator lock for the run. A multi-file directory run is
   still committed one migration file per transaction: files before a failure
   stay applied, and the failed file is retried as a whole.
-- PostgreSQL uses a fixed pool of connections (`SEDER_POSTGRES_POOL_SIZE`, default 4), not a
-  sized, health-checked pool: a broken connection is not replaced until restart.
+- PostgreSQL uses a startup-validated, health-checked connection pool
+  (`SEDER_POSTGRES_POOL_SIZE` `1..=128`, plus `SEDER_POSTGRES_CONNECT_TIMEOUT_MS`,
+  `SEDER_POSTGRES_LOCK_TIMEOUT_MS` and `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS`) that
+  automatically replaces closed connections on checkout.
+- Core content mutations (create, update, publish, unpublish, restore revision, and trash)
+  persist their `audit_events` row inside the mutation transaction on both SQLite and
+  PostgreSQL so an audit write failure rolls back the mutation.
 - Webhook and form-notification deliveries are stored in the same transaction as the change
   that caused them, so a refused change queues nothing. Delivery is at least once: every retry
   carries the same `X-Seder-Delivery` header, so a receiver dedupes on that.
-- The admin editor's error paths, and audit event IDs across processes, need work.

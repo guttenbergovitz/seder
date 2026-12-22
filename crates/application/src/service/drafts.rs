@@ -76,6 +76,41 @@ impl ContentService {
         base_id: Option<String>,
         created_by: Option<String>,
     ) -> Result<Record, ApplicationError> {
+        self.create_draft_localized_inner(record_type, data, locale, base_id, created_by, None)
+            .await
+    }
+
+    /// Creates a draft and persists `audit` in the same storage transaction so an audit
+    /// write failure rolls back the record creation.
+    pub async fn create_draft_audited(
+        &self,
+        record_type: &str,
+        data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+        created_by: Option<String>,
+        audit: &AuditEvent,
+    ) -> Result<Record, ApplicationError> {
+        self.create_draft_localized_inner(
+            record_type,
+            data,
+            locale,
+            base_id,
+            created_by,
+            Some(audit),
+        )
+        .await
+    }
+
+    async fn create_draft_localized_inner(
+        &self,
+        record_type: &str,
+        data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+        created_by: Option<String>,
+        audit: Option<&AuditEvent>,
+    ) -> Result<Record, ApplicationError> {
         if self.registry.singletons.contains_key(record_type)
             && (locale.is_some() || base_id.is_some())
         {
@@ -129,7 +164,7 @@ impl ContentService {
                 }]));
             }
         }
-        self.insert_draft(record_type, data, locale, base_id, created_by, None)
+        self.insert_draft_audited(record_type, data, locale, base_id, created_by, None, audit)
             .await
     }
 
@@ -159,11 +194,37 @@ impl ContentService {
     pub(crate) async fn insert_draft(
         &self,
         record_type: &str,
+        data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+        created_by: Option<String>,
+        fixed_id: Option<String>,
+    ) -> Result<Record, ApplicationError> {
+        self.insert_draft_audited(
+            record_type,
+            data,
+            locale,
+            base_id,
+            created_by,
+            fixed_id,
+            None,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared internal draft insert supporting optional fixed ID and transactional audit"
+    )]
+    async fn insert_draft_audited(
+        &self,
+        record_type: &str,
         mut data: Value,
         locale: Option<String>,
         base_id: Option<String>,
         created_by: Option<String>,
         fixed_id: Option<String>,
+        audit: Option<&AuditEvent>,
     ) -> Result<Record, ApplicationError> {
         let generated_slugs = self.missing_slug_fields(record_type, &data);
         self.prepare_record(record_type, &mut data);
@@ -188,7 +249,7 @@ impl ContentService {
         );
         let record = self
             .repository
-            .create_checked(
+            .create_checked_audited(
                 &CreateRecord {
                     record_type: record_type.to_string(),
                     data,
@@ -200,6 +261,7 @@ impl ContentService {
                 self.registry.singletons.contains_key(record_type),
                 Some(claims),
                 fixed_id,
+                audit,
             )
             .await
             .map_err(record_write_error)?;
@@ -291,6 +353,30 @@ impl ContentService {
         data: Value,
         expected_revision: Option<i64>,
     ) -> Result<Record, ApplicationError> {
+        self.update_draft_inner(id, data, expected_revision, None)
+            .await
+    }
+
+    /// Updates a draft and persists `audit` in the same storage transaction so an audit
+    /// write failure rolls back the revision change.
+    pub async fn update_draft_audited(
+        &self,
+        id: &str,
+        data: Value,
+        expected_revision: Option<i64>,
+        audit: &AuditEvent,
+    ) -> Result<Record, ApplicationError> {
+        self.update_draft_inner(id, data, expected_revision, Some(audit))
+            .await
+    }
+
+    async fn update_draft_inner(
+        &self,
+        id: &str,
+        data: Value,
+        expected_revision: Option<i64>,
+        audit: Option<&AuditEvent>,
+    ) -> Result<Record, ApplicationError> {
         let current = self
             .repository
             .read(id)
@@ -351,13 +437,14 @@ impl ContentService {
             });
         let record = self
             .repository
-            .update_checked_revision(
+            .update_checked_revision_audited(
                 id,
                 &UpdateRecord { data },
                 references,
                 parent,
                 expected_revision,
                 Some(claims),
+                audit,
             )
             .await
             .map_err(record_write_error)?;
@@ -382,6 +469,30 @@ impl ContentService {
         revision: i64,
         policy: &TypePolicy,
     ) -> Result<Record, ApplicationError> {
+        self.restore_revision_inner(id, revision, policy, None)
+            .await
+    }
+
+    /// Restores `revision` as a new draft revision and writes `audit` in the same
+    /// transaction.
+    pub async fn restore_revision_audited(
+        &self,
+        id: &str,
+        revision: i64,
+        policy: &TypePolicy,
+        audit: &AuditEvent,
+    ) -> Result<Record, ApplicationError> {
+        self.restore_revision_inner(id, revision, policy, Some(audit))
+            .await
+    }
+
+    async fn restore_revision_inner(
+        &self,
+        id: &str,
+        revision: i64,
+        policy: &TypePolicy,
+        audit: Option<&AuditEvent>,
+    ) -> Result<Record, ApplicationError> {
         let Some(snapshot) = self
             .repository
             .get_revision(id, revision)
@@ -401,7 +512,7 @@ impl ContentService {
             &snapshot.data,
             current.as_ref().map(|record| &record.data),
         );
-        self.update_draft(id, data).await
+        self.update_draft_inner(id, data, None, audit).await
     }
 
     pub(crate) fn missing_slug_fields(&self, record_type: &str, data: &Value) -> Vec<String> {

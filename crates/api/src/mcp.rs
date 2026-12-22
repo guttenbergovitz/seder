@@ -925,23 +925,23 @@ async fn dispatch_tool(
                     true,
                 );
             }
+            let audit = match state.service.build_audit_event(
+                Some(&user.id),
+                &user.username,
+                "mcp_create",
+                record_type,
+                "",
+                json!({ "revision": 1 }),
+            ) {
+                Ok(event) => event,
+                Err(error) => return tool_result(json!({ "error": error.to_string() }), true),
+            };
             match state
                 .service
-                .create_draft_by(record_type, data, Some(user.id.clone()))
+                .create_draft_audited(record_type, data, None, None, Some(user.id.clone()), &audit)
                 .await
             {
                 Ok(record) => {
-                    state
-                        .service
-                        .record_audit(
-                            Some(&user.id),
-                            &user.username,
-                            "mcp_create",
-                            &record.record_type,
-                            &record.id,
-                            json!({ "revision": record.revision }),
-                        )
-                        .await;
                     let filtered_data = policy.filter_read_data(&record.data);
                     tool_result(
                         json!({
@@ -1011,23 +1011,23 @@ async fn dispatch_tool(
             }
             let incoming = application::policy::merge_record_data(&existing.data, &data);
             let merged_data = policy.preserve_unwritable_fields(&incoming, Some(&existing.data));
+            let audit = match state.service.build_audit_event(
+                Some(&user.id),
+                &user.username,
+                "mcp_update",
+                &existing.record_type,
+                id,
+                json!({ "revision": null }),
+            ) {
+                Ok(event) => event,
+                Err(error) => return tool_result(json!({ "error": error.to_string() }), true),
+            };
             match state
                 .service
-                .update_draft_checked(id, merged_data, expected_revision)
+                .update_draft_audited(id, merged_data, expected_revision, &audit)
                 .await
             {
                 Ok(record) => {
-                    state
-                        .service
-                        .record_audit(
-                            Some(&user.id),
-                            &user.username,
-                            "mcp_update",
-                            &record.record_type,
-                            &record.id,
-                            json!({ "revision": record.revision }),
-                        )
-                        .await;
                     let filtered_data = policy.filter_read_data(&record.data);
                     tool_result(
                         json!({

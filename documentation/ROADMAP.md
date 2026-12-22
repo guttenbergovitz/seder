@@ -168,16 +168,22 @@ are implemented.
   `seder content import` on SQLite and PostgreSQL (`seder-9nx.4`, `.9`, `.10`);
   plus the handbook promotion guide (`docs-site/content/developer-guide/promotion.md`)
   and end-to-end promotion + `verify_store` test (`seder-msq.4`).
-- **Planned (Wave 3):**
-  - **Failure and concurrency proof suite:** systematic tests mapped 1:1 to the
-    guarantees contract on SQLite and PostgreSQL (`seder-msq.3`), plus gating CI
-    on `task audit` (`seder-ykn.13`).
+- **Implemented (Wave 3 — operational resilience, transactional audit, supply-chain gate & proof suite):**
+  validated PostgreSQL pool size and session timeouts (`SEDER_POSTGRES_POOL_SIZE`,
+  `SEDER_POSTGRES_*_TIMEOUT_MS`, `seder-l58.12`) with automatic dead-connection
+  recovery (`seder-l58.13`); literal `UNIQUE`/`PRIMARY KEY` enforcement on
+  `slug_claims` + `slug_claim_owners` removing table-wide PostgreSQL locks
+  (`seder-l58.3`); transactional audit events written inside content mutation
+  transactions on SQLite and PostgreSQL (`seder-l58.17`); resolved `cargo-deny`
+  advisories (`tokio`, `serde_json`, `rusqlite 0.41`), gated CI on `cargo-deny`,
+  and added Dependabot (`seder-ykn.13`, `seder-k9s.18`); and added the 1:1
+  guarantees verification matrix (`crates/api/tests/guarantees_matrix.rs`,
+  `seder-msq.3`).
+- **Planned (next horizon):**
   - **Stable API contracts and incremental consumer primitives:** contract
     regression checks for OpenAPI/TypeScript/GraphQL (`seder-gri`) and backend
     change/hash primitives for incremental static builds (without maintaining
     generator-specific plugins).
-  - **Operational reliability:** health-checked PostgreSQL connection pooling
-    (`seder-l58.12`, `seder-l58.13`) and clearer failure diagnostics.
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 
