@@ -93,8 +93,10 @@ component catalogue (`/design-system`).
   **Roles & permissions** (`/admin/settings/roles`) with custom roles,
   record-level ownership scopes (`all` / `own` / `none`), and field-level rules
   (`editable` / `readonly` / `hidden`) enforced across Admin, REST, GraphQL,
-  and MCP, plus CLI promotion via `seder roles export` and
-  `seder roles import` (YAML/JSON).
+  and MCP, plus CLI promotion via `seder roles export` (transactional snapshot
+  + atomic file write), `seder roles import` (schema-validated,
+  system-role-protected, transactional YAML/JSON import with `--dry-run` and
+  `--prune`), and single-transaction `seder content export|import`.
 
 ### Media, admin UX, and design system
 

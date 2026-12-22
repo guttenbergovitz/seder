@@ -35,6 +35,8 @@ pub struct CanonicalRecordFile {
     pub id: String,
     #[serde(rename = "type")]
     pub record_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
     #[serde(default)]
     pub published: bool,
     pub data: Value,
@@ -250,16 +252,64 @@ fn safe_stem(record_id: &str, data: &Value) -> String {
 }
 
 fn atomic_write(path: &Path, content: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes)
+        .map_err(|error| format!("failed to generate temporary filename: {error}"))?;
+    let mut suffix = String::with_capacity(16);
+    for byte in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{byte:02x}");
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
+    let tmp = parent.join(format!(".content-sync-{}-{suffix}.tmp", std::process::id()));
+    let res = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Refuses any symlink that resolves outside `root_canon` (ADR 0093 / `seder-9nx.9`).
+fn ensure_no_escaping_symlink(
+    root_canon: &Path,
+    candidate: &Path,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let Ok(meta) = fs::symlink_metadata(candidate) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        let resolved = fs::canonicalize(candidate).map_err(|error| {
+            format!(
+                "refused broken or escaping symlink '{}': {error}",
+                candidate.display()
+            )
+        })?;
+        if !resolved.starts_with(root_canon) {
+            return Err(format!(
+                "refused symlink '{}' escaping root '{}'",
+                candidate.display(),
+                root_canon.display()
+            )
+            .into());
+        }
+    }
     Ok(())
 }
 
 /// Exports all non-media content types into deterministic files under `dir`.
+/// Prevents filename collisions across locales/records, removes stale files from
+/// previous exports, and refuses symlinks escaping `dir`.
 pub async fn export_dir(
     service: &ContentService,
     registry: &Registry,
@@ -268,9 +318,14 @@ pub async fn export_dir(
     published_only: bool,
     with_markdown: bool,
 ) -> Result<ExportSummary, Box<dyn Error + Send + Sync>> {
+    fs::create_dir_all(dir)?;
+    let root_canon = fs::canonicalize(dir)?;
+    ensure_no_escaping_symlink(&root_canon, dir)?;
+
     let repo = service.repository();
     let mut files_written = 0;
     let mut markdown_written = 0;
+    let mut written_paths: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
 
     let mut types: Vec<&str> = registry
         .all_types()
@@ -279,9 +334,25 @@ pub async fn export_dir(
         .collect();
     types.sort_unstable();
 
-    for record_type in types {
+    for record_type in &types {
+        let type_dir = dir.join(record_type);
+        ensure_no_escaping_symlink(&root_canon, &type_dir)?;
+
         let mut records = all_of_type(repo.as_ref(), record_type).await?;
         records.sort_by(|a, b| a.id.cmp(&b.id));
+
+        // First collect exportable items for this type so we can detect stem collisions upfront.
+        struct PreparedExport {
+            id: String,
+            locale: Option<String>,
+            base_stem: String,
+            file: CanonicalRecordFile,
+            public_view: Option<application::ResolvedRecord>,
+        }
+        let mut prepared: Vec<PreparedExport> = Vec::new();
+        let mut stem_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
         for record in records {
             let public_view = service
                 .public_record_view_localized(&record.id, None)
@@ -355,39 +426,101 @@ pub async fn export_dir(
                 .filter(|_| is_published)
                 .map(|record| canonicalize_json(&record.data))
                 .filter(|snapshot| *snapshot != canonicalize_json(&record.data));
+            let base_stem = safe_stem(&record.id, effective_data);
+            *stem_counts.entry(base_stem.clone()).or_default() += 1;
             let file = CanonicalRecordFile {
                 version: FILE_VERSION,
                 id: record.id.clone(),
                 record_type: record.record_type.clone(),
+                locale: record.locale.clone(),
                 published: is_published,
                 data: canonicalize_json(effective_data),
                 published_data,
                 translations,
             };
+            prepared.push(PreparedExport {
+                id: record.id,
+                locale: record.locale,
+                base_stem,
+                file,
+                public_view,
+            });
+        }
 
-            let stem = safe_stem(&record.id, effective_data);
-            let ext = match format {
-                ExportFormat::Yaml => "yaml",
-                ExportFormat::Json => "json",
+        let ext = match format {
+            ExportFormat::Yaml => "yaml",
+            ExportFormat::Json => "json",
+        };
+        let mut used_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in prepared {
+            let collides = stem_counts.get(&item.base_stem).copied().unwrap_or(0) > 1;
+            let stem = if !collides && used_stems.insert(item.base_stem.clone()) {
+                item.base_stem
+            } else {
+                let with_locale = item.locale.as_deref().and_then(|loc| {
+                    let clean: String = loc
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .collect();
+                    (!clean.is_empty()).then(|| format!("{}--{clean}", item.base_stem))
+                });
+                match with_locale {
+                    Some(candidate) if used_stems.insert(candidate.clone()) => candidate,
+                    _ => {
+                        let clean_id: String = item
+                            .id
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                            .collect();
+                        let fallback = format!("{}--{clean_id}", item.base_stem);
+                        used_stems.insert(fallback.clone());
+                        fallback
+                    }
+                }
             };
-            let dest = dir.join(record_type).join(format!("{stem}.{ext}"));
+
+            let dest = type_dir.join(format!("{stem}.{ext}"));
+            ensure_no_escaping_symlink(&root_canon, &dest)?;
             let rendered = match format {
-                ExportFormat::Yaml => serde_yaml::to_string(&file)?,
+                ExportFormat::Yaml => serde_yaml::to_string(&item.file)?,
                 ExportFormat::Json => {
-                    let mut out = serde_json::to_string_pretty(&file)?;
+                    let mut out = serde_json::to_string_pretty(&item.file)?;
                     out.push('\n');
                     out
                 }
             };
             atomic_write(&dest, &rendered)?;
+            written_paths.insert(dest);
             files_written += 1;
 
             if with_markdown {
-                if let Some(view) = public_view.as_ref() {
+                if let Some(view) = item.public_view.as_ref() {
                     let (md, _) = crate::llms::render_record_markdown(registry, view);
-                    let md_dest = dir.join(record_type).join(format!("{stem}.md"));
+                    let md_dest = type_dir.join(format!("{stem}.md"));
+                    ensure_no_escaping_symlink(&root_canon, &md_dest)?;
                     atomic_write(&md_dest, &md)?;
+                    written_paths.insert(md_dest);
                     markdown_written += 1;
+                }
+            }
+        }
+
+        // Remove stale exported files (e.g. unpublished or deleted records) from this type dir.
+        if type_dir.is_dir() {
+            for entry in fs::read_dir(&type_dir)? {
+                let path = entry?.path();
+                ensure_no_escaping_symlink(&root_canon, &path)?;
+                let is_export_ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "yaml" | "yml" | "json" | "md"
+                        )
+                    });
+                if path.is_file() && is_export_ext && !written_paths.contains(&path) {
+                    fs::remove_file(&path)?;
                 }
             }
         }
@@ -423,6 +556,8 @@ pub async fn import_dir_with(
     if !dir.exists() {
         return Err(format!("content directory '{}' does not exist", dir.display()).into());
     }
+    let root_canon = fs::canonicalize(dir)?;
+    ensure_no_escaping_symlink(&root_canon, dir)?;
 
     // Load taxonomies and components first so relation targets exist before collections.
     let mut ordered_types: Vec<&str> = registry
@@ -435,34 +570,102 @@ pub async fn import_dir_with(
         .filter(|k| *k != MEDIA_TYPE)
         .collect();
     ordered_types.dedup();
+    let known_types: std::collections::HashSet<&str> = ordered_types.iter().copied().collect();
 
-    let mut parsed_files: Vec<CanonicalRecordFile> = Vec::new();
+    // Refuse unknown subdirectories (e.g. a typo in a record type folder) and escaping symlinks.
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        ensure_no_escaping_symlink(&root_canon, &path)?;
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if !known_types.contains(name) {
+                return Err(format!(
+                    "unknown content type directory '{}' (type '{name}' is not defined in schema)",
+                    path.display()
+                )
+                .into());
+            }
+        } else {
+            let allowed_root_file = matches!(
+                name.to_ascii_lowercase().as_str(),
+                "contenttypes.yaml" | "contenttypes.yml" | "readme.md"
+            );
+            if !allowed_root_file {
+                return Err(format!(
+                    "unexpected file '{}' in content root directory",
+                    path.display()
+                )
+                .into());
+            }
+        }
+    }
+
+    let mut parsed_files: Vec<(PathBuf, CanonicalRecordFile)> = Vec::new();
     for record_type in ordered_types {
         let type_dir = dir.join(record_type);
+        if !type_dir.exists() {
+            continue;
+        }
+        ensure_no_escaping_symlink(&root_canon, &type_dir)?;
         if !type_dir.is_dir() {
             continue;
         }
-        let mut paths: Vec<PathBuf> = fs::read_dir(&type_dir)?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-                    matches!(ext.to_ascii_lowercase().as_str(), "yaml" | "yml" | "json")
-                })
-            })
-            .collect();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&type_dir)? {
+            let path = entry?.path();
+            ensure_no_escaping_symlink(&root_canon, &path)?;
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                return Err(format!(
+                    "unexpected subdirectory '{}' inside content type directory '{record_type}'",
+                    path.display()
+                )
+                .into());
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            match ext.as_deref() {
+                Some("yaml" | "yml" | "json") => paths.push(path),
+                Some("md") => {
+                    // Markdown views written by `--with-markdown` live beside canonical files.
+                }
+                _ => {
+                    return Err(format!(
+                        "unexpected file '{}' in content type directory '{record_type}'",
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+        }
         paths.sort();
 
         for path in paths {
-            let raw = schema::read_document(&path)?;
+            let raw = schema::read_document(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
             let is_json = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
             let item: CanonicalRecordFile = if is_json {
-                serde_json::from_str(&raw)?
+                serde_json::from_str(&raw)
+                    .map_err(|error| format!("{}: {error}", path.display()))?
             } else {
-                schema::parse_yaml(&raw)?
+                schema::parse_yaml(&raw).map_err(|error| format!("{}: {error}", path.display()))?
             };
             if !(1..=FILE_VERSION).contains(&item.version) {
                 return Err(format!(
@@ -481,7 +684,7 @@ pub async fn import_dir_with(
                 )
                 .into());
             }
-            parsed_files.push(item);
+            parsed_files.push((path, item));
         }
     }
 
@@ -491,15 +694,20 @@ pub async fn import_dir_with(
 
     // Checked before the dry run, so a dry run reports what a real import would reject.
     let mut seen_ids = std::collections::HashSet::new();
-    for item in &parsed_files {
+    for (path, item) in &parsed_files {
         if !seen_ids.insert(item.id.clone()) {
-            return Err(format!("import contains record id '{}' more than once", item.id).into());
+            return Err(format!(
+                "{}: import contains record id '{}' more than once",
+                path.display(),
+                item.id
+            )
+            .into());
         }
     }
 
     let repo = service.repository();
     let mut pending = Pending::new();
-    for item in &parsed_files {
+    for (_, item) in &parsed_files {
         if repo.read(&item.id).await?.is_none() {
             pending.insert(item.id.clone(), item.record_type.clone());
         }
@@ -510,29 +718,58 @@ pub async fn import_dir_with(
     // refusal found during the write would leave earlier items behind. Relations to records
     // this import writes later are left out of validation, as the write leaves them out.
     let mut keep = std::collections::BTreeSet::new();
-    for item in &parsed_files {
+    struct ValidatedItem {
+        item: CanonicalRecordFile,
+        target: Option<String>,
+        prepared_draft: Value,
+        prepared_published: Option<Value>,
+    }
+    let mut validated_items: Vec<ValidatedItem> = Vec::with_capacity(parsed_files.len());
+    for (path, item) in parsed_files {
         // The write updates `target` when there is one; validation must ignore that record's
         // own slugs, not the bundle ID's.
-        let target = check_import_identity(service, registry, item).await?;
+        let target = check_import_identity(service, registry, &item)
+            .await
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         keep.insert(target.clone().unwrap_or_else(|| item.id.clone()));
         let exclude = target.as_deref();
-        let draft = strip_pending(registry, &item.record_type, &item.data, &pending)?;
-        service
-            .validate_draft_dry_run(&item.record_type, draft, None, exclude)
-            .await?;
+        let draft_stripped = strip_pending(registry, &item.record_type, &item.data, &pending)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut prepared_draft = service
+            .validate_draft_dry_run(
+                &item.record_type,
+                draft_stripped,
+                item.locale.as_deref(),
+                exclude,
+            )
+            .await
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        restore_pending_fields(&item.data, &mut prepared_draft);
+
         // The live snapshot is what publishing makes public, so it is validated too.
         let snapshot = item.published_data.as_ref().filter(|_| item.published);
-        if let Some(snapshot) = snapshot {
-            let snapshot = strip_pending(registry, &item.record_type, snapshot, &pending)?;
-            service
-                .validate_draft_dry_run(&item.record_type, snapshot, None, exclude)
-                .await?;
-        }
+        let prepared_published = if let Some(snapshot) = snapshot {
+            let snap_stripped = strip_pending(registry, &item.record_type, snapshot, &pending)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let mut prepared_snap = service
+                .validate_draft_dry_run(
+                    &item.record_type,
+                    snap_stripped,
+                    item.locale.as_deref(),
+                    exclude,
+                )
+                .await
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            restore_pending_fields(snapshot, &mut prepared_snap);
+            Some(prepared_snap)
+        } else {
+            None
+        };
         for (locale, translation) in &item.translations {
             check_translation_overlay(
                 service,
                 registry,
-                item,
+                &item,
                 &item.data,
                 locale,
                 &translation.data,
@@ -541,7 +778,8 @@ pub async fn import_dir_with(
                     pending: &pending,
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| format!("{}: {error}", path.display()))?;
             if let Some(snapshot) = translation
                 .published_data
                 .as_ref()
@@ -550,8 +788,8 @@ pub async fn import_dir_with(
                 check_translation_overlay(
                     service,
                     registry,
-                    item,
-                    snapshot_base(item),
+                    &item,
+                    snapshot_base(&item),
                     locale,
                     snapshot,
                     &Landing {
@@ -559,9 +797,16 @@ pub async fn import_dir_with(
                         pending: &pending,
                     },
                 )
-                .await?;
+                .await
+                .map_err(|error| format!("{}: {error}", path.display()))?;
             }
         }
+        validated_items.push(ValidatedItem {
+            item,
+            target,
+            prepared_draft,
+            prepared_published,
+        });
     }
 
     let doomed = if prune {
@@ -571,7 +816,8 @@ pub async fn import_dir_with(
     };
     if prune {
         // A pruned record that a bundle record still points at would leave that relation dangling.
-        for item in &parsed_files {
+        for entry in &validated_items {
+            let item = &entry.item;
             for record in [Some(&item.data), item.published_data.as_ref()]
                 .into_iter()
                 .flatten()
@@ -593,12 +839,12 @@ pub async fn import_dir_with(
     }
 
     if dry_run {
-        for item in &parsed_files {
+        for entry in &validated_items {
             records_imported += 1;
-            if item.published {
+            if entry.item.published {
                 records_published += 1;
             }
-            translations_imported += item.translations.len();
+            translations_imported += entry.item.translations.len();
         }
         return Ok(ImportSummary {
             records_imported,
@@ -608,35 +854,13 @@ pub async fn import_dir_with(
         });
     }
 
-    // Writes in three passes, so that a relation to a record of this bundle resolves:
-    // 1. create or update every record, leaving out relations to records not written yet;
-    // 2. write the full draft wherever a relation was left out;
-    // 3. publish, then translations, when every record exists.
-    let mut records_pruned = 0;
-    let mut written_records: Vec<(String, CanonicalRecordFile, Value)> = Vec::new();
-    for item in parsed_files {
-        let existing_id = if let Some(existing) = repo.read(&item.id).await? {
-            // An ID is only ever updated within its own content type.
-            if existing.record_type != item.record_type {
-                return Err(format!(
-                    "record '{}' is a '{}' here but the import declares '{}'",
-                    item.id, existing.record_type, item.record_type
-                )
-                .into());
-            }
-            Some(item.id.clone())
-        } else if registry.singletons.contains_key(&item.record_type) {
-            repo.list(&item.record_type, 1, 0)
-                .await?
-                .into_iter()
-                .next()
-                .map(|r| r.id)
-        } else {
-            None
-        };
-
-        // Content the store already holds is left alone: no revision, no webhook delivery.
-        if let Some(id) = &existing_id {
+    // Build one transactional bundle: unchanged records are skipped so re-importing leaves no
+    // extra revisions or webhook deliveries; every changed record, translation, relation check,
+    // prune and slug claim commits in one database transaction.
+    let mut bundle_records: Vec<storage::ImportBundleRecord> = Vec::new();
+    for entry in validated_items {
+        let item = entry.item;
+        if let Some(id) = &entry.target {
             if already_current(repo.as_ref(), id, &item).await? {
                 records_imported += 1;
                 if item.published {
@@ -646,83 +870,100 @@ pub async fn import_dir_with(
                 continue;
             }
         }
+        let target_id = entry.target.unwrap_or_else(|| item.id.clone());
+        let draft_data = entry.prepared_draft;
+        let published_data = entry.prepared_published;
+        let effective_pub = published_data.as_ref().unwrap_or(&draft_data);
 
-        // Publishing takes the draft, so a published item is written as its snapshot, published,
-        // and then given its draft back when the two differ.
-        let full = if item.published {
-            snapshot_base(&item).clone()
+        let draft_references =
+            application::record_references(registry, &item.record_type, &draft_data);
+        let published_references = if item.published {
+            application::record_references(registry, &item.record_type, effective_pub)
         } else {
-            item.data.clone()
+            Vec::new()
         };
-        let first = strip_pending(registry, &item.record_type, &full, &pending)?;
-        let target_id = match existing_id {
-            Some(id) => {
-                service.update_draft(&id, first.clone()).await?;
-                id
-            }
-            None => {
-                service
-                    .create_draft_with_id(&item.id, &item.record_type, first.clone())
-                    .await?
-                    .id
-            }
+        let draft_claims = application::extract_slug_claims(
+            registry,
+            &item.record_type,
+            &draft_data,
+            storage::ClaimScope::Record,
+            storage::ClaimSource::Draft,
+            item.locale.as_deref(),
+        );
+        let published_claims = if item.published {
+            application::extract_slug_claims(
+                registry,
+                &item.record_type,
+                effective_pub,
+                storage::ClaimScope::Record,
+                storage::ClaimSource::Published,
+                item.locale.as_deref(),
+            )
+        } else {
+            Vec::new()
         };
-        records_imported += 1;
-        written_records.push((target_id, item, full));
-    }
 
-    for (target_id, item, full) in &written_records {
-        if strip_pending(registry, &item.record_type, full, &pending)? != *full {
-            service.update_draft(target_id, full.clone()).await?;
-        }
-    }
-
-    for (target_id, item, _) in written_records {
-        if item.published {
-            if service.publish(&target_id).await? {
-                records_published += 1;
-            }
-        } else if repo.read_published(&target_id).await?.is_some() {
-            service.unpublish(&target_id).await?;
-        }
-        if item.published && item.published_data.is_some() {
-            service.update_draft(&target_id, item.data.clone()).await?;
-        }
-
+        let mut translations = Vec::with_capacity(item.translations.len());
         for (locale, tr) in item.translations {
-            let written = if tr.published {
-                tr.published_data.clone().unwrap_or_else(|| tr.data.clone())
+            let tr_pub_effective = tr.published_data.as_ref().unwrap_or(&tr.data);
+            let tr_draft_claims = application::extract_slug_claims(
+                registry,
+                &item.record_type,
+                &tr.data,
+                storage::ClaimScope::Translation,
+                storage::ClaimSource::Draft,
+                Some(&locale),
+            );
+            let tr_pub_claims = if tr.published {
+                application::extract_slug_claims(
+                    registry,
+                    &item.record_type,
+                    tr_pub_effective,
+                    storage::ClaimScope::Translation,
+                    storage::ClaimSource::Published,
+                    Some(&locale),
+                )
             } else {
-                tr.data.clone()
+                Vec::new()
             };
-            service
-                .save_translation(&target_id, &locale, written)
-                .await?;
-            translations_imported += 1;
-            if tr.published {
-                service.publish_translation(&target_id, &locale).await?;
-                if tr.published_data.is_some() {
-                    service
-                        .save_translation(&target_id, &locale, tr.data)
-                        .await?;
-                }
-            } else {
-                let live = repo
-                    .list_translations(&target_id)
-                    .await?
-                    .into_iter()
-                    .any(|t| t.locale == locale && t.published_data.is_some());
-                if live {
-                    service.unpublish_translation(&target_id, &locale).await?;
-                }
-            }
+            translations.push(storage::ImportBundleTranslation {
+                locale,
+                draft_data: tr.data,
+                draft_claims: tr_draft_claims,
+                published: tr.published,
+                published_data: tr.published_data,
+                published_claims: tr_pub_claims,
+            });
         }
+
+        let singleton = registry.singletons.contains_key(&item.record_type);
+        bundle_records.push(storage::ImportBundleRecord {
+            id: target_id,
+            record_type: item.record_type,
+            locale: item.locale,
+            draft_data,
+            draft_references,
+            draft_claims,
+            published: item.published,
+            published_data,
+            published_references,
+            published_claims,
+            translations,
+            singleton,
+        });
     }
 
-    for (id, _) in &doomed {
-        if service.delete_draft(id).await? {
-            records_pruned += 1;
-        }
+    let prune_ids: Vec<String> = doomed.iter().map(|(id, _)| id.clone()).collect();
+    let outcome = repo
+        .apply_content_bundle(&bundle_records, &prune_ids)
+        .await?;
+    records_imported += outcome.records_written;
+    records_published += outcome.records_published;
+    translations_imported += outcome.translations_written;
+    let records_pruned = outcome.records_pruned;
+
+    for pruned_id in &prune_ids {
+        let _ = repo.delete_search_document(pruned_id, None, None).await;
     }
     let _ = service.reindex_search().await;
     Ok(ImportSummary {
@@ -731,6 +972,18 @@ pub async fn import_dir_with(
         translations_imported,
         records_pruned,
     })
+}
+
+/// Re-inserts top-level relation keys that were temporarily stripped for dry-run validation
+/// of forward references, preserving the prepared/derived scalar and slug fields.
+fn restore_pending_fields(original: &Value, prepared: &mut Value) {
+    if let (Some(orig_obj), Some(prep_obj)) = (original.as_object(), prepared.as_object_mut()) {
+        for (key, value) in orig_obj {
+            if !prep_obj.contains_key(key) {
+                prep_obj.insert(key.clone(), value.clone());
+            }
+        }
+    }
 }
 
 /// Live records of every type that the import does not keep, with their types.
@@ -2542,5 +2795,325 @@ collections:
         }
         let all = all_of_type(&repo, "articles").await.unwrap();
         assert_eq!(all.len(), 10_003);
+    }
+
+    #[tokio::test]
+    async fn import_refuses_unknown_type_dir_and_names_broken_yaml_file() {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+"#,
+            )
+            .unwrap(),
+        );
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(Arc::clone(&registry), repo);
+
+        // Typo in record type directory (`articels` instead of `articles`) is refused with path.
+        let typo_dir = std::env::temp_dir().join(format!(
+            "seder-import-typo-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(typo_dir.join("articels")).unwrap();
+        let err = import_dir(&service, &registry, &typo_dir, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("articels"), "{err}");
+        let _ = fs::remove_dir_all(&typo_dir);
+
+        // Broken YAML names the exact offending file.
+        let broken_dir = std::env::temp_dir().join(format!(
+            "seder-import-broken-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(broken_dir.join("articles")).unwrap();
+        let bad_file = broken_dir.join("articles/bad-article.yaml");
+        fs::write(&bad_file, "version: 2\nid: [not: valid: yaml").unwrap();
+        let err = import_dir(&service, &registry, &broken_dir, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("bad-article.yaml"), "{err}");
+        let _ = fs::remove_dir_all(&broken_dir);
+    }
+
+    #[tokio::test]
+    async fn export_avoids_locale_slug_collisions_removes_stale_files_and_refuses_escaping_symlinks(
+    ) {
+        let registry = Arc::new(
+            Registry::from_yaml(
+                r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation: {mode: document}
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+"#,
+            )
+            .unwrap(),
+        );
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&repo));
+
+        // Two records in different locales with the exact same slug must export as two files.
+        let en = service
+            .create_draft_localized(
+                "articles",
+                json!({"title": "About", "slug": "about"}),
+                Some("en".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let pl = service
+            .create_draft_localized(
+                "articles",
+                json!({"title": "O nas", "slug": "about"}),
+                Some("pl".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&en.id).await.unwrap());
+        assert!(service.publish(&pl.id).await.unwrap());
+
+        let dir = std::env::temp_dir().join(format!(
+            "seder-export-snap-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let summary = export_dir(&service, &registry, &dir, ExportFormat::Yaml, true, false)
+            .await
+            .unwrap();
+        assert_eq!(summary.files_written, 2);
+        let files_before: Vec<_> = fs::read_dir(dir.join("articles"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(files_before.len(), 2, "same slug in en and pl = two files");
+
+        // Unpublishing `pl` and re-exporting removes its stale file.
+        assert!(service.unpublish(&pl.id).await.unwrap());
+        let after = export_dir(&service, &registry, &dir, ExportFormat::Yaml, true, false)
+            .await
+            .unwrap();
+        assert_eq!(after.files_written, 1);
+        let files_after: Vec<_> = fs::read_dir(dir.join("articles"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            files_after.len(),
+            1,
+            "unpublished record's file must be removed"
+        );
+
+        // Symlink pointing outside the export root is refused on export and import.
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!(
+                "seder-outside-target-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::write(&outside, "secret").unwrap();
+            let escape_link = dir.join("articles/escape.yaml");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            let export_err = export_dir(&service, &registry, &dir, ExportFormat::Yaml, true, false)
+                .await
+                .unwrap_err();
+            assert!(export_err.to_string().contains("escaping"), "{export_err}");
+            let import_err = import_dir(&service, &registry, &dir, true)
+                .await
+                .unwrap_err();
+            assert!(import_err.to_string().contains("escaping"), "{import_err}");
+            let _ = fs::remove_file(&escape_link);
+            let _ = fs::remove_file(&outside);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn end_to_end_promotion_transfers_schema_roles_and_content_and_passes_verify() {
+        let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text, required: true, searchable: true}
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation: {mode: fields}
+    fields:
+      title: {type: text, required: true, localized: true, searchable: true}
+      slug: {type: slug, uses: title, localized: true}
+      author: {type: relation, to: authors}
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+
+        // Source environment (staging): custom role + published author + article + translation.
+        let staging_repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let staging_svc = ContentService::new(Arc::clone(&registry), Arc::clone(&staging_repo));
+        staging_repo
+            .upsert_role(storage::RoleDefinition {
+                slug: "copyeditor".into(),
+                name: "Copy editor".into(),
+                description: "Edits articles".into(),
+                is_system: false,
+                is_admin: false,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            })
+            .await
+            .unwrap();
+        staging_repo
+            .upsert_role_permission(storage::RolePermission {
+                role_slug: "copyeditor".into(),
+                record_type: "articles".into(),
+                create_scope: storage::AccessScope::All,
+                read_scope: storage::AccessScope::All,
+                update_scope: storage::AccessScope::All,
+                delete_scope: storage::AccessScope::None,
+                publish_scope: storage::AccessScope::None,
+                approve_scope: storage::AccessScope::None,
+                request_review_scope: storage::AccessScope::All,
+                field_rules: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        let author = staging_svc
+            .create_draft("authors", json!({"name": "Ada"}))
+            .await
+            .unwrap();
+        assert!(staging_svc.publish(&author.id).await.unwrap());
+        let article = staging_svc
+            .create_draft(
+                "articles",
+                json!({"title": "Launch notes", "slug": "launch-notes", "author": author.id}),
+            )
+            .await
+            .unwrap();
+        assert!(staging_svc.publish(&article.id).await.unwrap());
+        staging_svc
+            .save_translation(
+                &article.id,
+                "pl",
+                json!({"title": "Notatki startowe", "slug": "notatki-startowe"}),
+            )
+            .await
+            .unwrap();
+        assert!(staging_svc
+            .publish_translation(&article.id, "pl")
+            .await
+            .unwrap());
+
+        // Export roles and content bundles from staging.
+        let bundle_dir = std::env::temp_dir().join(format!(
+            "seder-promote-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let roles_path = bundle_dir.join("roles.yaml");
+        let content_dir = bundle_dir.join("content");
+        let roles_bundle = crate::roles_cli::export_roles(staging_repo.as_ref(), false)
+            .await
+            .unwrap();
+        let roles_yaml =
+            crate::roles_cli::serialize_bundle(&roles_bundle, crate::roles_cli::OutputFormat::Yaml)
+                .unwrap();
+        crate::roles_cli::write_atomic(&roles_path, roles_yaml.as_bytes()).unwrap();
+        export_dir(
+            &staging_svc,
+            &registry,
+            &content_dir,
+            ExportFormat::Yaml,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Target environment (production): dry-run gates, atomic apply, then `verify_store`.
+        let prod_repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let prod_svc = ContentService::new(Arc::clone(&registry), Arc::clone(&prod_repo));
+
+        let parsed_roles =
+            crate::roles_cli::parse_bundle(&fs::read_to_string(&roles_path).unwrap(), &roles_path)
+                .unwrap();
+        crate::roles_cli::import_roles(
+            prod_repo.as_ref(),
+            &registry,
+            &parsed_roles,
+            crate::roles_cli::ImportOptions {
+                dry_run: true,
+                prune: true,
+            },
+        )
+        .await
+        .unwrap();
+        crate::roles_cli::import_roles(
+            prod_repo.as_ref(),
+            &registry,
+            &parsed_roles,
+            crate::roles_cli::ImportOptions {
+                dry_run: false,
+                prune: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        import_dir_with(&prod_svc, &registry, &content_dir, true, true)
+            .await
+            .unwrap();
+        import_dir_with(&prod_svc, &registry, &content_dir, false, true)
+            .await
+            .unwrap();
+
+        assert!(prod_repo.get_role("copyeditor").await.unwrap().is_some());
+        let report = prod_svc.verify_store().await.unwrap();
+        assert!(
+            report.is_ok(),
+            "promoted production store must pass verify_store cleanly: {:?}",
+            report.issues
+        );
+        assert_eq!(report.summary.records_checked, 2);
+        assert_eq!(report.summary.published_checked, 2);
+        assert_eq!(report.summary.translations_checked, 1);
+
+        let _ = fs::remove_dir_all(&bundle_dir);
     }
 }

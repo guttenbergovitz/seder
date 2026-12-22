@@ -385,8 +385,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
 
     let repository: Arc<dyn Repository> =
         Arc::from(storage::create_repository(&database_url).await?);
-    if args.get(1).map(String::as_str) == Some("roles") {
-        roles_cli::run_cli(repository.as_ref(), &args).await?;
+    if args.get(1).map(String::as_str) == Some("roles")
+        && args.get(2).is_some_and(|sub| sub == "export")
+    {
+        roles_cli::run_cli(repository.as_ref(), None, &args).await?;
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("reset-totp") {
@@ -421,6 +423,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let schema_path = env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
     let schema_yaml = fs::read_to_string(&schema_path)?;
     let registry = Arc::new(schema_files::load(std::path::Path::new(&schema_path), None)?.registry);
+    if args.get(1).map(String::as_str) == Some("roles") {
+        roles_cli::run_cli(repository.as_ref(), Some(&registry), &args).await?;
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("migrate") {
         let default_dir = PathBuf::from(
             env::var("MIGRATIONS_DIR").unwrap_or_else(|_| "./migrations".to_string()),
