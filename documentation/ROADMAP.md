@@ -160,10 +160,15 @@ are implemented.
   translations with atomic `slug_claims` and live search refresh (`seder-9nx.20`);
   and pre-apply SQLite snapshots (`seder migrate --backup <path>`) with
   lossless/destructive dry-run classification (`seder-msq.2`).
-- **Planned (Waves 2–3):**
-  - **Environment promotion (`dev → staging → prod`):** atomic `content import`
-    and `roles import` (`seder-9nx.9`–`.10`, `.26`–`.30`) unified into a
-    CI-friendly promotion guide and end-to-end test (`seder-msq.4`).
+- **Implemented (Wave 2 — atomic environment promotion `dev → staging → prod`):**
+  schema-validated, duplicate-checked, system-role-protected, transactional
+  `seder roles import [--dry-run] [--prune]` and snapshot-atomic `seder roles export`
+  (`seder-9nx.26`–`.30`); file-context errors, unknown-entry/symlink refusal,
+  collision-free/stale-cleaned `seder content export`, and single-transaction
+  `seder content import` on SQLite and PostgreSQL (`seder-9nx.4`, `.9`, `.10`);
+  plus the handbook promotion guide (`docs-site/content/developer-guide/promotion.md`)
+  and end-to-end promotion + `verify_store` test (`seder-msq.4`).
+- **Planned (Wave 3):**
   - **Failure and concurrency proof suite:** systematic tests mapped 1:1 to the
     guarantees contract on SQLite and PostgreSQL (`seder-msq.3`), plus gating CI
     on `task audit` (`seder-ykn.13`).
