@@ -128,11 +128,14 @@ seder content import --dir ./content --dry-run
 | `import --prune` | Move every live record the bundle does not name to the trash. Refused when a bundle record still points at one of them. |
 
 Export writes one canonical file per record, which is the form used for version control.
+Records that share a slug across locales are exported to distinct filenames, stale files
+from previous exports (such as unpublished records on `--published-only`) are removed, and
+symlinks escaping the export or import root are refused.
 Format version 2 keeps the draft in `data` and the live snapshot in `published_data`, present only
 when it differs from the draft; translations carry the same pair. Version 1 files still import.
-A record or translation marked `published: false` in the bundle is withdrawn from the public API and keeps its draft. Import validates every file against the current schema before it writes anything. Each record
+A record or translation marked `published: false` in the bundle is withdrawn from the public API and keeps its draft. Import refuses unknown type directories and stray files, names the offending file on parse or validation errors, validates every file against the current schema before writing, and applies the whole bundle (including relations, slug claims and `--prune`) in one database transaction. Each record
 keeps the ID it had in the export; a repeated or non-portable ID is refused. A file larger than
-16 MiB is refused.
+16 MiB is refused. See [Environment promotion](@/developer-guide/promotion.md).
 
 ## `seder codegen`
 
@@ -182,18 +185,24 @@ the restored data is not mixed with pending writes. Restore is supported for SQL
 ```sh
 seder roles export --output ./roles.yaml
 seder roles export --format json --include-system
-seder roles import ./roles.yaml --dry-run
+seder roles import ./roles.yaml --dry-run --prune
 ```
 
 | Command and option | Meaning |
 | --- | --- |
-| `export --output <file>` / `-o` | Write to a file rather than standard output. |
+| `export --output <file>` / `-o` | Write atomically (temp file + `fsync` + rename) from one snapshot transaction rather than standard output. |
 | `export --format yaml\|json` / `-f` | File format. |
 | `export --include-system` | Include the built-in roles. Off by default. |
-| `import <file>` | Load roles from a file. |
-| `import --dry-run` | Validate and report without writing. |
+| `import <file>` | Validate against `SCHEMA_PATH` and apply roles and permissions in one transaction. |
+| `import --dry-run` | Validate against `SCHEMA_PATH` and report changes, warnings and leftover grants without writing. |
+| `import --prune` | Revoke custom role permissions and delete unused custom roles absent from the bundle in the same transaction. |
 
-Roles are exported in the format described in [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
+Import rejects unknown record types, unknown `field_rules` fields, duplicate role slugs or
+duplicate permission entries, and mutations of non-admin built-in system roles (`admin` is
+skipped). Legacy bundles that omit `approve_scope` or `request_review_scope` emit an
+explicit warning before defaulting them to `none`. Roles are exported in the format
+described in [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md). See
+[Environment promotion](@/developer-guide/promotion.md).
 
 ## `seder reindex-search`
 

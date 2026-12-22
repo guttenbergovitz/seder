@@ -1,11 +1,13 @@
 //! CLI export and import for custom roles and permission matrices
-//! (`seder roles export` / `seder roles import`, `seder-aze.58`).
+//! (`seder roles export` / `seder roles import`, `seder-aze.58`, ADR 0093).
 
+use schema::Registry;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
-    fs,
+    fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -52,24 +54,38 @@ pub struct ExportedPermission {
     pub update_scope: AccessScope,
     pub delete_scope: AccessScope,
     pub publish_scope: AccessScope,
-    /// Absent in bundles exported before ADR 0085; defaults to no access.
+    /// Absent in bundles exported before ADR 0085; defaults to `none` with an explicit warning.
     #[serde(default)]
-    pub approve_scope: AccessScope,
+    pub approve_scope: Option<AccessScope>,
+    /// Absent in bundles exported before ADR 0085; defaults to `none` with an explicit warning.
     #[serde(default)]
-    pub request_review_scope: AccessScope,
+    pub request_review_scope: Option<AccessScope>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub field_rules: BTreeMap<String, FieldAccess>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportSummary {
     pub roles_upserted: usize,
     pub permissions_upserted: usize,
+    pub roles_pruned: usize,
+    pub permissions_pruned: usize,
+    pub leftover_roles: Vec<String>,
+    pub leftover_permissions: Vec<(String, String)>,
     pub skipped_admin: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Options controlling `seder roles import`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    pub dry_run: bool,
+    pub prune: bool,
 }
 
 pub async fn run_cli(
     repo: &dyn Repository,
+    registry: Option<&Registry>,
     args: &[String],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     match args.get(2).map(String::as_str) {
@@ -85,16 +101,22 @@ pub async fn run_cli(
                         idx += 1;
                         let value = args
                             .get(idx)
+                            .filter(|v| !v.starts_with('-'))
                             .ok_or("missing value after --format (expected 'yaml' or 'json')")?;
                         format = Some(parse_format(value)?);
                     }
                     "--output" | "-o" => {
                         idx += 1;
-                        let path = args.get(idx).ok_or("missing path after --output")?;
+                        let path = args
+                            .get(idx)
+                            .filter(|v| !v.starts_with('-'))
+                            .ok_or("missing path after --output")?;
                         output = Some(PathBuf::from(path));
                     }
                     other => {
-                        return Err(format!("unknown option for `seder roles export`: {other}").into());
+                        return Err(
+                            format!("unknown option for `seder roles export`: {other}").into()
+                        );
                     }
                 }
                 idx += 1;
@@ -114,12 +136,7 @@ pub async fn run_cli(
             let rendered = serialize_bundle(&bundle, effective_format)?;
             match output {
                 Some(path) => {
-                    if let Some(parent) = path.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent)?;
-                        }
-                    }
-                    fs::write(&path, rendered)?;
+                    write_atomic(&path, rendered.as_bytes())?;
                     println!(
                         "Exported {} role(s) to '{}'.",
                         bundle.roles.len(),
@@ -132,48 +149,75 @@ pub async fn run_cli(
         }
         Some("import") => {
             let mut input_path: Option<PathBuf> = None;
-            let mut dry_run = false;
+            let mut options = ImportOptions::default();
             for arg in args.iter().skip(3) {
-                if arg == "--dry-run" {
-                    dry_run = true;
-                } else if input_path.is_none() {
-                    input_path = Some(PathBuf::from(arg));
-                } else {
-                    return Err(format!("unexpected argument for `seder roles import`: {arg}").into());
+                match arg.as_str() {
+                    "--dry-run" => options.dry_run = true,
+                    "--prune" => options.prune = true,
+                    flag if flag.starts_with('-') => {
+                        return Err(format!(
+                            "unknown option for `seder roles import`: {flag}"
+                        )
+                        .into());
+                    }
+                    _ if input_path.is_none() => input_path = Some(PathBuf::from(arg)),
+                    _ => {
+                        return Err(
+                            format!("unexpected argument for `seder roles import`: {arg}").into(),
+                        );
+                    }
                 }
             }
-            let path = input_path
-                .ok_or("usage: seder roles import <file.yaml|file.json> [--dry-run]")?;
+            let path = input_path.ok_or(
+                "usage: seder roles import <file.yaml|file.json> [--dry-run] [--prune]",
+            )?;
+            let registry =
+                registry.ok_or("SCHEMA_PATH is required to validate roles during import")?;
             let raw = schema::read_document(&path)?;
             let bundle = parse_bundle(&raw, &path)?;
-            let summary = import_roles(repo, &bundle, dry_run).await?;
-            if dry_run {
-                println!(
-                    "Dry run OK: would upsert {} role(s) and {} permission rule(s){}.",
-                    summary.roles_upserted,
-                    summary.permissions_upserted,
-                    if summary.skipped_admin {
-                        " (built-in 'admin' role skipped)"
-                    } else {
-                        ""
-                    }
-                );
-            } else {
-                println!(
-                    "Imported {} role(s) and {} permission rule(s){}.",
-                    summary.roles_upserted,
-                    summary.permissions_upserted,
-                    if summary.skipped_admin {
-                        " (built-in 'admin' role skipped)"
-                    } else {
-                        ""
-                    }
-                );
+            let summary = import_roles(repo, registry, &bundle, options).await?;
+            for warning in &summary.warnings {
+                eprintln!("Warning: {warning}");
             }
+            let prefix = if options.dry_run {
+                "Dry run OK: would"
+            } else {
+                "Imported:"
+            };
+            println!(
+                "{prefix} upsert {} role(s) and {} permission rule(s){}{}{}.",
+                summary.roles_upserted,
+                summary.permissions_upserted,
+                if summary.roles_pruned > 0 || summary.permissions_pruned > 0 {
+                    format!(
+                        ", pruned {} role(s) and {} permission rule(s)",
+                        summary.roles_pruned, summary.permissions_pruned
+                    )
+                } else {
+                    String::new()
+                },
+                if summary.skipped_admin {
+                    " (built-in 'admin' role skipped)"
+                } else {
+                    ""
+                },
+                if !options.prune
+                    && (!summary.leftover_roles.is_empty()
+                        || !summary.leftover_permissions.is_empty())
+                {
+                    format!(
+                        " ({} role(s) and {} permission rule(s) outside bundle kept; pass --prune to revoke)",
+                        summary.leftover_roles.len(),
+                        summary.leftover_permissions.len()
+                    )
+                } else {
+                    String::new()
+                }
+            );
             Ok(())
         }
         _ => Err(
-            "usage:\n  seder roles export [--format yaml|json] [--output <file>] [--include-system]\n  seder roles import <file.yaml|file.json> [--dry-run]"
+            "usage:\n  seder roles export [--format yaml|json] [--output <file>] [--include-system]\n  seder roles import <file.yaml|file.json> [--dry-run] [--prune]"
                 .into(),
         ),
     }
@@ -187,20 +231,50 @@ fn parse_format(raw: &str) -> Result<OutputFormat, Box<dyn Error + Send + Sync>>
     }
 }
 
+/// Writes `bytes` to `path` via a sibling temporary file, fsyncing both file and parent
+/// directory so an interrupted export never truncates or corrupts a previous export file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes)
+        .map_err(|error| format!("failed to generate temporary filename: {error}"))?;
+    let mut suffix = String::with_capacity(16);
+    for byte in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{byte:02x}");
+    }
+    let tmp = parent.join(format!(".roles-export-{}-{suffix}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// Exports roles and their permissions from one consistent database snapshot.
 pub async fn export_roles(
     repo: &dyn Repository,
     include_system: bool,
 ) -> Result<RolesBundle, Box<dyn Error + Send + Sync>> {
-    let mut roles = repo.list_roles().await?;
-    roles.sort_by(|a, b| a.slug.cmp(&b.slug));
-
+    let snapshot = repo.export_roles_snapshot().await?;
     let mut exported = Vec::new();
-    for role in roles {
+    for (role, perms) in snapshot {
         if role.is_admin && !include_system {
             continue;
         }
-        let mut perms = repo.list_role_permissions(&role.slug).await?;
-        perms.sort_by(|a, b| a.record_type.cmp(&b.record_type));
         if role.is_system && !include_system && perms.is_empty() {
             continue;
         }
@@ -217,8 +291,8 @@ pub async fn export_roles(
                     update_scope: p.update_scope,
                     delete_scope: p.delete_scope,
                     publish_scope: p.publish_scope,
-                    approve_scope: p.approve_scope,
-                    request_review_scope: p.request_review_scope,
+                    approve_scope: Some(p.approve_scope),
+                    request_review_scope: Some(p.request_review_scope),
                     field_rules: p.field_rules,
                 })
                 .collect(),
@@ -262,6 +336,7 @@ pub fn parse_bundle(raw: &str, path: &Path) -> Result<RolesBundle, Box<dyn Error
         )
         .into());
     }
+    let mut seen_roles: BTreeSet<String> = BTreeSet::new();
     for role in &bundle.roles {
         if !is_valid_slug(&role.slug) {
             return Err(format!(
@@ -270,9 +345,13 @@ pub fn parse_bundle(raw: &str, path: &Path) -> Result<RolesBundle, Box<dyn Error
             )
             .into());
         }
+        if !seen_roles.insert(role.slug.clone()) {
+            return Err(format!("duplicate role slug '{}' in roles bundle", role.slug).into());
+        }
         if role.name.trim().is_empty() {
             return Err(format!("role '{}' must have a non-empty name", role.slug).into());
         }
+        let mut seen_types: BTreeSet<&str> = BTreeSet::new();
         for perm in &role.permissions {
             if perm.record_type.trim().is_empty() {
                 return Err(format!(
@@ -281,51 +360,135 @@ pub fn parse_bundle(raw: &str, path: &Path) -> Result<RolesBundle, Box<dyn Error
                 )
                 .into());
             }
+            if !seen_types.insert(perm.record_type.as_str()) {
+                return Err(format!(
+                    "duplicate permission for record_type '{}' on role '{}'",
+                    perm.record_type, role.slug
+                )
+                .into());
+            }
         }
     }
     Ok(bundle)
 }
 
+/// Validates every role and permission rule against the active schema registry and rejects
+/// duplicates or mutations of built-in system roles.
+pub fn validate_bundle_against_registry(
+    bundle: &RolesBundle,
+    registry: &Registry,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut seen_roles: BTreeSet<&str> = BTreeSet::new();
+    for role in &bundle.roles {
+        if !seen_roles.insert(role.slug.as_str()) {
+            return Err(format!("duplicate role slug '{}' in roles bundle", role.slug).into());
+        }
+        if role.slug == "admin" {
+            continue;
+        }
+        let mut seen_types: BTreeSet<&str> = BTreeSet::new();
+        for perm in &role.permissions {
+            if !seen_types.insert(perm.record_type.as_str()) {
+                return Err(format!(
+                    "duplicate permission for record_type '{}' on role '{}'",
+                    perm.record_type, role.slug
+                )
+                .into());
+            }
+            let Some(definition) = registry.get_type(&perm.record_type) else {
+                return Err(format!(
+                    "role '{}' references unknown record_type '{}' not defined in schema",
+                    role.slug, perm.record_type
+                )
+                .into());
+            };
+            for field_name in perm.field_rules.keys() {
+                if !definition.fields.contains_key(field_name) {
+                    return Err(format!(
+                        "role '{}' permission for '{}' references unknown field '{}'",
+                        role.slug, perm.record_type, field_name
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn import_roles(
     repo: &dyn Repository,
+    registry: &Registry,
     bundle: &RolesBundle,
-    dry_run: bool,
+    options: ImportOptions,
 ) -> Result<ImportSummary, Box<dyn Error + Send + Sync>> {
+    validate_bundle_against_registry(bundle, registry)?;
+
+    let existing_snapshot = repo.export_roles_snapshot().await?;
+    let existing_map: HashMap<String, (RoleDefinition, Vec<RolePermission>)> = existing_snapshot
+        .into_iter()
+        .map(|(role, perms)| (role.slug.clone(), (role, perms)))
+        .collect();
+
     let now = unix_now_string();
-    let mut roles_upserted = 0;
-    let mut permissions_upserted = 0;
+    let mut roles_to_upsert: Vec<RoleDefinition> = Vec::new();
+    let mut perms_to_upsert: Vec<RolePermission> = Vec::new();
+    let mut bundle_role_slugs: BTreeSet<String> = BTreeSet::new();
+    let mut bundle_perm_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut skipped_admin = false;
+    let mut warnings = Vec::new();
 
     for item in &bundle.roles {
-        let existing = repo.get_role(&item.slug).await?;
-        if item.slug == "admin" || existing.as_ref().is_some_and(|role| role.is_admin) {
+        let existing = existing_map.get(&item.slug);
+        if item.slug == "admin" || existing.is_some_and(|(role, _)| role.is_admin) {
             skipped_admin = true;
             continue;
         }
-        roles_upserted += 1;
-        permissions_upserted += item.permissions.len();
-
-        if dry_run {
-            continue;
+        if existing.is_some_and(|(role, _)| role.is_system)
+            || matches!(item.slug.as_str(), "editor" | "viewer")
+        {
+            return Err(format!(
+                "cannot modify built-in system role '{}' via `seder roles import`; remove it from the bundle",
+                item.slug
+            )
+            .into());
         }
 
-        let is_system = existing.as_ref().is_some_and(|role| role.is_system);
-        let created_at = existing
-            .as_ref()
-            .map_or_else(|| now.clone(), |role| role.created_at.clone());
-        repo.upsert_role(RoleDefinition {
+        bundle_role_slugs.insert(item.slug.clone());
+        let created_at = existing.map_or_else(|| now.clone(), |(role, _)| role.created_at.clone());
+        roles_to_upsert.push(RoleDefinition {
             slug: item.slug.clone(),
             name: item.name.trim().to_string(),
             description: item.description.clone(),
-            is_system,
+            is_system: false,
             is_admin: false,
             created_at,
             updated_at: now.clone(),
-        })
-        .await?;
+        });
 
         for perm in &item.permissions {
-            repo.upsert_role_permission(RolePermission {
+            let approve_scope = match perm.approve_scope {
+                Some(scope) => scope,
+                None => {
+                    warnings.push(format!(
+                        "role '{}' permission for '{}' omits approve_scope; defaulting to 'none'",
+                        item.slug, perm.record_type
+                    ));
+                    AccessScope::None
+                }
+            };
+            let request_review_scope = match perm.request_review_scope {
+                Some(scope) => scope,
+                None => {
+                    warnings.push(format!(
+                        "role '{}' permission for '{}' omits request_review_scope; defaulting to 'none'",
+                        item.slug, perm.record_type
+                    ));
+                    AccessScope::None
+                }
+            };
+            bundle_perm_keys.insert((item.slug.clone(), perm.record_type.clone()));
+            perms_to_upsert.push(RolePermission {
                 role_slug: item.slug.clone(),
                 record_type: perm.record_type.clone(),
                 create_scope: perm.create_scope,
@@ -333,18 +496,58 @@ pub async fn import_roles(
                 update_scope: perm.update_scope,
                 delete_scope: perm.delete_scope,
                 publish_scope: perm.publish_scope,
-                approve_scope: perm.approve_scope,
-                request_review_scope: perm.request_review_scope,
+                approve_scope,
+                request_review_scope,
                 field_rules: perm.field_rules.clone(),
-            })
-            .await?;
+            });
         }
     }
 
+    // Identify custom roles and permissions currently in storage that are absent from the bundle.
+    let mut extra_roles: Vec<String> = Vec::new();
+    let mut extra_permissions: Vec<(String, String)> = Vec::new();
+    for (slug, (role, perms)) in &existing_map {
+        if role.is_system || role.is_admin {
+            continue;
+        }
+        if !bundle_role_slugs.contains(slug) {
+            extra_roles.push(slug.clone());
+        } else {
+            for perm in perms {
+                if !bundle_perm_keys.contains(&(slug.clone(), perm.record_type.clone())) {
+                    extra_permissions.push((slug.clone(), perm.record_type.clone()));
+                }
+            }
+        }
+    }
+    extra_roles.sort();
+    extra_permissions.sort();
+
+    let (prune_roles, prune_permissions, leftover_roles, leftover_permissions) = if options.prune {
+        (extra_roles, extra_permissions, Vec::new(), Vec::new())
+    } else {
+        (Vec::new(), Vec::new(), extra_roles, extra_permissions)
+    };
+
+    if !options.dry_run {
+        repo.apply_roles_bundle(
+            &roles_to_upsert,
+            &perms_to_upsert,
+            &prune_permissions,
+            &prune_roles,
+        )
+        .await?;
+    }
+
     Ok(ImportSummary {
-        roles_upserted,
-        permissions_upserted,
+        roles_upserted: roles_to_upsert.len(),
+        permissions_upserted: perms_to_upsert.len(),
+        roles_pruned: prune_roles.len(),
+        permissions_pruned: prune_permissions.len(),
+        leftover_roles,
+        leftover_permissions,
         skipped_admin,
+        warnings,
     })
 }
 
@@ -368,8 +571,30 @@ mod tests {
     use super::*;
     use storage::sqlite::SqliteRepository;
 
+    fn sample_registry() -> Registry {
+        Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+      featured: {type: boolean}
+  pages:
+    name: Pages
+    singular_name: Page
+    fields:
+      title: {type: text, required: true}
+"#,
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn exports_and_imports_custom_roles_in_yaml_and_json_and_protects_admin() {
+        let registry = sample_registry();
         let source = SqliteRepository::connect(":memory:").await.unwrap();
         source
             .upsert_role(RoleDefinition {
@@ -416,9 +641,20 @@ mod tests {
 
         // Dry run does not mutate target DB.
         let target = SqliteRepository::connect(":memory:").await.unwrap();
-        let dry = import_roles(&target, &parsed_yaml, true).await.unwrap();
+        let dry = import_roles(
+            &target,
+            &registry,
+            &parsed_yaml,
+            ImportOptions {
+                dry_run: true,
+                prune: false,
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(dry.roles_upserted, 1);
         assert_eq!(dry.permissions_upserted, 1);
+        assert!(dry.warnings.is_empty());
         assert!(target.get_role("contributor").await.unwrap().is_none());
 
         // Real import writes role + field rules, and skips built-in admin.
@@ -429,7 +665,9 @@ mod tests {
             description: String::new(),
             permissions: Vec::new(),
         });
-        let applied = import_roles(&target, &with_admin, false).await.unwrap();
+        let applied = import_roles(&target, &registry, &with_admin, ImportOptions::default())
+            .await
+            .unwrap();
         assert_eq!(applied.roles_upserted, 1);
         assert_eq!(applied.permissions_upserted, 1);
         assert!(applied.skipped_admin);
@@ -452,5 +690,227 @@ mod tests {
         let admin = target.get_role("admin").await.unwrap().unwrap();
         assert!(admin.is_admin);
         assert_ne!(admin.name, "Hijacked");
+    }
+
+    #[tokio::test]
+    async fn dry_run_rejects_unknown_types_unknown_fields_duplicates_and_system_roles() {
+        let registry = sample_registry();
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        let dry = ImportOptions {
+            dry_run: true,
+            prune: false,
+        };
+
+        // Unknown record_type fails in dry-run.
+        let bad_type = RolesBundle {
+            version: 1,
+            roles: vec![ExportedRole {
+                slug: "writer".into(),
+                name: "Writer".into(),
+                description: String::new(),
+                permissions: vec![ExportedPermission {
+                    record_type: "nonexistent".into(),
+                    create_scope: AccessScope::All,
+                    read_scope: AccessScope::All,
+                    update_scope: AccessScope::Own,
+                    delete_scope: AccessScope::None,
+                    publish_scope: AccessScope::None,
+                    approve_scope: Some(AccessScope::None),
+                    request_review_scope: Some(AccessScope::None),
+                    field_rules: BTreeMap::new(),
+                }],
+            }],
+        };
+        let err = import_roles(&repo, &registry, &bad_type, dry)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown record_type 'nonexistent'"),
+            "{err}"
+        );
+
+        // Unknown field in field_rules fails in dry-run.
+        let mut bad_fields = BTreeMap::new();
+        bad_fields.insert("ghost_field".into(), FieldAccess::Hidden);
+        let bad_field_bundle = RolesBundle {
+            version: 1,
+            roles: vec![ExportedRole {
+                slug: "writer".into(),
+                name: "Writer".into(),
+                description: String::new(),
+                permissions: vec![ExportedPermission {
+                    record_type: "articles".into(),
+                    create_scope: AccessScope::All,
+                    read_scope: AccessScope::All,
+                    update_scope: AccessScope::Own,
+                    delete_scope: AccessScope::None,
+                    publish_scope: AccessScope::None,
+                    approve_scope: Some(AccessScope::None),
+                    request_review_scope: Some(AccessScope::None),
+                    field_rules: bad_fields,
+                }],
+            }],
+        };
+        let err = import_roles(&repo, &registry, &bad_field_bundle, dry)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field 'ghost_field'"),
+            "{err}"
+        );
+
+        // Duplicate role slug rejected by parse_bundle and validate_bundle.
+        let dup_yaml = r#"
+version: 1
+roles:
+  - slug: writer
+    name: Writer A
+  - slug: writer
+    name: Writer B
+"#;
+        let err = parse_bundle(dup_yaml, Path::new("roles.yaml")).unwrap_err();
+        assert!(err.to_string().contains("duplicate role slug"), "{err}");
+
+        // Mutating a non-admin built-in system role ('editor' or 'viewer') is refused.
+        let editor_bundle = RolesBundle {
+            version: 1,
+            roles: vec![ExportedRole {
+                slug: "editor".into(),
+                name: "Modified Editor".into(),
+                description: String::new(),
+                permissions: Vec::new(),
+            }],
+        };
+        let err = import_roles(&repo, &registry, &editor_bundle, dry)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("built-in system role 'editor'"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_revokes_extra_grants_and_missing_scopes_emit_warnings() {
+        let registry = sample_registry();
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+
+        let full = RolesBundle {
+            version: 1,
+            roles: vec![
+                ExportedRole {
+                    slug: "writer".into(),
+                    name: "Writer".into(),
+                    description: String::new(),
+                    permissions: vec![
+                        ExportedPermission {
+                            record_type: "articles".into(),
+                            create_scope: AccessScope::All,
+                            read_scope: AccessScope::All,
+                            update_scope: AccessScope::Own,
+                            delete_scope: AccessScope::None,
+                            publish_scope: AccessScope::None,
+                            approve_scope: Some(AccessScope::All),
+                            request_review_scope: Some(AccessScope::Own),
+                            field_rules: BTreeMap::new(),
+                        },
+                        ExportedPermission {
+                            record_type: "pages".into(),
+                            create_scope: AccessScope::None,
+                            read_scope: AccessScope::All,
+                            update_scope: AccessScope::None,
+                            delete_scope: AccessScope::None,
+                            publish_scope: AccessScope::None,
+                            approve_scope: Some(AccessScope::None),
+                            request_review_scope: Some(AccessScope::None),
+                            field_rules: BTreeMap::new(),
+                        },
+                    ],
+                },
+                ExportedRole {
+                    slug: "obsolete".into(),
+                    name: "Obsolete".into(),
+                    description: String::new(),
+                    permissions: Vec::new(),
+                },
+            ],
+        };
+        import_roles(&repo, &registry, &full, ImportOptions::default())
+            .await
+            .unwrap();
+
+        // Reduced legacy bundle omits `pages`, `obsolete`, and `approve_scope`/`request_review_scope`.
+        let legacy_yaml = r#"
+version: 1
+roles:
+  - slug: writer
+    name: Writer
+    permissions:
+      - record_type: articles
+        create_scope: all
+        read_scope: all
+        update_scope: own
+        delete_scope: none
+        publish_scope: none
+"#;
+        let reduced = parse_bundle(legacy_yaml, Path::new("roles.yaml")).unwrap();
+
+        // Without --prune: leftover role & permission are reported, and omitted scopes warn.
+        let keep = import_roles(
+            &repo,
+            &registry,
+            &reduced,
+            ImportOptions {
+                dry_run: true,
+                prune: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(keep.leftover_roles, vec!["obsolete".to_string()]);
+        assert_eq!(
+            keep.leftover_permissions,
+            vec![("writer".to_string(), "pages".to_string())]
+        );
+        assert_eq!(keep.warnings.len(), 2);
+
+        // With --prune: revokes `pages` permission and removes `obsolete` role atomically.
+        let pruned = import_roles(
+            &repo,
+            &registry,
+            &reduced,
+            ImportOptions {
+                dry_run: false,
+                prune: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pruned.roles_pruned, 1);
+        assert_eq!(pruned.permissions_pruned, 1);
+        assert!(repo.get_role("obsolete").await.unwrap().is_none());
+        let writer_perms = repo.list_role_permissions("writer").await.unwrap();
+        assert_eq!(writer_perms.len(), 1);
+        assert_eq!(writer_perms[0].record_type, "articles");
+    }
+
+    #[test]
+    fn write_atomic_replaces_file_cleanly_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "seder-roles-atomic-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("roles.yaml");
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+        write_atomic(&path, b"second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
+        assert_eq!(entries.len(), 1, "no temporary files should remain");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

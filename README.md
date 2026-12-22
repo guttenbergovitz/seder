@@ -152,8 +152,8 @@ Useful commands:
 | `seder migrate [--dir d] [--dry-run] [--backup file]` | Run explicit data migrations (with optional pre-apply SQLite backup), or preview lossless/destructive operations. |
 | `seder backup <file> [--force]` | Take a consistent online SQLite backup. |
 | `seder restore <file> [--force]` | Restore a verified SQLite backup over `DATABASE_URL` (stop the server first). |
-| `seder content export\|import` | Move content to and from canonical YAML or JSON files. |
-| `seder roles export\|import` | Move custom roles between instances. |
+| `seder content export\|import [--dry-run] [--prune]` | Export deterministic content snapshots or import them in one transaction. |
+| `seder roles export\|import [--dry-run] [--prune]` | Export role snapshots atomically or promote custom roles in one transaction. |
 | `seder codegen ts\|openapi` | Generate TypeScript types or an OpenAPI 3.1 document. |
 | `RECOVERY_PASSWORD=… seder reset-admin <user>` | Recover administrator access. |
 
