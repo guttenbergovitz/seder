@@ -21,9 +21,11 @@ the way.
 - **A content model in one file.** Collections, singletons, components,
   taxonomies and forms live in `contenttypes.yaml`, or in modular YAML imports.
   Admin forms, validation, REST, GraphQL and MCP schemas are generated from it.
-- **Safe schema evolution.** `seder schema-plan` shows what a change does to
-  stored data before you start the server. `seder migrate` handles renames,
-  type conversions and localisation toggles explicitly.
+- **Safe schema evolution and store verification.** `seder schema-plan` shows
+  what a change does to stored data before you start the server. `seder migrate`
+  handles renames, type conversions and localisation toggles explicitly with
+  canonical history checks, an exclusive migrator lock and pre-apply SQLite
+  backups (`--backup`). `seder verify` proves full store integrity read-only.
 - **Localisation.** Instance-wide locales and fallback chains, per-type policies
   (shared, field overlays or full regional editions), independent publication
   per locale, and `hreflang` alternates.
@@ -147,8 +149,9 @@ Useful commands:
 | `seder init [dir]` | Scaffold a starter schema and `.env.example`. |
 | `seder schema-plan` | Report what the next start does with schema changes. |
 | `seder verify [--json]` | Verify stored records, slugs, relations, media and search index without writing. |
-| `seder migrate [--dir d] [--dry-run]` | Run explicit data migrations, or report what they would change. |
+| `seder migrate [--dir d] [--dry-run] [--backup file]` | Run explicit data migrations (with optional pre-apply SQLite backup), or preview lossless/destructive operations. |
 | `seder backup <file> [--force]` | Take a consistent online SQLite backup. |
+| `seder restore <file> [--force]` | Restore a verified SQLite backup over `DATABASE_URL` (stop the server first). |
 | `seder content export\|import` | Move content to and from canonical YAML or JSON files. |
 | `seder roles export\|import` | Move custom roles between instances. |
 | `seder codegen ts\|openapi` | Generate TypeScript types or an OpenAPI 3.1 document. |

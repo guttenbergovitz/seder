@@ -18,12 +18,11 @@ Seder separates inspection, data migration, backup and recovery into distinct
 commands so changes can be checked before they reach production:
 
 ```sh
-seder backup ./backups/before-change.db    # 1. Consistent SQLite snapshot
-seder schema-plan                          # 2. Plan schema impact without writing
-seder migrate --dir ./migrations --dry-run # 3. Preview explicit data transforms
-seder migrate --dir ./migrations           # 4. Apply transforms transactionally
-seder verify                               # 5. Verify full store integrity
-seder                                      # 6. Start (rechecks schema & data)
+seder schema-plan                                          # 1. Plan schema impact without writing
+seder migrate --dir ./migrations --dry-run                 # 2. Preview transforms & lossless/destructive safety
+seder migrate --dir ./migrations --backup ./before-mig.db  # 3. Verified SQLite backup + locked transactional apply
+seder verify                                               # 4. Verify full store integrity read-only
+seder                                                      # 5. Start (rechecks schema & data)
 ```
 
 For full command flags and exit codes, see [Command line](@/reference/cli.md) and
@@ -36,7 +35,7 @@ For full command flags and exit codes, see [Command line](@/reference/cli.md) an
 | Schema drift | Incompatible stored data never starts silently | Startup compares normalised `SCHEMA_PATH` against the stored schema and validates every draft and published snapshot before binding traffic. |
 | Offline verification | Full store integrity can be verified read-only before cutover | `seder verify [--json]` validates drafts, published snapshots, translations, `slug_claims`, relation/media references and full-text search rows without writing, exiting `0` when clean and `1` on drift. |
 | Multi-instance schema | Two instances cannot silently overwrite each other's schema checkpoint | Schema checkpoint writes use compare-and-swap against the previously read checkpoint. |
-| Data migrations | Each migration file commits atomically and rejects concurrent drift | One database transaction per file; aborts and records nothing if a record was published, withdrawn, created or removed mid-run. |
+| Data migrations | Each migration file commits atomically, holds an exclusive lock, preserves history order and leaves live indexes consistent | Exclusive migrator lock across SQLite and PostgreSQL; canonical checksums ignore YAML reformatting while refusing tampered, missing or back-inserted files; one revision bump per touched record; atomic `slug_claims` and live FTS refresh; optional `--backup <path>` verified SQLite snapshot before apply. |
 | Draft isolation | Saving a draft never alters the live published snapshot | Draft and published snapshots are stored separately; publishing is explicit on Admin, REST and GraphQL, and disabled on MCP. |
 | Concurrency | Stale writes and stale publishes are rejected | Optimistic concurrency via `ETag` / `If-Match` and `expected_revision`; revision-pinned publishing on REST and GraphQL. |
 | Slug uniqueness | Duplicate slugs cannot slip through under concurrent writes | Record and translation slugs are claimed in `slug_claims` inside the write transaction. |
@@ -58,8 +57,13 @@ For full command flags and exit codes, see [Command line](@/reference/cli.md) an
   locales, or changed forms. Stored values that fail the new validation rules
   always block startup.
 - **Explicit data transforms:** `seder migrate --dry-run` validates migration
-  files and reports affected records without writing. During apply, each file
-  commits its data changes and migration record in one transaction.
+  files, checks history order and checksums, and classifies every planned
+  operation as `lossless` or `destructive` without writing. During apply,
+  `seder migrate` takes an exclusive database lock, commits each file's data
+  writes, `slug_claims` and migration record in one transaction, bumps each
+  touched record's revision once, and refreshes the live full-text search index
+  so `seder verify` passes immediately. Pass `--backup <path>` on SQLite to take
+  a verified snapshot before writing.
 
 See [Upgrading and migrations](@/getting-started/upgrading.md) for the exact
 classification table and YAML migration syntax.
@@ -104,14 +108,11 @@ Knowing where a guarantee stops is as important as knowing what is guaranteed:
 - **Multi-file migrations are not atomic across files:** each migration file
   commits in its own transaction. If the second file in a directory fails, the
   first remains applied and the failed file is retried as a whole.
-- **Post-migration slug claims:** `seder migrate` rewrites record data, while
-  rebuilding `slug_claims` for rewritten records happens on the next server
-  start rather than inside `migrate` itself (running `seder verify` immediately
-  after a slug-rewriting migration reports those missing claims until rebuilt).
-- **PostgreSQL backup and connection recovery:** `seder backup` and
-  `seder restore` apply to SQLite only; use standard PostgreSQL tools for
-  PostgreSQL backups. The current PostgreSQL adapter uses a fixed connection
-  pool that does not replace a broken connection until restart.
+- **PostgreSQL backup and connection recovery:** `seder backup`, `seder restore`
+  and `seder migrate --backup` apply to SQLite only; use standard PostgreSQL
+  tools (`pg_dump` or database snapshots) for PostgreSQL backups before
+  migrating. The current PostgreSQL adapter uses a fixed connection pool that
+  does not replace a broken connection until restart.
 - **Two-factor scope:** TOTP two-factor sign-in applies to local password
   sign-in only; OpenID Connect SSO sessions and personal API tokens are not
   covered by TOTP. See [Security](@/developer-guide/security.md).

@@ -12,7 +12,8 @@ pub mod webhooks;
 pub use localisation::{LocaleAlternate, LocaleCompleteness};
 pub use policy::TypePolicy;
 pub use service::{
-    VerificationCategory, VerificationIssue, VerificationReport, VerificationSummary,
+    extract_slug_claims, reindex_migrated_record, VerificationCategory, VerificationIssue,
+    VerificationReport, VerificationSummary,
 };
 
 use media::{MediaKind, MediaStore};

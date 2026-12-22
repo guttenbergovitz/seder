@@ -1028,8 +1028,11 @@ fn rewrite_record_in(
         params![id, next, draft_json, now],
     )?;
     write_revision_references(conn, id, next, draft_references)?;
-    // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
-    conn.execute("DELETE FROM slug_claims WHERE record_id = ?1", params![id])?;
+    // Clear record-scoped claims; `apply_migration` writes the migrated claims in the same transaction.
+    conn.execute(
+        "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'record'",
+        params![id],
+    )?;
     if let (Some(pub_rev), Some((pub_json, published_references))) = (published_revision, published)
     {
         conn.execute(
@@ -1050,7 +1053,7 @@ fn rewrite_record_in(
 /// `expected_revision`; nothing is written then.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the migration check adds one expectation to an already wide parameter list"
+    reason = "the migration check adds revision bump and expectation flags to an already wide parameter list"
 )]
 fn rewrite_translation_in(
     conn: &Connection,
@@ -1061,6 +1064,7 @@ fn rewrite_translation_in(
     draft_json: &str,
     published_json: Option<&str>,
     now: &str,
+    bump_record: bool,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let published_now: Option<Option<i64>> = conn
         .query_row(
@@ -1089,17 +1093,22 @@ fn rewrite_translation_in(
     if changed == 0 {
         return Ok(false);
     }
-    // Approval covers the record's revision, which translation edits bump too.
-    conn.execute(
-        "INSERT INTO record_revisions (record_id, revision, data, created_at)
-         SELECT id, revision + 1, data, ?2 FROM records WHERE id = ?1",
-        params![record_id, now],
-    )?;
-    conn.execute(
-        "UPDATE records SET revision = revision + 1 WHERE id = ?1",
-        params![record_id],
-    )?;
-    // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
+    if bump_record {
+        // Approval covers the record's revision, which translation edits bump once per migration.
+        conn.execute(
+            "INSERT INTO record_revisions (record_id, revision, data, created_at)
+             SELECT id, revision + 1, data, ?2 FROM records WHERE id = ?1",
+            params![record_id, now],
+        )?;
+        conn.execute(
+            "UPDATE records
+             SET scheduled_revision = CASE WHEN scheduled_revision = revision THEN revision + 1 ELSE scheduled_revision END,
+                 revision = revision + 1
+             WHERE id = ?1",
+            params![record_id],
+        )?;
+    }
+    // Clear translation-scoped claims for this locale; `apply_migration` writes the migrated ones.
     conn.execute(
         "DELETE FROM slug_claims WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2",
         params![record_id, locale],
@@ -4557,6 +4566,7 @@ impl Repository for SqliteRepository {
                 &draft_json,
                 published_json.as_deref(),
                 &now,
+                true,
             )?;
             if written {
                 transaction.commit()?;
@@ -4581,6 +4591,15 @@ impl Repository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut bumped_records: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut pending_claims: Vec<(
+                String,
+                &'static str,
+                Option<String>,
+                Vec<SlugClaim>,
+                Vec<SlugClaim>,
+            )> = Vec::new();
             for rewrite in &rewrites {
                 let written = match rewrite {
                     MigrationRewrite::TypeCount {
@@ -4601,20 +4620,36 @@ impl Repository for SqliteRepository {
                         expected_published,
                         draft,
                         published,
-                    } => rewrite_translation_in(
-                        &transaction,
-                        record_id,
-                        locale,
-                        *expected_revision,
-                        Some(*expected_published),
-                        &serde_json::to_string(draft)?,
-                        published
-                            .as_ref()
-                            .map(serde_json::to_string)
-                            .transpose()?
-                            .as_deref(),
-                        &now,
-                    )?,
+                        draft_claims,
+                        published_claims,
+                    } => {
+                        let bump_record = bumped_records.insert(record_id.clone());
+                        let ok = rewrite_translation_in(
+                            &transaction,
+                            record_id,
+                            locale,
+                            *expected_revision,
+                            Some(*expected_published),
+                            &serde_json::to_string(draft)?,
+                            published
+                                .as_ref()
+                                .map(serde_json::to_string)
+                                .transpose()?
+                                .as_deref(),
+                            &now,
+                            bump_record,
+                        )?;
+                        if ok {
+                            pending_claims.push((
+                                record_id.clone(),
+                                "translation",
+                                Some(locale.clone()),
+                                draft_claims.clone(),
+                                published_claims.clone(),
+                            ));
+                        }
+                        ok
+                    }
                     MigrationRewrite::Record {
                         id,
                         expected_revision,
@@ -4623,28 +4658,61 @@ impl Repository for SqliteRepository {
                         published,
                         draft_references,
                         published_references,
-                    } => rewrite_record_in(
-                        &transaction,
-                        id,
-                        *expected_revision,
-                        Some(*expected_published),
-                        (
-                            serde_json::to_string(draft)?.as_str(),
-                            draft_references.as_slice(),
-                        ),
-                        published
-                            .as_ref()
-                            .map(serde_json::to_string)
-                            .transpose()?
-                            .as_deref()
-                            .map(|json| (json, published_references.as_slice())),
-                        &now,
-                    )?,
+                        draft_claims,
+                        published_claims,
+                    } => {
+                        let ok = rewrite_record_in(
+                            &transaction,
+                            id,
+                            *expected_revision,
+                            Some(*expected_published),
+                            (
+                                serde_json::to_string(draft)?.as_str(),
+                                draft_references.as_slice(),
+                            ),
+                            published
+                                .as_ref()
+                                .map(serde_json::to_string)
+                                .transpose()?
+                                .as_deref()
+                                .map(|json| (json, published_references.as_slice())),
+                            &now,
+                        )?;
+                        if ok {
+                            bumped_records.insert(id.clone());
+                            pending_claims.push((
+                                id.clone(),
+                                "record",
+                                None,
+                                draft_claims.clone(),
+                                published_claims.clone(),
+                            ));
+                        }
+                        ok
+                    }
                 };
                 if !written {
                     // Dropping the transaction rolls back the rewrites already made.
                     return Ok::<_, Box<dyn Error + Send + Sync>>(false);
                 }
+            }
+            for (record_id, scope, locale, draft_claims, published_claims) in &pending_claims {
+                write_slug_claims(
+                    &transaction,
+                    record_id,
+                    scope,
+                    locale.as_deref(),
+                    "draft",
+                    draft_claims,
+                )?;
+                write_slug_claims(
+                    &transaction,
+                    record_id,
+                    scope,
+                    locale.as_deref(),
+                    "published",
+                    published_claims,
+                )?;
             }
             transaction.execute(
                 "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES (?1, ?2, ?3)",
@@ -4652,6 +4720,92 @@ impl Repository for SqliteRepository {
             )?;
             transaction.commit()?;
             Ok(true)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn acquire_migration_lock(
+        &self,
+        owner: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let owner = owner.to_string();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM schema_metadata WHERE key = 'migration_lock'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = existing {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    let held_until = parsed
+                        .get("expires_at")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let holder = parsed.get("owner").and_then(Value::as_str).unwrap_or("");
+                    if held_until > now && holder != owner {
+                        return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                    }
+                }
+            }
+            let payload = serde_json::json!({
+                "owner": owner,
+                "expires_at": expires_at,
+            })
+            .to_string();
+            transaction.execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('migration_lock', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![&payload],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn release_migration_lock(
+        &self,
+        owner: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let owner = owner.to_string();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM schema_metadata WHERE key = 'migration_lock'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = existing {
+                let matches = serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.get("owner").and_then(Value::as_str).map(|h| h == owner))
+                    .unwrap_or(false);
+                if matches {
+                    transaction.execute(
+                        "DELETE FROM schema_metadata WHERE key = 'migration_lock'",
+                        [],
+                    )?;
+                }
+            }
+            transaction.commit()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
@@ -5800,6 +5954,12 @@ mod slug_claims_tests {
     async fn inspection_queries_report_live_types_claims_and_search_entries() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_inspection_queries(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn migration_lock_and_single_revision_bump_with_claims() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_migration_lock_and_single_bump(&repo).await;
     }
 
     #[tokio::test]

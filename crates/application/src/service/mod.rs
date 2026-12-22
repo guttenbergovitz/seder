@@ -11,9 +11,10 @@ pub(crate) mod read;
 #[cfg(not(test))]
 mod read;
 mod review;
-pub use drafts::is_portable_record_id;
+pub use drafts::{extract_slug_claims, is_portable_record_id};
 pub use review::ReviewDecision;
 mod search;
+pub use search::reindex_migrated_record;
 mod trash;
 mod verify;
 pub use verify::{

@@ -2,19 +2,139 @@
 
 use crate::*;
 
+pub(crate) fn base_search_locale_for<'a>(registry: &'a Registry, record: &'a Record) -> &'a str {
+    let Some(locales) = registry.locales.as_ref() else {
+        return "";
+    };
+    let Some(definition) = registry.get_type(&record.record_type) else {
+        return "";
+    };
+    if definition.localisation_policy().mode == schema::localisation::LocalisationMode::Shared {
+        ""
+    } else {
+        record.locale.as_deref().unwrap_or(locales.default.as_str())
+    }
+}
+
+fn strip_public_hidden(registry: &Registry, record_type: &str, mut data: Value) -> Value {
+    let hidden = registry
+        .get_type(record_type)
+        .and_then(|definition| definition.permissions.as_ref())
+        .map_or(&[][..], |permissions| {
+            permissions.hidden_from_public.as_slice()
+        });
+    if let (false, Value::Object(object)) = (hidden.is_empty(), &mut data) {
+        for field in hidden {
+            object.remove(field);
+        }
+    }
+    data
+}
+
+/// Rebuilds the search index rows for one migrated live record, its published snapshot,
+/// and all of its translations using the same projection as [`ContentService::reindex_search`].
+pub async fn reindex_migrated_record(
+    repository: &dyn Repository,
+    registry: &Registry,
+    draft: &Record,
+    published: Option<&Record>,
+    translations: &[RecordTranslation],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let Some(definition) = registry.get_type(&draft.record_type) else {
+        return Ok(());
+    };
+    let draft_locale = base_search_locale_for(registry, draft);
+    let (draft_title, draft_body) =
+        schema::search::extract_searchable_document(definition, &draft.data);
+    repository
+        .upsert_search_document(
+            &draft.id,
+            &draft.record_type,
+            SearchScope::Draft,
+            draft_locale,
+            &draft_title,
+            &draft_body,
+        )
+        .await?;
+
+    if let Some(pub_record) = published {
+        let pub_locale = base_search_locale_for(registry, pub_record);
+        let pub_data =
+            strip_public_hidden(registry, &pub_record.record_type, pub_record.data.clone());
+        let (pub_title, pub_body) =
+            schema::search::extract_searchable_document(definition, &pub_data);
+        repository
+            .upsert_search_document(
+                &pub_record.id,
+                &pub_record.record_type,
+                SearchScope::Published,
+                pub_locale,
+                &pub_title,
+                &pub_body,
+            )
+            .await?;
+    }
+
+    let fields_mode =
+        definition.localisation_policy().mode == schema::localisation::LocalisationMode::Fields;
+    for translation in translations {
+        let draft_effective = if fields_mode {
+            let mut merged = draft.data.as_object().cloned().unwrap_or_default();
+            if let Some(overlay) = translation.data.as_object() {
+                for (key, value) in overlay {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            Value::Object(merged)
+        } else {
+            translation.data.clone()
+        };
+        let (t_title, t_body) =
+            schema::search::extract_searchable_document(definition, &draft_effective);
+        repository
+            .upsert_search_document(
+                &draft.id,
+                &draft.record_type,
+                SearchScope::Draft,
+                &translation.locale,
+                &t_title,
+                &t_body,
+            )
+            .await?;
+
+        if let (Some(pub_base), Some(t_pub)) = (published, &translation.published_data) {
+            let pub_effective = if fields_mode {
+                let mut merged = pub_base.data.as_object().cloned().unwrap_or_default();
+                if let Some(overlay) = t_pub.as_object() {
+                    for (key, value) in overlay {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                }
+                Value::Object(merged)
+            } else {
+                t_pub.clone()
+            };
+            let pub_effective = strip_public_hidden(registry, &draft.record_type, pub_effective);
+            let (tp_title, tp_body) =
+                schema::search::extract_searchable_document(definition, &pub_effective);
+            repository
+                .upsert_search_document(
+                    &draft.id,
+                    &draft.record_type,
+                    SearchScope::Published,
+                    &translation.locale,
+                    &tp_title,
+                    &tp_body,
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 impl ContentService {
     pub(crate) fn base_search_locale<'a>(&'a self, record: &'a Record) -> &'a str {
-        let Some(locales) = self.registry.locales.as_ref() else {
-            return "";
-        };
-        let Some(definition) = self.registry.get_type(&record.record_type) else {
-            return "";
-        };
-        if definition.localisation_policy().mode == schema::localisation::LocalisationMode::Shared {
-            ""
-        } else {
-            record.locale.as_deref().unwrap_or(locales.default.as_str())
-        }
+        base_search_locale_for(&self.registry, record)
     }
 
     /// Writes a record's search row. A failure is logged and does not undo the write that

@@ -10,7 +10,7 @@ arguments it starts the HTTP server. Every other command runs once and exits.
 ```text
 seder                                 Start the HTTP server
 seder init [dir] [--force]            Scaffold a starter project
-seder migrate [--dir <d>] [--dry-run] Run ordered YAML data migrations
+seder migrate [--dir <d>] [--dry-run] [--backup <path>]  Run ordered YAML data migrations
 seder schema-plan                     Compare the schema with stored data
 seder verify [--json]                 Verify records, slugs, relations, media and search index
 seder content export|import           Export or import canonical content files
@@ -55,13 +55,22 @@ until that section is removed. See [Quick start](@/getting-started/quick-start.m
 
 ```sh
 seder migrate --dir ./migrations --dry-run
+seder migrate --dir ./migrations --backup ./backups/before-migrate.db
 seder migrate --dir ./migrations
 ```
 
 Runs the ordered YAML data migrations in the directory. `--dry-run` reports what would
-change without writing. A missing directory is an error, as is any unknown flag. Each
-migration is checked against the schema before anything is written, and a rewrite refuses
-to overwrite a record that changed after the migration read it. See [Upgrading and migrations](@/getting-started/upgrading.md#data-migrations).
+change without writing and classifies each operation as `lossless` or `destructive`.
+Passing `--backup <path>` on SQLite takes a verified backup before applying and aborts
+without touching the database if the backup fails (on PostgreSQL, `--backup` is refused;
+back up with `pg_dump` or your database's snapshot tool first).
+
+Migration history is checked before any write: missing applied files, tampered files,
+and out-of-order migrations inserted before an already-applied ID are refused, while
+YAML reformatting preserves the canonical checksum. Apply holds an exclusive migrator
+lock, commits each file in one transaction with atomic `slug_claims` updates and a
+single revision bump per touched record, and refreshes the live search index. See
+[Upgrading and migrations](@/getting-started/upgrading.md#data-migrations).
 
 ## `seder schema-plan`
 

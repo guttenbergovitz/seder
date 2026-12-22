@@ -5,8 +5,25 @@ Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
 ## [Unreleased]
+
+### Added
+
+- `seder verify [--json]` verifies the entire store read-only against `SCHEMA_PATH` without mutating storage. It checks schema and structure (drafts, published snapshots, translations, singleton counts, hierarchy cycles, missing published revisions, live records of removed types), `slug_claims` parity, relation targets, media reference rules, and full-text search index consistency. Exits `0` when clean and `1` on drift (ADR 0093).
+- `seder migrate --backup <path>` takes a verified pre-apply SQLite backup before running migrations and aborts before writing if the backup fails. On PostgreSQL, `--backup` is refused with instructions to use `pg_dump` or database snapshots.
+- `seder migrate --dry-run` classifies every planned operation as `[lossless]` or `[destructive]` with a rollback note, warning operators to take a verified backup before destructive transforms.
+- System guarantees reference in the developer handbook (`docs-site/content/developer-guide/guarantees.md`) and ADR 0093 documenting the Content Engineering contract.
+
 ### Changed
-- Internal tooling only: a workspace lint policy (ADR 0092) denies `unwrap`, `expect`, `panic`, `todo`, `dbg!`, unsafe code and `Arc` method-call clones; `#[allow]` is replaced by `#[expect]` with a reason; an architecture test guards crate layering and storage backend parity; `task audit` runs `cargo deny check` (advisories still fail, tracked in `seder-ykn.13`); `task lint:ratchet` counts documentation and pedantic debt.
+
+- `seder migrate` now computes canonical formatting-independent SHA-256 checksums over parsed migration specs (while still accepting legacy raw-file checksums for previously applied migrations), refuses missing applied migration files, and refuses out-of-order pending migrations inserted before an already-applied ID.
+- `seder migrate` acquires an exclusive database-backed migrator lock (`acquire_migration_lock` / `release_migration_lock` with SQLite and PostgreSQL parity) for the whole apply run, refusing concurrent runners explicitly.
+- `seder migrate` bumps each touched record's revision at most once per migration even when the base record and multiple translations change together, updates `slug_claims` atomically inside the migration transaction, and refreshes the live full-text search index for every touched live record so `seder verify` passes immediately without restarting.
+- Internal tooling and builds: a workspace lint policy (ADR 0092) denies `unwrap`, `expect`, `panic`, `todo`, `dbg!`, unsafe code and `Arc` method-call clones; `#[allow]` is replaced by `#[expect]` with a reason; an architecture test guards crate layering and storage backend parity; `task audit` runs `cargo deny check` (advisories still fail, tracked in `seder-ykn.13`); `task lint:ratchet` counts documentation and pedantic debt; Cargo dev/release profiles, narrowed `tokio` features, `CARGO_INCREMENTAL=0` in CI, and removed redundant `cargo check` trim build artefacts and CI time.
+
+### Fixed
+
+- Uploading a media item now indexes its published full-text search row immediately after publishing, matching `seder reindex-search` and `seder verify`.
+- PostgreSQL `rewrite_translation_in` reads `record_translations.published_revision` as `BIGINT` (`i64`) rather than `i32`, fixing a deserialisation panic when rewriting translations during a migration on PostgreSQL.
 
 ## [0.51.0] - 2026-12-20
 
