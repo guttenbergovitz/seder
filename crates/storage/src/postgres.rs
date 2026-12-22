@@ -1005,9 +1005,12 @@ async fn rewrite_record_in(
         )
         .await?;
     write_revision_references(transaction, id, next, draft_references).await?;
-    // The rewritten slugs are unknown here; startup backfill re-claims them (ADR 0089).
+    // Clear record-scoped claims; `apply_migration` writes the migrated claims in the same transaction.
     transaction
-        .execute("DELETE FROM slug_claims WHERE record_id = $1", &[&id])
+        .execute(
+            "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'record'",
+            &[&id],
+        )
         .await?;
     if let (Some(pub_rev), Some((pub_json, published_references))) = (published_revision, published)
     {
@@ -1033,7 +1036,7 @@ async fn rewrite_record_in(
 /// `expected_revision`; nothing is written then.
 #[expect(
     clippy::too_many_arguments,
-    reason = "mirrors the SQLite implementation; the migration check adds one expectation"
+    reason = "mirrors the SQLite implementation; the migration check adds revision bump and expectation flags"
 )]
 async fn rewrite_translation_in(
     transaction: &Transaction<'_>,
@@ -1044,17 +1047,16 @@ async fn rewrite_translation_in(
     draft_json: &str,
     published_json: Option<&str>,
     now: &str,
+    bump_record: bool,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-    let published_now: Option<Option<i32>> = transaction
+    let published_now: Option<Option<i64>> = transaction
         .query_opt(
             "SELECT published_revision FROM record_translations WHERE record_id = $1 AND locale = $2 FOR UPDATE",
             &[&record_id, &locale],
         )
         .await?
         .map(|row| row.get(0));
-    if expected_published
-        .is_some_and(|expected| published_now.map(|rev| rev.map(i64::from)) != Some(expected))
-    {
+    if expected_published.is_some_and(|expected| published_now != Some(expected)) {
         // Published or withdrawn since the migration read it.
         return Ok(false);
     }
@@ -1076,21 +1078,26 @@ async fn rewrite_translation_in(
     if changed == 0 {
         return Ok(false);
     }
-    // Approval covers the record's revision, which translation edits bump too.
-    transaction
-        .execute(
-            "INSERT INTO record_revisions (record_id, revision, data, created_at)
-             SELECT id, revision + 1, data, $2 FROM records WHERE id = $1",
-            &[&record_id, &now],
-        )
-        .await?;
-    transaction
-        .execute(
-            "UPDATE records SET revision = revision + 1 WHERE id = $1",
-            &[&record_id],
-        )
-        .await?;
-    // Rewritten slugs are re-claimed by the startup backfill (ADR 0089).
+    if bump_record {
+        // Approval covers the record's revision, which translation edits bump once per migration.
+        transaction
+            .execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                 SELECT id, revision + 1, data, $2 FROM records WHERE id = $1",
+                &[&record_id, &now],
+            )
+            .await?;
+        transaction
+            .execute(
+                "UPDATE records
+                 SET scheduled_revision = CASE WHEN scheduled_revision = revision THEN revision + 1 ELSE scheduled_revision END,
+                     revision = revision + 1
+                 WHERE id = $1",
+                &[&record_id],
+            )
+            .await?;
+    }
+    // Clear translation-scoped claims for this locale; `apply_migration` writes the migrated ones.
     transaction
         .execute(
             "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
@@ -4278,6 +4285,7 @@ impl Repository for PostgresRepository {
             &draft_json,
             published_json.as_deref(),
             &now,
+            true,
         )
         .await?;
         if written {
@@ -4298,6 +4306,15 @@ impl Repository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        let mut bumped_records: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut pending_claims: Vec<(
+            String,
+            &'static str,
+            Option<String>,
+            Vec<SlugClaim>,
+            Vec<SlugClaim>,
+        )> = Vec::new();
         for rewrite in rewrites {
             let written = match rewrite {
                 MigrationRewrite::TypeCount {
@@ -4320,8 +4337,11 @@ impl Repository for PostgresRepository {
                     expected_published,
                     draft,
                     published,
+                    draft_claims,
+                    published_claims,
                 } => {
-                    rewrite_translation_in(
+                    let bump_record = bumped_records.insert(record_id.clone());
+                    let ok = rewrite_translation_in(
                         &transaction,
                         record_id,
                         locale,
@@ -4334,8 +4354,19 @@ impl Repository for PostgresRepository {
                             .transpose()?
                             .as_deref(),
                         &now,
+                        bump_record,
                     )
-                    .await?
+                    .await?;
+                    if ok {
+                        pending_claims.push((
+                            record_id.clone(),
+                            "translation",
+                            Some(locale.clone()),
+                            draft_claims.clone(),
+                            published_claims.clone(),
+                        ));
+                    }
+                    ok
                 }
                 MigrationRewrite::Record {
                     id,
@@ -4345,8 +4376,10 @@ impl Repository for PostgresRepository {
                     published,
                     draft_references,
                     published_references,
+                    draft_claims,
+                    published_claims,
                 } => {
-                    rewrite_record_in(
+                    let ok = rewrite_record_in(
                         &transaction,
                         id,
                         *expected_revision,
@@ -4363,13 +4396,44 @@ impl Repository for PostgresRepository {
                             .map(|json| (json, published_references.as_slice())),
                         &now,
                     )
-                    .await?
+                    .await?;
+                    if ok {
+                        bumped_records.insert(id.clone());
+                        pending_claims.push((
+                            id.clone(),
+                            "record",
+                            None,
+                            draft_claims.clone(),
+                            published_claims.clone(),
+                        ));
+                    }
+                    ok
                 }
             };
             if !written {
                 // Dropping the transaction rolls back the rewrites already made.
                 return Ok(false);
             }
+        }
+        for (record_id, scope, locale, draft_claims, published_claims) in &pending_claims {
+            write_slug_claims(
+                &transaction,
+                record_id,
+                scope,
+                locale.as_deref(),
+                "draft",
+                draft_claims,
+            )
+            .await?;
+            write_slug_claims(
+                &transaction,
+                record_id,
+                scope,
+                locale.as_deref(),
+                "published",
+                published_claims,
+            )
+            .await?;
         }
         transaction
             .execute(
@@ -4379,6 +4443,173 @@ impl Repository for PostgresRepository {
             .await?;
         transaction.commit().await?;
         Ok(true)
+    }
+
+    async fn acquire_migration_lock(
+        &self,
+        owner: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let mut client = self.pool.get().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute(
+                "LOCK TABLE schema_metadata IN SHARE ROW EXCLUSIVE MODE",
+                &[],
+            )
+            .await?;
+        let existing: Option<String> = transaction
+            .query_opt(
+                "SELECT value FROM schema_metadata WHERE key = 'migration_lock'",
+                &[],
+            )
+            .await?
+            .map(|row| row.get(0));
+        if let Some(raw) = existing {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                let held_until = parsed
+                    .get("expires_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let holder = parsed.get("owner").and_then(Value::as_str).unwrap_or("");
+                if held_until > now && holder != owner {
+                    return Ok(false);
+                }
+            }
+        }
+        let payload = serde_json::json!({
+            "owner": owner,
+            "expires_at": expires_at,
+        })
+        .to_string();
+        transaction
+            .execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('migration_lock', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&payload],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    async fn release_migration_lock(
+        &self,
+        owner: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut client = self.pool.get().await;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute(
+                "LOCK TABLE schema_metadata IN SHARE ROW EXCLUSIVE MODE",
+                &[],
+            )
+            .await?;
+        let existing: Option<String> = transaction
+            .query_opt(
+                "SELECT value FROM schema_metadata WHERE key = 'migration_lock'",
+                &[],
+            )
+            .await?
+            .map(|row| row.get(0));
+        if let Some(raw) = existing {
+            let matches = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("owner").and_then(Value::as_str).map(|h| h == owner))
+                .unwrap_or(false);
+            if matches {
+                transaction
+                    .execute(
+                        "DELETE FROM schema_metadata WHERE key = 'migration_lock'",
+                        &[],
+                    )
+                    .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn list_record_types(&self) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await;
+        let rows = client
+            .query(
+                "SELECT DISTINCT type FROM records WHERE deleted_at IS NULL ORDER BY type",
+                &[],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn list_slug_claims(
+        &self,
+    ) -> Result<Vec<crate::StoredSlugClaim>, Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await;
+        let rows = client
+            .query(
+                "SELECT record_type, scope, locale, field, value, source, record_id
+                 FROM slug_claims
+                 ORDER BY record_type, scope, locale, field, value, source, record_id",
+                &[],
+            )
+            .await?;
+        let mut claims = Vec::with_capacity(rows.len());
+        for row in rows {
+            let scope_str: String = row.get(1);
+            let source_str: String = row.get(5);
+            let scope = crate::ClaimScope::parse(&scope_str)
+                .ok_or_else(|| format!("unknown slug claim scope '{scope_str}'"))?;
+            let source = crate::ClaimSource::parse(&source_str)
+                .ok_or_else(|| format!("unknown slug claim source '{source_str}'"))?;
+            claims.push(crate::StoredSlugClaim {
+                record_type: row.get(0),
+                scope,
+                locale: row.get(2),
+                field: row.get(3),
+                value: row.get(4),
+                source,
+                record_id: row.get(6),
+            });
+        }
+        Ok(claims)
+    }
+
+    async fn list_search_index_entries(
+        &self,
+    ) -> Result<Vec<crate::StoredSearchEntry>, Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await;
+        let rows = client
+            .query(
+                "SELECT record_id, record_type, scope, locale, title, body
+                 FROM records_search
+                 ORDER BY record_id, scope, locale",
+                &[],
+            )
+            .await?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let scope_str: String = row.get(2);
+            let scope = crate::SearchScope::parse(&scope_str)
+                .ok_or_else(|| format!("unknown search index scope '{scope_str}'"))?;
+            entries.push(crate::StoredSearchEntry {
+                record_id: row.get(0),
+                record_type: row.get(1),
+                scope,
+                locale: row.get(3),
+                title: row.get(4),
+                body: row.get(5),
+            });
+        }
+        Ok(entries)
     }
 }
 
@@ -4584,6 +4815,20 @@ mod tests {
     async fn slug_claims_refuse_clashes_and_release_on_trash() {
         let repo = test_repo().await;
         crate::verify_slug_claims(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn inspection_queries_report_live_types_claims_and_search_entries() {
+        let repo = test_repo().await;
+        crate::verify_inspection_queries(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn migration_lock_and_single_revision_bump_with_claims() {
+        let repo = test_repo().await;
+        crate::verify_migration_lock_and_single_bump(&repo).await;
     }
 
     #[tokio::test]

@@ -4413,3 +4413,242 @@ collections:
         .await
         .is_empty());
 }
+
+#[tokio::test]
+async fn verify_store_passes_on_clean_store_with_relations_media_translations_and_trash() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text, required: true, searchable: true}
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation: {mode: fields}
+    fields:
+      title: {type: text, required: true, localized: true, searchable: true}
+      slug: {type: slug, uses: title, localized: true}
+      author: {type: relation, to: authors}
+      cover: {type: image}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let media_dir = std::env::temp_dir().join(format!("seder-verify-media-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&media_dir);
+    let store = crate::media::MediaStore::new(&media_dir, 1024 * 1024);
+    let service = ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository) as Arc<dyn Repository>,
+    )
+    .with_media_store(store);
+
+    let author = service
+        .create_draft("authors", json!({"name": "Ada"}))
+        .await
+        .unwrap();
+    assert!(service.publish(&author.id).await.unwrap());
+
+    // Minimal valid 1x1 PNG bytes.
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let cover = service.upload_media("cover.png", png).await.unwrap();
+
+    let article = service
+        .create_draft(
+            "articles",
+            json!({
+                "title": "Harbour notes",
+                "author": author.id,
+                "cover": cover.id
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(service.publish(&article.id).await.unwrap());
+    service
+        .save_translation(
+            &article.id,
+            "pl",
+            json!({"title": "Notatki portowe", "slug": "notatki-portowe"}),
+        )
+        .await
+        .unwrap();
+    assert!(service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap());
+
+    // A trashed record with a translated slug keeps its translation draft claim; verify accepts it.
+    let binned = service
+        .create_draft("articles", json!({"title": "Temporary"}))
+        .await
+        .unwrap();
+    service
+        .save_translation(
+            &binned.id,
+            "pl",
+            json!({"title": "Tymczasowy", "slug": "tymczasowy"}),
+        )
+        .await
+        .unwrap();
+    assert!(service.delete_draft(&binned.id).await.unwrap());
+
+    let report = service.verify_store().await.unwrap();
+    assert!(report.is_ok(), "unexpected issues: {:?}", report.issues);
+    assert_eq!(report.summary.records_checked, 3);
+    assert_eq!(report.summary.published_checked, 3);
+    assert_eq!(report.summary.translations_checked, 1);
+    assert_eq!(report.to_json()["ok"], json!(true));
+    // Verification is strictly read-only: no schema metadata was created.
+    assert!(repository
+        .get_metadata("schema_hash")
+        .await
+        .unwrap()
+        .is_none());
+
+    let _ = std::fs::remove_dir_all(&media_dir);
+}
+
+#[tokio::test]
+async fn verify_store_detects_schema_slug_relation_media_and_search_drift() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: {type: text, required: true, searchable: true}
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true, searchable: true}
+      slug: {type: slug, uses: title}
+      author: {type: relation, to: authors}
+      cover: {type: image}
+"#,
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository) as Arc<dyn Repository>,
+    );
+
+    // 1. Live record of a type absent from the schema.
+    repository
+        .create(&CreateRecord {
+            record_type: "legacy".into(),
+            data: json!({"title": "Old"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+
+    // 2. Record bypassing service validation: missing required title, dangling relation & media,
+    //    no slug claim, and no search index row.
+    let broken = repository
+        .create(&CreateRecord {
+            record_type: "articles".into(),
+            data: json!({
+                "slug": "unclaimed-slug",
+                "author": "missing-author",
+                "cover": "missing-media"
+            }),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+
+    // 3. Orphaned search row for a nonexistent record.
+    repository
+        .upsert_search_document(
+            "ghost-id",
+            "articles",
+            SearchScope::Draft,
+            "",
+            "Ghost",
+            "Ghost",
+        )
+        .await
+        .unwrap();
+
+    let report = service.verify_store().await.unwrap();
+    assert!(!report.is_ok());
+    assert!(
+        !report.issues_in(VerificationCategory::Schema).is_empty(),
+        "expected schema issues, got {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues_in(VerificationCategory::Slugs)
+            .iter()
+            .any(|i| i.record_id.as_deref() == Some(broken.id.as_str())
+                && i.message.contains("missing")),
+        "expected missing slug claim issue, got {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues_in(VerificationCategory::Relations)
+            .iter()
+            .any(|i| i.message.contains("missing-author")),
+        "expected relation issue, got {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues_in(VerificationCategory::Media)
+            .iter()
+            .any(|i| i.message.contains("missing-media")),
+        "expected media issue, got {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues_in(VerificationCategory::Search)
+            .iter()
+            .any(|i| i.record_id.as_deref() == Some("ghost-id") && i.message.contains("orphaned")),
+        "expected orphaned search issue, got {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues_in(VerificationCategory::Search)
+            .iter()
+            .any(|i| i.record_id.as_deref() == Some(broken.id.as_str())
+                && i.message.contains("missing")),
+        "expected missing search issue, got {:?}",
+        report.issues
+    );
+}

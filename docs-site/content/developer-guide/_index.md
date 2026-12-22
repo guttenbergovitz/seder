@@ -5,4 +5,4 @@ sort_by = "weight"
 weight = 3
 +++
 
-Reference and integration guides for engineers. Start with content modelling, then the field types and the APIs. Deployment and sign-in cover running Seder.
+Reference and integration guides for engineers. Start with [System guarantees](@/developer-guide/guarantees.md) and content modelling, then the field types and the APIs. Deployment and sign-in cover running Seder.

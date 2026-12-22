@@ -16,3 +16,16 @@ panic = "deny"
 todo = "deny"
 dbg_macro = "deny"
 clone_on_ref_ptr = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Keeps password-hashing tests fast in dev and test builds.
+[profile.dev.package.argon2]
+opt-level = 2
+
+[profile.release]
+strip = "symbols"

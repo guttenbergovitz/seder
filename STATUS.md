@@ -30,10 +30,16 @@ component catalogue (`/design-system`).
   `constants` (ADR 0073), plus opt-in `seo` preset (ADR 0045) and Mastodon
   oEmbed allowlist (ADR 0076).
 - **Schema safety & migrations:** semantic schema comparison and stored-data
-  validation on startup and via `seder schema-plan` (ADR 0055), opt-in
-  development schema editor in Settings (ADR 0063), and explicit data
-  migrations (`seder migrate`) for renames, conversions, and localisation
-  toggles (ADR 0016).
+  validation on startup and via `seder schema-plan` (ADR 0055), read-only
+  store integrity verification via `seder verify [--json]` (checking records,
+  published snapshots, translations, `slug_claims`, relation/media references,
+  and full-text search index parity), opt-in development schema editor in
+  Settings (ADR 0063), and explicit data migrations (`seder migrate`) for
+  renames, conversions, and localisation toggles (ADR 0016) with canonical
+  checksums, history/ordering checks, an exclusive migrator lock (SQLite and
+  PostgreSQL), single revision bumps across translations, atomic `slug_claims`
+  and live search index updates, lossless/destructive dry-run classification,
+  and pre-apply SQLite snapshots (`--backup`).
 
 ### Localisation, publishing, and search
 
@@ -143,10 +149,11 @@ Known gaps after 0.47.0:
 - Locale-aware lists and picker searches read a type page by page, so no record is missed,
   but a search still reads every record of a type. Slug lookups and translation slug checks
   use a storage prefilter; there is no translation-key or label index yet.
-- A migration commits in one transaction, and each migration is recorded only with its own
-  writes. The claims of rewritten records are rebuilt at the next API start, not by `migrate`
-  itself. A migration is not atomic across several migrations: the ones before a failure stay
-  applied, and the failed one is retried as a whole.
+- A migration commits in one transaction, updates `slug_claims` atomically in
+  that transaction, refreshes the live search index for touched records, and
+  holds an exclusive migrator lock for the run. A multi-file directory run is
+  still committed one migration file per transaction: files before a failure
+  stay applied, and the failed file is retried as a whole.
 - PostgreSQL uses a fixed pool of connections (`SEDER_POSTGRES_POOL_SIZE`, default 4), not a
   sized, health-checked pool: a broken connection is not replaced until restart.
 - Webhook and form-notification deliveries are stored in the same transaction as the change

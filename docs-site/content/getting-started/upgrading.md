@@ -23,7 +23,15 @@ data stops the server before it serves a single request.
    It reports what startup would do, and writes nothing.
 4. **Apply data migrations**, if the release or your own change needs them. See
    [Data migrations](#data-migrations).
-5. **Start the new version.** Watch the first lines of output. A refused start prints
+5. **Verify store integrity** (read-only):
+
+   ```sh
+   seder verify
+   ```
+
+   Confirms records, translations, slug claims, relations, media references and search
+   rows match `SCHEMA_PATH` before serving traffic.
+6. **Start the new version.** Watch the first lines of output. A refused start prints
    the reason and exits.
 
 ## What startup checks
@@ -80,15 +88,24 @@ operations:
 
 Unknown keys are rejected. Files run in filename order, so prefix them with a number.
 
-Run a migration first without writing:
+Run a migration first without writing to inspect its lossless/destructive classification:
 
 ```sh
 seder migrate --dir ./migrations --dry-run
-seder migrate --dir ./migrations
+seder migrate --dir ./migrations --backup ./backups/before-migrate.db
+seder verify
 ```
 
-The `toggle_localized` operation depends on localisation, which is currently blocked by
-the known issue described in [Localisation architecture](@/developer-guide/localisation-architecture.md).
+- **History and checksums:** applied migration files must remain in the directory and
+  new files must sort after the last applied ID. Reformatting YAML comments or key order
+  does not invalidate the canonical checksum.
+- **Exclusive lock:** only one `seder migrate` apply run may execute against a database
+  at a time; a concurrent run fails immediately with a lock error.
+- **SQLite vs PostgreSQL backups:** `--backup <path>` writes a verified SQLite snapshot
+  before applying. On PostgreSQL, take a `pg_dump` or storage snapshot before migrating.
+- **Immediate consistency:** `seder migrate` bumps each touched record's revision once,
+  updates `slug_claims` atomically in the migration transaction, and refreshes the live
+  search index so `seder verify` passes right away.
 
 ## Upgrading to 0.51.0
 
@@ -120,11 +137,13 @@ Notes for 0.49.0 and older are in [Earlier upgrade notes](@/getting-started/upgr
 Stop the server and restore the backup:
 
 ```sh
-cp ./backups/before-upgrade.db ./data/seder.db
+seder restore ./backups/before-upgrade.db --force
 ```
 
-Then start the previous version. Seder does not reverse migrations, so a restore is
-the only way back. This is why the backup comes first.
+For PostgreSQL, restore the dump or snapshot taken before the upgrade using your
+database's standard restore tools. Then start the previous version. Seder does not
+reverse applied migrations, so restoring a verified pre-change backup is the rollback
+path for destructive changes.
 
 ## Upgrading several instances
 

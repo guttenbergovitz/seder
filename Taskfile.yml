@@ -60,12 +60,11 @@ tasks:
     desc: Check dependency advisories, licences, bans and sources with cargo-deny
     cmds: [cargo deny check]
   check:
-    desc: Run formatting, lint, tests and build checks
+    desc: Run formatting, lint, tests and doc checks
     cmds:
       - task: format-check
       - task: lint
       - task: test
-      - cargo check --workspace --all-targets --locked
       - task: doc
 
   doc:
