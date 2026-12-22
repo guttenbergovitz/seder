@@ -735,6 +735,15 @@ impl SqliteRepository {
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp
                     ON audit_events(timestamp DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS idempotency_keys (
+                    scope_key TEXT PRIMARY KEY,
+                    request_hash TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    response_body TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at
+                    ON idempotency_keys(created_at);
                 CREATE TABLE IF NOT EXISTS schema_migrations (
                     id TEXT PRIMARY KEY,
                     checksum TEXT NOT NULL,
@@ -1939,6 +1948,18 @@ impl Repository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_relation_targets(&transaction, references)?;
+            let current_state: Option<(i64, Option<i64>)> = transaction
+                .query_row(
+                    "SELECT revision, published_revision FROM records WHERE id = ?1 AND deleted_at IS NULL",
+                    params![&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((current_rev, Some(pub_rev))) = current_state {
+                if pub_rev == current_rev && expected.is_none_or(|exp| exp == current_rev) {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(true);
+                }
+            }
             if require_approval {
                 let approved = transaction
                     .query_row(
@@ -5567,6 +5588,67 @@ impl Repository for SqliteRepository {
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
+
+    async fn get_idempotency_key(
+        &self,
+        scope_key: &str,
+    ) -> Result<Option<crate::IdempotencyRecord>, Box<dyn Error + Send + Sync>> {
+        let scope_key = scope_key.to_string();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let record = conn
+                .query_row(
+                    "SELECT scope_key, request_hash, status_code, response_body, created_at
+                     FROM idempotency_keys WHERE scope_key = ?1",
+                    params![&scope_key],
+                    |row| {
+                        let status: i64 = row.get(2)?;
+                        Ok(crate::IdempotencyRecord {
+                            scope_key: row.get(0)?,
+                            request_hash: row.get(1)?,
+                            status_code: u16::try_from(status).unwrap_or(200),
+                            response_body: row.get(3)?,
+                            created_at: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(record)
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn store_idempotency_key(
+        &self,
+        record: &crate::IdempotencyRecord,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let record = record.clone();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(scope_key) DO NOTHING",
+                params![
+                    &record.scope_key,
+                    &record.request_hash,
+                    i64::from(record.status_code),
+                    &record.response_body,
+                    &record.created_at,
+                ],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
 }
 
 fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordRevision> {
@@ -6627,6 +6709,12 @@ mod slug_claims_tests {
     async fn audit_events_commit_and_roll_back_with_mutations() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_audit_commits_with_mutation(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn idempotency_keys_and_publish_are_idempotent() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_idempotency_keys_and_publish_idempotency(&repo).await;
     }
 
     #[tokio::test]

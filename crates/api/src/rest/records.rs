@@ -99,7 +99,10 @@ impl From<ResolvedRecord> for RestRecord {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ListQuery {
+    #[serde(default)]
+    pub(super) draft: bool,
     pub(super) limit: Option<i64>,
     pub(super) offset: Option<i64>,
     pub(super) locale: Option<String>,
@@ -118,6 +121,7 @@ pub(super) struct PredicateInput {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ReadQuery {
     #[serde(default)]
     pub(super) draft: bool,
@@ -126,7 +130,7 @@ pub(super) struct ReadQuery {
     pub(super) expand: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct CreatePayload {
     pub(super) data: Value,
     pub(super) locale: Option<String>,
@@ -145,6 +149,7 @@ pub(super) struct UpdatePayload {
 
 pub(super) async fn list_content(
     Extension(state): Extension<AppState>,
+    headers: HeaderMap,
     Path(record_type): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> Response {
@@ -247,6 +252,113 @@ pub(super) async fn list_content(
     }
     let limit = limit as usize;
     let offset = offset as usize;
+    if query.draft {
+        if query.filter.is_some()
+            || query.predicates.is_some()
+            || query.references_id.is_some()
+            || query.sort.is_some()
+        {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "Invalid query",
+                "filter, predicates, references_id and sort are not supported with draft=true.",
+                None,
+            );
+        }
+        let (user, policy) =
+            match authenticate_type_policy(&state, &headers, &record_type, Action::Read).await {
+                Ok(pair) => pair,
+                Err(denied) => return *denied,
+            };
+        let mut all_drafts = Vec::new();
+        let mut page_offset = 0usize;
+        const PAGE: usize = 200;
+        loop {
+            let chunk = match state
+                .service
+                .repository()
+                .list(&record_type, PAGE, page_offset)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => return map_app_error(ApplicationError::Storage(error)),
+            };
+            let count = chunk.len();
+            for rec in chunk {
+                if policy.allows_record(Action::Read, Some(&user.id), rec.created_by.as_deref()) {
+                    all_drafts.push(rec);
+                }
+            }
+            if count < PAGE {
+                break;
+            }
+            page_offset += PAGE;
+        }
+        let mut resolved_drafts = Vec::new();
+        for rec in all_drafts {
+            match state
+                .service
+                .preview_record_view_localized(&rec.id, query.locale.as_deref())
+                .await
+            {
+                Ok(Some(mut resolved)) => {
+                    resolved.record = policy.filter_read_record(resolved.record);
+                    resolved_drafts.push(resolved);
+                }
+                Ok(None) => {}
+                Err(error) => return map_app_error(error),
+            }
+        }
+        let sliced: Vec<_> = resolved_drafts
+            .into_iter()
+            .skip(offset)
+            .take(limit + 1)
+            .collect();
+        let has_next = sliced.len() > limit;
+        let mut items = Vec::with_capacity(sliced.len().min(limit));
+        for resolved in sliced.into_iter().take(limit) {
+            items.push(authored_record(&state, resolved).await);
+        }
+        let budget = ExpandBudget::default();
+        if !expand_specs.is_empty() {
+            for item in &mut items {
+                expand_rest_record(
+                    &state,
+                    item,
+                    query.locale.as_deref(),
+                    &expand_specs,
+                    &budget,
+                )
+                .await;
+            }
+        }
+        let count = items.len();
+        let body = serde_json::to_vec(&json!({
+            "items": items,
+            "meta": {
+                "limit": limit,
+                "offset": offset,
+                "count": count,
+                "has_next": has_next
+            }
+        }))
+        .unwrap_or_default();
+        let etag = body_etag(&body);
+        if if_none_match_matches(&headers, &etag) {
+            return private_not_modified(&etag);
+        }
+        let mut response = (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body,
+        )
+            .into_response();
+        budget.mark(&mut response);
+        return with_private_draft_headers(response, &etag);
+    }
     match state
         .service
         .query_published(
@@ -286,31 +398,39 @@ pub(super) async fn list_content(
                 }
             }
             let count = items.len();
+            let cache_control = public_cache_control(&state, Some(&record_type));
+            let body = serde_json::to_vec(&json!({
+                "items": items,
+                "meta": {
+                    "limit": limit,
+                    "offset": offset,
+                    "count": count,
+                    "has_next": has_next
+                }
+            }))
+            .unwrap_or_default();
+            let etag = body_etag(&body);
+            if if_none_match_matches(&headers, &etag) {
+                return not_modified_response(cache_control, &etag);
+            }
             let mut response = (
                 StatusCode::OK,
-                Json(json!({
-                    "items": items,
-                    "meta": {
-                        "limit": limit,
-                        "offset": offset,
-                        "count": count,
-                        "has_next": has_next
-                    }
-                })),
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                body,
             )
                 .into_response();
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                public_cache_control(&state, Some(&record_type)),
-            );
             budget.mark(&mut response);
-            response
+            with_cache_headers(response, cache_control, &etag)
         }
         Err(error) => map_app_error(error),
     }
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SlugQuery {
     pub(super) locale: Option<String>,
     pub(super) format: Option<String>,
@@ -392,27 +512,78 @@ pub(super) async fn get_content(
                     return forbidden_ownership_response(&user.role, &record_type);
                 }
                 resolved.record = policy.filter_read_record(resolved.record);
-                if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
-                    return crate::llms::markdown_record_response(
+                let is_markdown = crate::llms::wants_markdown(&headers, query.format.as_deref());
+                if is_markdown
+                    && query
+                        .expand
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return problem(
+                        StatusCode::BAD_REQUEST,
+                        "Invalid expand",
+                        "expand is not supported with Markdown responses.",
+                        None,
+                    );
+                }
+                let expand_specs = if is_markdown {
+                    Vec::new()
+                } else {
+                    match expand_specs_for(&state, &record_type, query.expand.as_deref()) {
+                        Ok(specs) => specs,
+                        Err(detail) => {
+                            return problem(StatusCode::BAD_REQUEST, "Invalid expand", detail, None)
+                        }
+                    }
+                };
+                if is_markdown {
+                    let response = crate::llms::markdown_record_response(
                         &state.content_registry,
                         &resolved,
                         false,
                     );
+                    let (parts, body) = response.into_parts();
+                    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+                        Ok(bytes) => bytes,
+                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    };
+                    let etag = body_etag(&bytes);
+                    if if_none_match_matches(&headers, &etag) {
+                        return private_not_modified(&etag);
+                    }
+                    return with_private_draft_headers(
+                        Response::from_parts(parts, axum::body::Body::from(bytes)),
+                        &etag,
+                    );
                 }
-                let etag = format!("\"{}\"", resolved.record.revision);
+                let mut rest_record = authored_record(&state, resolved).await;
+                let budget = ExpandBudget::default();
+                if !expand_specs.is_empty() {
+                    expand_rest_record(
+                        &state,
+                        &mut rest_record,
+                        query.locale.as_deref(),
+                        &expand_specs,
+                        &budget,
+                    )
+                    .await;
+                }
+                let body = serde_json::to_vec(&rest_record).unwrap_or_default();
+                let etag = body_etag(&body);
+                if if_none_match_matches(&headers, &etag) {
+                    return private_not_modified(&etag);
+                }
                 let mut response = (
                     StatusCode::OK,
-                    Json(authored_record(&state, resolved).await),
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    body,
                 )
                     .into_response();
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("private, no-store"),
-                );
-                if let Ok(value) = HeaderValue::from_str(&etag) {
-                    response.headers_mut().insert(header::ETAG, value);
-                }
-                response
+                budget.mark(&mut response);
+                with_private_draft_headers(response, &etag)
             }
             Ok(_) => problem(
                 StatusCode::NOT_FOUND,
@@ -494,23 +665,78 @@ pub(super) async fn get_singleton(
         {
             Ok(Some(mut resolved)) => {
                 resolved.record = policy.filter_read_record(resolved.record);
-                if crate::llms::wants_markdown(&headers, query.format.as_deref()) {
-                    return crate::llms::markdown_record_response(
+                let is_markdown = crate::llms::wants_markdown(&headers, query.format.as_deref());
+                if is_markdown
+                    && query
+                        .expand
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return problem(
+                        StatusCode::BAD_REQUEST,
+                        "Invalid expand",
+                        "expand is not supported with Markdown responses.",
+                        None,
+                    );
+                }
+                let expand_specs = if is_markdown {
+                    Vec::new()
+                } else {
+                    match expand_specs_for(&state, &record_type, query.expand.as_deref()) {
+                        Ok(specs) => specs,
+                        Err(detail) => {
+                            return problem(StatusCode::BAD_REQUEST, "Invalid expand", detail, None)
+                        }
+                    }
+                };
+                if is_markdown {
+                    let response = crate::llms::markdown_record_response(
                         &state.content_registry,
                         &resolved,
                         false,
                     );
+                    let (parts, body) = response.into_parts();
+                    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+                        Ok(bytes) => bytes,
+                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    };
+                    let etag = body_etag(&bytes);
+                    if if_none_match_matches(&headers, &etag) {
+                        return private_not_modified(&etag);
+                    }
+                    return with_private_draft_headers(
+                        Response::from_parts(parts, axum::body::Body::from(bytes)),
+                        &etag,
+                    );
+                }
+                let mut rest_record = authored_record(&state, resolved).await;
+                let budget = ExpandBudget::default();
+                if !expand_specs.is_empty() {
+                    expand_rest_record(
+                        &state,
+                        &mut rest_record,
+                        query.locale.as_deref(),
+                        &expand_specs,
+                        &budget,
+                    )
+                    .await;
+                }
+                let body = serde_json::to_vec(&rest_record).unwrap_or_default();
+                let etag = body_etag(&body);
+                if if_none_match_matches(&headers, &etag) {
+                    return private_not_modified(&etag);
                 }
                 let mut response = (
                     StatusCode::OK,
-                    Json(authored_record(&state, resolved).await),
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    body,
                 )
                     .into_response();
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("private, no-store"),
-                );
-                response
+                budget.mark(&mut response);
+                with_private_draft_headers(response, &etag)
             }
             Ok(None) => problem(
                 StatusCode::NOT_FOUND,
@@ -558,6 +784,25 @@ pub(super) async fn create_content(
             Ok(pair) => pair,
             Err(denied) => return *denied,
         };
+    let idempotency = match parse_idempotency_key(&headers) {
+        Ok(Some(key)) => {
+            let scope = idempotency_scope(
+                &user.id,
+                "POST",
+                &format!("/api/v1/content/{record_type}"),
+                &key,
+            );
+            let req_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let req_hash = idempotency_hash(&req_bytes);
+            match check_idempotency(&state, &scope, &req_hash).await {
+                Ok(Some(replayed)) => return replayed,
+                Ok(None) => Some((scope, req_hash)),
+                Err(conflict) => return *conflict,
+            }
+        }
+        Ok(None) => None,
+        Err(bad) => return *bad,
+    };
     if payload.publish && !policy.scope_for(Action::Publish).allows_any() {
         return problem(
             StatusCode::FORBIDDEN,
@@ -621,15 +866,36 @@ pub(super) async fn create_content(
             return super::publish_after_save_error(record.revision, &record.id, error);
         }
     }
-    match state.service.resolve_record(record).await {
-        Ok(mut resolved) => {
+    let created_locale = record.locale.clone();
+    let created_id = record.id.clone();
+    match state
+        .service
+        .preview_record_view_localized(&created_id, created_locale.as_deref())
+        .await
+    {
+        Ok(Some(mut resolved)) => {
             resolved.record = policy.filter_read_record(resolved.record);
+            let dto = authored_record(&state, resolved).await;
+            let body = serde_json::to_string(&dto).unwrap_or_default();
+            if let Some((scope, req_hash)) = idempotency {
+                save_idempotency(&state, scope, req_hash, StatusCode::CREATED, body.clone()).await;
+            }
             (
                 StatusCode::CREATED,
-                Json(authored_record(&state, resolved).await),
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                body,
             )
                 .into_response()
         }
+        Ok(None) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Record '{created_id}' was not found in '{record_type}'."),
+            None,
+        ),
         Err(error) => map_app_error(error),
     }
 }
@@ -743,8 +1009,12 @@ pub(super) async fn update_content(
             return super::publish_after_save_error(record.revision, &record.id, error);
         }
     }
-    match state.service.resolve_record(record).await {
-        Ok(mut resolved) => {
+    match state
+        .service
+        .preview_record_view_localized(&id, existing.locale.as_deref())
+        .await
+    {
+        Ok(Some(mut resolved)) => {
             resolved.record = policy.filter_read_record(resolved.record);
             (
                 StatusCode::OK,
@@ -752,8 +1022,34 @@ pub(super) async fn update_content(
             )
                 .into_response()
         }
+        Ok(None) => problem(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            format!("Record '{id}' was not found in '{record_type}'."),
+            None,
+        ),
         Err(error) => map_app_error(error),
     }
+}
+
+fn with_private_draft_headers(mut response: Response, etag: &str) -> Response {
+    let h = response.headers_mut();
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    h.insert(
+        header::VARY,
+        HeaderValue::from_static("Accept, Authorization"),
+    );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        h.insert(header::ETAG, value);
+    }
+    response
+}
+
+fn private_not_modified(etag: &str) -> Response {
+    with_private_draft_headers(StatusCode::NOT_MODIFIED.into_response(), etag)
 }
 
 /// Reads `If-Match` for an optimistic-concurrency check. `*` asks for no revision check.

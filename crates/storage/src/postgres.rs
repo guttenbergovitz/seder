@@ -780,6 +780,25 @@ impl PostgresRepository {
                 &[],
             )
             .await?;
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS idempotency_keys (
+                    scope_key TEXT PRIMARY KEY,
+                    request_hash TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    response_body TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at
+                 ON idempotency_keys(created_at)",
+                &[],
+            )
+            .await?;
 
         client
             .execute(
@@ -2091,6 +2110,19 @@ impl Repository for PostgresRepository {
             .start()
             .await?;
         check_relation_targets(&transaction, references).await?;
+        let current_state = transaction
+            .query_opt(
+                "SELECT revision, published_revision FROM records WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        if let Some(row) = current_state {
+            let current_rev = i64::from(row.get::<_, i32>(0));
+            let pub_rev = row.get::<_, Option<i32>>(1).map(i64::from);
+            if pub_rev == Some(current_rev) && expected.is_none_or(|exp| exp == current_rev) {
+                return Ok(true);
+            }
+        }
         if require_approval {
             // FOR SHARE keeps a concurrent decision from moving the review off `approved`
             // until this transaction commits.
@@ -5405,6 +5437,53 @@ impl Repository for PostgresRepository {
         }
         Ok(entries)
     }
+
+    async fn get_idempotency_key(
+        &self,
+        scope_key: &str,
+    ) -> Result<Option<crate::IdempotencyRecord>, Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT scope_key, request_hash, status_code, response_body, created_at
+                 FROM idempotency_keys WHERE scope_key = $1",
+                &[&scope_key],
+            )
+            .await?;
+        Ok(row.map(|row| {
+            let status: i32 = row.get(2);
+            crate::IdempotencyRecord {
+                scope_key: row.get(0),
+                request_hash: row.get(1),
+                status_code: u16::try_from(status).unwrap_or(200),
+                response_body: row.get(3),
+                created_at: row.get(4),
+            }
+        }))
+    }
+
+    async fn store_idempotency_key(
+        &self,
+        record: &crate::IdempotencyRecord,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await?;
+        let status = i32::from(record.status_code);
+        client
+            .execute(
+                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (scope_key) DO NOTHING",
+                &[
+                    &record.scope_key,
+                    &record.request_hash,
+                    &status,
+                    &record.response_body,
+                    &record.created_at,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 fn revision_from_pg_row(
@@ -5644,6 +5723,13 @@ mod tests {
     async fn audit_events_commit_and_roll_back_with_mutations() {
         let repo = test_repo().await;
         crate::verify_audit_commits_with_mutation(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn idempotency_keys_and_publish_are_idempotent() {
+        let repo = test_repo().await;
+        crate::verify_idempotency_keys_and_publish_idempotency(&repo).await;
     }
 
     #[test]

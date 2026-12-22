@@ -119,10 +119,10 @@ component catalogue (`/design-system`).
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (538 passing tests across the workspace, 43 ignored
+  `cargo test --workspace --locked` (544 passing tests across the workspace, 44 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
-  0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 39 passing
-  tests). The Playwright suite was not run for this backend/CLI-only wave.
+  0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 40 passing
+  tests). The Playwright suite was not run for this backend/API-only wave.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
   `#[allow]` remains. `task lint:ratchet` reports `missing_docs` and pedantic debt (beads
@@ -136,7 +136,7 @@ component catalogue (`/design-system`).
   media & inline drawers, localisation, navigation & icon rail, root welcome
   page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
   `/design-system` catalogue across light and dark themes.
-- **PostgreSQL integration tests:** 39 PostgreSQL tests in `crates/storage`
+- **PostgreSQL integration tests:** 40 PostgreSQL tests in `crates/storage`
   (`TEST_POSTGRES=1 cargo test -p storage --locked -- --ignored --test-threads=1`) run
   automatically against a live `postgres:16-alpine` service container in GitHub
   Actions (`.github/workflows/ci.yml`), while remaining `#[ignore]` for offline

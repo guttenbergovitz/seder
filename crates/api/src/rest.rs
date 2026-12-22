@@ -166,6 +166,114 @@ pub(crate) async fn problem_json_errors(
     converted
 }
 
+/// Parses an optional `Idempotency-Key` header (ADR 0094). Keys must be 1–255 visible
+/// ASCII characters so malformed keys are refused with `400 Bad Request`.
+pub(super) fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
+    let Some(raw) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let text = raw.to_str().map_err(|_| {
+        Box::new(problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid Idempotency-Key",
+            "Idempotency-Key must be visible ASCII.",
+            None,
+        ))
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Box::new(problem(
+            StatusCode::BAD_REQUEST,
+            "Invalid Idempotency-Key",
+            "Idempotency-Key must be 1 to 255 visible ASCII characters.",
+            None,
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub(super) fn idempotency_scope(actor_id: &str, method: &str, path: &str, key: &str) -> String {
+    format!("{actor_id}:{method}:{path}:{key}")
+}
+
+pub(super) fn idempotency_hash(bytes: &[u8]) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes);
+    format!(
+        "sha256:{}",
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+/// Checks whether `(scope_key, request_hash)` already has a stored response.
+/// Returns `Ok(Some(replayed))` on exact replay, `Err(409)` when the key was reused with
+/// a different request payload, or `Ok(None)` when the request is fresh.
+pub(super) async fn check_idempotency(
+    state: &AppState,
+    scope_key: &str,
+    request_hash: &str,
+) -> Result<Option<Response>, Box<Response>> {
+    let existing = state
+        .service
+        .repository()
+        .get_idempotency_key(scope_key)
+        .await
+        .map_err(|error| Box::new(map_app_error(ApplicationError::Storage(error))))?;
+    let Some(record) = existing else {
+        return Ok(None);
+    };
+    if record.request_hash != request_hash {
+        return Err(Box::new(problem(
+            StatusCode::CONFLICT,
+            "Idempotency conflict",
+            "Idempotency-Key was already used with a different request payload.",
+            None,
+        )));
+    }
+    let status = StatusCode::from_u16(record.status_code).unwrap_or(StatusCode::OK);
+    let mut response = (
+        status,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        record.response_body,
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::HeaderName::from_static("idempotency-replayed"),
+        HeaderValue::from_static("true"),
+    );
+    Ok(Some(response))
+}
+
+pub(super) async fn save_idempotency(
+    state: &AppState,
+    scope_key: String,
+    request_hash: String,
+    status: StatusCode,
+    response_body: String,
+) {
+    let now = application::publication_clock().unwrap_or(0).to_string();
+    let record = storage::IdempotencyRecord {
+        scope_key,
+        request_hash,
+        status_code: status.as_u16(),
+        response_body,
+        created_at: now,
+    };
+    if let Err(error) = state
+        .service
+        .repository()
+        .store_idempotency_key(&record)
+        .await
+    {
+        eprintln!("Warning: failed to persist idempotency key: {error}");
+    }
+}
+
 fn problem(
     status: StatusCode,
     title: &str,

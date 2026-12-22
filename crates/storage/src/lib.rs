@@ -662,6 +662,16 @@ pub struct ImportBundleOutcome {
     pub records_pruned: usize,
 }
 
+/// Persisted outcome of an idempotent REST mutation keyed by `Idempotency-Key` (ADR 0094).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyRecord {
+    pub scope_key: String,
+    pub request_hash: String,
+    pub status_code: u16,
+    pub response_body: String,
+    pub created_at: String,
+}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
     async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
@@ -1443,6 +1453,16 @@ pub trait Repository: Send + Sync {
     async fn list_search_index_entries(
         &self,
     ) -> Result<Vec<StoredSearchEntry>, Box<dyn Error + Send + Sync>>;
+    /// Looks up a previously stored idempotent mutation outcome by scoped key (ADR 0094).
+    async fn get_idempotency_key(
+        &self,
+        scope_key: &str,
+    ) -> Result<Option<IdempotencyRecord>, Box<dyn Error + Send + Sync>>;
+    /// Persists an idempotent mutation outcome; first writer wins on duplicate `scope_key`.
+    async fn store_idempotency_key(
+        &self,
+        record: &IdempotencyRecord,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(
@@ -4261,4 +4281,126 @@ pub(crate) async fn verify_audit_commits_with_mutation(repo: &dyn Repository) {
             "expected audit event {expected_id} to be persisted"
         );
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_idempotency_keys_and_publish_idempotency(repo: &dyn Repository) {
+    use serde_json::json;
+
+    // 1. Idempotency key store/lookup (first writer wins on duplicate scope_key).
+    let scope_key = "actor-1:POST:/api/v1/content/articles:key-abc";
+    assert!(repo.get_idempotency_key(scope_key).await.unwrap().is_none());
+    let first = IdempotencyRecord {
+        scope_key: scope_key.to_string(),
+        request_hash: "sha256:aaa".to_string(),
+        status_code: 201,
+        response_body: r#"{"id":"rec-1"}"#.to_string(),
+        created_at: "1700000000".to_string(),
+    };
+    repo.store_idempotency_key(&first).await.unwrap();
+    let second = IdempotencyRecord {
+        scope_key: scope_key.to_string(),
+        request_hash: "sha256:bbb".to_string(),
+        status_code: 201,
+        response_body: r#"{"id":"rec-2"}"#.to_string(),
+        created_at: "1700000001".to_string(),
+    };
+    repo.store_idempotency_key(&second).await.unwrap();
+    let loaded = repo
+        .get_idempotency_key(scope_key)
+        .await
+        .unwrap()
+        .expect("stored idempotency key");
+    assert_eq!(
+        loaded, first,
+        "first writer must win on duplicate scope_key"
+    );
+
+    // 2. Publishing an already-published revision is idempotent: one webhook, one audit row.
+    let created = repo
+        .create(&CreateRecord {
+            record_type: "articles".into(),
+            data: json!({"title": "Idempotent Publish"}),
+            locale: None,
+            base_id: None,
+            created_by: Some("user-1".into()),
+        })
+        .await
+        .unwrap();
+    let delivery = WebhookDelivery {
+        id: 0,
+        webhook: "rebuild".into(),
+        url: "https://example.invalid/hook".into(),
+        event: "record.published".into(),
+        body: "{}".into(),
+        signature: Some("sig".into()),
+        signature_v2: Some("sig2".into()),
+        signed_at: Some(1_700_000_000),
+        status: "pending".into(),
+        attempts: 0,
+        last_error: None,
+        next_attempt_at: 1_700_000_000,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+        subject: Some(created.id.clone()),
+    };
+    let audit1 = AuditEvent {
+        id: "idem-pub-audit-1".into(),
+        timestamp: "1700000000".into(),
+        actor_id: Some("user-1".into()),
+        actor_username: "editor".into(),
+        action: "publish".into(),
+        resource_type: "articles".into(),
+        resource_id: created.id.clone(),
+        details: json!({"revision": 1}),
+    };
+    let audit2 = AuditEvent {
+        id: "idem-pub-audit-2".into(),
+        ..audit1.clone()
+    };
+
+    assert!(repo
+        .publish_checked_audited(
+            &created.id,
+            Some(1),
+            Vec::new(),
+            None,
+            vec![delivery.clone()],
+            false,
+            Some(&audit1),
+        )
+        .await
+        .unwrap());
+    // Second publish of the exact same live revision succeeds without duplicating side effects.
+    assert!(repo
+        .publish_checked_audited(
+            &created.id,
+            Some(1),
+            Vec::new(),
+            None,
+            vec![delivery],
+            false,
+            Some(&audit2),
+        )
+        .await
+        .unwrap());
+
+    let deliveries: Vec<_> = repo
+        .recent_webhook_deliveries(20)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.subject.as_deref() == Some(created.id.as_str()))
+        .collect();
+    assert_eq!(
+        deliveries.len(),
+        1,
+        "double publish of the same revision must enqueue only one webhook"
+    );
+    let audits = repo.list_audit_events(50, 0).await.unwrap();
+    assert!(audits.iter().any(|e| e.id == "idem-pub-audit-1"));
+    assert!(
+        !audits.iter().any(|e| e.id == "idem-pub-audit-2"),
+        "double publish of the same revision must write only one audit row"
+    );
 }
