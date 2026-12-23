@@ -593,5 +593,51 @@ fn known_collection_or_taxonomy(state: &AppState, record_type: &str) -> bool {
         || record_type == schema::MEDIA_TYPE
 }
 
+/// Builds an RFC 8288 `Link` header (`rel="first"`, `rel="prev"`, `rel="next"`)
+/// for paginated REST collections while preserving all non-pagination query
+/// parameters verbatim. Returns `None` when a single page covers the entire set.
+pub(super) fn pagination_link_header(
+    path: &str,
+    raw_query: Option<&str>,
+    limit: usize,
+    offset: usize,
+    has_next: bool,
+) -> Option<HeaderValue> {
+    if offset == 0 && !has_next {
+        return None;
+    }
+    let preserved: Vec<&str> = raw_query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            key != "limit" && key != "offset"
+        })
+        .collect();
+
+    let format_url = |target_offset: usize| {
+        let mut params = preserved
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>();
+        params.push(format!("limit={limit}"));
+        params.push(format!("offset={target_offset}"));
+        format!("{path}?{}", params.join("&"))
+    };
+
+    let mut links = Vec::with_capacity(3);
+    links.push(format!("<{}>; rel=\"first\"", format_url(0)));
+    if offset > 0 {
+        let prev_offset = offset.saturating_sub(limit);
+        links.push(format!("<{}>; rel=\"prev\"", format_url(prev_offset)));
+    }
+    if has_next {
+        let next_offset = offset.saturating_add(limit);
+        links.push(format!("<{}>; rel=\"next\"", format_url(next_offset)));
+    }
+    HeaderValue::from_str(&links.join(", ")).ok()
+}
+
 #[cfg(test)]
 mod tests;

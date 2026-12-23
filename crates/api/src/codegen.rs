@@ -448,6 +448,12 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                         "responses": {
                             "200": {
                                 "description": "Paginated list of records",
+                                "headers": {
+                                    "Link": {
+                                        "description": "RFC 8288 pagination links (rel=\"first\", rel=\"prev\", rel=\"next\") when multiple pages exist",
+                                        "schema": { "type": "string" }
+                                    }
+                                },
                                 "content": {
                                     "application/json": {
                                         "schema": {
@@ -886,6 +892,45 @@ pub fn generate_openapi(registry: &Registry) -> Value {
             }
         }),
     );
+    schemas.insert(
+        "SederSearchHit".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "type": { "type": "string" },
+                "locale": { "type": ["string", "null"] },
+                "title": { "type": "string" },
+                "slug": { "type": ["string", "null"] },
+                "rank": { "type": "number" },
+                "snippet": { "type": ["string", "null"] }
+            },
+            "required": ["id", "type", "title", "rank"]
+        }),
+    );
+    schemas.insert(
+        "SederSearchResponse".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "results": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/SederSearchHit" }
+                },
+                "meta": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer" },
+                        "offset": { "type": "integer" },
+                        "has_next": { "type": "boolean" }
+                    },
+                    "required": ["limit", "offset", "has_next"]
+                }
+            },
+            "required": ["query", "results", "meta"]
+        }),
+    );
     paths.insert(
         "/api/v1/search".into(),
         json!({
@@ -899,7 +944,20 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                     { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0, "minimum": 0, "maximum": 1000 } }
                 ],
                 "responses": {
-                    "200": { "description": "Search results" },
+                    "200": {
+                        "description": "Search results",
+                        "headers": {
+                            "Link": {
+                                "description": "RFC 8288 pagination links (rel=\"first\", rel=\"prev\", rel=\"next\") when multiple pages exist",
+                                "schema": { "type": "string" }
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/SederSearchResponse" }
+                            }
+                        }
+                    },
                     "400": { "description": "Bad Request", "content": problem_content }
                 }
             }
@@ -1004,6 +1062,12 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                 "responses": {
                     "200": {
                         "description": "Published content manifest",
+                        "headers": {
+                            "Link": {
+                                "description": "RFC 8288 link to the standalone JSON Schema Draft 2020-12 (rel=\"describedby\")",
+                                "schema": { "type": "string" }
+                            }
+                        },
                         "content": {
                             "application/json": {
                                 "schema": { "$ref": "#/components/schemas/SederManifest" }
@@ -1017,6 +1081,46 @@ pub fn generate_openapi(registry: &Registry) -> Value {
             }
         }),
     );
+    schemas.insert(
+        "SederAuditEvent".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "timestamp": { "type": "string" },
+                "actor_id": { "type": ["string", "null"] },
+                "actor_username": { "type": "string" },
+                "action": { "type": "string" },
+                "resource_type": { "type": "string" },
+                "resource_id": { "type": "string" },
+                "details": {}
+            },
+            "required": ["id", "timestamp", "actor_username", "action", "resource_type", "resource_id", "details"]
+        }),
+    );
+    schemas.insert(
+        "SederAuditListResponse".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/SederAuditEvent" }
+                },
+                "meta": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer" },
+                        "offset": { "type": "integer" },
+                        "count": { "type": "integer" },
+                        "has_next": { "type": "boolean" }
+                    },
+                    "required": ["limit", "offset", "count", "has_next"]
+                }
+            },
+            "required": ["items", "meta"]
+        }),
+    );
     paths.insert(
         "/api/v1/audit".into(),
         json!({
@@ -1028,7 +1132,20 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                     { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0, "minimum": 0 } }
                 ],
                 "responses": {
-                    "200": { "description": "Audit events" },
+                    "200": {
+                        "description": "Audit events",
+                        "headers": {
+                            "Link": {
+                                "description": "RFC 8288 pagination links (rel=\"first\", rel=\"prev\", rel=\"next\") when multiple pages exist",
+                                "schema": { "type": "string" }
+                            }
+                        },
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/SederAuditListResponse" }
+                            }
+                        }
+                    },
                     "401": { "description": "Unauthorised", "content": problem_content },
                     "403": { "description": "Forbidden", "content": problem_content }
                 }
@@ -1038,6 +1155,7 @@ pub fn generate_openapi(registry: &Registry) -> Value {
 
     json!({
         "openapi": "3.1.0",
+        "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
         "info": {
             "title": "Seder CMS REST API",
             "version": env!("CARGO_PKG_VERSION"),
@@ -1857,6 +1975,8 @@ forms:
         assert!(sdl_a.contains("type QueryRoot"));
         assert!(sdl_a.contains("listDocumentsPage"));
         assert!(sdl_a.contains("searchDocumentsPage"));
+        async_graphql::parser::parse_schema(&sdl_a)
+            .expect("generated GraphQL SDL must parse cleanly with the GraphQL schema parser");
     }
 
     /// Validates `schema` against the official Draft 2020-12 meta-schema and compiles an
@@ -2149,6 +2269,177 @@ collections:
                 !validator.is_valid(&doc),
                 "independent Draft 2020-12 config-schema must reject invalid YAML:\n{invalid_yaml}"
             );
+        }
+    }
+
+    #[test]
+    fn openapi_3_1_document_is_structurally_valid_and_all_schemas_compile_under_draft_2020_12() {
+        fn collect_refs<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+            match value {
+                Value::Object(map) => {
+                    if let Some(r) = map.get("$ref").and_then(Value::as_str) {
+                        out.push(r);
+                    }
+                    for v in map.values() {
+                        collect_refs(v, out);
+                    }
+                }
+                Value::Array(items) => {
+                    for v in items {
+                        collect_refs(v, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let registry = sample_registry();
+        let spec = generate_openapi(&registry);
+
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert_eq!(
+            spec["jsonSchemaDialect"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert!(spec["info"]["title"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(spec["info"]["version"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+
+        let components = spec["components"].as_object().unwrap();
+        let schemas = components["schemas"].as_object().unwrap();
+        assert!(!schemas.is_empty());
+        assert!(components["securitySchemes"]["bearerAuth"].is_object());
+
+        // 1. Every $ref anywhere in the OpenAPI document must resolve to an existing component schema.
+        let mut refs = Vec::new();
+        collect_refs(&spec, &mut refs);
+        assert!(!refs.is_empty());
+        for r in refs {
+            let name = r.strip_prefix("#/components/schemas/").unwrap_or_else(|| {
+                panic!("unexpected $ref target outside #/components/schemas/: {r}")
+            });
+            assert!(
+                schemas.contains_key(name),
+                "dangling OpenAPI $ref '{r}' has no matching component schema"
+            );
+        }
+
+        let validate_schema_node = |label: &str, schema_node: &Value| {
+            let wrapper = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "components": spec["components"],
+                "allOf": [schema_node]
+            });
+            jsonschema::meta::validate(&wrapper).unwrap_or_else(|error| {
+                panic!("OpenAPI schema '{label}' failed Draft 2020-12 meta-schema: {error}")
+            });
+            jsonschema::draft202012::new(&wrapper).unwrap_or_else(|error| {
+                panic!("OpenAPI schema '{label}' failed Draft 2020-12 compilation: {error}")
+            });
+        };
+
+        // 2. Every component schema compiles under Draft 2020-12.
+        for (name, schema_node) in schemas {
+            validate_schema_node(&format!("components.schemas.{name}"), schema_node);
+        }
+
+        // 3. Every path template parameter is declared with `in: "path", required: true`,
+        //    and every parameter/header/requestBody/response schema compiles cleanly.
+        let http_methods = ["get", "post", "put", "patch", "delete", "head", "options"];
+        let paths = spec["paths"].as_object().unwrap();
+        assert!(!paths.is_empty());
+        for (path_key, path_item) in paths {
+            assert!(
+                path_key.starts_with('/'),
+                "OpenAPI path must start with '/': {path_key}"
+            );
+            let mut template_params: Vec<&str> = Vec::new();
+            for segment in path_key.split('/') {
+                if let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    template_params.push(name);
+                }
+            }
+            let item_obj = path_item.as_object().unwrap();
+            let item_params = item_obj
+                .get("parameters")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            for method in http_methods {
+                let Some(op) = item_obj.get(method).and_then(Value::as_object) else {
+                    continue;
+                };
+                let mut params = item_params.clone();
+                if let Some(op_params) = op.get("parameters").and_then(Value::as_array) {
+                    params.extend(op_params.iter().cloned());
+                }
+                for required_param in &template_params {
+                    let found = params.iter().any(|p| {
+                        p["name"].as_str() == Some(*required_param)
+                            && p["in"].as_str() == Some("path")
+                            && p["required"].as_bool() == Some(true)
+                    });
+                    assert!(
+                        found,
+                        "OpenAPI operation {method} {path_key} is missing required path parameter '{required_param}'"
+                    );
+                }
+                for param in &params {
+                    if let Some(schema_node) = param.get("schema") {
+                        validate_schema_node(
+                            &format!("{method} {path_key} param {}", param["name"]),
+                            schema_node,
+                        );
+                    }
+                }
+                if let Some(content) = op
+                    .get("requestBody")
+                    .and_then(|rb| rb.get("content"))
+                    .and_then(Value::as_object)
+                {
+                    for (media, media_obj) in content {
+                        if let Some(schema_node) = media_obj.get("schema") {
+                            validate_schema_node(
+                                &format!("{method} {path_key} requestBody[{media}]"),
+                                schema_node,
+                            );
+                        }
+                    }
+                }
+                let responses = op
+                    .get("responses")
+                    .and_then(Value::as_object)
+                    .unwrap_or_else(|| {
+                        panic!("OpenAPI operation {method} {path_key} missing responses")
+                    });
+                assert!(!responses.is_empty());
+                for (status_key, resp_obj) in responses {
+                    if let Some(headers) = resp_obj.get("headers").and_then(Value::as_object) {
+                        for (h_name, h_obj) in headers {
+                            if let Some(schema_node) = h_obj.get("schema") {
+                                validate_schema_node(
+                                    &format!("{method} {path_key} {status_key} header {h_name}"),
+                                    schema_node,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(content) = resp_obj.get("content").and_then(Value::as_object) {
+                        for (media, media_obj) in content {
+                            if let Some(schema_node) = media_obj.get("schema") {
+                                validate_schema_node(
+                                    &format!("{method} {path_key} {status_key} response[{media}]"),
+                                    schema_node,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
