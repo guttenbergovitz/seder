@@ -563,4 +563,23 @@ impl crate::WebhookAndFormRepository for SqliteRepository {
         })
         .await?
     }
+
+    async fn purge_expired_idempotency_keys(
+        &self,
+        created_before_unix: i64,
+    ) -> StorageResult<usize> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<usize> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let deleted = conn.execute(
+                "DELETE FROM idempotency_keys
+                 WHERE CAST(created_at AS INTEGER) < ?1",
+                params![created_before_unix],
+            )?;
+            Ok(deleted)
+        })
+        .await?
+    }
 }

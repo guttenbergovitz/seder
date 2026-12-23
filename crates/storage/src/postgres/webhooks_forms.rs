@@ -463,4 +463,19 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
             .await?;
         Ok(())
     }
+
+    async fn purge_expired_idempotency_keys(
+        &self,
+        created_before_unix: i64,
+    ) -> StorageResult<usize> {
+        let client = self.pool.get().await?;
+        let deleted = client
+            .execute(
+                "DELETE FROM idempotency_keys
+                 WHERE created_at ~ '^-?[0-9]+$' AND created_at::BIGINT < $1",
+                &[&created_before_unix],
+            )
+            .await?;
+        Ok(deleted as usize)
+    }
 }

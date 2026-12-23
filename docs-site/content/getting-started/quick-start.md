@@ -14,23 +14,26 @@ workspace on your own machine, from the source tree. For a release binary or Doc
 You need a Rust toolchain. The version is pinned in `rust-toolchain.toml`, and
 `rustup` installs it for you.
 
-**1. Scaffold a project.** This writes a starter `contenttypes.yaml` and a
-`.env.example` into the directory you name, or the current one:
+**1. Build the binary and scaffold a project directory.** Running `seder init` inside a
+fresh directory writes a starter `contenttypes.yaml`, `.env.example`, and `README.md`
+without clashing with files in the source repository:
 
 ```sh
-cargo run --locked --bin seder -- init
+cargo build --locked --bin seder
+./target/debug/seder init ./my-site
+cd ./my-site
 cp .env.example .env
 ```
 
-**2. Set an administrator and start the server.** `ADMIN_USERNAME` and
-`ADMIN_PASSWORD` create the first administrator, but only while the user table is
-empty. Use a strong password, then change it under **My account** after you sign
-in.
+**2. Set an administrator and start the server.** `seder` reads configuration from the
+process environment (it does not load `.env` automatically). `ADMIN_USERNAME` and
+`ADMIN_PASSWORD` create the first administrator while the user table is empty. Use a
+strong password, then change it under **My account** after you sign in.
 
 ```sh
 set -a; . ./.env; set +a
 ADMIN_USERNAME=admin ADMIN_PASSWORD='choose-a-strong-one' COOKIE_SECURE=0 \
-  cargo run --locked --bin seder
+  ../target/debug/seder
 ```
 
 `COOKIE_SECURE=0` lets the session cookie work over plain HTTP on your machine.
@@ -71,4 +74,5 @@ catalogue enabled at `/design-system`. Use `task --list` to see the other tasks.
 | `seder init [dir] [--force]` | Scaffold a starter schema and `.env.example`. `--force` overwrites existing files. |
 | `seder schema-plan` | Report what the next start does with schema changes. Changes nothing. |
 | `seder migrate` | Run explicit data migrations for renames, type conversions and localisation toggles. |
+| `seder verify [--json]` | Verify records, slugs, relations, media and search index strictly read-only. |
 | `RECOVERY_PASSWORD=… seder reset-admin <user>` | Set a new administrator password from the server, if you are locked out. |

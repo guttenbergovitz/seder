@@ -3276,6 +3276,31 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
         other => panic!("expected upgraded Replay, got {other:?}"),
     }
 
+    // 5b. Retention purge removes keys strictly older than the cutoff while preserving newer ones.
+    let fresh_scope = "actor-atomic:POST:/fresh:key-retention";
+    let fresh_token = match repo
+        .claim_idempotency_key(fresh_scope, hash_a, now + 10_000)
+        .await
+        .unwrap()
+    {
+        IdempotencyClaim::Acquired { claim_token } => claim_token,
+        other => panic!("expected Acquired for fresh key, got {other:?}"),
+    };
+    repo.complete_idempotency_key(fresh_scope, &fresh_token, 201, r#"{"fresh":true}"#)
+        .await
+        .unwrap();
+    let purged = repo
+        .purge_expired_idempotency_keys(now + 5_000)
+        .await
+        .unwrap();
+    assert!(purged >= 1, "expected at least one expired key purged");
+    assert!(repo.get_idempotency_key(scope).await.unwrap().is_none());
+    assert!(repo
+        .get_idempotency_key(fresh_scope)
+        .await
+        .unwrap()
+        .is_some());
+
     // 6. Atomic completion inside publish_record & unpublish_with_outbox_audited.
     let pub_scope = "actor-atomic:POST:/publish:key-1";
     let pub_token = match repo

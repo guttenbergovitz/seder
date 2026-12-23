@@ -826,6 +826,15 @@ impl WebhookAndFormRepository for FaultyRepository {
             .complete_idempotency_key(scope_key, claim_token, status_code, response_body)
             .await
     }
+
+    async fn purge_expired_idempotency_keys(
+        &self,
+        created_before_unix: i64,
+    ) -> StorageResult<usize> {
+        self.inner
+            .purge_expired_idempotency_keys(created_before_unix)
+            .await
+    }
 }
 
 #[async_trait]

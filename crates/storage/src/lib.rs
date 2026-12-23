@@ -807,6 +807,33 @@ pub async fn create_readonly_repository(database_url: &str) -> StorageResult<Box
     }
 }
 
+/// Opens the configured database for offline maintenance CLI commands (`migrate`, `verify`,
+/// `schema-plan`, `content export|import`, `roles export|import`, `reindex-search`).
+///
+/// On PostgreSQL, disables the 30-second HTTP `statement_timeout` by default (unless the
+/// operator explicitly set `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS`) so large offline
+/// migrations, bundle imports, or verifications do not time out prematurely.
+pub async fn create_maintenance_repository(
+    database_url: &str,
+    readonly: bool,
+) -> StorageResult<Box<dyn Repository>> {
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        let config = postgres::PoolConfig::for_maintenance_from_env()?;
+        let repo = if readonly {
+            postgres::PostgresRepository::connect_readonly_with_config(database_url, config).await?
+        } else {
+            postgres::PostgresRepository::connect_with_config(database_url, config).await?
+        };
+        Ok(Box::new(repo))
+    } else if readonly {
+        let repo = sqlite::SqliteRepository::connect_readonly(database_url).await?;
+        Ok(Box::new(repo))
+    } else {
+        let repo = sqlite::SqliteRepository::connect(database_url).await?;
+        Ok(Box::new(repo))
+    }
+}
+
 /// Serialises an audit event's `details` JSON, substituting a `null` `"revision"` field
 /// with `resolved_revision` when the transaction determines the new revision number.
 pub(crate) fn resolve_audit_details(

@@ -303,6 +303,24 @@ mod core_tests {
         drop(tx);
     }
 
+    #[test]
+    fn maintenance_pool_config_disables_statement_timeout_by_default_and_tls_loads_roots() {
+        let cfg = PoolConfig::for_maintenance_from_env().unwrap();
+        if std::env::var("SEDER_POSTGRES_STATEMENT_TIMEOUT_MS").is_err() {
+            assert_eq!(cfg.statement_timeout_ms, 0);
+        }
+        assert!(super::tls::client_config_from_env().is_ok());
+        // Verify sslmode=require parses cleanly and constructs the rustls connector.
+        let parsed: tokio_postgres::Config =
+            "postgresql://postgres:secret@db.example.com:5432/seder?sslmode=require"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            parsed.get_ssl_mode(),
+            tokio_postgres::config::SslMode::Require
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn dead_pooled_connection_is_replaced_automatically() {
@@ -339,7 +357,7 @@ mod core_tests {
         for _ in 0..40 {
             let closed = {
                 let guard = repo.pool.clients[0].lock().await;
-                guard.is_closed()
+                guard.client.is_closed()
             };
             if closed {
                 break;

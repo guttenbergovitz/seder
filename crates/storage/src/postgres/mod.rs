@@ -15,7 +15,10 @@ use crate::{PublishedSelect, RevisionRow};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
+use std::ops::{Deref, DerefMut};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, IsolationLevel, NoTls, Transaction};
 
 mod content;
@@ -25,6 +28,7 @@ mod roles;
 mod search;
 #[cfg(test)]
 mod tests;
+mod tls;
 mod webhooks_forms;
 
 pub struct PostgresRepository {
@@ -107,38 +111,86 @@ impl PoolConfig {
             statement_timeout_ms: parse_env_u64(
                 "SEDER_POSTGRES_STATEMENT_TIMEOUT_MS",
                 defaults.statement_timeout_ms,
-                100,
-                600_000,
+                0,
+                3_600_000,
             )?,
         })
     }
+
+    /// Reads PostgreSQL pool settings for maintenance CLI commands (`migrate`, `verify`,
+    /// `content export|import`, `roles export|import`, `reindex-search`).
+    ///
+    /// Disables `statement_timeout` (`0`) by default so large offline migrations or
+    /// verifications are not aborted by the 30-second HTTP request timeout, while still
+    /// honouring an explicit `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS` override.
+    pub fn for_maintenance_from_env() -> Result<Self, String> {
+        let mut config = Self::from_env()?;
+        if std::env::var("SEDER_POSTGRES_STATEMENT_TIMEOUT_MS").is_err() {
+            config.statement_timeout_ms = 0;
+        }
+        Ok(config)
+    }
 }
 
-/// Validates PostgreSQL pool environment variables at startup without connecting.
+/// Validates PostgreSQL pool and TLS environment variables at startup without connecting.
 pub fn validate_pool_env() -> Result<(), String> {
-    PoolConfig::from_env().map(|_| ())
+    PoolConfig::from_env()?;
+    tls::client_config_from_env().map_err(|error| error.to_string())?;
+    Ok(())
 }
+
+/// Idle interval after which a pooled PostgreSQL connection is probed with an empty query
+/// before reuse so half-open firewall/load-balancer drops are replaced transparently.
+const IDLE_PING_INTERVAL: Duration = Duration::from_secs(30);
+const IDLE_PING_TIMEOUT: Duration = Duration::from_secs(2);
+const TCP_KEEPALIVES_IDLE: Duration = Duration::from_secs(30);
 
 pub(super) async fn open_connection(
     connection_string: &str,
     config: PoolConfig,
     readonly: bool,
 ) -> Result<Client, Box<dyn Error + Send + Sync>> {
-    let timeout = std::time::Duration::from_millis(config.connect_timeout_ms);
-    let (client, connection) =
-        tokio::time::timeout(timeout, tokio_postgres::connect(connection_string, NoTls))
-            .await
-            .map_err(|_| {
-                format!(
-                    "timed out connecting to PostgreSQL after {}ms",
-                    config.connect_timeout_ms
-                )
-            })??;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("PostgreSQL connection error: {}", e);
+    let mut pg_config: tokio_postgres::Config = connection_string.parse()?;
+    let timeout = Duration::from_millis(config.connect_timeout_ms);
+    pg_config.connect_timeout(timeout);
+    pg_config.keepalives(true);
+    pg_config.keepalives_idle(TCP_KEEPALIVES_IDLE);
+
+    let client = match pg_config.get_ssl_mode() {
+        SslMode::Disable => {
+            let (client, connection) = tokio::time::timeout(timeout, pg_config.connect(NoTls))
+                .await
+                .map_err(|_| {
+                    format!(
+                        "timed out connecting to PostgreSQL after {}ms",
+                        config.connect_timeout_ms
+                    )
+                })??;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    eprintln!("PostgreSQL connection error: {}", e);
+                }
+            });
+            client
         }
-    });
+        SslMode::Prefer | SslMode::Require | _ => {
+            let tls = tls::RustlsMakeTlsConnect::from_env()?;
+            let (client, connection) = tokio::time::timeout(timeout, pg_config.connect(tls))
+                .await
+                .map_err(|_| {
+                    format!(
+                        "timed out connecting to PostgreSQL after {}ms",
+                        config.connect_timeout_ms
+                    )
+                })??;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    eprintln!("PostgreSQL connection error: {}", e);
+                }
+            });
+            client
+        }
+    };
     let readonly_clause = if readonly {
         " SET default_transaction_read_only = on;"
     } else {
@@ -153,21 +205,50 @@ pub(super) async fn open_connection(
     Ok(client)
 }
 
-/// A fixed-size health-checked set of connections (`seder-l58.12`, `seder-l58.13`).
+pub(super) struct PooledClient {
+    client: Client,
+    last_used: Instant,
+}
+
+impl PooledClient {
+    pub(super) fn new(client: Client) -> Self {
+        Self {
+            client,
+            last_used: Instant::now(),
+        }
+    }
+}
+
+pub(super) struct PoolGuard<'a>(tokio::sync::MutexGuard<'a, PooledClient>);
+
+impl Deref for PoolGuard<'_> {
+    type Target = Client;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.client
+    }
+}
+
+impl DerefMut for PoolGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.client
+    }
+}
+
+/// A fixed-size health-checked set of connections (`seder-l58.12`, `seder-l58.13`, `seder-rmc.1`).
 /// A request takes the first free connection, starting from a rotating index.
-/// If a checked-out connection has closed, it is transparently replaced before use.
+/// Closed connections and stale idle connections that fail a lightweight ping are
+/// transparently replaced before use.
 pub(super) struct Pool {
     connection_string: String,
     config: PoolConfig,
     readonly: bool,
-    clients: Vec<Mutex<Client>>,
+    clients: Vec<Mutex<PooledClient>>,
     next: std::sync::atomic::AtomicUsize,
 }
 
 impl Pool {
-    pub(super) async fn get(
-        &self,
-    ) -> Result<tokio::sync::MutexGuard<'_, Client>, Box<dyn Error + Send + Sync>> {
+    pub(super) async fn get(&self) -> Result<PoolGuard<'_>, Box<dyn Error + Send + Sync>> {
         let len = self.clients.len();
         let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % len;
         let mut guard = None;
@@ -181,12 +262,23 @@ impl Pool {
             Some(found) => found,
             None => self.clients[start].lock().await,
         };
-        if guard.is_closed() {
+        let needs_replace = if guard.client.is_closed() {
+            true
+        } else if guard.last_used.elapsed() >= IDLE_PING_INTERVAL {
+            !matches!(
+                tokio::time::timeout(IDLE_PING_TIMEOUT, guard.client.simple_query("")).await,
+                Ok(Ok(_))
+            )
+        } else {
+            false
+        };
+        if needs_replace {
             let fresh =
                 open_connection(&self.connection_string, self.config, self.readonly).await?;
-            *guard = fresh;
+            guard.client = fresh;
         }
-        Ok(guard)
+        guard.last_used = Instant::now();
+        Ok(PoolGuard(guard))
     }
 }
 
@@ -502,7 +594,7 @@ impl PostgresRepository {
         let mut extra = Vec::with_capacity(config.size.saturating_sub(1));
         for _ in 1..config.size {
             let more = open_connection(connection_string, config, false).await?;
-            extra.push(Mutex::new(more));
+            extra.push(Mutex::new(PooledClient::new(more)));
         }
 
         // Concurrent first opens race on the catalogue (`CREATE TABLE IF NOT
@@ -1215,7 +1307,7 @@ impl PostgresRepository {
             .execute("SELECT pg_advisory_unlock($1)", &[&INIT_LOCK])
             .await?;
 
-        let mut clients = vec![Mutex::new(client)];
+        let mut clients = vec![Mutex::new(PooledClient::new(client))];
         clients.extend(extra);
         Ok(Self {
             pool: Pool {
@@ -1242,7 +1334,7 @@ impl PostgresRepository {
         let mut clients = Vec::with_capacity(config.size);
         for _ in 0..config.size {
             let client = open_connection(connection_string, config, true).await?;
-            clients.push(Mutex::new(client));
+            clients.push(Mutex::new(PooledClient::new(client)));
         }
         Ok(Self {
             pool: Pool {

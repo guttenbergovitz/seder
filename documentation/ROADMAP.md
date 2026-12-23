@@ -267,6 +267,20 @@ are implemented.
   (`seder-0ky.4`); and exercised `fail_apply_migration` (`fi06`), upgraded
   `guarantees_matrix.rs` (`g02`, `g04`, `g07`, `g14`), and tightened scope
   boundaries in `guarantees.md` (`seder-0ky.5`).
+- **Implemented (Runtime Resilience, PostgreSQL TLS, Security & Docs — Wave 6, `seder-rmc`):**
+  added pure-Rust PostgreSQL TLS (`sslmode=disable|prefer|require` via `rustls`
+  + `tokio-rustls` + `webpki-roots`, optional `SEDER_POSTGRES_CA_CERT`), TCP
+  keepalives, idle-connection health pings, and unbounded default
+  `statement_timeout` for offline maintenance CLI commands (`seder-rmc.1`);
+  calibrated GraphQL complexity (`MAX_QUERY_COMPLEXITY = 4000`, explicit weights
+  on `status`/`firstPublishedAt`/`lastPublishedAt`), added `GRAPHQL_TIMEOUT_SECS`
+  (default `15`), bounded `POST`/write concurrency via `MAX_CONCURRENT_WRITES`
+  (default `128`), and added `purge_expired_idempotency_keys` with hourly
+  retention cleanup (`IDEMPOTENCY_RETENTION_SECS`, `seder-rmc.2`); closed Office
+  `macro&#69;nabled` XML entity and ZIP-comment EOCD spoofing vectors, added
+  ZIP64 EOCD support, and added `MAX_YAML_EXPANDED_BYTES` (`32 MiB`) to YAML
+  alias expansion checks (`seder-rmc.3`); and aligned `docs-site` quick-start,
+  install, CLI, and configuration pages (`seder-rmc.4`).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 
