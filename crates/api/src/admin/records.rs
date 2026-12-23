@@ -65,7 +65,7 @@ pub(super) async fn record_list(
         return StatusCode::FORBIDDEN.into_response();
     }
     let all_records: Vec<storage::Record> =
-        match state.service.draft_records(&record_type, 2_000, 0).await {
+        match state.service.all_draft_records(&record_type).await {
             Ok(records) => records
                 .into_iter()
                 .filter(|record| {
@@ -1122,7 +1122,6 @@ pub(super) async fn update_record(
                     let payload = if policy.mode == schema::localisation::LocalisationMode::Fields {
                         let existing_overlay = state
                             .service
-                            .repository()
                             .get_translation(&id, requested_locale)
                             .await
                             .ok()

@@ -16,6 +16,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(test)]
 use storage::Repository;
 
 pub const MCP_MODE_METADATA_KEY: &str = "mcp_mode";
@@ -80,12 +81,12 @@ pub fn env_override() -> Option<McpMode> {
 }
 
 /// Returns `(effective_mode, locked_by_env)`. Defaults to `McpMode::ReadOnly`.
-pub async fn current_mode(repository: &dyn Repository) -> (McpMode, bool) {
+pub async fn current_mode_for_service(service: &application::ContentService) -> (McpMode, bool) {
     if let Some(mode) = env_override() {
         return (mode, true);
     }
-    let stored = repository
-        .get_metadata(MCP_MODE_METADATA_KEY)
+    let stored = service
+        .metadata(MCP_MODE_METADATA_KEY)
         .await
         .ok()
         .flatten()
@@ -93,6 +94,17 @@ pub async fn current_mode(repository: &dyn Repository) -> (McpMode, bool) {
     (stored.unwrap_or(McpMode::ReadOnly), false)
 }
 
+pub async fn save_mode_for_service(
+    service: &application::ContentService,
+    mode: McpMode,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    service
+        .set_metadata(MCP_MODE_METADATA_KEY, mode.as_str())
+        .await
+        .map_err(Into::into)
+}
+
+#[cfg(test)]
 pub async fn save_mode(
     repository: &dyn Repository,
     mode: McpMode,
@@ -296,7 +308,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User, Box
         )
             .into_response()));
     };
-    match auth::authenticate_bearer_token(state.service.repository().as_ref(), token).await {
+    match auth::authenticate_bearer_token(state.service.identity(), token).await {
         Ok(Some(user)) => Ok(user),
         Ok(None) => Err(Box::new(
             (
@@ -331,7 +343,7 @@ async fn handle_mcp(
     headers: HeaderMap,
     Json(request): Json<JsonRpcRequest>,
 ) -> Response {
-    let (mode, _) = current_mode(state.service.repository().as_ref()).await;
+    let (mode, _) = current_mode_for_service(&state.service).await;
     if mode == McpMode::Disabled {
         return StatusCode::NOT_FOUND.into_response();
     }

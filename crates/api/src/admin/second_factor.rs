@@ -37,7 +37,7 @@ pub(super) struct CsrfForm {
 
 /// True when the account has a confirmed TOTP secret.
 pub(super) async fn requires_second_factor(
-    repository: &dyn storage::Repository,
+    repository: &dyn storage::IdentityRepository,
     user_id: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
     Ok(repository
@@ -55,7 +55,7 @@ pub(super) async fn begin_challenge(
     let now = auth::now_unix();
     state
         .service
-        .repository()
+        .identity()
         .create_login_challenge(&auth::hash_token(&token), user_id, now + CHALLENGE_TTL_SECS)
         .await?;
     let mut response = Redirect::to(CHALLENGE_PATH).into_response();
@@ -100,7 +100,7 @@ pub(super) async fn challenge_page(
     };
     match state
         .service
-        .repository()
+        .identity()
         .get_login_challenge(&auth::hash_token(&token), auth::now_unix())
         .await
     {
@@ -119,7 +119,7 @@ pub(super) async fn challenge(
     let Some(token) = challenge_token(&headers) else {
         return Redirect::to("/admin/login").into_response();
     };
-    let repository = state.service.repository();
+    let repository = state.service.identity();
     let now = auth::now_unix();
     let token_hash = auth::hash_token(&token);
     let user_id = match repository.get_login_challenge(&token_hash, now).await {
@@ -155,11 +155,11 @@ pub(super) async fn challenge(
             if let Err(error) = repository.delete_login_challenge(&token_hash).await {
                 return internal_error(error);
             }
-            let (session_token, _) =
-                match auth::create_browser_session(repository.as_ref(), &user.id).await {
-                    Ok(tokens) => tokens,
-                    Err(error) => return internal_error(error),
-                };
+            let (session_token, _) = match auth::create_browser_session(repository, &user.id).await
+            {
+                Ok(tokens) => tokens,
+                Err(error) => return internal_error(error),
+            };
             let mut response = Redirect::to("/admin/dashboard").into_response();
             let headers_out = response.headers_mut();
             if let (Ok(session), Ok(clear)) = (
@@ -207,7 +207,7 @@ async fn verify_factor(
     now: i64,
 ) -> Result<bool, String> {
     let input = input.trim();
-    let repository = state.service.repository();
+    let repository = state.service.identity();
     if totp::looks_like_recovery(input) {
         return repository
             .use_recovery_code(&user.id, &totp::recovery_digest(input), now)
@@ -256,7 +256,7 @@ fn challenge_html(state: &AppState, error: Option<&str>) -> String {
 /// The two-factor box on the account page.
 pub(super) async fn account_box(state: &AppState, user: &storage::User, csrf: &str) -> String {
     let csrf = escape_html(csrf);
-    let record = match state.service.repository().get_totp(&user.id).await {
+    let record = match state.service.identity().get_totp(&user.id).await {
         Ok(record) => record,
         Err(error) => return ui::notice(&format!("Two-factor status is unavailable: {error}")),
     };
@@ -277,7 +277,7 @@ pub(super) async fn account_box(state: &AppState, user: &storage::User, csrf: &s
             };
             let pending = state
                 .service
-                .repository()
+                .identity()
                 .get_totp(&user.id)
                 .await
                 .ok()
@@ -360,7 +360,7 @@ pub(super) async fn setup(
     };
     match state
         .service
-        .repository()
+        .identity()
         .store_totp_pending(&session.user_id, &sealed, auth::now_unix())
         .await
     {
@@ -393,7 +393,7 @@ pub(super) async fn confirm(
         )
         .await;
     };
-    let repository = state.service.repository();
+    let repository = state.service.identity();
     let record = match repository.get_totp(&session.user_id).await {
         Ok(Some(record)) if !record.confirmed => record,
         Ok(_) => return account_error(&state, &session, "Start set-up again.").await,
@@ -443,7 +443,7 @@ pub(super) async fn disable(
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let repository = state.service.repository();
+    let repository = state.service.identity();
     let user = match repository.get_user_by_id(&session.user_id).await {
         Ok(Some(user)) => user,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),

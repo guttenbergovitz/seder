@@ -36,15 +36,16 @@ tar -xzf "seder-${VERSION}-${TARGET}.tar.gz"
 On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. The check must print `OK`.
 Do not run the binary if it does not.
 
-The archive holds only the `seder` binary. The admin pages are inside it, but two things are
-not:
+The archive holds only the `seder` binary. Both the admin interface and the default
+fallback template for the deprecated public HTML routes (`themes/default/templates/record.html`)
+are embedded inside the binary, so it runs standalone without a `themes/` directory on disk.
+You only need your content model:
 
-- **The public HTML template.** The deprecated server-rendered routes read
-  `themes/default/templates/record.html` from disk on each request. Without the file, those
-  routes return `500`. Either set `ENABLE_PUBLIC_HTML=0`, if your front end serves every public
-  URL, or copy the file from the source tree and set `TEMPLATE_PATH` to it.
 - **Your content model.** Run `seder init` in the project directory. It writes a starter
   `contenttypes.yaml` and a `.env.example`.
+- **Optional custom HTML template.** Set `ENABLE_PUBLIC_HTML=0` when your frontend serves
+  every public URL, or point `TEMPLATE_PATH` at a custom MiniJinja template if you want to
+  override the embedded default.
 
 ## Docker Compose
 

@@ -219,7 +219,7 @@ pub(super) async fn change_own_password(
 
     let user = match state
         .service
-        .repository()
+        .identity()
         .get_user_by_id(&session.user_id)
         .await
     {
@@ -250,7 +250,7 @@ pub(super) async fn change_own_password(
     let now = auth::now_timestamp();
     if let Err(error) = state
         .service
-        .repository()
+        .identity()
         .reset_user_password(&session.user_id, &password_hash, &now)
         .await
     {
@@ -260,9 +260,7 @@ pub(super) async fn change_own_password(
     // Re-issue a fresh session cookie so this browser remains signed in while
     // all other sessions are invalidated.
     let (raw_token, csrf_token) =
-        match auth::create_browser_session(state.service.repository().as_ref(), &session.user_id)
-            .await
-        {
+        match auth::create_browser_session(state.service.identity(), &session.user_id).await {
             Ok(created) => created,
             Err(error) => return internal_error(error),
         };
@@ -308,9 +306,7 @@ pub(super) async fn create_own_token(
         )
         .await;
     }
-    match auth::create_user_api_token(state.service.repository().as_ref(), &session.user_id, name)
-        .await
-    {
+    match auth::create_user_api_token(state.service.identity(), &session.user_id, name).await {
         Ok((_, raw_token)) => {
             render_account_page(
                 &state,
@@ -337,7 +333,7 @@ pub(super) async fn revoke_own_token(
     }
     let owned = match state
         .service
-        .repository()
+        .identity()
         .list_api_tokens(&session.user_id)
         .await
     {
@@ -348,7 +344,7 @@ pub(super) async fn revoke_own_token(
         return StatusCode::NOT_FOUND.into_response();
     }
     let now = auth::now_timestamp();
-    match state.service.repository().revoke_api_token(&id, &now).await {
+    match state.service.identity().revoke_api_token(&id, &now).await {
         Ok(_) => Redirect::to(ACCOUNT_PATH).into_response(),
         Err(error) => internal_error(error),
     }
@@ -364,7 +360,7 @@ pub(super) async fn render_account_page(
 ) -> Response {
     let user = match state
         .service
-        .repository()
+        .identity()
         .get_user_by_id(&session.user_id)
         .await
     {
@@ -374,7 +370,7 @@ pub(super) async fn render_account_page(
     };
     let tokens = match state
         .service
-        .repository()
+        .identity()
         .list_api_tokens(&session.user_id)
         .await
     {
@@ -599,7 +595,7 @@ pub(super) async fn create(
         created_at: now.clone(),
         updated_at: now,
     };
-    match state.service.repository().create_user(&user).await {
+    match state.service.identity().create_user(&user).await {
         Ok(_) => Redirect::to(USERS_PATH).into_response(),
         Err(error) => {
             if let storage::StorageError::Auth(auth_error) = error {
@@ -677,7 +673,7 @@ pub(super) async fn update(
     };
     let active = form.active.as_deref() == Some("true");
     let now = auth::now_timestamp();
-    let repository = state.service.repository();
+    let repository = state.service.identity();
     if let Err(error) = repository.set_user_email(&id, email.as_deref(), &now).await {
         return user_error_response(&state, &session, error).await;
     }
@@ -736,7 +732,7 @@ pub(super) async fn reset_password(
     let now = auth::now_timestamp();
     match state
         .service
-        .repository()
+        .identity()
         .reset_user_password(&id, &password_hash, &now)
         .await
     {
@@ -795,7 +791,7 @@ pub(super) async fn revoke_token(
         return StatusCode::FORBIDDEN.into_response();
     }
     let now = auth::now_timestamp();
-    match state.service.repository().revoke_api_token(&id, &now).await {
+    match state.service.identity().revoke_api_token(&id, &now).await {
         Ok(_) => Redirect::to(USERS_PATH).into_response(),
         Err(error) => internal_error(error),
     }
@@ -809,7 +805,7 @@ async fn render_users_page(
     new_token: Option<&str>,
     status: StatusCode,
 ) -> Response {
-    let users = match state.service.repository().list_users().await {
+    let users = match state.service.identity().list_users().await {
         Ok(users) => users,
         Err(error) => return internal_error(error),
     };

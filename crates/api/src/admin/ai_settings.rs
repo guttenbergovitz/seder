@@ -85,7 +85,7 @@ pub(super) async fn update(
         )
         .await;
     };
-    let (existing, _) = ai::current_settings(state.service.repository().as_ref()).await;
+    let (existing, _) = state.service.ai_settings().await;
     let endpoint = form.endpoint.trim().to_string();
     if provider != AiProvider::Disabled && !endpoint.is_empty() {
         if let Err(message) = ai::checked_endpoint(&endpoint) {
@@ -117,7 +117,7 @@ pub(super) async fn update(
         model,
         api_key,
     };
-    if let Err(error) = ai::save_settings(state.service.repository().as_ref(), &next).await {
+    if let Err(error) = state.service.save_ai_settings(&next).await {
         return internal_error(error);
     }
     let actor = super::actor_name(&state, &session).await;
@@ -176,7 +176,7 @@ pub(super) async fn generate_draft(
         )
             .into_response();
     }
-    let (settings, _) = ai::current_settings(state.service.repository().as_ref()).await;
+    let (settings, _) = state.service.ai_settings().await;
     if !settings.is_enabled() {
         return (
             StatusCode::BAD_REQUEST,
@@ -219,7 +219,7 @@ async fn render_page(
     errors: Option<&[&str]>,
     status: StatusCode,
 ) -> Response {
-    let (settings, locked_by_env) = ai::current_settings(state.service.repository().as_ref()).await;
+    let (settings, locked_by_env) = state.service.ai_settings().await;
     let mut body = String::new();
     if let Some(message) = saved_notice {
         body.push_str(&notice(message));

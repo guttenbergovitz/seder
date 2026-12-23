@@ -856,6 +856,13 @@ impl PostgresRepository {
             .await?;
         client
             .execute(
+                "CREATE INDEX IF NOT EXISTS idx_slug_claims_lookup
+                    ON slug_claims (record_type, field, value, source)",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
                 "INSERT INTO slug_claim_owners (record_type, scope, locale, field, value, record_id)
                  SELECT DISTINCT ON (record_type, scope, locale, field, value)
                     record_type, scope, locale, field, value, record_id

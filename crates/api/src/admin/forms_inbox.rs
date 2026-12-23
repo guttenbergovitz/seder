@@ -66,6 +66,12 @@ pub(super) async fn inbox_page(
         .unwrap_or("all");
     let search_q = query.get("q").map(|s| s.trim()).unwrap_or_default();
     let search_lower = search_q.to_lowercase();
+    let page: usize = query
+        .get("page")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|p| *p >= 1)
+        .unwrap_or(1);
+    const PAGE_SIZE: usize = 25;
 
     let (total, unread) = match state.service.count_form_submissions(&form_key).await {
         Ok(counts) => counts,
@@ -73,23 +79,62 @@ pub(super) async fn inbox_page(
     };
     let read_count = total.saturating_sub(unread);
     let filter_opt = (status_filter != "all").then_some(status_filter);
-    let submissions = match state
-        .service
-        .list_form_submissions(&form_key, filter_opt, 200, 0)
-        .await
-    {
-        Ok(items) => items,
-        Err(error) => return internal_error(error),
+    let (filtered, total_matching, current_page, total_pages) = if search_lower.is_empty() {
+        let scoped_total = match status_filter {
+            "unread" => unread,
+            "read" => read_count,
+            _ => total,
+        };
+        let total_pages = scoped_total.div_ceil(PAGE_SIZE).max(1);
+        let current_page = page.min(total_pages);
+        let offset = (current_page - 1) * PAGE_SIZE;
+        let items = match state
+            .service
+            .list_form_submissions(&form_key, filter_opt, PAGE_SIZE, offset)
+            .await
+        {
+            Ok(items) => items,
+            Err(error) => return internal_error(error),
+        };
+        (items, scoped_total, current_page, total_pages)
+    } else {
+        const SCAN_PAGE: usize = 200;
+        let mut all_matching = Vec::new();
+        let mut scan_offset = 0usize;
+        loop {
+            let batch = match state
+                .service
+                .list_form_submissions(&form_key, filter_opt, SCAN_PAGE, scan_offset)
+                .await
+            {
+                Ok(items) => items,
+                Err(error) => return internal_error(error),
+            };
+            let count = batch.len();
+            for sub in batch {
+                if sub.id.to_lowercase().contains(&search_lower)
+                    || sub.data.to_string().to_lowercase().contains(&search_lower)
+                {
+                    all_matching.push(sub);
+                }
+            }
+            if count < SCAN_PAGE {
+                break;
+            }
+            scan_offset += count;
+        }
+        let total_matching = all_matching.len();
+        let total_pages = total_matching.div_ceil(PAGE_SIZE).max(1);
+        let current_page = page.min(total_pages);
+        let start = (current_page - 1) * PAGE_SIZE;
+        let page_items = all_matching
+            .into_iter()
+            .skip(start)
+            .take(PAGE_SIZE)
+            .collect();
+        (page_items, total_matching, current_page, total_pages)
     };
-
-    let filtered: Vec<_> = submissions
-        .into_iter()
-        .filter(|sub| {
-            search_lower.is_empty()
-                || sub.id.to_lowercase().contains(&search_lower)
-                || sub.data.to_string().to_lowercase().contains(&search_lower)
-        })
-        .collect();
+    let _ = total_matching;
 
     let form_key_html = escape_html(&form_key);
     let csrf = escape_html(&session.csrf_token);
@@ -240,6 +285,38 @@ pub(super) async fn inbox_page(
             &["Submission", "Status", "Submitted", "Action"],
             &rows,
         ));
+        if total_pages > 1 {
+            let page_url = |target: usize| {
+                format!(
+                    "/admin/forms/{form_key_html}?q={}&status={}&page={target}",
+                    escape_html(search_q),
+                    escape_html(status_filter),
+                )
+            };
+            let prev = if current_page > 1 {
+                format!(
+                    "<a class='button button-secondary' href='{}'>Previous</a>",
+                    page_url(current_page - 1)
+                )
+            } else {
+                String::from(
+                    "<span class='button button-secondary' aria-disabled='true'>Previous</span>",
+                )
+            };
+            let next = if current_page < total_pages {
+                format!(
+                    "<a class='button button-secondary' href='{}'>Next</a>",
+                    page_url(current_page + 1)
+                )
+            } else {
+                String::from(
+                    "<span class='button button-secondary' aria-disabled='true'>Next</span>",
+                )
+            };
+            content.push_str(&format!(
+                "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
+            ));
+        }
     }
 
     content.push_str("</section></div>");

@@ -318,10 +318,12 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                         .await?;
                     for entry in entries {
                         let scope = entry.scope.as_str();
+                        let title_folded = crate::fold_search_text(&entry.title);
+                        let body_folded = crate::fold_search_text(&entry.body);
                         transaction
                             .execute(
                                 "INSERT INTO records_search (record_id, scope, locale, record_type, title, body, search_vector)
-                                 VALUES ($1, $2, $3, $4, $5, $6, setweight(to_tsvector('simple', $5), 'A') || setweight(to_tsvector('simple', $6), 'B'))
+                                 VALUES ($1, $2, $3, $4, $5, $6, setweight(to_tsvector('simple', $7), 'A') || setweight(to_tsvector('simple', $8), 'B'))
                                  ON CONFLICT (record_id, scope, locale) DO UPDATE SET
                                     record_type = EXCLUDED.record_type,
                                     title = EXCLUDED.title,
@@ -334,6 +336,8 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                                     &entry.record_type,
                                     &entry.title,
                                     &entry.body,
+                                    &title_folded,
+                                    &body_folded,
                                 ],
                             )
                             .await?;

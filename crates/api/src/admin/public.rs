@@ -86,6 +86,17 @@ pub(super) async fn public_record(
     response
 }
 
+/// Embedded fallback for the default record template so a standalone `seder` binary
+/// without a `themes/` directory on disk renders deprecated public HTML routes cleanly
+/// (`seder-5lw`).
+const EMBEDDED_DEFAULT_TEMPLATE: &str =
+    include_str!("../../../../themes/default/templates/record.html");
+
+fn is_default_template_path(path: &std::path::Path) -> bool {
+    path == std::path::Path::new("./themes/default/templates/record.html")
+        || path == std::path::Path::new("themes/default/templates/record.html")
+}
+
 pub(super) async fn render_template(
     state: &AppState,
     record: &storage::Record,
@@ -93,6 +104,12 @@ pub(super) async fn render_template(
 ) -> Response {
     let source = match tokio::fs::read_to_string(&state.template_path).await {
         Ok(source) => source,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && is_default_template_path(&state.template_path) =>
+        {
+            EMBEDDED_DEFAULT_TEMPLATE.to_owned()
+        }
         Err(error) => {
             eprintln!(
                 "failed to read template {}: {error}",

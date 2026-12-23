@@ -161,6 +161,38 @@ impl crate::ContentRepository for PostgresRepository {
         }
     }
 
+    async fn read_batch(&self, ids: &[String]) -> StorageResult<HashMap<String, Record>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query(
+                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by
+                 FROM records
+                 WHERE deleted_at IS NULL AND id = ANY($1)",
+                &[&ids],
+            )
+            .await?;
+        let mut found = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let data_json: String = row.get(2);
+            let record = Record {
+                id: row.get(0),
+                record_type: row.get(1),
+                data: serde_json::from_str(&data_json)?,
+                created_at: row.get(3),
+                updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
+                created_by: row.get(8),
+            };
+            found.insert(record.id.clone(), record);
+        }
+        Ok(found)
+    }
+
     async fn update_record(&self, command: UpdateRecordCommand<'_>) -> StorageResult<Record> {
         let UpdateRecordCommand {
             id,
@@ -1092,6 +1124,171 @@ impl crate::ContentRepository for PostgresRepository {
         .transpose()
     }
 
+    async fn read_published_batch(&self, ids: &[String]) -> StorageResult<HashMap<String, Record>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query(
+                "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
+                 FROM records r JOIN record_revisions v
+                   ON v.record_id = r.id AND v.revision = r.published_revision
+                 WHERE r.deleted_at IS NULL AND r.id = ANY($1)",
+                &[&ids],
+            )
+            .await?;
+        let mut found = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let data: String = row.get(2);
+            let record = Record {
+                id: row.get(0),
+                record_type: row.get(1),
+                data: serde_json::from_str(&data)?,
+                created_at: row.get(3),
+                updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
+                created_by: row.get(8),
+            };
+            found.insert(record.id.clone(), record);
+        }
+        Ok(found)
+    }
+
+    async fn find_record_ids_by_slug_claim(
+        &self,
+        record_type: &str,
+        field: &str,
+        value: &str,
+        source: crate::ClaimSource,
+    ) -> StorageResult<Vec<String>> {
+        let source = source.as_str();
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query(
+                "SELECT DISTINCT c.record_id
+                 FROM slug_claims c
+                 JOIN records r ON r.id = c.record_id
+                 WHERE c.record_type = $1
+                   AND c.field = $2
+                   AND c.value = $3
+                   AND c.source = $4
+                   AND r.deleted_at IS NULL
+                 ORDER BY c.record_id",
+                &[&record_type, &field, &value, &source],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn collection_dashboard_stats(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+    ) -> StorageResult<HashMap<String, crate::CollectionDashboardStats>> {
+        if record_types.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.pool.get().await?;
+        let rows = if let Some(owner) = created_by {
+            conn.query(
+                "SELECT type,
+                        COUNT(*)::bigint,
+                        COALESCE(SUM(CASE WHEN published_revision IS NOT NULL AND published_revision = revision THEN 1 ELSE 0 END), 0)::bigint,
+                        COALESCE(SUM(CASE WHEN published_revision IS NULL OR published_revision != revision THEN 1 ELSE 0 END), 0)::bigint,
+                        COALESCE(SUM(CASE WHEN publish_at IS NOT NULL OR unpublish_at IS NOT NULL THEN 1 ELSE 0 END), 0)::bigint
+                 FROM records
+                 WHERE deleted_at IS NULL AND type = ANY($1) AND created_by = $2
+                 GROUP BY type",
+                &[&record_types, &owner],
+            )
+            .await?
+        } else {
+            conn.query(
+                "SELECT type,
+                        COUNT(*)::bigint,
+                        COALESCE(SUM(CASE WHEN published_revision IS NOT NULL AND published_revision = revision THEN 1 ELSE 0 END), 0)::bigint,
+                        COALESCE(SUM(CASE WHEN published_revision IS NULL OR published_revision != revision THEN 1 ELSE 0 END), 0)::bigint,
+                        COALESCE(SUM(CASE WHEN publish_at IS NOT NULL OR unpublish_at IS NOT NULL THEN 1 ELSE 0 END), 0)::bigint
+                 FROM records
+                 WHERE deleted_at IS NULL AND type = ANY($1)
+                 GROUP BY type",
+                &[&record_types],
+            )
+            .await?
+        };
+        let mut stats = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let rt: String = row.get(0);
+            let total: i64 = row.get(1);
+            let published: i64 = row.get(2);
+            let pending: i64 = row.get(3);
+            let scheduled: i64 = row.get(4);
+            stats.insert(
+                rt,
+                crate::CollectionDashboardStats {
+                    total: usize::try_from(total).unwrap_or(0),
+                    published: usize::try_from(published).unwrap_or(0),
+                    pending: usize::try_from(pending).unwrap_or(0),
+                    scheduled: usize::try_from(scheduled).unwrap_or(0),
+                },
+            );
+        }
+        Ok(stats)
+    }
+
+    async fn recent_dashboard_records(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+        pending_only: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<Record>> {
+        if record_types.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.pool.get().await?;
+        let mut sql = String::from(
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by
+             FROM records
+             WHERE deleted_at IS NULL AND type = ANY($1)",
+        );
+        let rows = if let Some(owner) = created_by {
+            sql.push_str(" AND created_by = $2");
+            if pending_only {
+                sql.push_str(" AND (published_revision IS NULL OR published_revision != revision)");
+            }
+            sql.push_str(" ORDER BY updated_at DESC, id ASC LIMIT $3");
+            conn.query(&sql, &[&record_types, &owner, &limit_i64])
+                .await?
+        } else {
+            if pending_only {
+                sql.push_str(" AND (published_revision IS NULL OR published_revision != revision)");
+            }
+            sql.push_str(" ORDER BY updated_at DESC, id ASC LIMIT $2");
+            conn.query(&sql, &[&record_types, &limit_i64]).await?
+        };
+        rows.into_iter()
+            .map(|row| {
+                let data_json: String = row.get(2);
+                Ok(Record {
+                    id: row.get(0),
+                    record_type: row.get(1),
+                    data: serde_json::from_str(&data_json)?,
+                    created_at: row.get(3),
+                    updated_at: row.get(4),
+                    locale: row.get(5),
+                    base_id: row.get(6),
+                    revision: i64::from(row.get::<_, i32>(7)),
+                    created_by: row.get(8),
+                })
+            })
+            .collect()
+    }
+
     async fn list_published(
         &self,
         record_type: &str,
@@ -1322,6 +1519,35 @@ impl crate::ContentRepository for PostgresRepository {
             )
             .await?;
         rows.into_iter().map(translation_from_pg_row).collect()
+    }
+
+    async fn list_translations_batch(
+        &self,
+        record_ids: &[String],
+    ) -> StorageResult<HashMap<String, Vec<RecordTranslation>>> {
+        if record_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
+                 FROM record_translations
+                 WHERE record_id = ANY($1)
+                 ORDER BY record_id, locale",
+                &[&record_ids],
+            )
+            .await?;
+        let mut grouped: HashMap<String, Vec<RecordTranslation>> =
+            HashMap::with_capacity(record_ids.len());
+        for row in rows {
+            let translation = translation_from_pg_row(row)?;
+            grouped
+                .entry(translation.record_id.clone())
+                .or_default()
+                .push(translation);
+        }
+        Ok(grouped)
     }
 
     async fn get_translation(

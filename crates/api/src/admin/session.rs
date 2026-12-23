@@ -9,7 +9,7 @@ pub(super) struct LoginForm {
 }
 
 pub(super) async fn require_authentication(
-    State(repository): State<Arc<dyn storage::Repository>>,
+    State(service): State<Arc<application::ContentService>>,
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
@@ -17,7 +17,11 @@ pub(super) async fn require_authentication(
         return Redirect::to("/admin/login").into_response();
     };
     let token_hash = auth::hash_token(&token);
-    let found = match repository.get_session(&token_hash, auth::now_unix()).await {
+    let found = match service
+        .identity()
+        .get_session(&token_hash, auth::now_unix())
+        .await
+    {
         Ok(found) => found,
         Err(error) => return internal_error(error),
     };
@@ -184,7 +188,7 @@ pub(super) async fn login(
         return response;
     }
 
-    let repository = state.service.repository();
+    let repository = state.service.identity();
     let user_count = match repository.count_users().await {
         Ok(count) => count,
         Err(error) => return internal_error(error),
@@ -192,7 +196,7 @@ pub(super) async fn login(
     if user_count == 0 {
         if let Some(credentials) = state.admin_credentials.as_ref() {
             if let Err(error) = auth::bootstrap_initial_admin(
-                repository.as_ref(),
+                repository,
                 &credentials.username,
                 &credentials.password_hash,
             )
@@ -241,7 +245,7 @@ pub(super) async fn login(
         )
             .into_response();
     };
-    match second_factor::requires_second_factor(repository.as_ref(), &user.id).await {
+    match second_factor::requires_second_factor(repository, &user.id).await {
         Ok(true) => {
             // The password is right; the rate limit clears only when the second factor passes.
             return match second_factor::begin_challenge(&state, &user.id).await {
@@ -253,7 +257,7 @@ pub(super) async fn login(
         Err(error) => return internal_error(error),
     }
     limiter.clear_user(&user_key);
-    let (token, _) = match auth::create_browser_session(repository.as_ref(), &user.id).await {
+    let (token, _) = match auth::create_browser_session(repository, &user.id).await {
         Ok(tokens) => tokens,
         Err(error) => return internal_error(error),
     };
@@ -277,7 +281,7 @@ pub(super) async fn logout(
     }
     if let Err(error) = state
         .service
-        .repository()
+        .identity()
         .delete_session(&session.token_hash)
         .await
     {

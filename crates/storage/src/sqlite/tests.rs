@@ -1605,4 +1605,78 @@ mod restore_tests {
         assert!(!wal.exists(), "the old database's WAL survived the restore");
         assert_eq!(value_in(&target), "restored");
     }
+
+    #[tokio::test]
+    async fn sqlite_search_upsert_is_transactional_when_insert_fails() {
+        use crate::sqlite::SqliteRepository;
+        use crate::{SearchRepository, SearchScope};
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        repo.upsert_search_document(
+            "rec-tx",
+            "articles",
+            SearchScope::Published,
+            "",
+            "Original Search Title",
+            "originaltxbody",
+        )
+        .await
+        .unwrap();
+
+        // Inject a failure on the FTS5 content shadow table so DELETE runs and INSERT fails.
+        {
+            let conn = repo.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_fts_insert
+                 BEFORE INSERT ON records_fts_content
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected fts insert failure');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let err = repo
+            .upsert_search_document(
+                "rec-tx",
+                "articles",
+                SearchScope::Published,
+                "",
+                "Replacement Title",
+                "replacementtxbody",
+            )
+            .await
+            .expect_err("injected insert error must surface");
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("injected") || msg.contains("constraint"),
+            "unexpected error: {err}"
+        );
+
+        {
+            let conn = repo.conn.lock().unwrap();
+            conn.execute_batch("DROP TRIGGER fail_fts_insert;").unwrap();
+        }
+
+        // The previous search index row must survive untouched because DELETE+INSERT rolled back.
+        let hits = repo
+            .search_documents(
+                "originaltxbody",
+                Some("articles"),
+                None,
+                SearchScope::Published,
+                false,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "rec-tx");
+    }
+
+    #[tokio::test]
+    async fn epic7_scale_and_batch_storage_parity() {
+        use crate::sqlite::SqliteRepository;
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::parity_tests::verify_epic7_scale_and_batch_storage(&repo).await;
+    }
 }

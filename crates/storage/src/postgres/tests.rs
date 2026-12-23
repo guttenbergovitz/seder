@@ -1088,4 +1088,11 @@ mod core_tests {
         let repo = test_repo().await;
         crate::parity_tests::verify_auth_lifecycle(&repo).await;
     }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn epic7_scale_and_batch_storage_parity() {
+        let repo = test_repo().await;
+        crate::parity_tests::verify_epic7_scale_and_batch_storage(&repo).await;
+    }
 }

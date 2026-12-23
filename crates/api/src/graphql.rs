@@ -636,7 +636,7 @@ async fn resolve_audit_actor(
             return (actor.user_id.clone(), username);
         }
         if let Some(user_id) = actor.user_id.as_deref() {
-            if let Ok(Some(user)) = service.repository().get_user_by_id(user_id).await {
+            if let Ok(Some(user)) = service.identity().get_user_by_id(user_id).await {
                 return (Some(user.id), user.username);
             }
             return (Some(user_id.to_owned()), user_id.to_owned());

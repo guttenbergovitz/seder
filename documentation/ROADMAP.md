@@ -300,6 +300,22 @@ are implemented.
   media upload webhook emission, duplicate translation publish guards, startup
   unresolved-secret errors, HMAC-SHA256 form `webhook_secret` signing, and
   deterministic SMTP `Message-ID`s (`seder-59k.15`–`.24`).
+- **Implemented (Scale, Queries, Search Parity & Clean Service Boundaries — Epic 7, `seder-4os`, `seder-5lw`):**
+  indexed O(log N) slug lookup via `slug_claims` (`idx_slug_claims_lookup` +
+  `find_record_ids_by_slug_claim`) with exact value verification (`seder-4os.4`);
+  storage-level dashboard aggregates (`collection_dashboard_stats`,
+  `recent_dashboard_records`) replacing per-collection 200-row scans (`seder-4os.3`);
+  removed silent `2000`/`1000`/`200` caps in Admin record lists, navigation pane,
+  and Forms Inbox pagination (`seder-4os.2`); batched storage and application reads
+  (`read_batch`, `read_published_batch`, `list_translations_batch`,
+  `public_record_views_localized_batch`, `expand_rest_records_batch`) giving
+  constant query counts for 100-record pages with `?expand=` and localisation
+  (`seder-4os.5`); shared Unicode NFD + Latin-stroke (`ł`/`đ`/`ø`/`ß`) search
+  folding across SQLite FTS5 and PostgreSQL `tsvector` with documented rank
+  tiebreaker contract (`seder-4os.6`, `.7`) and transactional SQLite FTS upserts
+  (`seder-4os.8`); removed public `ContentService::repository()` enforced by
+  `crates/api/tests/architecture.rs` (`seder-4os.10`, `.11`); and embedded the
+  default public HTML template fallback for standalone binaries (`seder-5lw`).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 

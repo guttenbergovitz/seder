@@ -416,6 +416,17 @@ response's `meta` gives `limit`, `offset` and `has_next`, which is true when ano
 page follows. Only published records are indexed. Search reads only fields marked
 `searchable`. A query with more than 12 terms is refused with `400`; it is not cut short.
 
+**Diacritics and ranking contract:**
+
+- Both SQLite FTS5 and PostgreSQL `tsvector` fold Unicode text with the same
+  diacritic-insensitive normaliser (Unicode NFD combining-mark removal plus non-decomposing
+  Latin letters such as Polish `ł`/`Ł`, `đ`/`Đ`, `ø`/`Ø`, and `ß` → `ss`), so accented
+  and plain queries — including prefix matches — return identical results on both backends.
+- Higher `rank` values always indicate a better match (title matches are weighted higher
+  than body matches on both backends). Equal ranks always break ties deterministically by
+  `record_id ASC, locale ASC`. Absolute `rank` numbers are backend-specific and should only
+  be compared within one response.
+
 ## Forms
 
 | Request | Returns |
