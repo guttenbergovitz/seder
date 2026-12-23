@@ -1095,4 +1095,74 @@ mod core_tests {
         let repo = test_repo().await;
         crate::parity_tests::verify_epic7_scale_and_batch_storage(&repo).await;
     }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn epic5_storage_retention_bigint_and_malformed_deleted_at_parity() {
+        let repo = test_repo().await;
+        crate::parity_tests::verify_epic5_storage_and_retention(&repo).await;
+
+        // `5.3e`: malformed `deleted_at` must not raise 22P02 in `list_trashed` or block purge.
+        let rec = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({ "title": "Bad Trash Time" }),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        {
+            let client = repo.pool.get().await.unwrap();
+            client
+                .execute(
+                    "UPDATE records SET deleted_at = 'not-a-timestamp' WHERE id = $1",
+                    &[&rec.id],
+                )
+                .await
+                .unwrap();
+        }
+        let trashed = repo.list_trashed(Some("articles"), 10, 0).await.unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].record.id, rec.id);
+        assert!(repo.purge_trashed(&rec.id).await.unwrap());
+
+        // `5.3f`: BIGINT revisions beyond i32::MAX round-trip cleanly on PostgreSQL.
+        let big_rev: i64 = i64::from(i32::MAX) + 42;
+        let high = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: json!({ "title": "High Rev" }),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        {
+            let client = repo.pool.get().await.unwrap();
+            client
+                .execute(
+                    "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                     VALUES ($1, $2, '{\"title\":\"High Rev\"}', '100')",
+                    &[&high.id, &big_rev],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "UPDATE records SET revision = $2, published_revision = $2 WHERE id = $1",
+                    &[&high.id, &big_rev],
+                )
+                .await
+                .unwrap();
+        }
+        let fetched = repo.read(&high.id).await.unwrap().unwrap();
+        assert_eq!(fetched.revision, big_rev);
+        let pub_fetched = repo.read_published(&high.id).await.unwrap().unwrap();
+        assert_eq!(pub_fetched.revision, big_rev);
+        let rev_row = repo.get_revision(&high.id, big_rev).await.unwrap().unwrap();
+        assert_eq!(rev_row.revision, big_rev);
+    }
 }

@@ -427,6 +427,7 @@ impl crate::IdentityRepository for PostgresRepository {
     async fn confirm_totp(
         &self,
         user_id: &str,
+        expected_secret: &str,
         step: i64,
         recovery_hashes: &[String],
     ) -> StorageResult<bool> {
@@ -435,8 +436,8 @@ impl crate::IdentityRepository for PostgresRepository {
         let changed = tx
             .execute(
                 "UPDATE user_totp SET confirmed = TRUE, last_step = $2
-                 WHERE user_id = $1 AND confirmed = FALSE",
-                &[&user_id, &step],
+                 WHERE user_id = $1 AND confirmed = FALSE AND secret = $3",
+                &[&user_id, &step, &expected_secret],
             )
             .await?;
         if changed == 0 {
@@ -786,5 +787,30 @@ impl crate::IdentityRepository for PostgresRepository {
             )
             .await?;
         Ok(changed > 0)
+    }
+
+    async fn purge_expired_sessions(&self, expires_before: i64) -> StorageResult<usize> {
+        let client = self.pool.get().await?;
+        let deleted = client
+            .execute(
+                "DELETE FROM sessions WHERE expires_at <= $1",
+                &[&expires_before],
+            )
+            .await?;
+        Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
+    }
+
+    async fn purge_revoked_api_tokens(&self, revoked_before: i64) -> StorageResult<usize> {
+        let client = self.pool.get().await?;
+        let deleted = client
+            .execute(
+                "DELETE FROM api_tokens
+                 WHERE revoked_at IS NOT NULL
+                   AND revoked_at ~ '^[0-9]+$'
+                   AND revoked_at::BIGINT < $1",
+                &[&revoked_before],
+            )
+            .await?;
+        Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
     }
 }

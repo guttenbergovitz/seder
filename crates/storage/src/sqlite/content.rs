@@ -493,7 +493,8 @@ impl crate::ContentRepository for SqliteRepository {
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let mut statement = conn.prepare(&format!(
                 "{TRASH_SELECT} WHERE deleted_at IS NOT NULL AND (?1 IS NULL OR type = ?1)
-                 ORDER BY CAST(deleted_at AS INTEGER) DESC, id LIMIT ?2 OFFSET ?3"
+                 ORDER BY CASE WHEN deleted_at != '' AND deleted_at NOT GLOB '*[^0-9]*'
+                               THEN CAST(deleted_at AS INTEGER) ELSE 0 END DESC, id ASC LIMIT ?2 OFFSET ?3"
             ))?;
             let rows =
                 statement.query_map(params![record_type, limit, offset], trashed_from_row)?;

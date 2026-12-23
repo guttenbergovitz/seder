@@ -84,8 +84,13 @@ impl crate::ContentRepository for PostgresRepository {
             .start()
             .await?;
         if singleton {
+            // Narrow per-type transaction-scoped advisory lock avoids serialising writers
+            // on unrelated collections (`seder-l58.14`).
             transaction
-                .execute("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE", &[])
+                .execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('seder:singleton:' || $1)::bigint)",
+                    &[&record.record_type],
+                )
                 .await?;
             let exists: bool = transaction
                 .query_one(
@@ -153,7 +158,7 @@ impl crate::ContentRepository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
-                revision: i64::from(row.get::<_, i32>(7)),
+                revision: row.get(7),
                 created_by: row.get(8),
             }))
         } else {
@@ -185,7 +190,7 @@ impl crate::ContentRepository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
-                revision: i64::from(row.get::<_, i32>(7)),
+                revision: row.get(7),
                 created_by: row.get(8),
             };
             found.insert(record.id.clone(), record);
@@ -213,9 +218,13 @@ impl crate::ContentRepository for PostgresRepository {
             .start()
             .await?;
         if let Some(parent) = parent {
-            // Take the table lock before reference checks or row locks.
+            // Narrow per-vocabulary transaction-scoped advisory lock avoids serialising
+            // writers on unrelated collections (`seder-l58.14`).
             transaction
-                .execute("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE", &[])
+                .execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('seder:hierarchy:' || $1)::bigint)",
+                    &[&parent.vocabulary],
+                )
                 .await?;
             let rows = transaction
                 .query(
@@ -235,7 +244,7 @@ impl crate::ContentRepository for PostgresRepository {
             .await?
             .ok_or("Document not found")?;
         let record_type: String = row.get(0);
-        let current_revision = i64::from(row.get::<_, i32>(1));
+        let current_revision: i64 = row.get(1);
         if let Some(expected) = expected_revision {
             if current_revision != expected {
                 return Err(StorageError::from(RevisionConflict {
@@ -244,7 +253,7 @@ impl crate::ContentRepository for PostgresRepository {
                 }));
             }
         }
-        let next_revision: i32 = transaction
+        let next_revision: i64 = transaction
             .query_one(
                 "SELECT MAX(revision) + 1 FROM record_revisions WHERE record_id = $1",
                 &[&id],
@@ -269,13 +278,7 @@ impl crate::ContentRepository for PostgresRepository {
             write_slug_claims(&transaction, id, "record", None, "draft", claims).await?;
         }
         if let Some(event) = audit {
-            insert_audit_event(
-                &transaction,
-                event,
-                Some(id),
-                Some(i64::from(next_revision)),
-            )
-            .await?;
+            insert_audit_event(&transaction, event, Some(id), Some(next_revision)).await?;
         }
         transaction.commit().await?;
 
@@ -285,7 +288,7 @@ impl crate::ContentRepository for PostgresRepository {
             data: record.data.clone(),
             created_at: String::new(),
             updated_at: now,
-            revision: i64::from(next_revision),
+            revision: next_revision,
             locale: None,
             base_id: None,
             created_by: None,
@@ -434,9 +437,6 @@ impl crate::ContentRepository for PostgresRepository {
             .start()
             .await?;
         if singleton {
-            transaction
-                .execute("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE", &[])
-                .await?;
             let Some(row) = transaction
                 .query_opt(
                     "SELECT type FROM records WHERE id = $1 AND deleted_at IS NOT NULL",
@@ -447,6 +447,14 @@ impl crate::ContentRepository for PostgresRepository {
                 return Ok(false);
             };
             let record_type: String = row.get(0);
+            // Narrow per-type transaction-scoped advisory lock avoids serialising writers
+            // on unrelated collections (`seder-l58.14`).
+            transaction
+                .execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('seder:singleton:' || $1)::bigint)",
+                    &[&record_type],
+                )
+                .await?;
             let exists: bool = transaction
                 .query_one(
                     "SELECT EXISTS(SELECT 1 FROM records WHERE type = $1 AND deleted_at IS NULL)",
@@ -492,14 +500,16 @@ impl crate::ContentRepository for PostgresRepository {
     ) -> StorageResult<Vec<TrashedRecord>> {
         let conn = self.pool.get().await?;
         let rows = conn
-            .query(
-                &format!(
-                    "{TRASH_SELECT} WHERE deleted_at IS NOT NULL AND ($1::TEXT IS NULL OR type = $1)
-                     ORDER BY CAST(deleted_at AS BIGINT) DESC, id LIMIT $2 OFFSET $3"
-                ),
-                &[&record_type, &(limit as i64), &(offset as i64)],
-            )
-            .await?;
+                .query(
+                    &format!(
+                        "{TRASH_SELECT} WHERE deleted_at IS NOT NULL AND ($1::TEXT IS NULL OR type = $1)
+                         ORDER BY CASE WHEN deleted_at ~ '^[0-9]+$' THEN deleted_at::BIGINT ELSE 0 END DESC,
+                                  id COLLATE \"C\" ASC
+                         LIMIT $2 OFFSET $3"
+                    ),
+                    &[&record_type, &(limit as i64), &(offset as i64)],
+                )
+                .await?;
         Ok(rows
             .iter()
             .map(trashed_from_row)
@@ -519,7 +529,7 @@ impl crate::ContentRepository for PostgresRepository {
             let status: String = row.get(2);
             ReviewState {
                 record_id: row.get(0),
-                revision: row.get::<_, i32>(1) as i64,
+                revision: row.get(1),
                 status: ReviewStatus::parse(&status).unwrap_or(ReviewStatus::InReview),
                 requested_by: row.get(3),
                 decided_by: row.get(4),
@@ -540,7 +550,7 @@ impl crate::ContentRepository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let revision = review.revision as i32;
+        let revision = review.revision;
         let status = review.status.as_str();
         let changed = transaction
             .execute(
@@ -580,7 +590,7 @@ impl crate::ContentRepository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let revision = review.revision as i32;
+        let revision = review.revision;
         let status = review.status.as_str();
         let changed = match expected {
             None => {
@@ -603,7 +613,7 @@ impl crate::ContentRepository for PostgresRepository {
                     .await?
             }
             Some(expected) => {
-                let expected_revision = expected.revision as i32;
+                let expected_revision = expected.revision;
                 let expected_status = expected.status.as_str();
                 transaction
                     .execute(
@@ -647,7 +657,7 @@ impl crate::ContentRepository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let revision = review.revision as i32;
+        let revision = review.revision;
         let status = review.status.as_str();
         transaction
             .execute(
@@ -750,8 +760,8 @@ impl crate::ContentRepository for PostgresRepository {
             )
             .await?;
         if let Some(row) = current_state {
-            let current_rev = i64::from(row.get::<_, i32>(0));
-            let pub_rev = row.get::<_, Option<i32>>(1).map(i64::from);
+            let current_rev: i64 = row.get(0);
+            let pub_rev: Option<i64> = row.get(1);
             if pub_rev == Some(current_rev) && expected.is_none_or(|exp| exp == current_rev) {
                 if let Some(idem) = idempotency {
                     complete_idempotency_in(&transaction, idem, None).await?;
@@ -824,11 +834,11 @@ impl crate::ContentRepository for PostgresRepository {
                 &[&id],
             )
             .await?
-            .and_then(|row| row.get::<_, Option<i32>>(0));
+            .and_then(|row| row.get::<_, Option<i64>>(0));
         let Some(revision) = revision else {
             return Ok(false);
         };
-        if expected.is_some_and(|expected| expected != i64::from(revision)) {
+        if expected.is_some_and(|expected| expected != revision) {
             return Ok(false);
         }
         let changed = transaction
@@ -879,20 +889,20 @@ impl crate::ContentRepository for PostgresRepository {
         Ok(rows
             .into_iter()
             .map(|row| {
-                let revision: i32 = row.get(1);
-                let published: Option<i32> = row.get(2);
+                let revision: i64 = row.get(1);
+                let published: Option<i64> = row.get(2);
                 (
                     row.get(0),
                     Publication::new(
-                        revision.into(),
-                        published.map(i64::from),
+                        revision,
+                        published,
                         row.get(3),
                         row.get(4),
                         Schedule {
                             version: row.get(5),
                             publish_at: row.get(6),
                             unpublish_at: row.get(7),
-                            revision: row.get::<_, Option<i32>>(8).map(i64::from),
+                            revision: row.get(8),
                             error: row.get(9),
                         },
                     ),
@@ -989,7 +999,7 @@ impl crate::ContentRepository for PostgresRepository {
                     record_type: row.get(2),
                     data: raw.as_deref().map(serde_json::from_str).transpose()?,
                     expires: row.get(4),
-                    revision: row.get::<_, Option<i32>>(5).map(i64::from),
+                    revision: row.get(5),
                 })
             })
             .collect()
@@ -1035,11 +1045,7 @@ impl crate::ContentRepository for PostgresRepository {
                     .query_opt(
                         "SELECT 1 FROM record_reviews
                          WHERE record_id = $1 AND revision = $2 AND status = 'approved' FOR SHARE",
-                        &[
-                            &due.id,
-                            &due.revision
-                                .and_then(|revision| i32::try_from(revision).ok()),
-                        ],
+                        &[&due.id, &due.revision],
                     )
                     .await?
                     .is_some();
@@ -1117,7 +1123,7 @@ impl crate::ContentRepository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
-                revision: i64::from(row.get::<_, i32>(7)),
+                revision: row.get(7),
                 created_by: row.get(8),
             })
         })
@@ -1149,7 +1155,7 @@ impl crate::ContentRepository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
-                revision: i64::from(row.get::<_, i32>(7)),
+                revision: row.get(7),
                 created_by: row.get(8),
             };
             found.insert(record.id.clone(), record);
@@ -1282,7 +1288,7 @@ impl crate::ContentRepository for PostgresRepository {
                     updated_at: row.get(4),
                     locale: row.get(5),
                     base_id: row.get(6),
-                    revision: i64::from(row.get::<_, i32>(7)),
+                    revision: row.get(7),
                     created_by: row.get(8),
                 })
             })
@@ -1301,7 +1307,7 @@ impl crate::ContentRepository for PostgresRepository {
                 "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
-             WHERE r.type = $1 AND r.deleted_at IS NULL ORDER BY r.id LIMIT $2 OFFSET $3",
+             WHERE r.type = $1 AND r.deleted_at IS NULL ORDER BY r.id COLLATE \"C\" LIMIT $2 OFFSET $3",
                 &[&record_type, &(limit as i64), &(offset as i64)],
             )
             .await?;
@@ -1316,7 +1322,7 @@ impl crate::ContentRepository for PostgresRepository {
                     updated_at: row.get(4),
                     locale: row.get(5),
                     base_id: row.get(6),
-                    revision: i64::from(row.get::<_, i32>(7)),
+                    revision: row.get(7),
                     created_by: row.get(8),
                 })
             })
@@ -1372,7 +1378,7 @@ impl crate::ContentRepository for PostgresRepository {
             ));
         }
         match &select.sort {
-            None => sql.push_str(" ORDER BY r.id ASC"),
+            None => sql.push_str(" ORDER BY r.id COLLATE \"C\" ASC"),
             Some(sort) => {
                 let key = bind(&mut args, sort.field.clone());
                 let text = format!("(v.data::jsonb ->> {key}::text)");
@@ -1389,7 +1395,7 @@ impl crate::ContentRepository for PostgresRepository {
                 };
                 let direction = if sort.ascending { "ASC" } else { "DESC" };
                 sql.push_str(&format!(
-                    " ORDER BY ({value} IS NOT NULL) {direction}, {value} {direction}, r.id ASC"
+                    " ORDER BY ({value} IS NOT NULL) {direction}, {value} {direction}, r.id COLLATE \"C\" ASC"
                 ));
             }
         }
@@ -1413,7 +1419,7 @@ impl crate::ContentRepository for PostgresRepository {
                     updated_at: row.get(4),
                     locale: row.get(5),
                     base_id: row.get(6),
-                    revision: i64::from(row.get::<_, i32>(7)),
+                    revision: row.get(7),
                     created_by: row.get(8),
                 })
             })
@@ -1428,7 +1434,7 @@ impl crate::ContentRepository for PostgresRepository {
     ) -> StorageResult<Vec<Record>> {
         let conn = self.pool.get().await?;
         let rows = conn.query(
-            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 AND deleted_at IS NULL ORDER BY id LIMIT $2 OFFSET $3",
+            "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 AND deleted_at IS NULL ORDER BY id COLLATE \"C\" LIMIT $2 OFFSET $3",
             &[&record_type, &(limit as i64), &(offset as i64)],
         ).await?;
 
@@ -1443,7 +1449,7 @@ impl crate::ContentRepository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
-                revision: i64::from(row.get::<_, i32>(7)),
+                revision: row.get(7),
                 created_by: row.get(8),
             });
         }
@@ -1457,7 +1463,6 @@ impl crate::ContentRepository for PostgresRepository {
         revision: i64,
         references: &[RelationReference],
     ) -> StorageResult<()> {
-        let revision = i32::try_from(revision)?;
         let mut client = self.pool.get().await?;
         let transaction = client
             .build_transaction()
@@ -1481,8 +1486,8 @@ impl crate::ContentRepository for PostgresRepository {
         limit: usize,
     ) -> StorageResult<Vec<RevisionRow>> {
         let (after_id, after_revision) = match after {
-            Some((id, revision)) => (id.to_string(), i32::try_from(revision)?),
-            None => (String::new(), -1),
+            Some((id, revision)) => (id.to_string(), revision),
+            None => (String::new(), -1_i64),
         };
         let conn = self.pool.get().await?;
         let rows = conn
@@ -1500,7 +1505,7 @@ impl crate::ContentRepository for PostgresRepository {
                 Ok(RevisionRow {
                     record_id: row.get(0),
                     record_type: row.get(1),
-                    revision: i64::from(row.get::<_, i32>(2)),
+                    revision: row.get(2),
                     data: serde_json::from_str(&data)?,
                 })
             })
@@ -1767,14 +1772,13 @@ impl crate::ContentRepository for PostgresRepository {
         record_id: &str,
         revision: i64,
     ) -> StorageResult<Option<RecordRevision>> {
-        let rev_i32 = i32::try_from(revision).map_err(|_| "revision out of range")?;
         let client = self.pool.get().await?;
         let row = client
             .query_opt(
                 "SELECT record_id, revision, data, created_at
                  FROM record_revisions
                  WHERE record_id = $1 AND revision = $2",
-                &[&record_id, &rev_i32],
+                &[&record_id, &revision],
             )
             .await?;
         row.map(revision_from_pg_row).transpose()
@@ -1824,7 +1828,7 @@ impl crate::ContentRepository for PostgresRepository {
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
             let draft_data_str: String = row.get(2);
-            let draft_revision = i64::from(row.get::<_, i32>(7));
+            let draft_revision: i64 = row.get(7);
             let draft = Record {
                 id: row.get(0),
                 record_type: row.get(1),
@@ -1836,7 +1840,7 @@ impl crate::ContentRepository for PostgresRepository {
                 revision: draft_revision,
                 created_by: row.get(8),
             };
-            let published_revision = row.get::<_, Option<i32>>(9).map(i64::from);
+            let published_revision: Option<i64> = row.get(9);
             let publication = Publication::new(
                 draft.revision,
                 published_revision,
@@ -1846,7 +1850,7 @@ impl crate::ContentRepository for PostgresRepository {
                     version: row.get(12),
                     publish_at: row.get(13),
                     unpublish_at: row.get(14),
-                    revision: row.get::<_, Option<i32>>(15).map(i64::from),
+                    revision: row.get(15),
                     error: row.get(16),
                 },
             );

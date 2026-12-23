@@ -4118,3 +4118,185 @@ pub(crate) async fn verify_epic7_scale_and_batch_storage(repo: &dyn Repository) 
     assert_eq!(translations.get(&target_slug_id).map(Vec::len), Some(1));
     assert!(!translations.contains_key(&all_ids[0]));
 }
+
+/// Verifies deterministic `COLLATE "C"` / binary collation (`Zebra`/`abc`/`ąbc`),
+/// TOTP confirm secret binding (`seder-l58.20`), and retention purges for sessions,
+/// revoked tokens, and audit events (`seder-l58.18`) across SQLite and PostgreSQL.
+pub(crate) async fn verify_epic5_storage_and_retention(repo: &dyn Repository) {
+    use serde_json::json;
+
+    // 1. Deterministic byte-order collation (`seder-l58.11`): `Zebra` < `abc` < `ąbc`.
+    for title in ["ąbc", "abc", "Zebra"] {
+        let rec = repo
+            .create(&CreateRecord {
+                record_type: "collation_items".into(),
+                data: json!({ "title": title }),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        assert!(repo.publish(&rec.id).await.unwrap());
+    }
+    let ordered = repo
+        .list_published_matching(
+            "collation_items",
+            &PublishedSelect {
+                equals: Vec::new(),
+                contains: Vec::new(),
+                locale: None,
+                references_to: None,
+                sort: Some(PublishedSort {
+                    field: "title".into(),
+                    ascending: true,
+                    numeric: false,
+                }),
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let titles: Vec<&str> = ordered
+        .iter()
+        .map(|r| r.data["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["Zebra", "abc", "ąbc"],
+        "text sort order must match deterministic binary/C collation on both backends"
+    );
+
+    // 2. TOTP confirm binds to the verified pending secret (`seder-l58.20`).
+    let user = User {
+        id: "u-epic5".into(),
+        username: "epic5-user".into(),
+        email: None,
+        password_hash: "hash".into(),
+        role: Role::Editor,
+        active: true,
+        created_at: "100".into(),
+        updated_at: "100".into(),
+    };
+    repo.create_user(&user).await.unwrap();
+    assert!(repo
+        .store_totp_pending(&user.id, "sealed-v1", 100)
+        .await
+        .unwrap());
+    // Another tab rotates the pending secret before the first tab calls confirm.
+    assert!(repo
+        .store_totp_pending(&user.id, "sealed-v2", 101)
+        .await
+        .unwrap());
+    assert!(
+        !repo
+            .confirm_totp(&user.id, "sealed-v1", 50, &["rc-1".into()])
+            .await
+            .unwrap(),
+        "confirm_totp must refuse a superseded pending secret"
+    );
+    assert!(
+        repo.confirm_totp(&user.id, "sealed-v2", 50, &["rc-1".into()])
+            .await
+            .unwrap(),
+        "confirm_totp must succeed when expected_secret matches"
+    );
+
+    // 3. Retention purges (`seder-l58.18`): active sessions & tokens survive; old rows purge.
+    repo.create_session(&Session {
+        token_hash: "sess-expired".into(),
+        user_id: user.id.clone(),
+        csrf_token: "c1".into(),
+        expires_at: 100,
+        created_at: 50,
+    })
+    .await
+    .unwrap();
+    repo.create_session(&Session {
+        token_hash: "sess-active".into(),
+        user_id: user.id.clone(),
+        csrf_token: "c2".into(),
+        expires_at: 5_000,
+        created_at: 100,
+    })
+    .await
+    .unwrap();
+    assert_eq!(repo.purge_expired_sessions(500).await.unwrap(), 1);
+    assert!(repo
+        .get_session("sess-expired", 10)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(repo
+        .get_session("sess-active", 500)
+        .await
+        .unwrap()
+        .is_some());
+
+    repo.create_api_token(&ApiToken {
+        id: "tok-active".into(),
+        user_id: user.id.clone(),
+        name: "active".into(),
+        token_hash: "h-active".into(),
+        created_at: "100".into(),
+        revoked_at: None,
+    })
+    .await
+    .unwrap();
+    repo.create_api_token(&ApiToken {
+        id: "tok-revoked-old".into(),
+        user_id: user.id.clone(),
+        name: "old".into(),
+        token_hash: "h-old".into(),
+        created_at: "100".into(),
+        revoked_at: Some("200".into()),
+    })
+    .await
+    .unwrap();
+    repo.create_api_token(&ApiToken {
+        id: "tok-revoked-new".into(),
+        user_id: user.id.clone(),
+        name: "new".into(),
+        token_hash: "h-new".into(),
+        created_at: "100".into(),
+        revoked_at: Some("900".into()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(repo.purge_revoked_api_tokens(500).await.unwrap(), 1);
+    let remaining_tokens = repo.list_api_tokens(&user.id).await.unwrap();
+    let token_ids: Vec<&str> = remaining_tokens.iter().map(|t| t.id.as_str()).collect();
+    assert!(token_ids.contains(&"tok-active"));
+    assert!(token_ids.contains(&"tok-revoked-new"));
+    assert!(!token_ids.contains(&"tok-revoked-old"));
+
+    repo.append_audit_event(&AuditEvent {
+        id: "ev-old".into(),
+        timestamp: "200".into(),
+        actor_id: Some(user.id.clone()),
+        actor_username: "epic5-user".into(),
+        action: "record.created".into(),
+        resource_type: "articles".into(),
+        resource_id: "r1".into(),
+        details: json!({}),
+    })
+    .await
+    .unwrap();
+    repo.append_audit_event(&AuditEvent {
+        id: "ev-new".into(),
+        timestamp: "900".into(),
+        actor_id: Some(user.id.clone()),
+        actor_username: "epic5-user".into(),
+        action: "record.created".into(),
+        resource_type: "articles".into(),
+        resource_id: "r2".into(),
+        details: json!({}),
+    })
+    .await
+    .unwrap();
+    assert_eq!(repo.purge_audit_events(500).await.unwrap(), 1);
+    let remaining_events = repo.list_audit_events(20, 0).await.unwrap();
+    assert_eq!(remaining_events.len(), 1);
+    assert_eq!(remaining_events[0].id, "ev-new");
+}

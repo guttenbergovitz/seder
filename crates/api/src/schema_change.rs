@@ -268,6 +268,41 @@ async fn check_hierarchies(
     Ok(())
 }
 
+/// Strips operator secrets (webhook secrets, form webhook secrets, preview URLs) from any
+/// legacy `schema_definition` / `schema_forms` checkpoint regardless of whether the current
+/// startup check accepts, requires acknowledgement, or refuses (`seder-9nx.22`).
+async fn purge_legacy_checkpoint_secrets(repository: &dyn Repository) -> Result<(), BoxError> {
+    if let Some(raw_def) = repository.get_metadata(DEFINITION_KEY).await? {
+        if let Ok(stored_registry) = serde_json::from_str::<Registry>(&raw_def) {
+            let cleaned_def = evolution::normalised(&stored_registry)?;
+            if raw_def != cleaned_def {
+                repository
+                    .set_metadata(DEFINITION_KEY, &cleaned_def)
+                    .await?;
+            }
+        }
+    }
+    if let Some(raw_forms) = repository.get_metadata(FORMS_KEY).await? {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&raw_forms) {
+            let mut stripped = false;
+            if let Some(forms_map) = parsed.as_object_mut() {
+                for form in forms_map.values_mut() {
+                    if let Some(obj) = form.as_object_mut() {
+                        if obj.remove("webhook_secret").is_some() {
+                            stripped = true;
+                        }
+                    }
+                }
+            }
+            if stripped {
+                let cleaned_forms = serde_json::to_string(&parsed)?;
+                repository.set_metadata(FORMS_KEY, &cleaned_forms).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Applies the startup rules: record the schema when it is safe, otherwise
 /// fail with the report. Returns a report to print for accepted changes.
 pub async fn check(
@@ -276,6 +311,7 @@ pub async fn check(
     schema_yaml: &str,
     acknowledge: bool,
 ) -> Result<Option<String>, BoxError> {
+    purge_legacy_checkpoint_secrets(repository).await?;
     let evaluation = evaluate(repository, registry, schema_yaml).await?;
     let report = match &evaluation.decision {
         Decision::Unchanged => {
@@ -853,6 +889,46 @@ taxonomies:
         assert!(
             !cleaned.contains("top-secret-signing-key"),
             "legacy webhook secret must be purged from schema_definition: {cleaned}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_startup_still_purges_legacy_secrets_from_stored_checkpoint() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        let initial = format!(
+            "{BASE}      extra: {{type: text}}\nwebhooks:\n  - name: deploy\n    url: https://secret.example/hook\n    secret: legacy-secret-on-refused-start\n    events: [record.published]\n"
+        );
+        assert!(start(&repository, &initial, false).await.unwrap().is_none());
+        repository
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: serde_json::json!({"title": "Hello", "extra": "kept"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+
+        // Inject a legacy unnormalised checkpoint containing the secret.
+        let raw_registry = Registry::from_yaml(&initial).unwrap();
+        let raw_with_secret = serde_json::to_string(&raw_registry).unwrap();
+        repository
+            .set_metadata(DEFINITION_KEY, &raw_with_secret)
+            .await
+            .unwrap();
+
+        // Next startup drops `extra` without ACCEPT_SCHEMA_CHANGE=1 -> refused, yet secret is purged!
+        let err = start(&repository, BASE, false).await.unwrap_err();
+        assert!(err.to_string().contains("ACCEPT_SCHEMA_CHANGE=1"), "{err}");
+        let cleaned = repository
+            .get_metadata(DEFINITION_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !cleaned.contains("legacy-secret-on-refused-start"),
+            "legacy secret must be purged even when startup is refused: {cleaned}"
         );
     }
 }

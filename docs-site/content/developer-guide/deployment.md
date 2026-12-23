@@ -78,6 +78,17 @@ user's sessions. It works the same way with PostgreSQL.
 
 ## Running more than one instance
 
+### SQLite single-writer model vs PostgreSQL
+
+Seder's SQLite backend uses an explicit **single-writer WAL model**: one
+process holds a serialised write connection (`PRAGMA journal_mode = WAL`,
+`busy_timeout = 5000ms`, `foreign_keys = ON`) while offline read-only commands
+(`seder verify`, `seder schema-plan`, `seder backup`, `--dry-run`) open
+separate read-only connections without mutating the database. This gives
+sub-millisecond local reads and zero operational overhead for single-instance
+deployments. Move to PostgreSQL when you run more than one server instance or
+expect heavy concurrent write traffic.
+
 Most state lives in the database. Three things do not, and you should plan for
 them:
 

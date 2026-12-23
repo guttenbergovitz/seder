@@ -564,7 +564,7 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                 }
                 Some(row) => {
                     let existing_type: String = row.get(0);
-                    let rev: i32 = row.get(1);
+                    let rev: i64 = row.get(1);
                     let first_pub: Option<String> = row.get(2);
                     if existing_type != item.record_type {
                         return Err(format!(
@@ -605,7 +605,7 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                 None
             };
 
-            let (final_rev, pub_rev): (i32, Option<i32>) =
+            let (final_rev, pub_rev): (i64, Option<i64>) =
                 match (base_revision, item.published, &distinct_pub_json) {
                     (None, true, Some(_)) => (2, Some(1)),
                     (None, true, None) => (1, Some(1)),
@@ -953,7 +953,7 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
-                revision: i64::from(row.get::<_, i32>(7)),
+                revision: row.get(7),
                 created_by: row.get(8),
             });
         }
@@ -979,7 +979,7 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                 updated_at: row.get(4),
                 locale: row.get(5),
                 base_id: row.get(6),
-                revision: i64::from(row.get::<_, i32>(7)),
+                revision: row.get(7),
                 created_by: row.get(8),
             });
         }

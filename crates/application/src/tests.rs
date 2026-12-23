@@ -5310,3 +5310,50 @@ webhooks:
     );
     let _ = std::fs::remove_dir_all(&media_dir);
 }
+
+/// Regression test (`seder-a7k`): `create_draft` with auto-generated slugs must scale
+/// linearly (using indexed `slug_claims` lookups) instead of scanning the entire collection
+/// quadratically.
+#[tokio::test]
+async fn create_draft_scales_linearly_with_generated_slugs() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+      slug: { type: slug, uses: title }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, repo);
+
+    let start = std::time::Instant::now();
+    for i in 0..1_000usize {
+        let created = service
+            .create_draft(
+                "articles",
+                json!({ "title": format!("Linear Article {i}") }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.data["slug"], format!("linear-article-{i}"));
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs() < 15,
+        "1000 create_draft calls with generated slugs must stay linear, took {elapsed:?}"
+    );
+
+    // Duplicate title still disambiguates via indexed slug_claims lookups.
+    let dup = service
+        .create_draft("articles", json!({ "title": "Linear Article 500" }))
+        .await
+        .unwrap();
+    assert_eq!(dup.data["slug"], "linear-article-500-2");
+}
