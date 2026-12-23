@@ -124,7 +124,7 @@ pub(super) async fn submit_form(
     let id = match auth::random_hex(16) {
         Ok(id) => id,
         Err(error) => {
-            eprintln!("form submission id error: {error}");
+            tracing::error!(error = %error, "Form submission ID generation failed");
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error",
@@ -152,7 +152,7 @@ pub(super) async fn submit_form(
     ) {
         Ok(outbox) => outbox,
         Err(error) => {
-            eprintln!("Form webhook configuration error for '{form_key}': {error}");
+            tracing::error!(form = %form_key, error = %error, "Form webhook configuration error");
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Form delivery configuration error",

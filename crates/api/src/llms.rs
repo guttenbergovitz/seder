@@ -360,7 +360,7 @@ async fn llms_index(Extension(state): Extension<AppState>) -> Response {
         )
             .into_response(),
         Err(error) => {
-            eprintln!("llms.txt index error: {error}");
+            tracing::error!(error = %error, "llms.txt index generation failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error.").into_response()
         }
     }
@@ -378,7 +378,7 @@ async fn llms_full(Extension(state): Extension<AppState>) -> Response {
                 .map(|r| state.service.public_resolved_view(r))
                 .collect::<Vec<_>>(),
             Err(error) => {
-                eprintln!("llms-full.txt failed to read published '{key}' records: {error}");
+                tracing::error!(record_type = %key, error = %error, "llms-full.txt failed to read published records");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error.")
                     .into_response();
             }

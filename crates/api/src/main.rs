@@ -16,6 +16,7 @@ mod init;
 mod limits;
 mod llms;
 mod mcp;
+mod metrics;
 mod migrate;
 mod oidc;
 mod preview_token;
@@ -23,6 +24,7 @@ mod rest;
 mod roles_cli;
 mod schema_change;
 mod schema_files;
+mod telemetry;
 mod totp;
 use admin::{AdminCredentials, AppState};
 use graphql::{AuthenticatedRole, MutationAccess, MutationRoot, QueryRoot};
@@ -720,6 +722,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         content_sync::run_cli(&service, &registry, &args).await?;
         return Ok(());
     }
+    let telemetry_config = telemetry::TelemetryConfig::from_env()?;
+    let metrics_config = metrics::MetricsConfig::from_env()?;
+    let metrics_registry = metrics::global_metrics();
+    let telemetry_guard = telemetry::init_server_telemetry(&telemetry_config, &metrics_registry)?;
     service.spawn_webhook_worker();
     if let Ok(content_dir) = env::var("CONTENT_DIR") {
         let trimmed = content_dir.trim();
@@ -727,17 +733,17 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             let summary =
                 content_sync::import_dir(&service, &registry, std::path::Path::new(trimmed), false)
                     .await?;
-            println!(
-                "Loaded {} record(s) ({} published, {} translation(s)) from CONTENT_DIR '{}'.",
-                summary.records_imported,
-                summary.records_published,
-                summary.translations_imported,
-                trimmed
+            tracing::info!(
+                records_imported = summary.records_imported,
+                records_published = summary.records_published,
+                translations_imported = summary.translations_imported,
+                content_dir = trimmed,
+                "Loaded initial content directory"
             );
         }
     }
     if let Err(error) = service.reindex_search().await {
-        eprintln!("Warning: search reindex at startup failed: {error}");
+        tracing::warn!(error = %error, "Search reindex at startup failed");
     }
     // A form's inbox_roles names roles that live in the database, so a typo cannot be caught
     // when the schema loads. Warn at startup; the form then stays admin-only.
@@ -751,24 +757,26 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             for (key, form) in &registry.forms {
                 for slug in form.inbox_roles.iter().flatten() {
                     if !known.contains(&slug.as_str()) {
-                        eprintln!(
-                            "Warning: form '{key}' lists inbox role '{slug}', which does not exist; only administrators can read its inbox"
+                        tracing::warn!(
+                            form = %key,
+                            role = %slug,
+                            "Form lists unknown inbox role; only administrators can read its inbox"
                         );
                     }
                 }
             }
         }
-        Err(error) => eprintln!("Warning: inbox role check failed: {error}"),
+        Err(error) => tracing::warn!(error = %error, "Inbox role check failed"),
     }
     // Records written before slug claims existed get them here (ADR 0089). A clash
     // leaves the later record unclaimed; the message names it so an editor can fix it.
     match service.backfill_slug_claims().await {
         Ok(problems) => {
             for problem in problems {
-                eprintln!("Warning: slug claim not recorded: {problem}");
+                tracing::warn!(detail = %problem, "Slug claim not recorded during backfill");
             }
         }
-        Err(error) => eprintln!("Warning: slug claim backfill failed: {error}"),
+        Err(error) => tracing::warn!(error = %error, "Slug claim backfill failed"),
     }
     // Revisions written before the relation reference index get their references here, once
     // (the metadata gate skips later starts). An incomplete index would hide records from the
@@ -857,7 +865,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let result = async { scheduler.run_schedule(publication_clock()?).await }.await;
             if let Err(error) = result {
-                eprintln!("Publication scheduler: {error}");
+                tracing::error!(error = %error, "Publication scheduler tick failed");
             }
         }
     });
@@ -878,8 +886,8 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
                 };
                 match result {
                     Ok(0) => {}
-                    Ok(purged) => println!("Trash retention: purged {purged} expired record(s)"),
-                    Err(error) => eprintln!("Trash retention: {error}"),
+                    Ok(purged) => tracing::info!(purged, "Trash retention purged expired records"),
+                    Err(error) => tracing::error!(error = %error, "Trash retention sweep failed"),
                 }
             }
         });
@@ -910,25 +918,25 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                 if let Ok(now) = publication_clock() {
                     if let Err(error) = service.purge_expired_sessions(now).await {
-                        eprintln!("Session retention: {error}");
+                        tracing::error!(error = %error, "Session retention sweep failed");
                     }
                     if idempotency_retention_secs > 0 {
                         let cutoff = now.saturating_sub(idempotency_retention_secs as i64);
                         if let Err(error) = service.purge_expired_idempotency_keys(cutoff).await {
-                            eprintln!("Idempotency key retention: {error}");
+                            tracing::error!(error = %error, "Idempotency key retention sweep failed");
                         }
                     }
                     if revoked_token_retention_days > 0 {
                         let cutoff =
                             now.saturating_sub((revoked_token_retention_days as i64) * 86_400);
                         if let Err(error) = service.purge_revoked_api_tokens(cutoff).await {
-                            eprintln!("API token retention: {error}");
+                            tracing::error!(error = %error, "API token retention sweep failed");
                         }
                     }
                     if audit_retention_days > 0 {
                         let cutoff = now.saturating_sub((audit_retention_days as i64) * 86_400);
                         if let Err(error) = service.purge_audit_events(cutoff).await {
-                            eprintln!("Audit retention: {error}");
+                            tracing::error!(error = %error, "Audit retention sweep failed");
                         }
                     }
                 }
@@ -940,19 +948,83 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         Some(listener) => listener,
         None => tokio::net::TcpListener::bind(format!("{host}:{port}")).await?,
     };
+    let metrics_state = metrics::MetricsEndpointState {
+        registry: Arc::clone(&metrics_registry),
+        bearer_token: metrics_config.bearer_token.clone(),
+    };
+    let metrics_listener = match metrics_config.bind {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
+
+    tracing::info!(
+        host = %host,
+        port = port,
+        version = env!("CARGO_PKG_VERSION"),
+        otlp_traces = telemetry_config.otlp_traces_enabled,
+        otlp_metrics = telemetry_config.otlp_metrics_enabled,
+        metrics_enabled = metrics_config.enabled,
+        metrics_bind = ?metrics_config.bind,
+        "Seder server listening"
+    );
     println!("Seder listening on http://{host}:{port}");
     let catalogue_enabled = env::var("ENABLE_COMPONENT_CATALOGUE").as_deref() == Ok("1");
     // Forwarded client headers are trusted only from these peers (seder-dcf).
     if let Ok(value) = env::var("TRUSTED_PROXIES") {
         client_ip::set_trusted(client_ip::parse_trusted(&value)?);
     }
-    axum::serve(
+    let mut app = admin::router(app_state, runtime, catalogue_enabled);
+    if metrics_config.enabled {
+        let metrics_route = axum::Router::new()
+            .route("/metrics", axum::routing::get(metrics::metrics_handler))
+            .with_state(metrics_state.clone());
+        app = app.merge(metrics_route);
+    }
+    let metrics_handle = metrics_listener.map(|listener| {
+        let router = metrics::standalone_metrics_router(metrics_state);
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                tracing::error!(error = %error, "Dedicated metrics listener stopped with error");
+            }
+        })
+    });
+
+    let serve_result = axum::serve(
         listener,
-        admin::router(app_state, runtime, catalogue_enabled)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await?;
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
+    if let Some(handle) = metrics_handle {
+        handle.abort();
+    }
+    telemetry_guard.shutdown().await;
+    serve_result?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    tracing::info!("Shutdown signal received; draining connections and flushing telemetry");
 }
 
 fn build_schema(registry: Arc<Registry>, service: Arc<ContentService>) -> AppSchema {

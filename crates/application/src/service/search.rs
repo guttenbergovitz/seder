@@ -161,7 +161,7 @@ impl ContentService {
     /// caused it: the index is derived and `reindex_search` repairs it.
     pub(crate) async fn index_record(&self, record: &Record, scope: SearchScope) {
         if let Err(error) = self.index_record_checked(record, scope).await {
-            eprintln!("search index update failed for {}: {error}", record.id);
+            tracing::error!(record_id = %record.id, error = %error, "Search index update failed");
         }
         // A translation row depends on its base: Fields-mode rows merge the base, and the
         // published rows follow the base snapshot. Rebuild them with the base they depend on.
@@ -172,7 +172,7 @@ impl ContentService {
         let translations = match self.repository.list_translations(&record.id).await {
             Ok(translations) => translations,
             Err(error) => {
-                eprintln!("search index update failed for {}: {error}", record.id);
+                tracing::error!(record_id = %record.id, error = %error, "Search index translation lookup failed");
                 return;
             }
         };
@@ -273,9 +273,11 @@ impl ContentService {
             .index_translation_checked(base_record, locale, translation_data, scope)
             .await
         {
-            eprintln!(
-                "search index update failed for {} ({locale}): {error}",
-                base_record.id
+            tracing::error!(
+                record_id = %base_record.id,
+                locale = %locale,
+                error = %error,
+                "Search index translation update failed"
             );
         }
     }
@@ -524,6 +526,7 @@ impl ContentService {
         offset: usize,
     ) -> Result<SearchPage, ApplicationError> {
         let terms = storage::search_tokens(query).len();
+        crate::observability::record_search_query();
         if terms > storage::MAX_SEARCH_TOKENS {
             return Err(ApplicationError::InvalidQuery(format!(
                 "A search takes at most {} terms; this one has {terms}.",

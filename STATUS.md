@@ -122,13 +122,21 @@ component catalogue (`/design-system`).
   inline related-record drawers (ADR 0068), `⌘K` command palette, and the
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
+- **Production observability & OpenTelemetry (ADR 0096):** structured
+  `tracing` logs (`LOG_FORMAT=text|json`, `RUST_LOG`), W3C `traceparent` +
+  `X-Request-Id` HTTP correlation middleware with bounded route labels,
+  opt-in Prometheus/OpenMetrics `/metrics` (`METRICS_ENABLED=1`, optional
+  `METRICS_BEARER_TOKEN`, or isolated `METRICS_BIND`), opt-in OTLP/HTTP
+  OpenTelemetry trace and metric export over pure-Rust TLS (`rustls` + `ring`,
+  zero `openssl-sys`/`aws-lc-sys`), and graceful `SIGINT`/`SIGTERM` telemetry
+  flushing.
 
-## Verification baseline (`v0.54.0`)
+## Verification baseline (`v0.54.0` + ADR 0096)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (600 passing tests across the workspace, 52 ignored
-  live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
+  `cargo test --workspace --locked` (607 passing tests across the workspace, 52 ignored
+  live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 36 pages,
   0 orphans). Verified locally on macOS with live PostgreSQL (47 `storage` + 1 `application`
   pushdown + 1 `api` `seder verify --json` = 49 passing PostgreSQL tests) and Chromium
   Playwright (40 passing browser tests).
