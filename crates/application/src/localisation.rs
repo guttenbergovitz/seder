@@ -3,7 +3,7 @@ use crate::{
 };
 use schema::{
     localisation::{LocalesConfig, LocalisationFallback, LocalisationMode},
-    validate::{validate, FieldError},
+    validate::FieldError,
     Field, RecordType,
 };
 use serde_json::{Map, Value};
@@ -422,6 +422,242 @@ impl ContentService {
         Ok(None)
     }
 
+    /// Resolves every published record across `record_types` from a single transactional
+    /// database snapshot (SQLite `DEFERRED`, PostgreSQL `REPEATABLE READ READ ONLY`),
+    /// avoiding torn reads across concurrent publishes and N+1 localisation queries.
+    pub async fn published_manifest_snapshot(
+        &self,
+        record_types: &[String],
+        requested_locale: Option<&str>,
+    ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
+        if let (Some(locales), Some(loc)) = (self.registry.locales.as_ref(), requested_locale) {
+            if !locales.is_supported(loc) {
+                return Err(ApplicationError::InvalidQuery(format!(
+                    "unsupported locale '{loc}'"
+                )));
+            }
+        }
+
+        let snapshot = self
+            .repository
+            .published_manifest_snapshot(record_types)
+            .await
+            .map_err(ApplicationError::Storage)?;
+
+        // For Shared types with an explicit `?locale=...`, check per type whether any
+        // legacy per-locale record exists before falling back to `locale IS NULL`.
+        let mut shared_has_explicit_locale: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if let (Some(_), Some(loc)) = (self.registry.locales.as_ref(), requested_locale) {
+            for row in &snapshot.records {
+                if let Some(pub_rec) = &row.published {
+                    if pub_rec.locale.as_deref() == Some(loc) {
+                        shared_has_explicit_locale.insert(row.draft.record_type.clone());
+                    }
+                }
+            }
+        }
+
+        let mut resolved_items = Vec::new();
+        for row in snapshot.records {
+            let Some(definition) = self.registry.get_type(&row.draft.record_type) else {
+                continue;
+            };
+            let Some(locales) = self.registry.locales.as_ref() else {
+                let Some(pub_rec) = row.published else {
+                    continue;
+                };
+                if let Some(loc) = requested_locale {
+                    if pub_rec.locale.as_deref() != Some(loc) {
+                        continue;
+                    }
+                }
+                let public = self.public_record_view(pub_rec);
+                let resolved = self.resolve_with_publication(public, Some(&row.publication));
+                resolved_items.push(self.public_resolved_view(resolved));
+                continue;
+            };
+
+            let target_locale = requested_locale
+                .map(str::to_owned)
+                .unwrap_or_else(|| locales.default.clone());
+            let policy = definition.localisation_policy();
+
+            match policy.mode {
+                LocalisationMode::Shared => {
+                    let Some(pub_rec) = row.published else {
+                        continue;
+                    };
+                    if let Some(loc) = requested_locale {
+                        let has_explicit =
+                            shared_has_explicit_locale.contains(row.draft.record_type.as_str());
+                        if has_explicit {
+                            if pub_rec.locale.as_deref() != Some(loc) {
+                                continue;
+                            }
+                        } else if pub_rec.locale.is_some() {
+                            continue;
+                        }
+                    }
+                    let public = self.public_record_view(pub_rec);
+                    let mut resolved =
+                        self.resolve_with_publication(public, Some(&row.publication));
+                    resolved.requested_locale = Some(target_locale);
+                    resolved.resolved_locale = Some(locales.default.clone());
+                    resolved_items.push(self.public_resolved_view(resolved));
+                }
+                LocalisationMode::Fields => {
+                    let Some(pub_rec) = row.published else {
+                        continue;
+                    };
+                    let mut record = self.public_record_view(pub_rec);
+                    let translations = hide_translation_fields(
+                        definition,
+                        snapshot
+                            .translations
+                            .get(&record.id)
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                    let translations_by_locale: HashMap<&str, &RecordTranslation> = translations
+                        .iter()
+                        .map(|t| (t.locale.as_str(), t))
+                        .collect();
+                    let candidates =
+                        locales.candidate_locales(&target_locale, policy.public_fallback);
+                    let base_obj = record.data.as_object().cloned().unwrap_or_default();
+                    let mut merged = Map::new();
+                    let mut field_locales = BTreeMap::new();
+
+                    for (field_name, field_def) in &definition.fields {
+                        if !field_def.is_localized() {
+                            if let Some(value) = base_obj.get(field_name) {
+                                merged.insert(field_name.clone(), value.clone());
+                            }
+                        }
+                    }
+                    for (key, value) in &base_obj {
+                        if !definition.fields.contains_key(key) {
+                            merged.insert(key.clone(), value.clone());
+                        }
+                    }
+                    for (field_name, field_def) in &definition.fields {
+                        if !field_def.is_localized() {
+                            continue;
+                        }
+                        for candidate in &candidates {
+                            if *candidate == locales.default {
+                                if let Some(value) =
+                                    base_obj.get(field_name).filter(|v| !v.is_null())
+                                {
+                                    merged.insert(field_name.clone(), value.clone());
+                                    field_locales
+                                        .insert(field_name.clone(), (*candidate).to_owned());
+                                    break;
+                                }
+                            } else if let Some(value) = translations_by_locale
+                                .get(candidate)
+                                .and_then(|t| t.published_data.as_ref())
+                                .and_then(Value::as_object)
+                                .and_then(|obj| obj.get(field_name))
+                            {
+                                if !value.is_null() {
+                                    merged.insert(field_name.clone(), value.clone());
+                                }
+                                field_locales.insert(field_name.clone(), (*candidate).to_owned());
+                                break;
+                            }
+                        }
+                    }
+                    let resolved_locale = candidates
+                        .iter()
+                        .find(|candidate| field_locales.values().any(|loc| loc == **candidate))
+                        .map(|candidate| (*candidate).to_owned())
+                        .unwrap_or_else(|| locales.default.clone());
+                    record.data = Value::Object(merged);
+                    record.locale = Some(resolved_locale.clone());
+                    let mut resolved =
+                        self.resolve_with_publication(record, Some(&row.publication));
+                    resolved.requested_locale = Some(target_locale);
+                    resolved.resolved_locale = Some(resolved_locale);
+                    resolved.field_locales = field_locales;
+                    resolved.alternates = self.compute_alternates(
+                        definition,
+                        locales,
+                        &base_obj,
+                        true,
+                        &translations,
+                    );
+                    resolved_items.push(self.public_resolved_view(resolved));
+                }
+                LocalisationMode::Document => {
+                    let published_base = row.published.map(|r| self.public_record_view(r));
+                    let translations = hide_translation_fields(
+                        definition,
+                        snapshot
+                            .translations
+                            .get(&row.draft.id)
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                    let translations_by_locale: HashMap<&str, &RecordTranslation> = translations
+                        .iter()
+                        .map(|t| (t.locale.as_str(), t))
+                        .collect();
+                    let base_published_obj = published_base
+                        .as_ref()
+                        .and_then(|r| r.data.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    let alternates = self.compute_alternates(
+                        definition,
+                        locales,
+                        &base_published_obj,
+                        published_base.is_some(),
+                        &translations,
+                    );
+                    let candidates =
+                        locales.candidate_locales(&target_locale, policy.public_fallback);
+                    for candidate in &candidates {
+                        if *candidate == locales.default {
+                            if let Some(mut pub_record) = published_base {
+                                pub_record.locale = Some(locales.default.clone());
+                                let mut resolved = self
+                                    .resolve_with_publication(pub_record, Some(&row.publication));
+                                resolved.requested_locale = Some(target_locale);
+                                resolved.resolved_locale = Some(locales.default.clone());
+                                resolved.alternates = alternates;
+                                resolved_items.push(self.public_resolved_view(resolved));
+                                break;
+                            }
+                        } else if let Some(translation) = translations_by_locale.get(candidate) {
+                            if let Some(pub_data) = &translation.published_data {
+                                let resolved_loc = (*candidate).to_owned();
+                                let mut edition = row.draft;
+                                edition.data = pub_data.clone();
+                                edition.locale = Some(resolved_loc.clone());
+                                edition.updated_at = translation.updated_at.clone();
+                                edition.revision = translation
+                                    .published_revision
+                                    .unwrap_or(translation.revision);
+                                let edition = self.public_record_view(edition);
+                                let mut resolved =
+                                    self.resolve_with_publication(edition, Some(&row.publication));
+                                resolved.requested_locale = Some(target_locale);
+                                resolved.resolved_locale = Some(resolved_loc);
+                                resolved.alternates = alternates;
+                                resolved_items.push(self.public_resolved_view(resolved));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(resolved_items)
+    }
+
     fn compute_alternates(
         &self,
         definition: &RecordType,
@@ -612,8 +848,12 @@ impl ContentService {
                     }
                 }
                 let merged_val = Value::Object(merged);
-                validate(&current.record_type, &merged_val, &self.registry)
-                    .map_err(ApplicationError::Validation)?;
+                schema::validate::validate_record(
+                    &current.record_type,
+                    &merged_val,
+                    &self.registry,
+                )
+                .map_err(ApplicationError::Validation)?;
 
                 // Check slug uniqueness for any localised slug fields supplied in this overlay.
                 let overlay_val = Value::Object(overlay.clone());

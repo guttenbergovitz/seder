@@ -785,6 +785,60 @@ async fn g13_sqlite_backup_and_restore_round_trip_passes_verify() -> Res {
     Ok(())
 }
 
+/// G02b — Offline verification is strictly read-only: opening a `0444` SQLite store via
+/// `create_readonly_repository` and running `verify_store()` succeeds without modifying a
+/// single byte of the database file.
+#[tokio::test]
+async fn g02b_verify_store_runs_on_strict_readonly_sqlite_file_without_mutation() -> Res {
+    let dir = scratch_dir("readonly-verify")?;
+    let db_path = dir.join("readonly.db");
+    let db_str = db_path.to_string_lossy().to_string();
+    let registry = Arc::new(Registry::from_yaml(base_schema_yaml())?);
+
+    // Populate a valid store and drop the writer so all WAL frames are checkpointed.
+    {
+        let writer: Arc<dyn Repository> = Arc::from(storage::create_repository(&db_str).await?);
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&writer));
+        let author = service
+            .create_draft("authors", json!({ "name": "Grace", "slug": "grace" }))
+            .await?;
+        service.publish(&author.id).await?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444))?;
+    }
+    let before = fs::read(&db_path)?;
+
+    let readonly_repo: Arc<dyn Repository> =
+        Arc::from(storage::create_readonly_repository(&db_str).await?);
+    let readonly_service = ContentService::new(Arc::clone(&registry), Arc::clone(&readonly_repo));
+    let report = readonly_service.verify_store().await?;
+    assert!(
+        report.is_ok(),
+        "readonly verify_store must pass on clean DB: {:?}",
+        report.issues
+    );
+    drop(readonly_service);
+    drop(readonly_repo);
+
+    let after = fs::read(&db_path)?;
+    assert_eq!(
+        before, after,
+        "readonly verification must not modify database file bytes"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644));
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// G14 — Contract documentation check: `docs-site/content/developer-guide/guarantees.md`
 /// documents every guarantee area verified by this matrix.
 #[test]

@@ -603,6 +603,7 @@ pub struct MutationAccess(pub bool);
 #[derive(Clone)]
 pub struct AuthenticatedRole {
     pub user_id: Option<String>,
+    pub username: Option<String>,
     pub role: Role,
 }
 
@@ -610,9 +611,34 @@ impl AuthenticatedRole {
     pub fn for_user(user_id: String, role: Role) -> Self {
         Self {
             user_id: Some(user_id),
+            username: None,
             role,
         }
     }
+
+    pub fn with_username(mut self, username: String) -> Self {
+        self.username = Some(username);
+        self
+    }
+}
+
+async fn resolve_audit_actor(
+    ctx: &Context<'_>,
+    service: &ContentService,
+) -> (Option<String>, String) {
+    if let Some(actor) = ctx.data_opt::<AuthenticatedRole>() {
+        if let Some(username) = actor.username.clone() {
+            return (actor.user_id.clone(), username);
+        }
+        if let Some(user_id) = actor.user_id.as_deref() {
+            if let Ok(Some(user)) = service.repository().get_user_by_id(user_id).await {
+                return (Some(user.id), user.username);
+            }
+            return (Some(user_id.to_owned()), user_id.to_owned());
+        }
+        return (None, actor.role.as_str().to_owned());
+    }
+    (None, "graphql-token".to_owned())
 }
 
 fn require_action(ctx: &Context<'_>, action: Action) -> Result<()> {
@@ -734,12 +760,29 @@ impl MutationRoot {
                 ));
             }
         }
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let create_audit = service
+            .build_audit_event(
+                audit_actor_id.as_deref(),
+                &audit_actor_username,
+                "create",
+                &record_type,
+                "",
+                serde_json::json!({ "revision": 1 }),
+            )
+            .map_err(map_app_error)?;
         let record = service
-            .create_draft_localized_by(&record_type, data, locale, base_id, actor_id)
+            .create_draft_audited(&record_type, data, locale, base_id, actor_id, &create_audit)
             .await
             .map_err(map_app_error)?;
         if publish.unwrap_or(false) {
-            publish_after_save(service, &record).await?;
+            publish_after_save(
+                service,
+                &record,
+                audit_actor_id.as_deref(),
+                &audit_actor_username,
+            )
+            .await?;
         }
         let mut resolved = service
             .resolve_record(record)
@@ -807,12 +850,29 @@ impl MutationRoot {
             Some(policy) => policy.preserve_unwritable_fields(&incoming, Some(&existing.data)),
             None => incoming,
         };
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let update_audit = service
+            .build_audit_event(
+                audit_actor_id.as_deref(),
+                &audit_actor_username,
+                "update",
+                &existing.record_type,
+                &id,
+                serde_json::json!({ "revision": null }),
+            )
+            .map_err(map_app_error)?;
         let record = service
-            .update_draft_checked(&id, data, expected_revision)
+            .update_draft_audited(&id, data, expected_revision, &update_audit)
             .await
             .map_err(map_app_error)?;
         if publish.unwrap_or(false) {
-            publish_after_save(service, &record).await?;
+            publish_after_save(
+                service,
+                &record,
+                audit_actor_id.as_deref(),
+                &audit_actor_username,
+            )
+            .await?;
         }
         let mut resolved = service
             .resolve_record(record)
@@ -936,12 +996,28 @@ impl MutationRoot {
                 ));
             }
         }
-        service.unpublish(&id).await.map_err(map_app_error)
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let audit = service
+            .build_audit_event(
+                audit_actor_id.as_deref(),
+                &audit_actor_username,
+                "unpublish",
+                &existing.record_type,
+                &id,
+                serde_json::json!({}),
+            )
+            .map_err(map_app_error)?;
+        service
+            .unpublish_audited(&id, &audit)
+            .await
+            .map_err(map_app_error)
     }
 
     async fn delete_document(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
         let service = ctx.data::<Arc<ContentService>>()?;
-        if let Some(existing) = service.preview(&id).await.map_err(map_app_error)? {
+        let existing_type = if let Some(existing) =
+            service.preview(&id).await.map_err(map_app_error)?
+        {
             let (actor_id, policy) =
                 resolve_graphql_policy(ctx, service, &existing.record_type, Action::Delete).await?;
             if let Some(ref policy) = policy {
@@ -956,10 +1032,29 @@ impl MutationRoot {
                     ));
                 }
             }
+            Some(existing.record_type)
         } else {
             require_action(ctx, Action::Delete)?;
-        }
-        service.delete_draft(&id).await.map_err(map_app_error)
+            None
+        };
+        let Some(record_type) = existing_type else {
+            return service.delete_draft(&id).await.map_err(map_app_error);
+        };
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let audit = service
+            .build_audit_event(
+                audit_actor_id.as_deref(),
+                &audit_actor_username,
+                "delete",
+                &record_type,
+                &id,
+                serde_json::json!({}),
+            )
+            .map_err(map_app_error)?;
+        service
+            .delete_draft_audited(&id, audit_actor_id.as_deref(), &audit)
+            .await
+            .map_err(map_app_error)
     }
 
     /// Publishes the current draft. Pass `expectedRevision` (the revision the client
@@ -971,28 +1066,49 @@ impl MutationRoot {
         expected_revision: Option<i64>,
     ) -> Result<bool> {
         let service = ctx.data::<Arc<ContentService>>()?;
-        if let Some(existing) = service.preview(&id).await.map_err(map_app_error)? {
-            let (actor_id, policy) =
-                resolve_graphql_policy(ctx, service, &existing.record_type, Action::Publish)
-                    .await?;
-            if let Some(ref policy) = policy {
-                if !policy.allows_record(
-                    Action::Publish,
-                    actor_id.as_deref(),
-                    existing.created_by.as_deref(),
-                ) {
-                    return Err(gql_error(
-                        "FORBIDDEN",
-                        "Your role may only publish its own records",
-                    ));
+        let existing_type =
+            if let Some(existing) = service.preview(&id).await.map_err(map_app_error)? {
+                let (actor_id, policy) =
+                    resolve_graphql_policy(ctx, service, &existing.record_type, Action::Publish)
+                        .await?;
+                if let Some(ref policy) = policy {
+                    if !policy.allows_record(
+                        Action::Publish,
+                        actor_id.as_deref(),
+                        existing.created_by.as_deref(),
+                    ) {
+                        return Err(gql_error(
+                            "FORBIDDEN",
+                            "Your role may only publish its own records",
+                        ));
+                    }
                 }
-            }
-        } else {
-            require_action(ctx, Action::Publish)?;
-        }
+                Some(existing.record_type)
+            } else {
+                require_action(ctx, Action::Publish)?;
+                None
+            };
+        let Some(record_type) = existing_type else {
+            return Ok(false);
+        };
+        let (audit_actor_id, audit_actor_username) = resolve_audit_actor(ctx, service).await;
+        let audit = service
+            .build_audit_event(
+                audit_actor_id.as_deref(),
+                &audit_actor_username,
+                "publish",
+                &record_type,
+                &id,
+                serde_json::json!({}),
+            )
+            .map_err(map_app_error)?;
         let outcome = match expected_revision {
-            Some(revision) => service.publish_expected(&id, revision).await,
-            None => service.publish(&id).await,
+            Some(revision) => {
+                service
+                    .publish_expected_audited(&id, revision, &audit)
+                    .await
+            }
+            None => service.publish_audited(&id, &audit).await,
         };
         outcome.map_err(map_app_error)
     }
@@ -1393,26 +1509,44 @@ pub struct FieldError {
 
 /// Publishes a draft that was just saved. The save already happened, so a failure
 /// reports the saved revision and the way to retry, instead of a bare error.
-async fn publish_after_save(service: &ContentService, record: &storage::Record) -> Result<()> {
-    service.publish_snapshot(record).await.map_err(|error| {
-        let code = match &error {
-            application::ApplicationError::Validation(_)
-            | application::ApplicationError::InvalidRelation(_) => "BAD_USER_INPUT",
-            application::ApplicationError::PublicationConflict
-            | application::ApplicationError::RevisionConflict { .. }
-            | application::ApplicationError::ReviewRequired => "CONFLICT",
-            _ => "INTERNAL_SERVER_ERROR",
-        };
-        gql_error(
-            code,
-            format!(
-                "Draft saved as revision {rev}, but publishing failed: {error}. Retry with \
-         publishDocument(id: \"{id}\", expectedRevision: {rev}).",
-                rev = record.revision,
-                id = record.id,
-            ),
+async fn publish_after_save(
+    service: &ContentService,
+    record: &storage::Record,
+    actor_id: Option<&str>,
+    actor_username: &str,
+) -> Result<()> {
+    let audit = service
+        .build_audit_event(
+            actor_id,
+            actor_username,
+            "publish",
+            &record.record_type,
+            &record.id,
+            serde_json::json!({ "revision": record.revision }),
         )
-    })
+        .map_err(map_app_error)?;
+    service
+        .publish_snapshot_audited(record, &audit)
+        .await
+        .map_err(|error| {
+            let code = match &error {
+                application::ApplicationError::Validation(_)
+                | application::ApplicationError::InvalidRelation(_) => "BAD_USER_INPUT",
+                application::ApplicationError::PublicationConflict
+                | application::ApplicationError::RevisionConflict { .. }
+                | application::ApplicationError::ReviewRequired => "CONFLICT",
+                _ => "INTERNAL_SERVER_ERROR",
+            };
+            gql_error(
+                code,
+                format!(
+                    "Draft saved as revision {rev}, but publishing failed: {error}. Retry with \
+         publishDocument(id: \"{id}\", expectedRevision: {rev}).",
+                    rev = record.revision,
+                    id = record.id,
+                ),
+            )
+        })
 }
 
 /// Compatibility window: `createDocument` and `updateDocument` publish when `publish`

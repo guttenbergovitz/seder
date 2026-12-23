@@ -366,7 +366,7 @@ async fn plan(
                         continue;
                     }
                     let Err(errors) =
-                        schema::validate::validate(&record_type, &record.data, registry)
+                        schema::validate::validate_record(&record_type, &record.data, registry)
                     else {
                         continue;
                     };

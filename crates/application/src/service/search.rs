@@ -31,31 +31,33 @@ fn strip_public_hidden(registry: &Registry, record_type: &str, mut data: Value) 
     data
 }
 
-/// Rebuilds the search index rows for one migrated live record, its published snapshot,
-/// and all of its translations using the same projection as [`ContentService::reindex_search`].
-pub async fn reindex_migrated_record(
-    repository: &dyn Repository,
+/// Computes every full-text search index row expected for a live record, its published
+/// snapshot (if any), and all of its translations using the exact projection of
+/// [`ContentService::reindex_search`].
+///
+/// Used by schema migrations to stage `MigrationRewrite::ReplaceSearch` entries so search
+/// updates commit or roll back inside the same transaction as the data rewrite.
+pub fn expected_search_entries_for_record(
     registry: &Registry,
     draft: &Record,
     published: Option<&Record>,
     translations: &[RecordTranslation],
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Vec<storage::StoredSearchEntry> {
     let Some(definition) = registry.get_type(&draft.record_type) else {
-        return Ok(());
+        return Vec::new();
     };
+    let mut entries = Vec::new();
     let draft_locale = base_search_locale_for(registry, draft);
     let (draft_title, draft_body) =
         schema::search::extract_searchable_document(definition, &draft.data);
-    repository
-        .upsert_search_document(
-            &draft.id,
-            &draft.record_type,
-            SearchScope::Draft,
-            draft_locale,
-            &draft_title,
-            &draft_body,
-        )
-        .await?;
+    entries.push(storage::StoredSearchEntry {
+        record_id: draft.id.clone(),
+        record_type: draft.record_type.clone(),
+        scope: SearchScope::Draft,
+        locale: draft_locale.to_owned(),
+        title: draft_title,
+        body: draft_body,
+    });
 
     if let Some(pub_record) = published {
         let pub_locale = base_search_locale_for(registry, pub_record);
@@ -63,16 +65,14 @@ pub async fn reindex_migrated_record(
             strip_public_hidden(registry, &pub_record.record_type, pub_record.data.clone());
         let (pub_title, pub_body) =
             schema::search::extract_searchable_document(definition, &pub_data);
-        repository
-            .upsert_search_document(
-                &pub_record.id,
-                &pub_record.record_type,
-                SearchScope::Published,
-                pub_locale,
-                &pub_title,
-                &pub_body,
-            )
-            .await?;
+        entries.push(storage::StoredSearchEntry {
+            record_id: pub_record.id.clone(),
+            record_type: pub_record.record_type.clone(),
+            scope: SearchScope::Published,
+            locale: pub_locale.to_owned(),
+            title: pub_title,
+            body: pub_body,
+        });
     }
 
     let fields_mode =
@@ -91,16 +91,14 @@ pub async fn reindex_migrated_record(
         };
         let (t_title, t_body) =
             schema::search::extract_searchable_document(definition, &draft_effective);
-        repository
-            .upsert_search_document(
-                &draft.id,
-                &draft.record_type,
-                SearchScope::Draft,
-                &translation.locale,
-                &t_title,
-                &t_body,
-            )
-            .await?;
+        entries.push(storage::StoredSearchEntry {
+            record_id: draft.id.clone(),
+            record_type: draft.record_type.clone(),
+            scope: SearchScope::Draft,
+            locale: translation.locale.clone(),
+            title: t_title,
+            body: t_body,
+        });
 
         if let (Some(pub_base), Some(t_pub)) = (published, &translation.published_data) {
             let pub_effective = if fields_mode {
@@ -117,17 +115,39 @@ pub async fn reindex_migrated_record(
             let pub_effective = strip_public_hidden(registry, &draft.record_type, pub_effective);
             let (tp_title, tp_body) =
                 schema::search::extract_searchable_document(definition, &pub_effective);
-            repository
-                .upsert_search_document(
-                    &draft.id,
-                    &draft.record_type,
-                    SearchScope::Published,
-                    &translation.locale,
-                    &tp_title,
-                    &tp_body,
-                )
-                .await?;
+            entries.push(storage::StoredSearchEntry {
+                record_id: draft.id.clone(),
+                record_type: draft.record_type.clone(),
+                scope: SearchScope::Published,
+                locale: translation.locale.clone(),
+                title: tp_title,
+                body: tp_body,
+            });
         }
+    }
+    entries
+}
+
+/// Rebuilds the search index rows for one migrated live record, its published snapshot,
+/// and all of its translations using the same projection as [`ContentService::reindex_search`].
+pub async fn reindex_migrated_record(
+    repository: &dyn Repository,
+    registry: &Registry,
+    draft: &Record,
+    published: Option<&Record>,
+    translations: &[RecordTranslation],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    for entry in expected_search_entries_for_record(registry, draft, published, translations) {
+        repository
+            .upsert_search_document(
+                &entry.record_id,
+                &entry.record_type,
+                entry.scope,
+                &entry.locale,
+                &entry.title,
+                &entry.body,
+            )
+            .await?;
     }
     Ok(())
 }

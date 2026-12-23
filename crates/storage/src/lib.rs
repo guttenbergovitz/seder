@@ -337,6 +337,12 @@ pub enum MigrationRewrite {
     /// Every stored record of a type, trashed ones included, as the migration read them. A record
     /// created or removed since then would be missed by the migration, so it is refused.
     TypeCount { record_type: String, expected: i64 },
+    /// Replaces all full-text search index entries for `record_id` inside the migration
+    /// transaction so search state commits or rolls back atomically with the migration.
+    ReplaceSearch {
+        record_id: String,
+        entries: Vec<StoredSearchEntry>,
+    },
 }
 
 /// An append-only editorial or administrative audit event (ADR 0072).
@@ -672,6 +678,54 @@ pub struct IdempotencyRecord {
     pub created_at: String,
 }
 
+/// Time-to-live (in seconds) before an abandoned in-flight idempotency claim (`status_code = 0`)
+/// can be reclaimed by a retried request.
+pub const IDEMPOTENCY_IN_PROGRESS_TTL_SECS: i64 = 60;
+
+/// JSON field written by `create_checked_audited` when `IdempotencyComplete::response_body` is
+/// empty, recording the created record ID inside the same database transaction as the insert.
+pub const IDEMPOTENCY_CREATED_ID_SENTINEL: &str = "__seder_created_id";
+
+/// Outcome of atomically claiming an `Idempotency-Key` slot before executing a mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyClaim {
+    /// This caller acquired the key and must complete it in the mutation transaction or release it.
+    Acquired,
+    /// A completed mutation with the same key and request hash already committed.
+    Replay(IdempotencyRecord),
+    /// The same key was already claimed with a different request payload.
+    Conflict,
+    /// Another request with the same key and request hash is currently executing.
+    InProgress,
+}
+
+/// Idempotency completion written inside the same database transaction as the mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyComplete {
+    pub scope_key: String,
+    pub status_code: u16,
+    /// Serialised JSON response body. When empty on record creation, storage records a sentinel
+    /// containing the created record ID so retries never duplicate the record after a crash.
+    pub response_body: String,
+}
+
+/// One live record together with its published snapshot (when published) and publication metadata,
+/// captured inside a single consistent database snapshot.
+#[derive(Debug, Clone)]
+pub struct PublishedManifestRow {
+    pub draft: Record,
+    pub published: Option<Record>,
+    pub publication: Publication,
+}
+
+/// Point-in-time snapshot of all published records, publication metadata, and translations
+/// for a set of content types, read in a single database transaction.
+#[derive(Debug, Clone)]
+pub struct PublishedManifestSnapshot {
+    pub records: Vec<PublishedManifestRow>,
+    pub translations: HashMap<String, Vec<RecordTranslation>>,
+}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
     async fn create(&self, record: &CreateRecord) -> Result<Record, Box<dyn Error + Send + Sync>> {
@@ -695,11 +749,16 @@ pub trait Repository: Send + Sync {
         claims: Option<Vec<SlugClaim>>,
         fixed_id: Option<String>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
-        self.create_checked_audited(record, references, singleton, claims, fixed_id, None)
+        self.create_checked_audited(record, references, singleton, claims, fixed_id, None, None)
             .await
     }
-    /// Same as [`Repository::create_checked`], also writing `audit` inside the same
-    /// transaction. An empty `audit.resource_id` is populated with the created record's ID.
+    /// Same as [`Repository::create_checked`], also writing `audit` and optionally completing
+    /// `idempotency` inside the same transaction. An empty `audit.resource_id` is populated
+    /// with the created record's ID.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors create_checked with optional transactional audit and idempotency completion"
+    )]
     async fn create_checked_audited(
         &self,
         record: &CreateRecord,
@@ -708,6 +767,7 @@ pub trait Repository: Send + Sync {
         claims: Option<Vec<SlugClaim>>,
         fixed_id: Option<String>,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&IdempotencyComplete>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>>;
     async fn read(&self, id: &str) -> Result<Option<Record>, Box<dyn Error + Send + Sync>>;
     async fn update(
@@ -919,14 +979,15 @@ pub trait Repository: Send + Sync {
             outbox,
             require_approval,
             None,
+            None,
         )
         .await
     }
-    /// Same as [`Repository::publish_checked`], also writing `audit` inside the same
-    /// transaction when the publish applies.
+    /// Same as [`Repository::publish_checked`], also writing `audit` and optionally completing
+    /// `idempotency` inside the same transaction when the publish applies.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors publish_checked with an optional transactional audit event"
+        reason = "mirrors publish_checked with optional transactional audit and idempotency completion"
     )]
     async fn publish_checked_audited(
         &self,
@@ -937,6 +998,7 @@ pub trait Repository: Send + Sync {
         outbox: Vec<WebhookDelivery>,
         require_approval: bool,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&IdempotencyComplete>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     /// Replaces one unit of claims: a record's (`locale` of `None`) or a translation's
     /// for `locale`, in one source. Used by the startup backfill.
@@ -973,15 +1035,17 @@ pub trait Repository: Send + Sync {
         id: &str,
         outbox: Vec<WebhookDelivery>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        self.unpublish_with_outbox_audited(id, outbox, None).await
+        self.unpublish_with_outbox_audited(id, outbox, None, None)
+            .await
     }
-    /// Same as [`Repository::unpublish_with_outbox`], also writing `audit` inside the same
-    /// transaction when the record is unpublished.
+    /// Same as [`Repository::unpublish_with_outbox`], also writing `audit` and optionally
+    /// completing `idempotency` inside the same transaction when the record is unpublished.
     async fn unpublish_with_outbox_audited(
         &self,
         id: &str,
         outbox: Vec<WebhookDelivery>,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&IdempotencyComplete>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>>;
     async fn change_schedule(
         &self,
@@ -1463,6 +1527,38 @@ pub trait Repository: Send + Sync {
         &self,
         record: &IdempotencyRecord,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Atomically claims an `Idempotency-Key` slot before running a mutation.
+    ///
+    /// Inserts an in-progress row (`status_code = 0`) when free or when a prior in-flight claim
+    /// has expired past [`IDEMPOTENCY_IN_PROGRESS_TTL_SECS`]. Concurrent callers with the same
+    /// key and hash receive [`IdempotencyClaim::InProgress`]; different hashes receive
+    /// [`IdempotencyClaim::Conflict`]; completed keys return [`IdempotencyClaim::Replay`].
+    async fn claim_idempotency_key(
+        &self,
+        scope_key: &str,
+        request_hash: &str,
+        now_unix: i64,
+    ) -> Result<IdempotencyClaim, Box<dyn Error + Send + Sync>>;
+    /// Releases an in-progress (`status_code = 0`) idempotency claim after a failed mutation.
+    /// Never removes a completed (`status_code > 0`) entry.
+    async fn release_idempotency_key(
+        &self,
+        scope_key: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Updates the cached response payload for an already-claimed or committed idempotency key.
+    async fn complete_idempotency_key(
+        &self,
+        scope_key: &str,
+        status_code: u16,
+        response_body: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// Reads all published records (plus unpublished bases with published translations), their
+    /// publication metadata, and their translations for `record_types` in a single consistent
+    /// database transaction.
+    async fn published_manifest_snapshot(
+        &self,
+        record_types: &[String],
+    ) -> Result<PublishedManifestSnapshot, Box<dyn Error + Send + Sync>>;
 }
 
 pub async fn create_repository(
@@ -1474,6 +1570,20 @@ pub async fn create_repository(
     } else {
         // Default to SQLite
         let repo = sqlite::SqliteRepository::connect(database_url).await?;
+        Ok(Box::new(repo))
+    }
+}
+
+/// Opens the configured database in strict read-only mode without running schema
+/// initialisation, DDL statements, WAL mode changes, or startup backfills.
+pub async fn create_readonly_repository(
+    database_url: &str,
+) -> Result<Box<dyn Repository>, Box<dyn Error + Send + Sync>> {
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        let repo = postgres::PostgresRepository::connect_readonly(database_url).await?;
+        Ok(Box::new(repo))
+    } else {
+        let repo = sqlite::SqliteRepository::connect_readonly(database_url).await?;
         Ok(Box::new(repo))
     }
 }
@@ -4052,6 +4162,7 @@ pub(crate) async fn verify_audit_commits_with_mutation(repo: &dyn Repository) {
                 "",
                 json!({"revision": 1}),
             )),
+            None,
         )
         .await;
     assert!(
@@ -4083,6 +4194,7 @@ pub(crate) async fn verify_audit_commits_with_mutation(repo: &dyn Repository) {
                 "",
                 json!({"revision": 1}),
             )),
+            None,
         )
         .await
         .unwrap();
@@ -4163,6 +4275,7 @@ pub(crate) async fn verify_audit_commits_with_mutation(repo: &dyn Repository) {
                 &created.id,
                 json!({"revision": 2}),
             )),
+            None,
         )
         .await;
     assert!(
@@ -4189,6 +4302,7 @@ pub(crate) async fn verify_audit_commits_with_mutation(repo: &dyn Repository) {
                 &created.id,
                 json!({"revision": 2}),
             )),
+            None,
         )
         .await
         .unwrap());
@@ -4205,6 +4319,7 @@ pub(crate) async fn verify_audit_commits_with_mutation(repo: &dyn Repository) {
                 &created.id,
                 json!({}),
             )),
+            None,
         )
         .await;
     assert!(
@@ -4227,6 +4342,7 @@ pub(crate) async fn verify_audit_commits_with_mutation(repo: &dyn Repository) {
                 &created.id,
                 json!({}),
             )),
+            None,
         )
         .await
         .unwrap());
@@ -4368,6 +4484,7 @@ pub(crate) async fn verify_idempotency_keys_and_publish_idempotency(repo: &dyn R
             vec![delivery.clone()],
             false,
             Some(&audit1),
+            None,
         )
         .await
         .unwrap());
@@ -4381,6 +4498,7 @@ pub(crate) async fn verify_idempotency_keys_and_publish_idempotency(repo: &dyn R
             vec![delivery],
             false,
             Some(&audit2),
+            None,
         )
         .await
         .unwrap());
@@ -4403,4 +4521,461 @@ pub(crate) async fn verify_idempotency_keys_and_publish_idempotency(repo: &dyn R
         !audits.iter().any(|e| e.id == "idem-pub-audit-2"),
         "double publish of the same revision must write only one audit row"
     );
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Repository) {
+    use serde_json::json;
+
+    let scope = "actor-atomic:POST:/api/v1/content/articles:key-race";
+    let hash_a = "sha256:aaaa";
+    let hash_b = "sha256:bbbb";
+    let now = 1_700_000_100;
+
+    // 1. Concurrent claims on the same scope_key admit exactly one Acquired and InProgress for others.
+    let (c1, c2, c3) = tokio::join!(
+        repo.claim_idempotency_key(scope, hash_a, now),
+        repo.claim_idempotency_key(scope, hash_a, now),
+        repo.claim_idempotency_key(scope, hash_a, now),
+    );
+    let results = [c1.unwrap(), c2.unwrap(), c3.unwrap()];
+    assert_eq!(
+        results
+            .iter()
+            .filter(|c| matches!(c, IdempotencyClaim::Acquired))
+            .count(),
+        1,
+        "exactly one concurrent caller must acquire the idempotency slot"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|c| matches!(c, IdempotencyClaim::InProgress))
+            .count(),
+        2,
+        "competing callers with the same hash must see InProgress"
+    );
+
+    // 2. Different request hash on an in-progress key reports Conflict.
+    assert_eq!(
+        repo.claim_idempotency_key(scope, hash_b, now)
+            .await
+            .unwrap(),
+        IdempotencyClaim::Conflict
+    );
+
+    // 3. Releasing an in-progress claim allows a fresh claim.
+    repo.release_idempotency_key(scope).await.unwrap();
+    assert_eq!(
+        repo.claim_idempotency_key(scope, hash_a, now)
+            .await
+            .unwrap(),
+        IdempotencyClaim::Acquired
+    );
+
+    // 4. Stale in-progress claims past TTL are reclaimed atomically.
+    assert_eq!(
+        repo.claim_idempotency_key(scope, hash_a, now + IDEMPOTENCY_IN_PROGRESS_TTL_SECS + 1)
+            .await
+            .unwrap(),
+        IdempotencyClaim::Acquired
+    );
+
+    // 5. Atomic completion inside create_checked_audited writes the sentinel ID in the same txn.
+    let create_complete = IdempotencyComplete {
+        scope_key: scope.to_string(),
+        status_code: 201,
+        response_body: String::new(),
+    };
+    let created = repo
+        .create_checked_audited(
+            &CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Atomic Idempotent Create"}),
+                locale: None,
+                base_id: None,
+                created_by: Some("user-1".into()),
+            },
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+            Some(&create_complete),
+        )
+        .await
+        .unwrap();
+
+    // Release must never delete a completed idempotency record.
+    repo.release_idempotency_key(scope).await.unwrap();
+    let replay = repo
+        .claim_idempotency_key(scope, hash_a, now + 200)
+        .await
+        .unwrap();
+    match replay {
+        IdempotencyClaim::Replay(rec) => {
+            assert_eq!(rec.status_code, 201);
+            let parsed: Value = serde_json::from_str(&rec.response_body).unwrap();
+            assert_eq!(parsed[IDEMPOTENCY_CREATED_ID_SENTINEL], created.id);
+        }
+        other => panic!("expected Replay after atomic create, got {other:?}"),
+    }
+
+    // Upgrading the cached envelope via complete_idempotency_key updates the replay body.
+    repo.complete_idempotency_key(scope, 201, r#"{"id":"full-envelope"}"#)
+        .await
+        .unwrap();
+    match repo
+        .claim_idempotency_key(scope, hash_a, now + 201)
+        .await
+        .unwrap()
+    {
+        IdempotencyClaim::Replay(rec) => {
+            assert_eq!(rec.response_body, r#"{"id":"full-envelope"}"#);
+        }
+        other => panic!("expected upgraded Replay, got {other:?}"),
+    }
+
+    // 6. Atomic completion inside publish_checked_audited & unpublish_with_outbox_audited.
+    let pub_scope = "actor-atomic:POST:/publish:key-1";
+    assert_eq!(
+        repo.claim_idempotency_key(pub_scope, hash_a, now)
+            .await
+            .unwrap(),
+        IdempotencyClaim::Acquired
+    );
+    let pub_body = format!(r#"{{"id":"{}","published":true}}"#, created.id);
+    assert!(repo
+        .publish_checked_audited(
+            &created.id,
+            Some(1),
+            Vec::new(),
+            None,
+            Vec::new(),
+            false,
+            None,
+            Some(&IdempotencyComplete {
+                scope_key: pub_scope.to_string(),
+                status_code: 200,
+                response_body: pub_body.clone(),
+            }),
+        )
+        .await
+        .unwrap());
+    assert!(matches!(
+        repo.claim_idempotency_key(pub_scope, hash_a, now)
+            .await
+            .unwrap(),
+        IdempotencyClaim::Replay(rec) if rec.status_code == 200 && rec.response_body == pub_body
+    ));
+
+    // Re-publish of the same live revision with a fresh key also completes atomically.
+    let pub_scope_2 = "actor-atomic:POST:/publish:key-2";
+    assert_eq!(
+        repo.claim_idempotency_key(pub_scope_2, hash_a, now)
+            .await
+            .unwrap(),
+        IdempotencyClaim::Acquired
+    );
+    assert!(repo
+        .publish_checked_audited(
+            &created.id,
+            Some(1),
+            Vec::new(),
+            None,
+            Vec::new(),
+            false,
+            None,
+            Some(&IdempotencyComplete {
+                scope_key: pub_scope_2.to_string(),
+                status_code: 200,
+                response_body: pub_body.clone(),
+            }),
+        )
+        .await
+        .unwrap());
+    assert!(matches!(
+        repo.claim_idempotency_key(pub_scope_2, hash_a, now)
+            .await
+            .unwrap(),
+        IdempotencyClaim::Replay(rec) if rec.status_code == 200 && rec.response_body == pub_body
+    ));
+
+    // Unpublish completes atomically inside its transaction too.
+    let unpub_scope = "actor-atomic:POST:/unpublish:key-1";
+    assert_eq!(
+        repo.claim_idempotency_key(unpub_scope, hash_a, now)
+            .await
+            .unwrap(),
+        IdempotencyClaim::Acquired
+    );
+    let unpub_body = format!(r#"{{"id":"{}","published":false}}"#, created.id);
+    assert!(repo
+        .unpublish_with_outbox_audited(
+            &created.id,
+            Vec::new(),
+            None,
+            Some(&IdempotencyComplete {
+                scope_key: unpub_scope.to_string(),
+                status_code: 200,
+                response_body: unpub_body.clone(),
+            }),
+        )
+        .await
+        .unwrap());
+    assert!(matches!(
+        repo.claim_idempotency_key(unpub_scope, hash_a, now)
+            .await
+            .unwrap(),
+        IdempotencyClaim::Replay(rec) if rec.status_code == 200 && rec.response_body == unpub_body
+    ));
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_published_manifest_snapshot(repo: &dyn Repository) {
+    use serde_json::json;
+
+    // Published base record with a published translation.
+    let published = repo
+        .create(&CreateRecord {
+            record_type: "articles".into(),
+            data: json!({"title": "Published Base"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    repo.publish(&published.id).await.unwrap();
+    repo.upsert_translation(
+        &published.id,
+        "pl",
+        &json!({"title": "Opublikowany"}),
+        Vec::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    repo.publish_translation(&published.id, "pl", Vec::new(), None, Vec::new())
+        .await
+        .unwrap();
+
+    // Draft-only record (must NOT appear in snapshot).
+    let draft_only = repo
+        .create(&CreateRecord {
+            record_type: "articles".into(),
+            data: json!({"title": "Pure Draft"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+
+    // Unpublished base with a published translation (document-mode case — MUST appear).
+    let trans_only = repo
+        .create(&CreateRecord {
+            record_type: "articles".into(),
+            data: json!({"title": "Unpublished Base"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    repo.upsert_translation(
+        &trans_only.id,
+        "de",
+        &json!({"title": "Veröffentlicht"}),
+        Vec::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    repo.publish_translation(&trans_only.id, "de", Vec::new(), None, Vec::new())
+        .await
+        .unwrap();
+
+    let snapshot = repo
+        .published_manifest_snapshot(&["articles".to_string()])
+        .await
+        .unwrap();
+    let ids: Vec<&str> = snapshot
+        .records
+        .iter()
+        .map(|row| row.draft.id.as_str())
+        .collect();
+    assert!(ids.contains(&published.id.as_str()));
+    assert!(ids.contains(&trans_only.id.as_str()));
+    assert!(!ids.contains(&draft_only.id.as_str()));
+
+    let pub_row = snapshot
+        .records
+        .iter()
+        .find(|row| row.draft.id == published.id)
+        .unwrap();
+    assert!(pub_row.published.is_some());
+    assert!(pub_row.publication.first_published_at.is_some());
+    assert_eq!(snapshot.translations[&published.id].len(), 1);
+    assert_eq!(snapshot.translations[&published.id][0].locale, "pl");
+
+    let trans_row = snapshot
+        .records
+        .iter()
+        .find(|row| row.draft.id == trans_only.id)
+        .unwrap();
+    assert!(trans_row.published.is_none());
+    assert_eq!(snapshot.translations[&trans_only.id].len(), 1);
+    assert_eq!(snapshot.translations[&trans_only.id][0].locale, "de");
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_migration_replaces_search_atomically(repo: &dyn Repository) {
+    use serde_json::json;
+
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "articles".into(),
+            data: json!({"title": "Before Migration"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    repo.upsert_search_document(
+        &record.id,
+        "articles",
+        SearchScope::Draft,
+        "",
+        "Before Migration",
+        "oldbodytoken",
+    )
+    .await
+    .unwrap();
+
+    // 1. A migration whose revision check fails must roll back ReplaceSearch too.
+    let stale_migration = AppliedMigration {
+        id: "m-fts-rollback".into(),
+        checksum: "sha256:stale".into(),
+        applied_at: "1700000001".into(),
+    };
+    let applied = repo
+        .apply_migration(
+            &stale_migration,
+            &[
+                MigrationRewrite::ReplaceSearch {
+                    record_id: record.id.clone(),
+                    entries: vec![StoredSearchEntry {
+                        record_id: record.id.clone(),
+                        record_type: "articles".into(),
+                        scope: SearchScope::Draft,
+                        locale: String::new(),
+                        title: "Rolled Back Title".into(),
+                        body: "rolledbacktoken".into(),
+                    }],
+                },
+                MigrationRewrite::Record {
+                    id: record.id.clone(),
+                    expected_revision: 999,
+                    expected_published: None,
+                    draft: json!({"title": "Rolled Back Title"}),
+                    published: None,
+                    draft_references: Vec::new(),
+                    published_references: Vec::new(),
+                    draft_claims: Vec::new(),
+                    published_claims: Vec::new(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(!applied, "mismatched revision must abort migration");
+    let hits_old = repo
+        .search_documents(
+            "oldbodytoken",
+            Some("articles"),
+            None,
+            SearchScope::Draft,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits_old.len(), 1, "rolled-back migration must preserve FTS");
+    let hits_rolled = repo
+        .search_documents(
+            "rolledbacktoken",
+            Some("articles"),
+            None,
+            SearchScope::Draft,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(hits_rolled.is_empty());
+
+    // 2. A valid migration commits ReplaceSearch inside the same transaction.
+    let ok_migration = AppliedMigration {
+        id: "m-fts-commit".into(),
+        checksum: "sha256:ok".into(),
+        applied_at: "1700000002".into(),
+    };
+    let applied = repo
+        .apply_migration(
+            &ok_migration,
+            &[
+                MigrationRewrite::Record {
+                    id: record.id.clone(),
+                    expected_revision: 1,
+                    expected_published: None,
+                    draft: json!({"title": "After Migration"}),
+                    published: None,
+                    draft_references: Vec::new(),
+                    published_references: Vec::new(),
+                    draft_claims: Vec::new(),
+                    published_claims: Vec::new(),
+                },
+                MigrationRewrite::ReplaceSearch {
+                    record_id: record.id.clone(),
+                    entries: vec![StoredSearchEntry {
+                        record_id: record.id.clone(),
+                        record_type: "articles".into(),
+                        scope: SearchScope::Draft,
+                        locale: String::new(),
+                        title: "After Migration".into(),
+                        body: "migratednewtoken".into(),
+                    }],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(applied);
+    let hits_new = repo
+        .search_documents(
+            "migratednewtoken",
+            Some("articles"),
+            None,
+            SearchScope::Draft,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits_new.len(), 1);
+    assert_eq!(hits_new[0].id, record.id);
+    let hits_old_after = repo
+        .search_documents(
+            "oldbodytoken",
+            Some("articles"),
+            None,
+            SearchScope::Draft,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(hits_old_after.is_empty());
 }

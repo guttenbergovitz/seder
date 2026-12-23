@@ -1,8 +1,8 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-22
+**Last assessed:** 2026-12-23
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3 on `develop`)
+**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, and Guarantee Drift Remediation Wave 1)
 
 ## Verified implementation
 
@@ -30,16 +30,17 @@ component catalogue (`/design-system`).
   `constants` (ADR 0073), plus opt-in `seo` preset (ADR 0045) and Mastodon
   oEmbed allowlist (ADR 0076).
 - **Schema safety & migrations:** semantic schema comparison and stored-data
-  validation on startup and via `seder schema-plan` (ADR 0055), read-only
-  store integrity verification via `seder verify [--json]` (checking records,
-  published snapshots, translations, `slug_claims`, relation/media references,
-  and full-text search index parity), opt-in development schema editor in
+  validation on startup and via `seder schema-plan` (ADR 0055), strictly
+  read-only store inspection (`create_readonly_repository`: zero DDL, WAL
+  switch, or backfill) for `seder verify [--json]`, `schema-plan`, dry-run
+  migrations/imports, and exports, opt-in development schema editor in
   Settings (ADR 0063), and explicit data migrations (`seder migrate`) for
   renames, conversions, and localisation toggles (ADR 0016) with canonical
   checksums, history/ordering checks, an exclusive migrator lock (SQLite and
   PostgreSQL), single revision bumps across translations, atomic `slug_claims`
-  and live search index updates, lossless/destructive dry-run classification,
-  and pre-apply SQLite snapshots (`--backup`).
+  and transactional full-text search index updates inside `apply_migration`,
+  lossless/destructive dry-run classification, and pre-apply SQLite snapshots
+  (`--backup`).
 
 ### Localisation, publishing, and search
 
@@ -119,9 +120,9 @@ component catalogue (`/design-system`).
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (546 passing tests across the workspace, 44 ignored
+  `cargo test --workspace --locked` (556 passing tests across the workspace, 48 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
-  0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 40 passing
+  0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 44 passing
   tests). The Playwright suite was not run for this backend/API-only wave.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
@@ -136,7 +137,7 @@ component catalogue (`/design-system`).
   media & inline drawers, localisation, navigation & icon rail, root welcome
   page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
   `/design-system` catalogue across light and dark themes.
-- **PostgreSQL integration tests:** 40 PostgreSQL tests in `crates/storage`
+- **PostgreSQL integration tests:** 44 PostgreSQL tests in `crates/storage`
   (`TEST_POSTGRES=1 cargo test -p storage --locked -- --ignored --test-threads=1`) run
   automatically against a live `postgres:16-alpine` service container in GitHub
   Actions (`.github/workflows/ci.yml`), while remaining `#[ignore]` for offline

@@ -76,8 +76,16 @@ impl ContentService {
         base_id: Option<String>,
         created_by: Option<String>,
     ) -> Result<Record, ApplicationError> {
-        self.create_draft_localized_inner(record_type, data, locale, base_id, created_by, None)
-            .await
+        self.create_draft_localized_inner(
+            record_type,
+            data,
+            locale,
+            base_id,
+            created_by,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Creates a draft and persists `audit` in the same storage transaction so an audit
@@ -98,10 +106,43 @@ impl ContentService {
             base_id,
             created_by,
             Some(audit),
+            None,
         )
         .await
     }
 
+    /// Creates a draft and persists `audit` and `idempotency` completion in the same storage
+    /// transaction so crashes after commit can never duplicate record creation on retry.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors create_draft_audited with optional transactional idempotency completion"
+    )]
+    pub async fn create_draft_audited_idempotent(
+        &self,
+        record_type: &str,
+        data: Value,
+        locale: Option<String>,
+        base_id: Option<String>,
+        created_by: Option<String>,
+        audit: &AuditEvent,
+        idempotency: Option<&storage::IdempotencyComplete>,
+    ) -> Result<Record, ApplicationError> {
+        self.create_draft_localized_inner(
+            record_type,
+            data,
+            locale,
+            base_id,
+            created_by,
+            Some(audit),
+            idempotency,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared internal draft create supporting optional audit and idempotency completion"
+    )]
     async fn create_draft_localized_inner(
         &self,
         record_type: &str,
@@ -110,6 +151,7 @@ impl ContentService {
         base_id: Option<String>,
         created_by: Option<String>,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&storage::IdempotencyComplete>,
     ) -> Result<Record, ApplicationError> {
         if self.registry.singletons.contains_key(record_type)
             && (locale.is_some() || base_id.is_some())
@@ -164,8 +206,17 @@ impl ContentService {
                 }]));
             }
         }
-        self.insert_draft_audited(record_type, data, locale, base_id, created_by, None, audit)
-            .await
+        self.insert_draft_audited(
+            record_type,
+            data,
+            locale,
+            base_id,
+            created_by,
+            None,
+            audit,
+            idempotency,
+        )
+        .await
     }
 
     /// Creates a draft under an ID taken from an export, so relations and media that name
@@ -208,13 +259,14 @@ impl ContentService {
             created_by,
             fixed_id,
             None,
+            None,
         )
         .await
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "shared internal draft insert supporting optional fixed ID and transactional audit"
+        reason = "shared internal draft insert supporting optional fixed ID, audit, and idempotency completion"
     )]
     async fn insert_draft_audited(
         &self,
@@ -225,6 +277,7 @@ impl ContentService {
         created_by: Option<String>,
         fixed_id: Option<String>,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&storage::IdempotencyComplete>,
     ) -> Result<Record, ApplicationError> {
         let generated_slugs = self.missing_slug_fields(record_type, &data);
         self.prepare_record(record_type, &mut data);
@@ -262,6 +315,7 @@ impl ContentService {
                 Some(claims),
                 fixed_id,
                 audit,
+                idempotency,
             )
             .await
             .map_err(record_write_error)?;
@@ -934,7 +988,8 @@ impl ContentService {
         record_type: &str,
         data: &Value,
     ) -> Result<Vec<RelationReference>, ApplicationError> {
-        validate(record_type, data, &self.registry).map_err(ApplicationError::Validation)?;
+        schema::validate::validate_record(record_type, data, &self.registry)
+            .map_err(ApplicationError::Validation)?;
         Ok(record_references(&self.registry, record_type, data))
     }
 

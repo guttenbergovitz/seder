@@ -218,7 +218,11 @@ ETag: "4"
 - `ETag` is the record's revision. A request with a matching `If-None-Match` returns
   `304 Not Modified`.
 
-Draft reads and previews are always `private, no-store`.
+Draft reads and previews are always `private, no-store`. Authenticated draft
+reads (`?draft=true`) emit a strong `ETag` of the form `"<revision>-<hex>"`
+whose hash suffix distinguishes locales, roles, expansions, and formats for
+`If-None-Match` (`304 Not Modified`), while its leading revision can be passed
+verbatim in `If-Match`.
 
 ## Writing records
 
@@ -268,11 +272,12 @@ PUT /api/v1/content/{type}/{id}
 `data` replaces the values it names. Fields you omit keep their values.
 
 Optimistic concurrency is available in two forms. Use `expected_revision` in the body,
-or `If-Match: "3"` in the header. When the revision on the server is different, Seder
-returns `409 Conflict` and the current revision. Read the record first, and send the
-revision you read. `If-Match: *` asks for no check. A malformed `If-Match`, or one that
-names a different revision from `expected_revision`, returns `400 Bad Request` and
-changes nothing.
+or `If-Match` in the header — either a bare/quoted revision (`"3"`) or the verbatim
+draft `ETag` returned by `GET ?draft=true` (`"3-<hex>"`). When the revision on the
+server is different, Seder returns `409 Conflict` and the current revision. Read the
+record first, and send the revision or draft `ETag` you read. `If-Match: *` asks for
+no check. A malformed `If-Match`, or one that names a different revision from
+`expected_revision`, returns `400 Bad Request` and changes nothing.
 
 Expanded reads (`?expand=…`) carry their own `ETag`, computed from the body that is sent,
 so a change to a related record invalidates the cached copy even when the record itself
@@ -469,10 +474,12 @@ localisation fields).
 `ETag` / `304 Not Modified` support.
 
 `GET /api/v1/manifest` (optional `?type=` and `?locale=`) returns a deterministic
-incremental build manifest (`schema_version` digest plus every published item's
-`id`, `type`, `slug`, `locale`, `revision`, `updated_at`, public `content_hash`,
-and outbound `references`) with a strong body-hash `ETag` (`304 Not Modified`),
-designed for Hugo, Zola, Astro, and custom incremental build scripts.
+incremental build manifest read from a single transactional database snapshot
+(SQLite `DEFERRED`, PostgreSQL `REPEATABLE READ READ ONLY`), containing the
+`schema_version` digest plus every published item's `id`, `type`, `slug`,
+`locale`, `revision`, `updated_at`, public `content_hash`, and outbound
+`references` with a strong body-hash `ETag` (`304 Not Modified`), designed for
+Hugo, Zola, Astro, and custom incremental build scripts.
 
 Generate offline artefacts from the CLI with
 `seder codegen ts|openapi|json-schema|config-schema|graphql`. See the
