@@ -188,10 +188,10 @@ async fn match_identity(
             };
             match repository.create_user(&user).await {
                 Ok(user) => user,
-                Err(error) if error.downcast_ref::<storage::AuthError>().is_some() => {
+                Err(storage::StorageError::Auth(_)) => {
                     return Ok(Matched::Rejected("account name is already in use"));
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(Box::new(error)),
             }
         }
         None => return Ok(Matched::Rejected("no account for this email")),
@@ -208,6 +208,7 @@ async fn match_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use storage::prelude::*;
     use storage::sqlite::SqliteRepository;
     use storage::Repository;
 

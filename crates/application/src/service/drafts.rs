@@ -302,8 +302,8 @@ impl ContentService {
         );
         let record = self
             .repository
-            .create_checked_audited(
-                &CreateRecord {
+            .create_record(CreateRecordCommand {
+                record: &CreateRecord {
                     record_type: record_type.to_string(),
                     data,
                     locale,
@@ -311,12 +311,12 @@ impl ContentService {
                     created_by,
                 },
                 references,
-                self.registry.singletons.contains_key(record_type),
-                Some(claims),
+                singleton: self.registry.singletons.contains_key(record_type),
+                claims: Some(claims),
                 fixed_id,
                 audit,
                 idempotency,
-            )
+            })
             .await
             .map_err(record_write_error)?;
         self.index_record(&record, SearchScope::Draft).await;
@@ -491,15 +491,15 @@ impl ContentService {
             });
         let record = self
             .repository
-            .update_checked_revision_audited(
+            .update_record(UpdateRecordCommand {
                 id,
-                &UpdateRecord { data },
+                record: &UpdateRecord { data },
                 references,
                 parent,
                 expected_revision,
-                Some(claims),
+                claims: Some(claims),
                 audit,
-            )
+            })
             .await
             .map_err(record_write_error)?;
         self.index_record(&record, SearchScope::Draft).await;

@@ -71,7 +71,15 @@ pub(super) async fn publish_content(
             return map_app_error(error);
         }
     };
-    let body = serde_json::to_string(&json!({ "id": id, "published": true })).unwrap_or_default();
+    let body = match serialize_json_string(&json!({ "id": id, "published": true })) {
+        Ok(body) => body,
+        Err(response) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
+            }
+            return *response;
+        }
+    };
     let idem_complete = idempotency_scope_key
         .as_ref()
         .map(|scope| storage::IdempotencyComplete {
@@ -187,7 +195,15 @@ pub(super) async fn unpublish_content(
             return map_app_error(error);
         }
     };
-    let body = serde_json::to_string(&json!({ "id": id, "published": false })).unwrap_or_default();
+    let body = match serialize_json_string(&json!({ "id": id, "published": false })) {
+        Ok(body) => body,
+        Err(response) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
+            }
+            return *response;
+        }
+    };
     let idem_complete = idempotency_scope_key
         .as_ref()
         .map(|scope| storage::IdempotencyComplete {

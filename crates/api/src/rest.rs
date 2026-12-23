@@ -316,6 +316,34 @@ pub(super) async fn complete_idempotency(
     }
 }
 
+/// Serialises a REST JSON response body to bytes, returning a `500 Internal Server Error`
+/// Problem Details response instead of masking serialisation failures with an empty body.
+pub(super) fn serialize_json_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Box<Response>> {
+    serde_json::to_vec(value).map_err(|error| {
+        eprintln!("REST JSON serialisation error: {error}");
+        Box::new(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error",
+            "Failed to serialise JSON response.",
+            None,
+        ))
+    })
+}
+
+/// Serialises a REST JSON response body to a UTF-8 string, returning a `500` Problem Details
+/// response instead of masking serialisation failures with an empty string.
+pub(super) fn serialize_json_string<T: Serialize>(value: &T) -> Result<String, Box<Response>> {
+    serde_json::to_string(value).map_err(|error| {
+        eprintln!("REST JSON serialisation error: {error}");
+        Box::new(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error",
+            "Failed to serialise JSON response.",
+            None,
+        ))
+    })
+}
+
 fn problem(
     status: StatusCode,
     title: &str,

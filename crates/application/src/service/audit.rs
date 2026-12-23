@@ -17,7 +17,9 @@ impl ContentService {
         // The suffix is random, so two processes or a restart cannot reuse an ID.
         let mut random = [0_u8; 8];
         getrandom::fill(&mut random).map_err(|error| {
-            ApplicationError::Storage(format!("failed to generate audit event ID: {error}").into())
+            ApplicationError::Storage(StorageError::from(format!(
+                "failed to generate audit event ID: {error}"
+            )))
         })?;
         let now = publication_clock().unwrap_or(0);
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();

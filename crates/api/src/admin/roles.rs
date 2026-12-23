@@ -9,9 +9,7 @@ use super::{
     },
     AppState, AuthenticatedSession,
 };
-use application::{
-    AccessScope, Action, AuthError, FieldAccess, Role, RoleDefinition, RolePermission,
-};
+use application::{AccessScope, Action, FieldAccess, Role, RoleDefinition, RolePermission};
 use axum::{
     extract::{Extension, Form, Path, Query},
     http::StatusCode,
@@ -177,7 +175,7 @@ pub(super) async fn delete(
         Ok(true) => Redirect::to(&format!("{ROLES_PATH}?notice=deleted")).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(application::ApplicationError::Storage(error)) => {
-            if let Some(auth_error) = error.downcast_ref::<AuthError>() {
+            if let storage::StorageError::Auth(auth_error) = error {
                 let message = auth_error.to_string();
                 if let Ok(Some(role)) = state.service.get_role(&slug).await {
                     return render_role_detail(
@@ -190,6 +188,7 @@ pub(super) async fn delete(
                     )
                     .await;
                 }
+                return internal_error(auth_error);
             }
             internal_error(error)
         }

@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-23
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, and Guarantee Drift Remediation Wave 1)
+**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, Guarantee Drift Remediation Wave 1, and Structural Hygiene Wave 2)
 
 ## Verified implementation
 

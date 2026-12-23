@@ -333,7 +333,7 @@ pub(super) async fn list_content(
             }
         }
         let count = items.len();
-        let body = serde_json::to_vec(&json!({
+        let body = match serialize_json_vec(&json!({
             "items": items,
             "meta": {
                 "limit": limit,
@@ -341,8 +341,10 @@ pub(super) async fn list_content(
                 "count": count,
                 "has_next": has_next
             }
-        }))
-        .unwrap_or_default();
+        })) {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
         let etag = body_etag(&body);
         if if_none_match_matches(&headers, &etag) {
             return private_not_modified(&etag);
@@ -399,7 +401,7 @@ pub(super) async fn list_content(
             }
             let count = items.len();
             let cache_control = public_cache_control(&state, Some(&record_type));
-            let body = serde_json::to_vec(&json!({
+            let body = match serialize_json_vec(&json!({
                 "items": items,
                 "meta": {
                     "limit": limit,
@@ -407,8 +409,10 @@ pub(super) async fn list_content(
                     "count": count,
                     "has_next": has_next
                 }
-            }))
-            .unwrap_or_default();
+            })) {
+                Ok(body) => body,
+                Err(response) => return *response,
+            };
             let etag = body_etag(&body);
             if if_none_match_matches(&headers, &etag) {
                 return not_modified_response(cache_control, &etag);
@@ -568,7 +572,10 @@ pub(super) async fn get_content(
                     )
                     .await;
                 }
-                let body = serde_json::to_vec(&rest_record).unwrap_or_default();
+                let body = match serialize_json_vec(&rest_record) {
+                    Ok(body) => body,
+                    Err(response) => return *response,
+                };
                 let etag = draft_etag(rest_record.revision, &body);
                 if if_none_match_matches(&headers, &etag) {
                     return private_not_modified(&etag);
@@ -721,7 +728,10 @@ pub(super) async fn get_singleton(
                     )
                     .await;
                 }
-                let body = serde_json::to_vec(&rest_record).unwrap_or_default();
+                let body = match serialize_json_vec(&rest_record) {
+                    Ok(body) => body,
+                    Err(response) => return *response,
+                };
                 let etag = draft_etag(rest_record.revision, &body);
                 if if_none_match_matches(&headers, &etag) {
                     return private_not_modified(&etag);
@@ -808,7 +818,10 @@ pub(super) async fn create_content(
                 &format!("/api/v1/content/{record_type}"),
                 &key,
             );
-            let req_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let req_bytes = match serialize_json_vec(&payload) {
+                Ok(bytes) => bytes,
+                Err(response) => return *response,
+            };
             let req_hash = idempotency_hash(&req_bytes);
             match claim_idempotency(&state, &scope, &req_hash).await {
                 Ok(IdempotencyGate::Acquired) => Some(scope),
@@ -832,7 +845,10 @@ pub(super) async fn create_content(
             Ok(Some(mut resolved)) => {
                 resolved.record = policy.filter_read_record(resolved.record);
                 let dto = authored_record(&state, resolved).await;
-                let body = serde_json::to_string(&dto).unwrap_or_default();
+                let body = match serialize_json_string(&dto) {
+                    Ok(body) => body,
+                    Err(response) => return *response,
+                };
                 if let Some(scope) = idempotency_scope_key.as_deref() {
                     complete_idempotency(&state, scope, StatusCode::CREATED, &body).await;
                 }
@@ -923,7 +939,10 @@ pub(super) async fn create_content(
         Ok(Some(mut resolved)) => {
             resolved.record = policy.filter_read_record(resolved.record);
             let dto = authored_record(&state, resolved).await;
-            let body = serde_json::to_string(&dto).unwrap_or_default();
+            let body = match serialize_json_string(&dto) {
+                Ok(body) => body,
+                Err(response) => return *response,
+            };
             if let Some(scope) = idempotency_scope_key.as_deref() {
                 complete_idempotency(&state, scope, StatusCode::CREATED, &body).await;
             }

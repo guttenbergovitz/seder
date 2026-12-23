@@ -69,9 +69,9 @@ fn normalise_email(raw: &str) -> Result<Option<String>, &'static str> {
 async fn user_error_response(
     state: &AppState,
     session: &AuthenticatedSession,
-    error: Box<dyn std::error::Error + Send + Sync>,
+    error: storage::StorageError,
 ) -> Response {
-    if let Some(auth_error) = error.downcast_ref::<AuthError>() {
+    if let storage::StorageError::Auth(auth_error) = error {
         let message = auth_error.to_string();
         let status = if matches!(auth_error, AuthError::NotFound(_)) {
             StatusCode::NOT_FOUND
@@ -602,7 +602,7 @@ pub(super) async fn create(
     match state.service.repository().create_user(&user).await {
         Ok(_) => Redirect::to(USERS_PATH).into_response(),
         Err(error) => {
-            if let Some(auth_error) = error.downcast_ref::<AuthError>() {
+            if let storage::StorageError::Auth(auth_error) = error {
                 let message = auth_error.to_string();
                 return render_users_page(
                     &state,
@@ -684,7 +684,7 @@ pub(super) async fn update(
     match repository.update_user(&id, role, active, &now).await {
         Ok(_) => Redirect::to(USERS_PATH).into_response(),
         Err(error) => {
-            if let Some(auth_error) = error.downcast_ref::<AuthError>() {
+            if let storage::StorageError::Auth(auth_error) = error {
                 let message = auth_error.to_string();
                 let status = if matches!(auth_error, AuthError::NotFound(_)) {
                     StatusCode::NOT_FOUND
@@ -752,7 +752,7 @@ pub(super) async fn reset_password(
             .await
         }
         Err(error) => {
-            if let Some(auth_error) = error.downcast_ref::<AuthError>() {
+            if let storage::StorageError::Auth(auth_error) = error {
                 let message = auth_error.to_string();
                 return render_users_page(
                     &state,

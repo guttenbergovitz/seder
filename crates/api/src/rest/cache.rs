@@ -114,7 +114,10 @@ pub(super) async fn public_record_response(
     let mut rest_record = RestRecord::from(resolved);
     let budget = ExpandBudget::default();
     expand_rest_record(state, &mut rest_record, locale, &expand_specs, &budget).await;
-    let body = serde_json::to_vec(&rest_record).unwrap_or_default();
+    let body = match serialize_json_vec(&rest_record) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     let etag = body_etag(&body);
     if if_none_match_matches(headers, &etag) {
         return not_modified_response(cache_control, &etag);

@@ -60,8 +60,8 @@ pub struct SearchResult {
     pub snippet: Option<String>,
 }
 use storage::{
-    CreateRecord, HierarchyCycle, HierarchyParent, InboundReference, InvalidReference, Record,
-    RelationReference, Repository, UpdateRecord,
+    CreateRecord, CreateRecordCommand, HierarchyParent, InboundReference, PublishRecordCommand,
+    Record, RelationReference, Repository, StorageError, UpdateRecord, UpdateRecordCommand,
 };
 
 #[derive(Debug)]
@@ -77,7 +77,7 @@ pub enum ApplicationError {
     RecordReferenced(InboundReference),
     InvalidQuery(String),
     NotFound(String),
-    Storage(Box<dyn Error + Send + Sync>),
+    Storage(StorageError),
 }
 
 impl fmt::Display for ApplicationError {
@@ -262,37 +262,29 @@ fn upload_error(message: String) -> ApplicationError {
     }])
 }
 
-fn record_write_error(error: Box<dyn Error + Send + Sync>) -> ApplicationError {
-    if let Some(error) = error.downcast_ref::<HierarchyCycle>() {
-        return ApplicationError::Validation(vec![FieldError {
+fn record_write_error(error: StorageError) -> ApplicationError {
+    match error {
+        StorageError::HierarchyCycle(error) => ApplicationError::Validation(vec![FieldError {
             path: TAXONOMY_PARENT.to_owned(),
             message: error.to_string(),
-        }]);
-    }
-    if let Some(error) = error.downcast_ref::<storage::SingletonExists>() {
-        return ApplicationError::Validation(vec![FieldError {
+        }]),
+        StorageError::SingletonExists(error) => ApplicationError::Validation(vec![FieldError {
             path: String::new(),
             message: error.to_string(),
-        }]);
-    }
-    if let Some(error) = error.downcast_ref::<storage::SlugConflict>() {
-        return ApplicationError::Validation(vec![FieldError {
+        }]),
+        StorageError::SlugConflict(error) => ApplicationError::Validation(vec![FieldError {
             path: error.field.clone(),
             message: error.to_string(),
-        }]);
-    }
-    if let Some(error) = error.downcast_ref::<RevisionConflict>() {
-        return ApplicationError::RevisionConflict {
+        }]),
+        StorageError::RevisionConflict(error) => ApplicationError::RevisionConflict {
             expected: error.expected,
             actual: error.actual,
-        };
-    }
-    if let Some(error) = error.downcast_ref::<InvalidReference>() {
-        return ApplicationError::InvalidRelation(error.to_string());
-    }
-    match error.downcast::<InboundReference>() {
-        Ok(reference) => ApplicationError::RecordReferenced(*reference),
-        Err(error) => ApplicationError::Storage(error),
+        },
+        StorageError::InvalidReference(error) => {
+            ApplicationError::InvalidRelation(error.to_string())
+        }
+        StorageError::InboundReference(reference) => ApplicationError::RecordReferenced(*reference),
+        other => ApplicationError::Storage(other),
     }
 }
 

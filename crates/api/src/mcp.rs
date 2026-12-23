@@ -100,6 +100,7 @@ pub async fn save_mode(
     repository
         .set_metadata(MCP_MODE_METADATA_KEY, mode.as_str())
         .await
+        .map_err(Into::into)
 }
 
 /// Lists the tools exposed by the server for the given mode (for both MCP and Settings UI).
@@ -1064,6 +1065,7 @@ mod tests {
     use schema::Registry;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use storage::prelude::*;
     use storage::sqlite::SqliteRepository;
     use tower::ServiceExt;
 

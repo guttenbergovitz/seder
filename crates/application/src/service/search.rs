@@ -246,7 +246,7 @@ impl ContentService {
         &self,
         record: &Record,
         scope: SearchScope,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> storage::StorageResult<()> {
         let Some((locale, title, body)) = self.expected_record_search_doc(record, scope) else {
             return Ok(());
         };
@@ -286,7 +286,7 @@ impl ContentService {
         locale: &str,
         translation_data: &Value,
         scope: SearchScope,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> storage::StorageResult<()> {
         // The published index merges the published base snapshot, never the draft:
         // shared fields of a Fields-mode overlay would otherwise leak unpublished text.
         let published_base;
@@ -383,14 +383,11 @@ impl ContentService {
         if failures.is_empty() {
             Ok(count)
         } else {
-            Err(ApplicationError::Storage(
-                format!(
-                    "{} of {count} search rows failed; first: {}",
-                    failures.len(),
-                    failures[0]
-                )
-                .into(),
-            ))
+            Err(ApplicationError::Storage(StorageError::from(format!(
+                "{} of {count} search rows failed; first: {}",
+                failures.len(),
+                failures[0]
+            ))))
         }
     }
 

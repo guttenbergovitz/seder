@@ -1461,6 +1461,7 @@ fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&st
 mod tests {
     use super::*;
     use serde_json::json;
+    use storage::prelude::*;
     use storage::{sqlite::SqliteRepository, Repository};
 
     #[test]
