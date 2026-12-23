@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-23
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, Guarantee Drift Remediation Wave 1, Structural Hygiene Wave 2, Fencing / Fault-Injection Wave 3, Phase 0 & Promotion Integrity Wave 4, Migrate / Verify / CLI / Search Pushdown Hardening Wave 5, Runtime Resilience / PostgreSQL TLS / Security & Docs Wave 6, and PostgreSQL Verify CI / Transactional Audit Closure & Hardening Wave 7)
+**Release:** 0.52.0
 
 ## Verified implementation
 
@@ -118,15 +118,15 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.51.0` + Content Engineering Waves 1–3)
+## Verification baseline (`v0.52.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
   `cargo test --workspace --locked` (582 passing tests across the workspace, 50 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
   0 orphans). Verified locally on macOS with live PostgreSQL (45 `storage` + 1 `application`
-  pushdown + 1 `api` `seder verify --json` = 47 passing PostgreSQL tests). The Playwright
-  suite was not run for this backend/API-only wave.
+  pushdown + 1 `api` `seder verify --json` = 47 passing PostgreSQL tests) and Chromium
+  Playwright (40 passing browser tests).
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
   `#[allow]` remains. `task lint:ratchet` reports `missing_docs` and pedantic debt (beads
@@ -141,7 +141,7 @@ component catalogue (`/design-system`).
   `EmbarkStudios/cargo-deny-action` alongside weekly Dependabot updates
   (`.github/dependabot.yml`).
 - **Browser regression suite (`npm --prefix crates/api/frontend run test:browser`):**
-  38 Playwright tests in Chromium covering editorial workflows, rich text,
+  40 Playwright tests in Chromium covering editorial workflows, rich text,
   media & inline drawers, localisation, navigation & icon rail, root welcome
   page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
   `/design-system` catalogue across light and dark themes.

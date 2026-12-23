@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.52.0] - 2026-12-23
+
 ### Added
 
 - Live PostgreSQL CI now also runs the `application` query-pushdown parity test (`pushed_down_published_queries_match_the_in_memory_path_on_postgres`) and the compiled `seder verify --json` binary integration test (`g02c_postgres_verify_passes_clean_and_detects_drift_read_only`) against PostgreSQL 16 (`seder-aai.1`).
@@ -1704,7 +1706,8 @@ to the product contract.
 - PostgreSQL adapter tests were not run against a configured test database
   for this release.
 
-[Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.51.0...HEAD
+[Unreleased]: https://github.com/guttenbergovitz/seder/compare/v0.52.0...HEAD
+[0.52.0]: https://github.com/guttenbergovitz/seder/compare/v0.51.0...v0.52.0
 [0.51.0]: https://github.com/guttenbergovitz/seder/compare/v0.50.0...v0.51.0
 [0.50.0]: https://github.com/guttenbergovitz/seder/compare/v0.49.0...v0.50.0
 [0.47.0]: https://github.com/guttenbergovitz/seder/compare/v0.46.0...v0.47.0
