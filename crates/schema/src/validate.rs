@@ -864,8 +864,23 @@ pub fn scalar_value(field: &Field, value: &Value) -> bool {
     }
 }
 
+/// Validates both the schema `registry` and a record `data` payload against `type_key`.
+///
+/// Prefer [`validate_record`] on hot write/verification paths where `registry` has already
+/// been validated with [`validate_registry`] at startup.
 pub fn validate(type_key: &str, data: &Value, registry: &Registry) -> Result<(), Vec<FieldError>> {
     validate_registry(registry)?;
+    validate_record(type_key, data, registry)
+}
+
+/// Validates a single record `data` payload against `type_key` without re-validating the
+/// entire `registry`. Callers must have validated `registry` with [`validate_registry`] once
+/// at load time.
+pub fn validate_record(
+    type_key: &str,
+    data: &Value,
+    registry: &Registry,
+) -> Result<(), Vec<FieldError>> {
     let record_type = registry.get_type(type_key).ok_or_else(|| {
         vec![FieldError {
             path: String::new(),

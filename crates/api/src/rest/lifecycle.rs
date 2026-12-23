@@ -36,7 +36,7 @@ pub(super) async fn publish_content(
         Ok(expected) => expected,
         Err(response) => return *response,
     };
-    let idempotency = match parse_idempotency_key(&headers) {
+    let idempotency_scope_key = match parse_idempotency_key(&headers) {
         Ok(Some(key)) => {
             let scope = idempotency_scope(
                 &user.id,
@@ -45,9 +45,10 @@ pub(super) async fn publish_content(
                 &key,
             );
             let req_hash = idempotency_hash(format!("publish:{expected:?}").as_bytes());
-            match check_idempotency(&state, &scope, &req_hash).await {
-                Ok(Some(replayed)) => return replayed,
-                Ok(None) => Some((scope, req_hash)),
+            match claim_idempotency(&state, &scope, &req_hash).await {
+                Ok(IdempotencyGate::Acquired) => Some(scope),
+                Ok(IdempotencyGate::Replay(replayed)) => return replayed,
+                Ok(IdempotencyGate::RecoverCreated(_)) => Some(scope),
                 Err(conflict) => return *conflict,
             }
         }
@@ -63,41 +64,62 @@ pub(super) async fn publish_content(
         json!({}),
     ) {
         Ok(event) => event,
-        Err(error) => return map_app_error(error),
+        Err(error) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
+            }
+            return map_app_error(error);
+        }
     };
+    let body = serde_json::to_string(&json!({ "id": id, "published": true })).unwrap_or_default();
+    let idem_complete = idempotency_scope_key
+        .as_ref()
+        .map(|scope| storage::IdempotencyComplete {
+            scope_key: scope.clone(),
+            status_code: StatusCode::OK.as_u16(),
+            response_body: body.clone(),
+        });
     let outcome = match expected {
         Some(revision) => {
             state
                 .service
-                .publish_expected_audited(&id, revision, &audit)
+                .publish_expected_audited_idempotent(&id, revision, &audit, idem_complete.as_ref())
                 .await
         }
-        None => state.service.publish_audited(&id, &audit).await,
+        None => {
+            state
+                .service
+                .publish_audited_idempotent(&id, &audit, idem_complete.as_ref())
+                .await
+        }
     };
     match outcome {
-        Ok(true) => {
-            let body =
-                serde_json::to_string(&json!({ "id": id, "published": true })).unwrap_or_default();
-            if let Some((scope, req_hash)) = idempotency {
-                save_idempotency(&state, scope, req_hash, StatusCode::OK, body.clone()).await;
+        Ok(true) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body,
+        )
+            .into_response(),
+        Ok(false) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
             }
-            (
-                StatusCode::OK,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                )],
-                body,
+            problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found."),
+                None,
             )
-                .into_response()
         }
-        Ok(false) => problem(
-            StatusCode::NOT_FOUND,
-            "Not found",
-            format!("Record '{id}' was not found."),
-            None,
-        ),
-        Err(error) => map_app_error(error),
+        Err(error) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
+            }
+            map_app_error(error)
+        }
     }
 }
 
@@ -130,7 +152,7 @@ pub(super) async fn unpublish_content(
     ) {
         return forbidden_ownership_response(&user.role, &record_type);
     }
-    let idempotency = match parse_idempotency_key(&headers) {
+    let idempotency_scope_key = match parse_idempotency_key(&headers) {
         Ok(Some(key)) => {
             let scope = idempotency_scope(
                 &user.id,
@@ -139,9 +161,10 @@ pub(super) async fn unpublish_content(
                 &key,
             );
             let req_hash = idempotency_hash(b"unpublish");
-            match check_idempotency(&state, &scope, &req_hash).await {
-                Ok(Some(replayed)) => return replayed,
-                Ok(None) => Some((scope, req_hash)),
+            match claim_idempotency(&state, &scope, &req_hash).await {
+                Ok(IdempotencyGate::Acquired) => Some(scope),
+                Ok(IdempotencyGate::Replay(replayed)) => return replayed,
+                Ok(IdempotencyGate::RecoverCreated(_)) => Some(scope),
                 Err(conflict) => return *conflict,
             }
         }
@@ -157,32 +180,52 @@ pub(super) async fn unpublish_content(
         json!({}),
     ) {
         Ok(event) => event,
-        Err(error) => return map_app_error(error),
-    };
-    match state.service.unpublish_audited(&id, &audit).await {
-        Ok(true) => {
-            let body =
-                serde_json::to_string(&json!({ "id": id, "published": false })).unwrap_or_default();
-            if let Some((scope, req_hash)) = idempotency {
-                save_idempotency(&state, scope, req_hash, StatusCode::OK, body.clone()).await;
+        Err(error) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
             }
-            (
-                StatusCode::OK,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                )],
-                body,
-            )
-                .into_response()
+            return map_app_error(error);
         }
-        Ok(false) => problem(
-            StatusCode::NOT_FOUND,
-            "Not found",
-            format!("Record '{id}' was not found."),
-            None,
-        ),
-        Err(error) => map_app_error(error),
+    };
+    let body = serde_json::to_string(&json!({ "id": id, "published": false })).unwrap_or_default();
+    let idem_complete = idempotency_scope_key
+        .as_ref()
+        .map(|scope| storage::IdempotencyComplete {
+            scope_key: scope.clone(),
+            status_code: StatusCode::OK.as_u16(),
+            response_body: body.clone(),
+        });
+    match state
+        .service
+        .unpublish_audited_idempotent(&id, &audit, idem_complete.as_ref())
+        .await
+    {
+        Ok(true) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body,
+        )
+            .into_response(),
+        Ok(false) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
+            }
+            problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{id}' was not found."),
+                None,
+            )
+        }
+        Err(error) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
+            }
+            map_app_error(error)
+        }
     }
 }
 

@@ -222,6 +222,27 @@ fn parse_migrate_args(args: &[String], default_dir: PathBuf) -> Result<MigrateAr
 }
 
 /// `seder verify [--json]`. An unknown option or positional argument is an error.
+/// Returns `true` for CLI invocations that must inspect storage without altering
+/// schema tables, WAL mode, slug claims, or checkpoints (`seder verify`, `schema-plan`,
+/// `migrate --dry-run`, `roles export`, `roles import --dry-run`, `content export`,
+/// and `content import --dry-run`).
+fn is_readonly_cli(args: &[String]) -> bool {
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[2..];
+    match cmd {
+        "verify" | "schema-plan" => true,
+        "migrate" => rest.iter().any(|arg| arg == "--dry-run"),
+        "roles" | "content" => {
+            rest.first().is_some_and(|sub| sub == "export")
+                || (rest.first().is_some_and(|sub| sub == "import")
+                    && rest.iter().any(|arg| arg == "--dry-run"))
+        }
+        _ => false,
+    }
+}
+
 fn parse_verify_args(args: &[String]) -> Result<bool, String> {
     const USAGE: &str = "usage: seder verify [--json]";
     let mut json = false;
@@ -378,14 +399,20 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         None
     };
     let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| "./data/seder.db".to_string());
-    if let Some(parent) = std::path::Path::new(&database_url).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+    let readonly_cli = is_readonly_cli(&args);
+    if !readonly_cli {
+        if let Some(parent) = std::path::Path::new(&database_url).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
     }
 
-    let repository: Arc<dyn Repository> =
-        Arc::from(storage::create_repository(&database_url).await?);
+    let repository: Arc<dyn Repository> = if readonly_cli {
+        Arc::from(storage::create_readonly_repository(&database_url).await?)
+    } else {
+        Arc::from(storage::create_repository(&database_url).await?)
+    };
     if args.get(1).map(String::as_str) == Some("roles")
         && args.get(2).is_some_and(|sub| sub == "export")
     {
@@ -533,6 +560,13 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             print!("{}", format_verify_report(&report));
         }
         std::process::exit(if report.is_ok() { 0 } else { 1 });
+    }
+    if readonly_cli && args.get(1).map(String::as_str) == Some("content") {
+        // Read-only content commands (`export` and `import --dry-run`) run before
+        // `schema_change::check` and `MediaStore` creation so they never write to storage.
+        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&repository));
+        content_sync::run_cli(&service, &registry, &args).await?;
+        return Ok(());
     }
     match schema_change::check(
         repository.as_ref(),
@@ -806,7 +840,7 @@ async fn graphql_handler(
         {
             let can_create = user.role.can(application::Action::Create);
             inner = inner
-                .data(AuthenticatedRole::for_user(user.id, user.role))
+                .data(AuthenticatedRole::for_user(user.id, user.role).with_username(user.username))
                 .data(MutationAccess(can_create));
             return state.graphql_schema.execute(inner).await.into();
         }
@@ -1019,6 +1053,44 @@ mod cli_arg_tests {
         let text = format_verify_report(&broken);
         assert!(text.contains("Slug claims (1):"), "{text}");
         assert!(text.contains("articles rec-1 at 'slug'"), "{text}");
+    }
+
+    #[test]
+    fn readonly_cli_detection_covers_verify_plan_exports_and_dry_runs() {
+        assert!(is_readonly_cli(&args(&["seder", "verify"])));
+        assert!(is_readonly_cli(&args(&["seder", "verify", "--json"])));
+        assert!(is_readonly_cli(&args(&["seder", "schema-plan"])));
+        assert!(is_readonly_cli(&args(&["seder", "migrate", "--dry-run"])));
+        assert!(!is_readonly_cli(&args(&["seder", "migrate"])));
+        assert!(is_readonly_cli(&args(&["seder", "roles", "export"])));
+        assert!(is_readonly_cli(&args(&[
+            "seder",
+            "roles",
+            "import",
+            "roles.yaml",
+            "--dry-run"
+        ])));
+        assert!(!is_readonly_cli(&args(&[
+            "seder",
+            "roles",
+            "import",
+            "roles.yaml"
+        ])));
+        assert!(is_readonly_cli(&args(&[
+            "seder", "content", "export", "./out"
+        ])));
+        assert!(is_readonly_cli(&args(&[
+            "seder",
+            "content",
+            "import",
+            "./in",
+            "--dry-run"
+        ])));
+        assert!(!is_readonly_cli(&args(&[
+            "seder", "content", "import", "./in"
+        ])));
+        assert!(!is_readonly_cli(&args(&["seder"])));
+        assert!(!is_readonly_cli(&args(&["seder", "reindex-search"])));
     }
 }
 

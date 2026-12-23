@@ -927,9 +927,17 @@ collections:
     assert_eq!(status, StatusCode::OK);
     assert_eq!(draft_body["revision"], 1);
     let draft_etag = headers.get(header::ETAG).unwrap().to_str().unwrap();
+    let draft_etag_inner = draft_etag
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or("");
+    let (rev_part, hash_part) = draft_etag_inner
+        .split_once('-')
+        .expect("draft ETag must have '<rev>-<hex>' format");
+    assert_eq!(rev_part, "1");
     assert!(
-        draft_etag.starts_with('"') && draft_etag.ends_with('"') && draft_etag.len() == 66,
-        "draft ETag should be a quoted SHA-256 body digest, got {draft_etag}"
+        hash_part.len() == 16 && hash_part.bytes().all(|b| b.is_ascii_hexdigit()),
+        "draft ETag should carry a 16-hex SHA-256 prefix, got {draft_etag}"
     );
 
     // 3. Optimistic concurrency: stale If-Match "99" fails with 409 Conflict; matching "1" succeeds -> rev 2.
@@ -5652,4 +5660,216 @@ collections:
     )
     .await;
     assert_eq!(s400, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn draft_etag_roundtrips_verbatim_into_if_match_and_idempotency_recovers_crash_sentinel() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let (app, editor_tok) = app_with_editor(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+        Arc::clone(&service),
+    )
+    .await;
+    let editor_id = "u-editor-contract".to_string();
+
+    // 1. Create record via REST.
+    let (sc, _, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "data": { "title": "Draft v1" } }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sc, StatusCode::CREATED);
+    let article_id = created["id"].as_str().unwrap().to_string();
+
+    // 2. Fetch draft ETag (`"1-<hex>"`) and pass it verbatim in `If-Match` on PUT and POST /publish.
+    let (sg, hg, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{article_id}?draft=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sg, StatusCode::OK);
+    let etag_v1 = hg[header::ETAG].to_str().unwrap().to_string();
+    assert!(
+        etag_v1.starts_with("\"1-") && etag_v1.ends_with('"'),
+        "draft ETag must carry revision prefix and hash suffix: {etag_v1}"
+    );
+
+    let (su, _, updated) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/content/articles/{article_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::IF_MATCH, &etag_v1)
+            .body(Body::from(
+                json!({ "data": { "title": "Draft v2" } }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        su,
+        StatusCode::OK,
+        "verbatim draft ETag must satisfy If-Match"
+    );
+    assert_eq!(updated["revision"], 2);
+
+    // Passing stale v1 draft ETag must fail with 409 Conflict.
+    let (s_stale, _, _) = send_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/content/articles/{article_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::IF_MATCH, &etag_v1)
+            .body(Body::from(
+                json!({ "data": { "title": "Draft v3 stale" } }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_stale, StatusCode::CONFLICT);
+
+    // Fetch v2 draft ETag and publish using it verbatim in If-Match.
+    let (_, hg2, _) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{article_id}?draft=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let etag_v2 = hg2[header::ETAG].to_str().unwrap().to_string();
+    assert!(etag_v2.starts_with("\"2-"));
+    let (sp, _, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/content/articles/{article_id}/publish"))
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::IF_MATCH, &etag_v2)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sp, StatusCode::OK);
+
+    // 3. Simulate a crash right after DB commit (sentinel stored in idempotency_keys, full HTTP
+    // envelope not yet cached): retrying POST with the same Idempotency-Key must return the
+    // existing record (201 + Idempotency-Replayed: true) and create zero duplicates.
+    let payload = CreatePayload {
+        data: json!({ "title": "Crash Safe Post" }),
+        locale: None,
+        base_id: None,
+        publish: false,
+    };
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    let req_hash = idempotency_hash(&payload_bytes);
+    let existing = service
+        .create_draft_by(
+            "articles",
+            json!({ "title": "Crash Safe Post" }),
+            Some(editor_id.clone()),
+        )
+        .await
+        .unwrap();
+    let scope = idempotency_scope(
+        &editor_id,
+        "POST",
+        "/api/v1/content/articles",
+        "crash-recovery-key",
+    );
+    repo.store_idempotency_key(&storage::IdempotencyRecord {
+        scope_key: scope,
+        request_hash: req_hash,
+        status_code: 201,
+        response_body: json!({ storage::IDEMPOTENCY_CREATED_ID_SENTINEL: existing.id }).to_string(),
+        created_at: application::publication_clock().unwrap_or(0).to_string(),
+    })
+    .await
+    .unwrap();
+
+    let count_before = repo.list("articles", 100, 0).await.unwrap().len();
+    let (sr, hr, recovered) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "crash-recovery-key")
+            .body(Body::from(payload_bytes.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sr, StatusCode::CREATED);
+    assert_eq!(hr.get("idempotency-replayed").unwrap(), "true");
+    assert_eq!(recovered["id"], existing.id);
+    assert_eq!(
+        repo.list("articles", 100, 0).await.unwrap().len(),
+        count_before,
+        "retrying after sentinel commit must not create a duplicate record"
+    );
+
+    // 4. An in-progress claim (`status_code = 0`) returns 409 Conflict (`idempotency_in_progress`).
+    let inflight_scope = idempotency_scope(
+        &editor_id,
+        "POST",
+        "/api/v1/content/articles",
+        "inflight-key",
+    );
+    let now = application::publication_clock().unwrap_or(0);
+    assert_eq!(
+        repo.claim_idempotency_key(&inflight_scope, &idempotency_hash(&payload_bytes), now)
+            .await
+            .unwrap(),
+        storage::IdempotencyClaim::Acquired
+    );
+    let (si, _, inflight_body) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "inflight-key")
+            .body(Body::from(payload_bytes))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(si, StatusCode::CONFLICT);
+    assert_eq!(inflight_body["code"], "idempotency_in_progress");
 }

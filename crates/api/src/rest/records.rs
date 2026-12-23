@@ -547,7 +547,7 @@ pub(super) async fn get_content(
                         Ok(bytes) => bytes,
                         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                     };
-                    let etag = body_etag(&bytes);
+                    let etag = draft_etag(resolved.record.revision, &bytes);
                     if if_none_match_matches(&headers, &etag) {
                         return private_not_modified(&etag);
                     }
@@ -569,7 +569,7 @@ pub(super) async fn get_content(
                     .await;
                 }
                 let body = serde_json::to_vec(&rest_record).unwrap_or_default();
-                let etag = body_etag(&body);
+                let etag = draft_etag(rest_record.revision, &body);
                 if if_none_match_matches(&headers, &etag) {
                     return private_not_modified(&etag);
                 }
@@ -700,7 +700,7 @@ pub(super) async fn get_singleton(
                         Ok(bytes) => bytes,
                         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                     };
-                    let etag = body_etag(&bytes);
+                    let etag = draft_etag(resolved.record.revision, &bytes);
                     if if_none_match_matches(&headers, &etag) {
                         return private_not_modified(&etag);
                     }
@@ -722,7 +722,7 @@ pub(super) async fn get_singleton(
                     .await;
                 }
                 let body = serde_json::to_vec(&rest_record).unwrap_or_default();
-                let etag = body_etag(&body);
+                let etag = draft_etag(rest_record.revision, &body);
                 if if_none_match_matches(&headers, &etag) {
                     return private_not_modified(&etag);
                 }
@@ -784,25 +784,6 @@ pub(super) async fn create_content(
             Ok(pair) => pair,
             Err(denied) => return *denied,
         };
-    let idempotency = match parse_idempotency_key(&headers) {
-        Ok(Some(key)) => {
-            let scope = idempotency_scope(
-                &user.id,
-                "POST",
-                &format!("/api/v1/content/{record_type}"),
-                &key,
-            );
-            let req_bytes = serde_json::to_vec(&payload).unwrap_or_default();
-            let req_hash = idempotency_hash(&req_bytes);
-            match check_idempotency(&state, &scope, &req_hash).await {
-                Ok(Some(replayed)) => return replayed,
-                Ok(None) => Some((scope, req_hash)),
-                Err(conflict) => return *conflict,
-            }
-        }
-        Ok(None) => None,
-        Err(bad) => return *bad,
-    };
     if payload.publish && !policy.scope_for(Action::Publish).allows_any() {
         return problem(
             StatusCode::FORBIDDEN,
@@ -818,6 +799,54 @@ pub(super) async fn create_content(
     if let Err(fields) = policy.check_write_data(&payload.data, None) {
         return forbidden_fields_response(&fields);
     }
+    let mut recovered_id: Option<String> = None;
+    let idempotency_scope_key = match parse_idempotency_key(&headers) {
+        Ok(Some(key)) => {
+            let scope = idempotency_scope(
+                &user.id,
+                "POST",
+                &format!("/api/v1/content/{record_type}"),
+                &key,
+            );
+            let req_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+            let req_hash = idempotency_hash(&req_bytes);
+            match claim_idempotency(&state, &scope, &req_hash).await {
+                Ok(IdempotencyGate::Acquired) => Some(scope),
+                Ok(IdempotencyGate::Replay(replayed)) => return replayed,
+                Ok(IdempotencyGate::RecoverCreated(existing_id)) => {
+                    recovered_id = Some(existing_id);
+                    Some(scope)
+                }
+                Err(conflict) => return *conflict,
+            }
+        }
+        Ok(None) => None,
+        Err(bad) => return *bad,
+    };
+    if let Some(created_id) = recovered_id {
+        return match state
+            .service
+            .preview_record_view_localized(&created_id, payload.locale.as_deref())
+            .await
+        {
+            Ok(Some(mut resolved)) => {
+                resolved.record = policy.filter_read_record(resolved.record);
+                let dto = authored_record(&state, resolved).await;
+                let body = serde_json::to_string(&dto).unwrap_or_default();
+                if let Some(scope) = idempotency_scope_key.as_deref() {
+                    complete_idempotency(&state, scope, StatusCode::CREATED, &body).await;
+                }
+                replayed_json_response(StatusCode::CREATED, body)
+            }
+            Ok(None) => problem(
+                StatusCode::NOT_FOUND,
+                "Not found",
+                format!("Record '{created_id}' was not found in '{record_type}'."),
+                None,
+            ),
+            Err(error) => map_app_error(error),
+        };
+    }
     let create_audit = match state.service.build_audit_event(
         Some(&user.id),
         &user.username,
@@ -827,22 +856,40 @@ pub(super) async fn create_content(
         json!({ "revision": 1 }),
     ) {
         Ok(event) => event,
-        Err(error) => return map_app_error(error),
+        Err(error) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
+            }
+            return map_app_error(error);
+        }
     };
+    let idem_complete = idempotency_scope_key
+        .as_ref()
+        .map(|scope| storage::IdempotencyComplete {
+            scope_key: scope.clone(),
+            status_code: StatusCode::CREATED.as_u16(),
+            response_body: String::new(),
+        });
     let record = match state
         .service
-        .create_draft_audited(
+        .create_draft_audited_idempotent(
             &record_type,
             payload.data,
             payload.locale,
             payload.base_id,
             Some(user.id.clone()),
             &create_audit,
+            idem_complete.as_ref(),
         )
         .await
     {
         Ok(record) => record,
-        Err(error) => return map_app_error(error),
+        Err(error) => {
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                release_idempotency(&state, scope).await;
+            }
+            return map_app_error(error);
+        }
     };
     if payload.publish {
         let publish_audit = match state.service.build_audit_event(
@@ -877,8 +924,8 @@ pub(super) async fn create_content(
             resolved.record = policy.filter_read_record(resolved.record);
             let dto = authored_record(&state, resolved).await;
             let body = serde_json::to_string(&dto).unwrap_or_default();
-            if let Some((scope, req_hash)) = idempotency {
-                save_idempotency(&state, scope, req_hash, StatusCode::CREATED, body.clone()).await;
+            if let Some(scope) = idempotency_scope_key.as_deref() {
+                complete_idempotency(&state, scope, StatusCode::CREATED, &body).await;
             }
             (
                 StatusCode::CREATED,
@@ -1032,6 +1079,20 @@ pub(super) async fn update_content(
     }
 }
 
+/// Builds a strong draft `ETag` of the form `"<revision>-<sha256_prefix>"`.
+///
+/// The hash prefix distinguishes representations across locales, roles, expansions, and
+/// formats (`If-None-Match`), while the leading revision lets clients copy the `ETag`
+/// verbatim into `If-Match` for optimistic concurrency on writes and publishes (RFC 9110).
+fn draft_etag(revision: i64, body: &[u8]) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(body);
+    let mut prefix = String::with_capacity(16);
+    for byte in &digest[..8] {
+        prefix.push_str(&format!("{byte:02x}"));
+    }
+    format!("\"{revision}-{prefix}\"")
+}
+
 fn with_private_draft_headers(mut response: Response, etag: &str) -> Response {
     let h = response.headers_mut();
     h.insert(
@@ -1053,8 +1114,8 @@ fn private_not_modified(etag: &str) -> Response {
 }
 
 /// Reads `If-Match` for an optimistic-concurrency check. `*` asks for no revision check.
-/// Anything else must be a quoted or bare revision number, so a malformed precondition
-/// is refused rather than silently dropped.
+/// Accepts either a quoted/bare revision (`"3"` or `3`) or a verbatim draft ETag emitted
+/// by `GET ?draft=true` (`"3-<hex>"`). Any other value is refused with `400 Bad Request`.
 pub(super) fn parse_if_match(headers: &HeaderMap) -> Result<Option<i64>, Box<Response>> {
     let Some(value) = headers.get(header::IF_MATCH) else {
         return Ok(None);
@@ -1063,11 +1124,21 @@ pub(super) fn parse_if_match(headers: &HeaderMap) -> Result<Option<i64>, Box<Res
     if raw == "*" {
         return Ok(None);
     }
-    raw.trim_matches('"').parse::<i64>().map(Some).map_err(|_| {
+    let unquoted = raw.trim_matches('"');
+    let parsed = if let Some((rev_part, hash_part)) = unquoted.split_once('-') {
+        if !hash_part.is_empty() && hash_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            rev_part.parse::<i64>().ok()
+        } else {
+            None
+        }
+    } else {
+        unquoted.parse::<i64>().ok()
+    };
+    parsed.map(Some).ok_or_else(|| {
         Box::new(problem(
             StatusCode::BAD_REQUEST,
             "Invalid precondition",
-            "If-Match must be the record's revision, for example \"3\", or *.",
+            "If-Match must be the record's revision (for example \"3\"), a draft ETag (\"3-<hex>\"), or *.",
             None,
         ))
     })

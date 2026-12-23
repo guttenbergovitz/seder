@@ -434,7 +434,9 @@ impl ContentService {
         let record_type = &snapshot.draft.record_type;
         let record_id = &snapshot.draft.id;
 
-        if let Err(errors) = validate(record_type, &snapshot.draft.data, &self.registry) {
+        if let Err(errors) =
+            schema::validate::validate_record(record_type, &snapshot.draft.data, &self.registry)
+        {
             for error in errors {
                 issues.push(VerificationIssue {
                     category: VerificationCategory::Schema,
@@ -455,7 +457,9 @@ impl ContentService {
         );
 
         if let Some(published) = &snapshot.published {
-            if let Err(errors) = validate(record_type, &published.data, &self.registry) {
+            if let Err(errors) =
+                schema::validate::validate_record(record_type, &published.data, &self.registry)
+            {
                 for error in errors {
                     issues.push(VerificationIssue {
                         category: VerificationCategory::Schema,
@@ -606,7 +610,9 @@ impl ContentService {
                     merged.insert(key.clone(), value.clone());
                 }
                 let merged_val = Value::Object(merged);
-                if let Err(errors) = validate(record_type, &merged_val, &self.registry) {
+                if let Err(errors) =
+                    schema::validate::validate_record(record_type, &merged_val, &self.registry)
+                {
                     for error in errors {
                         issues.push(VerificationIssue {
                             category: VerificationCategory::Schema,
@@ -627,7 +633,9 @@ impl ContentService {
                 );
             }
             LocalisationMode::Document => {
-                if let Err(errors) = validate(record_type, payload, &self.registry) {
+                if let Err(errors) =
+                    schema::validate::validate_record(record_type, payload, &self.registry)
+                {
                     for error in errors {
                         issues.push(VerificationIssue {
                             category: VerificationCategory::Schema,

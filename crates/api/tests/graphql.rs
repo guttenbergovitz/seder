@@ -3460,3 +3460,100 @@ async fn graphql_pages_report_has_next_and_resolve_batched_assets_and_timestamps
         2
     );
 }
+
+#[tokio::test]
+async fn graphql_mutations_persist_transactional_audit_events() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn storage::Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let schema = graphql::limited_schema_builder()
+        .data(service)
+        .data(registry)
+        .finish();
+    let actor = || {
+        graphql::AuthenticatedRole::for_user("gql-user-1".into(), application::Role::Admin)
+            .with_username("gql-admin".into())
+    };
+
+    let created = schema
+        .execute(
+            Request::new(
+                r#"mutation { createDocument(type: "articles", data: { title: "Audited GQL" }) { id revision } }"#,
+            )
+            .data(actor()),
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    let id = created["createDocument"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    schema
+        .execute(
+            Request::new(format!(
+                r#"mutation {{ updateDocument(id: "{id}", data: {{ title: "Audited GQL v2" }}) {{ id revision }} }}"#
+            ))
+            .data(actor()),
+        )
+        .await
+        .into_result()
+        .unwrap();
+
+    schema
+        .execute(
+            Request::new(format!(r#"mutation {{ publishDocument(id: "{id}") }}"#)).data(actor()),
+        )
+        .await
+        .into_result()
+        .unwrap();
+
+    schema
+        .execute(
+            Request::new(format!(r#"mutation {{ unpublishDocument(id: "{id}") }}"#)).data(actor()),
+        )
+        .await
+        .into_result()
+        .unwrap();
+
+    schema
+        .execute(
+            Request::new(format!(r#"mutation {{ deleteDocument(id: "{id}") }}"#)).data(actor()),
+        )
+        .await
+        .into_result()
+        .unwrap();
+
+    let events = repo.list_audit_events(50, 0).await.unwrap();
+    let actions: Vec<&str> = events
+        .iter()
+        .filter(|e| e.resource_id == id)
+        .map(|e| e.action.as_str())
+        .collect();
+    for expected in ["create", "update", "publish", "unpublish", "delete"] {
+        assert!(
+            actions.contains(&expected),
+            "GraphQL mutation '{expected}' must persist an audit event, got {actions:?}"
+        );
+    }
+    assert!(events
+        .iter()
+        .filter(|e| e.resource_id == id)
+        .all(|e| e.actor_username == "gql-admin" && e.actor_id.as_deref() == Some("gql-user-1")));
+}

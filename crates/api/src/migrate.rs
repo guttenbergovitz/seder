@@ -353,21 +353,6 @@ async fn run_migrations_inner(
             {
                 return Err(changed_during_migration(&migration.id).into());
             }
-            // Keep the live full-text search index consistent with every touched live record.
-            for record_id in staged.touched_live_record_ids() {
-                if let Some(draft) = repository.read(&record_id).await? {
-                    let published = repository.read_published(&record_id).await?;
-                    let translations = repository.list_translations(&record_id).await?;
-                    application::reindex_migrated_record(
-                        repository,
-                        registry,
-                        &draft,
-                        published.as_ref(),
-                        &translations,
-                    )
-                    .await?;
-                }
-            }
         }
         summary.applied_ids.push(migration.id.clone());
     }
@@ -383,12 +368,19 @@ async fn run_migrations_inner(
 /// Checks every changed record and translation as the write path would see it: a translation
 /// is validated merged over its base record, as the localisation service does.
 fn validate_staged(registry: &Registry, staged: &Staged) -> Result<(), Vec<String>> {
+    if let Err(found) = schema::validate::validate_registry(registry) {
+        return Err(found
+            .iter()
+            .map(|e| format!("schema {}: {}", e.path, e.message))
+            .collect());
+    }
     let mut errors = Vec::new();
     for record in &staged.records {
         if !record.changed {
             continue;
         }
-        if let Err(found) = schema::validate::validate(&record.record_type, &record.draft, registry)
+        if let Err(found) =
+            schema::validate::validate_record(&record.record_type, &record.draft, registry)
         {
             errors.extend(
                 found
@@ -397,7 +389,8 @@ fn validate_staged(registry: &Registry, staged: &Staged) -> Result<(), Vec<Strin
             );
         }
         if let Some(published) = &record.published {
-            if let Err(found) = schema::validate::validate(&record.record_type, published, registry)
+            if let Err(found) =
+                schema::validate::validate_record(&record.record_type, published, registry)
             {
                 errors.extend(
                     found
@@ -420,7 +413,7 @@ fn validate_staged(registry: &Registry, staged: &Staged) -> Result<(), Vec<Strin
             merged.extend(overlay.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         if let Err(found) =
-            schema::validate::validate(&record.record_type, &Value::Object(merged), registry)
+            schema::validate::validate_record(&record.record_type, &Value::Object(merged), registry)
         {
             errors.extend(found.iter().map(|e| {
                 format!(
@@ -963,6 +956,60 @@ impl Staged {
                 record_type: record_type.clone(),
                 expected: i64::try_from(expected).unwrap_or(i64::MAX),
             });
+        }
+        // Stage full-text search replacements for every touched live record so FTS commits or
+        // rolls back inside the same migration transaction as the record data.
+        for record_id in self.touched_live_record_ids() {
+            let Some(staged_rec) = record_by_id.get(record_id.as_str()) else {
+                continue;
+            };
+            let draft = storage::Record {
+                id: staged_rec.id.clone(),
+                record_type: staged_rec.record_type.clone(),
+                data: staged_rec.draft.clone(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                locale: staged_rec.locale.clone(),
+                base_id: None,
+                revision: staged_rec.revision + 1,
+                created_by: None,
+            };
+            let published = staged_rec.published.as_ref().map(|data| storage::Record {
+                id: staged_rec.id.clone(),
+                record_type: staged_rec.record_type.clone(),
+                data: data.clone(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                locale: staged_rec.locale.clone(),
+                base_id: None,
+                revision: staged_rec.published_revision.unwrap_or(staged_rec.revision),
+                created_by: None,
+            });
+            let translations: Vec<storage::RecordTranslation> = self
+                .translations_by_record
+                .get(record_id.as_str())
+                .into_iter()
+                .flatten()
+                .map(|&idx| {
+                    let t = &self.translations[idx];
+                    storage::RecordTranslation {
+                        record_id: t.record_id.clone(),
+                        locale: t.locale.clone(),
+                        data: t.data.clone(),
+                        revision: t.revision,
+                        published_revision: t.published_revision,
+                        published_data: t.published_data.clone(),
+                        updated_at: String::new(),
+                    }
+                })
+                .collect();
+            let entries = application::expected_search_entries_for_record(
+                registry,
+                &draft,
+                published.as_ref(),
+                &translations,
+            );
+            rewrites.push(MigrationRewrite::ReplaceSearch { record_id, entries });
         }
         rewrites
     }

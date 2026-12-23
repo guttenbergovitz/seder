@@ -6,7 +6,11 @@ use crate::{
     ReviewStatus, RevisionConflict, Role, RoleDefinition, RolePermission, Schedule, ScheduleChange,
     Session, SingletonExists, SlugClaim, SlugConflict, TrashedRecord, UpdateRecord, User,
 };
-use crate::{MigrationRewrite, TotpRecord, WebhookDelivery};
+use crate::{
+    IdempotencyClaim, IdempotencyComplete, MigrationRewrite, PublishedManifestRow,
+    PublishedManifestSnapshot, TotpRecord, WebhookDelivery, IDEMPOTENCY_CREATED_ID_SENTINEL,
+    IDEMPOTENCY_IN_PROGRESS_TTL_SECS,
+};
 use crate::{PublishedSelect, RevisionRow};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -105,6 +109,7 @@ pub fn validate_pool_env() -> Result<(), String> {
 async fn open_connection(
     connection_string: &str,
     config: PoolConfig,
+    readonly: bool,
 ) -> Result<Client, Box<dyn Error + Send + Sync>> {
     let timeout = std::time::Duration::from_millis(config.connect_timeout_ms);
     let (client, connection) =
@@ -121,9 +126,14 @@ async fn open_connection(
             eprintln!("PostgreSQL connection error: {}", e);
         }
     });
+    let readonly_clause = if readonly {
+        " SET default_transaction_read_only = on;"
+    } else {
+        ""
+    };
     client
         .batch_execute(&format!(
-            "SET lock_timeout = '{}ms'; SET statement_timeout = '{}ms';",
+            "SET lock_timeout = '{}ms'; SET statement_timeout = '{}ms';{readonly_clause}",
             config.lock_timeout_ms, config.statement_timeout_ms
         ))
         .await?;
@@ -136,6 +146,7 @@ async fn open_connection(
 struct Pool {
     connection_string: String,
     config: PoolConfig,
+    readonly: bool,
     clients: Vec<Mutex<Client>>,
     next: std::sync::atomic::AtomicUsize,
 }
@@ -158,7 +169,8 @@ impl Pool {
             None => self.clients[start].lock().await,
         };
         if guard.is_closed() {
-            let fresh = open_connection(&self.connection_string, self.config).await?;
+            let fresh =
+                open_connection(&self.connection_string, self.config, self.readonly).await?;
             *guard = fresh;
         }
         Ok(guard)
@@ -471,10 +483,10 @@ impl PostgresRepository {
         connection_string: &str,
         config: PoolConfig,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let client = open_connection(connection_string, config).await?;
+        let client = open_connection(connection_string, config, false).await?;
         let mut extra = Vec::with_capacity(config.size.saturating_sub(1));
         for _ in 1..config.size {
-            let more = open_connection(connection_string, config).await?;
+            let more = open_connection(connection_string, config, false).await?;
             extra.push(Mutex::new(more));
         }
 
@@ -1187,6 +1199,36 @@ impl PostgresRepository {
             pool: Pool {
                 connection_string: connection_string.to_string(),
                 config,
+                readonly: false,
+                clients,
+                next: std::sync::atomic::AtomicUsize::new(0),
+            },
+        })
+    }
+
+    /// Opens PostgreSQL connections with `default_transaction_read_only = on` without
+    /// acquiring the initialisation advisory lock or executing DDL/backfill statements.
+    pub async fn connect_readonly(
+        connection_string: &str,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let config = PoolConfig::from_env()?;
+        Self::connect_readonly_with_config(connection_string, config).await
+    }
+
+    pub async fn connect_readonly_with_config(
+        connection_string: &str,
+        config: PoolConfig,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let mut clients = Vec::with_capacity(config.size);
+        for _ in 0..config.size {
+            let client = open_connection(connection_string, config, true).await?;
+            clients.push(Mutex::new(client));
+        }
+        Ok(Self {
+            pool: Pool {
+                connection_string: connection_string.to_string(),
+                config,
+                readonly: true,
                 clients,
                 next: std::sync::atomic::AtomicUsize::new(0),
             },
@@ -1464,6 +1506,7 @@ impl Repository for PostgresRepository {
         claims: Option<Vec<SlugClaim>>,
         fixed_id: Option<String>,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&IdempotencyComplete>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let id = match fixed_id {
             Some(id) => id,
@@ -1510,6 +1553,9 @@ impl Repository for PostgresRepository {
         }
         if let Some(event) = audit {
             insert_audit_event(&transaction, event, Some(&id), Some(1)).await?;
+        }
+        if let Some(idem) = idempotency {
+            complete_idempotency_in(&transaction, idem, Some(&id)).await?;
         }
         transaction.commit().await?;
 
@@ -2101,6 +2147,7 @@ impl Repository for PostgresRepository {
         outbox: Vec<WebhookDelivery>,
         require_approval: bool,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&IdempotencyComplete>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let now = Self::now()?;
         let mut conn = self.pool.get().await?;
@@ -2120,6 +2167,10 @@ impl Repository for PostgresRepository {
             let current_rev = i64::from(row.get::<_, i32>(0));
             let pub_rev = row.get::<_, Option<i32>>(1).map(i64::from);
             if pub_rev == Some(current_rev) && expected.is_none_or(|exp| exp == current_rev) {
+                if let Some(idem) = idempotency {
+                    complete_idempotency_in(&transaction, idem, None).await?;
+                    transaction.commit().await?;
+                }
                 return Ok(true);
             }
         }
@@ -2158,6 +2209,9 @@ impl Repository for PostgresRepository {
             }
             if let Some(event) = audit {
                 insert_audit_event(&transaction, event, Some(id), expected).await?;
+            }
+            if let Some(idem) = idempotency {
+                complete_idempotency_in(&transaction, idem, None).await?;
             }
         }
         transaction.commit().await?;
@@ -2269,6 +2323,7 @@ impl Repository for PostgresRepository {
         id: &str,
         outbox: Vec<WebhookDelivery>,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&IdempotencyComplete>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let mut conn = self.pool.get().await?;
         let transaction = conn
@@ -2297,6 +2352,9 @@ impl Repository for PostgresRepository {
             }
             if let Some(event) = audit {
                 insert_audit_event(&transaction, event, Some(id), None).await?;
+            }
+            if let Some(idem) = idempotency {
+                complete_idempotency_in(&transaction, idem, None).await?;
             }
         }
         transaction.commit().await?;
@@ -4934,6 +4992,37 @@ impl Repository for PostgresRepository {
                     }
                     ok
                 }
+                MigrationRewrite::ReplaceSearch { record_id, entries } => {
+                    transaction
+                        .execute(
+                            "DELETE FROM records_search WHERE record_id = $1",
+                            &[record_id],
+                        )
+                        .await?;
+                    for entry in entries {
+                        let scope = entry.scope.as_str();
+                        transaction
+                            .execute(
+                                "INSERT INTO records_search (record_id, scope, locale, record_type, title, body, search_vector)
+                                 VALUES ($1, $2, $3, $4, $5, $6, setweight(to_tsvector('simple', $5), 'A') || setweight(to_tsvector('simple', $6), 'B'))
+                                 ON CONFLICT (record_id, scope, locale) DO UPDATE SET
+                                    record_type = EXCLUDED.record_type,
+                                    title = EXCLUDED.title,
+                                    body = EXCLUDED.body,
+                                    search_vector = EXCLUDED.search_vector",
+                                &[
+                                    &entry.record_id,
+                                    &scope,
+                                    &entry.locale,
+                                    &entry.record_type,
+                                    &entry.title,
+                                    &entry.body,
+                                ],
+                            )
+                            .await?;
+                    }
+                    true
+                }
             };
             if !written {
                 // Dropping the transaction rolls back the rewrites already made.
@@ -5484,6 +5573,243 @@ impl Repository for PostgresRepository {
             .await?;
         Ok(())
     }
+
+    async fn claim_idempotency_key(
+        &self,
+        scope_key: &str,
+        request_hash: &str,
+        now_unix: i64,
+    ) -> Result<IdempotencyClaim, Box<dyn Error + Send + Sync>> {
+        let now_str = now_unix.to_string();
+        let mut client = self.pool.get().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at)
+                 VALUES ($1, $2, 0, '', $3)
+                 ON CONFLICT (scope_key) DO NOTHING",
+                &[&scope_key, &request_hash, &now_str],
+            )
+            .await?;
+        if inserted == 1 {
+            tx.commit().await?;
+            return Ok(IdempotencyClaim::Acquired);
+        }
+        let row = tx
+            .query_one(
+                "SELECT scope_key, request_hash, status_code, response_body, created_at
+                 FROM idempotency_keys WHERE scope_key = $1 FOR UPDATE",
+                &[&scope_key],
+            )
+            .await?;
+        let status: i32 = row.get(2);
+        let existing = crate::IdempotencyRecord {
+            scope_key: row.get(0),
+            request_hash: row.get(1),
+            status_code: u16::try_from(status).unwrap_or(0),
+            response_body: row.get(3),
+            created_at: row.get(4),
+        };
+        if existing.request_hash != request_hash {
+            return Ok(IdempotencyClaim::Conflict);
+        }
+        if existing.status_code == 0 {
+            let stale = existing
+                .created_at
+                .parse::<i64>()
+                .is_ok_and(|ts| now_unix.saturating_sub(ts) > IDEMPOTENCY_IN_PROGRESS_TTL_SECS);
+            if stale {
+                tx.execute(
+                    "UPDATE idempotency_keys SET created_at = $2 WHERE scope_key = $1 AND status_code = 0",
+                    &[&scope_key, &now_str],
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(IdempotencyClaim::Acquired);
+            }
+            return Ok(IdempotencyClaim::InProgress);
+        }
+        Ok(IdempotencyClaim::Replay(existing))
+    }
+
+    async fn release_idempotency_key(
+        &self,
+        scope_key: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "DELETE FROM idempotency_keys WHERE scope_key = $1 AND status_code = 0",
+                &[&scope_key],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn complete_idempotency_key(
+        &self,
+        scope_key: &str,
+        status_code: u16,
+        response_body: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let client = self.pool.get().await?;
+        let status = i32::from(status_code);
+        client
+            .execute(
+                "UPDATE idempotency_keys SET status_code = $2, response_body = $3 WHERE scope_key = $1",
+                &[&scope_key, &status, &response_body],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn published_manifest_snapshot(
+        &self,
+        record_types: &[String],
+    ) -> Result<PublishedManifestSnapshot, Box<dyn Error + Send + Sync>> {
+        if record_types.is_empty() {
+            return Ok(PublishedManifestSnapshot {
+                records: Vec::new(),
+                translations: HashMap::new(),
+            });
+        }
+        let mut client = self.pool.get().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        let rows = tx
+            .query(
+                "SELECT r.id, r.type, r.data, r.created_at, r.updated_at, r.locale, r.base_id,
+                        r.revision, r.created_by,
+                        r.published_revision, r.first_published_at, r.last_published_at,
+                        r.schedule_version, r.publish_at, r.unpublish_at, r.scheduled_revision,
+                        r.schedule_error,
+                        v.data, v.created_at
+                 FROM records r
+                 LEFT JOIN record_revisions v
+                   ON v.record_id = r.id AND v.revision = r.published_revision
+                 WHERE r.deleted_at IS NULL
+                   AND r.type = ANY($1)
+                   AND (
+                       r.published_revision IS NOT NULL
+                       OR EXISTS (
+                           SELECT 1 FROM record_translations t
+                           WHERE t.record_id = r.id AND t.published_data IS NOT NULL
+                       )
+                   )
+                 ORDER BY r.type, r.id",
+                &[&record_types],
+            )
+            .await?;
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let draft_data_str: String = row.get(2);
+            let draft_revision = i64::from(row.get::<_, i32>(7));
+            let draft = Record {
+                id: row.get(0),
+                record_type: row.get(1),
+                data: serde_json::from_str(&draft_data_str)?,
+                created_at: row.get(3),
+                updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
+                revision: draft_revision,
+                created_by: row.get(8),
+            };
+            let published_revision = row.get::<_, Option<i32>>(9).map(i64::from);
+            let publication = Publication::new(
+                draft.revision,
+                published_revision,
+                row.get(10),
+                row.get(11),
+                Schedule {
+                    version: row.get(12),
+                    publish_at: row.get(13),
+                    unpublish_at: row.get(14),
+                    revision: row.get::<_, Option<i32>>(15).map(i64::from),
+                    error: row.get(16),
+                },
+            );
+            let pub_data_str: Option<String> = row.get(17);
+            let pub_created_at: Option<String> = row.get(18);
+            let published = match (published_revision, pub_data_str, pub_created_at) {
+                (Some(pub_rev), Some(data_str), Some(updated_at)) => Some(Record {
+                    id: draft.id.clone(),
+                    record_type: draft.record_type.clone(),
+                    data: serde_json::from_str(&data_str)?,
+                    created_at: draft.created_at.clone(),
+                    updated_at,
+                    locale: draft.locale.clone(),
+                    base_id: draft.base_id.clone(),
+                    revision: pub_rev,
+                    created_by: draft.created_by.clone(),
+                }),
+                _ => None,
+            };
+            records.push(PublishedManifestRow {
+                draft,
+                published,
+                publication,
+            });
+        }
+
+        let trans_rows = tx
+            .query(
+                "SELECT t.record_id, t.locale, t.data, t.revision, t.published_revision,
+                        t.published_data, t.updated_at
+                 FROM record_translations t
+                 JOIN records r ON r.id = t.record_id
+                 WHERE r.deleted_at IS NULL AND r.type = ANY($1)
+                 ORDER BY t.record_id, t.locale",
+                &[&record_types],
+            )
+            .await?;
+        let mut translations: HashMap<String, Vec<RecordTranslation>> = HashMap::new();
+        for row in trans_rows {
+            let translation = translation_from_pg_row(row)?;
+            translations
+                .entry(translation.record_id.clone())
+                .or_default()
+                .push(translation);
+        }
+        tx.commit().await?;
+        Ok(PublishedManifestSnapshot {
+            records,
+            translations,
+        })
+    }
+}
+
+/// Completes a claimed idempotency key inside the caller's open PostgreSQL transaction so
+/// record creation/publication and replay persistence commit or roll back together.
+async fn complete_idempotency_in(
+    tx: &Transaction<'_>,
+    idem: &IdempotencyComplete,
+    created_id: Option<&str>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let body = if idem.response_body.is_empty() {
+        if let Some(id) = created_id {
+            serde_json::json!({ IDEMPOTENCY_CREATED_ID_SENTINEL: id }).to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        idem.response_body.clone()
+    };
+    let status = i32::from(idem.status_code);
+    tx.execute(
+        "UPDATE idempotency_keys SET status_code = $2, response_body = $3 WHERE scope_key = $1",
+        &[&idem.scope_key, &status, &body],
+    )
+    .await?;
+    Ok(())
 }
 
 fn revision_from_pg_row(
@@ -5732,6 +6058,65 @@ mod tests {
         crate::verify_idempotency_keys_and_publish_idempotency(&repo).await;
     }
 
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn atomic_idempotency_and_concurrency() {
+        let repo = test_repo().await;
+        crate::verify_atomic_idempotency_and_concurrency(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn published_manifest_snapshot_is_consistent() {
+        let repo = test_repo().await;
+        crate::verify_published_manifest_snapshot(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn migration_replaces_search_atomically() {
+        let repo = test_repo().await;
+        crate::verify_migration_replaces_search_atomically(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn readonly_open_reads_and_rejects_writes() {
+        let (conn_str, schema) = new_test_schema().await;
+        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        let writer = PostgresRepository::connect(&scoped).await.unwrap();
+        let rec = writer
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: serde_json::json!({"title": "PG Immutable"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        writer.publish(&rec.id).await.unwrap();
+
+        let reader = PostgresRepository::connect_readonly(&scoped).await.unwrap();
+        let listed = reader.list("articles", 10, 0).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].data["title"], "PG Immutable");
+
+        let write_attempt = reader
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: serde_json::json!({"title": "Must Fail"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await;
+        assert!(
+            write_attempt.is_err(),
+            "read-only PostgreSQL repository must reject writes"
+        );
+    }
+
     #[test]
     fn pool_config_rejects_invalid_sizes_and_timeouts() {
         assert!(parse_env_usize("SEDER_NONEXISTENT_TEST_VAR", 4, 1, 128).is_ok());
@@ -5767,7 +6152,7 @@ mod tests {
         .unwrap();
 
         // Hold an external ACCESS EXCLUSIVE lock on `records` in a separate session.
-        let mut blocker = open_connection(&scoped, PoolConfig::default())
+        let mut blocker = open_connection(&scoped, PoolConfig::default(), false)
             .await
             .unwrap();
         let tx = blocker.transaction().await.unwrap();
@@ -5821,7 +6206,7 @@ mod tests {
                 .unwrap()
                 .get(0)
         };
-        let killer = open_connection(&scoped, PoolConfig::default())
+        let killer = open_connection(&scoped, PoolConfig::default(), false)
             .await
             .unwrap();
         let _: bool = killer

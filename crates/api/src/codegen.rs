@@ -131,19 +131,14 @@ fn field_to_openapi(field: &Field, registry: &Registry) -> Value {
                 .iter()
                 .map(|(variant_key, variant)| match variant {
                     BlockVariant::Inline { fields, .. } => {
-                        let mut props = Map::new();
-                        let mut req = vec![json!("type")];
-                        props.insert("type".into(), json!({ "const": variant_key }));
-                        for (k, f) in fields {
-                            props.insert(k.clone(), field_to_openapi(f, registry));
-                            if is_field_required(f) {
-                                req.push(json!(k));
-                            }
-                        }
                         json!({
                             "type": "object",
-                            "properties": props,
-                            "required": req,
+                            "properties": {
+                                "type": { "const": variant_key },
+                                "data": fields_to_openapi_object(fields, registry)
+                            },
+                            "required": ["type", "data"],
+                            "additionalProperties": false
                         })
                     }
                     BlockVariant::Reference { component } => {
@@ -151,10 +146,14 @@ fn field_to_openapi(field: &Field, registry: &Registry) -> Value {
                             "type": "object",
                             "properties": {
                                 "type": { "const": variant_key },
-                                "component": { "const": component },
-                                "record": { "type": "string" }
+                                "ref": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": format!("ID of a '{component}' component record")
+                                }
                             },
-                            "required": ["type", "record"]
+                            "required": ["type", "ref"],
+                            "additionalProperties": false
                         })
                     }
                 })
@@ -184,6 +183,7 @@ fn fields_to_openapi_object(fields: &FieldMap, registry: &Registry) -> Value {
     if !required.is_empty() {
         obj.insert("required".into(), Value::Array(required));
     }
+    obj.insert("additionalProperties".into(), json!(false));
     Value::Object(obj)
 }
 
@@ -1120,25 +1120,16 @@ fn field_to_ts(field: &Field, indent: usize) -> String {
                     BlockVariant::Inline { fields, .. } => {
                         let pad = " ".repeat(indent + 2);
                         let close = " ".repeat(indent);
-                        let mut out = String::from("{\n");
-                        let _ = writeln!(
-                            out,
-                            "{pad}readonly type: {};",
-                            ts_string_literal(variant_key)
-                        );
-                        for (k, f) in fields {
-                            let opt = if is_field_required(f) { "" } else { "?" };
-                            let ty = field_to_ts(f, indent + 2);
-                            let _ = writeln!(out, "{pad}readonly {k}{opt}: {ty};");
-                        }
-                        let _ = write!(out, "{close}}}");
-                        out
-                    }
-                    BlockVariant::Reference { component } => {
+                        let data_ts = fields_to_ts_object(fields, indent + 2);
                         format!(
-                            "{{ readonly type: {}; readonly component?: {}; readonly record: string }}",
+                            "{{\n{pad}readonly type: {};\n{pad}readonly data: {data_ts};\n{close}}}",
                             ts_string_literal(variant_key),
-                            ts_string_literal(component),
+                        )
+                    }
+                    BlockVariant::Reference { .. } => {
+                        format!(
+                            "{{ readonly type: {}; readonly ref: string }}",
+                            ts_string_literal(variant_key),
                         )
                     }
                 })
@@ -1375,6 +1366,253 @@ pub fn generate_config_schema() -> Value {
         "json",
         "location",
     ];
+    let locales_config = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["default", "supported"],
+        "properties": {
+            "default": { "type": "string", "minLength": 1 },
+            "supported": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+            },
+            "fallbacks": {
+                "type": "object",
+                "additionalProperties": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                }
+            }
+        }
+    });
+    let localisation_policy = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mode": { "type": "string", "enum": ["shared", "fields", "document"] },
+            "fallback": { "type": "string", "enum": ["none", "default", "chain"] },
+            "public_fallback": { "type": "string", "enum": ["none", "default", "chain"] }
+        }
+    });
+    let seo_preset = json!({
+        "oneOf": [
+            { "type": "boolean" },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "canonical": { "type": "string" },
+                    "noindex": { "type": "string" },
+                    "nofollow": { "type": "string" },
+                    "og_title": { "type": "string" },
+                    "og_description": { "type": "string" }
+                }
+            }
+        ]
+    });
+    let record_admin = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "layout": { "type": "string", "enum": ["tabs", "sections"] }
+        }
+    });
+    let collection_permissions = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "create": { "type": "array", "items": { "type": "string" } },
+            "read": { "type": "array", "items": { "type": "string" } },
+            "update": { "type": "array", "items": { "type": "string" } },
+            "delete": { "type": "array", "items": { "type": "string" } },
+            "publish": { "type": "array", "items": { "type": "string" } },
+            "approve": { "type": "array", "items": { "type": "string" } },
+            "request_review": { "type": "array", "items": { "type": "string" } },
+            "hidden_from_public": { "type": "array", "items": { "type": "string" } }
+        }
+    });
+    let record_type_def = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "singular_name", "fields"],
+        "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "singular_name": { "type": "string", "minLength": 1 },
+            "fields": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/Field" }
+            },
+            "taxonomies": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+            },
+            "versioning": { "type": "boolean" },
+            "hierarchical": { "type": "boolean" },
+            "seo": { "$ref": "#/$defs/SeoPreset" },
+            "label": { "type": "string" },
+            "localisation": { "$ref": "#/$defs/LocalisationPolicy" },
+            "permissions": { "$ref": "#/$defs/CollectionPermissions" },
+            "constants": {
+                "type": "object",
+                "additionalProperties": true
+            },
+            "admin": { "$ref": "#/$defs/RecordAdmin" },
+            "preview_url": { "type": "string" },
+            "workflow": { "type": "string", "enum": ["approval"] },
+            "publish_on_approve": { "type": "boolean" }
+        }
+    });
+    let field_admin = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "placement": { "type": "string", "enum": ["main", "sidebar"] },
+            "tab": { "type": "string" },
+            "section": { "type": "string" },
+            "collapsible": { "type": "boolean" },
+            "collapsed": { "type": "boolean" },
+            "display": { "type": "string", "enum": ["table"] },
+            "label": { "type": "string" },
+            "help": { "type": "string" },
+            "hidden": { "type": "boolean" },
+            "readonly": { "type": "boolean" }
+        }
+    });
+    let block_variant = json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["fields"],
+                "properties": {
+                    "fields": {
+                        "type": "object",
+                        "additionalProperties": { "$ref": "#/$defs/Field" }
+                    }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["component"],
+                "properties": {
+                    "component": { "type": "string", "minLength": 1 }
+                }
+            }
+        ]
+    });
+    let field_def = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type"],
+        "properties": {
+            "type": { "type": "string", "enum": field_types },
+            "required": { "type": "boolean" },
+            "localized": { "type": "boolean" },
+            "searchable": { "type": "boolean" },
+            "fallback": { "type": "string" },
+            "max_length": { "type": "integer", "minimum": 1 },
+            "min": { "type": "number" },
+            "max": { "type": "number" },
+            "default": {},
+            "uses": { "type": "string" },
+            "options": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+            },
+            "multiple": { "type": "boolean" },
+            "limit": { "type": "integer", "minimum": 1 },
+            "to": { "type": "string" },
+            "filter": { "type": "object", "additionalProperties": true },
+            "accept": { "type": "array", "items": { "type": "string" } },
+            "folder": { "type": "string" },
+            "fields": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/Field" }
+            },
+            "blocks": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/BlockVariant" }
+            },
+            "cells": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["text", "link", "image"] }
+            },
+            "header": { "type": "string", "enum": ["none", "row", "column", "both"] },
+            "max_rows": { "type": "integer", "minimum": 1 },
+            "max_columns": { "type": "integer", "minimum": 1 },
+            "caption": { "type": "boolean" },
+            "shape": { "type": "string", "enum": ["object", "array", "any"] },
+            "write": { "type": "string", "enum": ["api", "all"] },
+            "max_bytes": { "type": "integer", "minimum": 1 },
+            "max_depth": { "type": "integer", "minimum": 1 },
+            "admin": { "$ref": "#/$defs/FieldAdmin" }
+        }
+    });
+    let form_notify = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "to": { "type": "array", "items": { "type": "string" } },
+            "subject": { "type": "string" },
+            "reply_to": { "type": "string" }
+        }
+    });
+    let form_def = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "fields"],
+        "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "description": { "type": "string" },
+            "submit_label": { "type": "string" },
+            "confirmation": { "type": "string" },
+            "honeypot": { "type": "string" },
+            "notify": { "$ref": "#/$defs/FormNotify" },
+            "webhook_url": { "type": "string" },
+            "retention_days": { "type": "integer", "minimum": 0 },
+            "inbox_roles": { "type": "array", "items": { "type": "string" } },
+            "fields": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/Field" }
+            }
+        }
+    });
+    let webhook_def = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "url", "events"],
+        "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "format": "uri" },
+            "secret": { "type": "string" },
+            "events": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "record.published",
+                        "record.unpublished",
+                        "record.deleted",
+                        "review.requested",
+                        "review.decided",
+                        "translation.published",
+                        "translation.unpublished"
+                    ]
+                }
+            },
+            "types": {
+                "oneOf": [
+                    { "const": "*" },
+                    { "type": "array", "items": { "type": "string" } }
+                ]
+            }
+        }
+    });
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://seder.cms/schemas/contenttypes-config.json",
@@ -1415,157 +1653,18 @@ pub fn generate_config_schema() -> Value {
             }
         },
         "$defs": {
-            "LocalesConfig": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["default", "supported"],
-                "properties": {
-                    "default": { "type": "string", "minLength": 1 },
-                    "supported": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": { "type": "string", "minLength": 1 }
-                    },
-                    "fallbacks": {
-                        "type": "object",
-                        "additionalProperties": {
-                            "type": "array",
-                            "items": { "type": "string", "minLength": 1 }
-                        }
-                    }
-                }
-            },
-            "LocalisationPolicy": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "mode": { "type": "string", "enum": ["shared", "fields", "document"] },
-                    "fallback": { "type": "string", "enum": ["none", "default", "chain"] },
-                    "public_fallback": { "type": "string", "enum": ["none", "default", "chain"] }
-                }
-            },
-            "RecordType": {
-                "type": "object",
-                "required": ["name", "fields"],
-                "properties": {
-                    "name": { "type": "string", "minLength": 1 },
-                    "singular_name": { "type": "string" },
-                    "label": { "type": "string" },
-                    "seo": { "type": ["boolean", "object"] },
-                    "hierarchical": { "type": "boolean" },
-                    "preview_url": { "type": "string" },
-                    "localisation": { "$ref": "#/$defs/LocalisationPolicy" },
-                    "workflow": {
-                        "type": "object",
-                        "properties": {
-                            "require_approval": { "type": "boolean" },
-                            "publish_on_approve": { "type": "boolean" }
-                        }
-                    },
-                    "permissions": {
-                        "type": "object",
-                        "properties": {
-                            "hidden_from_public": {
-                                "type": "array",
-                                "items": { "type": "string" }
-                            }
-                        }
-                    },
-                    "constants": {
-                        "type": "object",
-                        "additionalProperties": true
-                    },
-                    "admin": {
-                        "type": "object",
-                        "additionalProperties": true
-                    },
-                    "fields": {
-                        "type": "object",
-                        "additionalProperties": { "$ref": "#/$defs/Field" }
-                    }
-                }
-            },
-            "Field": {
-                "type": "object",
-                "required": ["type"],
-                "properties": {
-                    "type": { "type": "string", "enum": field_types },
-                    "required": { "type": "boolean" },
-                    "localized": { "type": "boolean" },
-                    "searchable": { "type": "boolean" },
-                    "fallback": { "type": "string" },
-                    "max_length": { "type": "integer", "minimum": 1 },
-                    "min": { "type": "number" },
-                    "max": { "type": "number" },
-                    "default": {},
-                    "uses": { "type": "string" },
-                    "options": {
-                        "type": "object",
-                        "additionalProperties": { "type": "string" }
-                    },
-                    "multiple": { "type": "boolean" },
-                    "limit": { "type": "integer", "minimum": 1 },
-                    "to": { "type": "string" },
-                    "filter": { "type": "object", "additionalProperties": true },
-                    "accept": { "type": "array", "items": { "type": "string" } },
-                    "fields": {
-                        "type": "object",
-                        "additionalProperties": { "$ref": "#/$defs/Field" }
-                    },
-                    "blocks": {
-                        "type": "object",
-                        "additionalProperties": { "type": "object" }
-                    },
-                    "shape": { "type": "string", "enum": ["object", "array", "any"] },
-                    "write": { "type": "string", "enum": ["api", "all"] },
-                    "max_bytes": { "type": "integer", "minimum": 1 },
-                    "max_depth": { "type": "integer", "minimum": 1 },
-                    "admin": { "type": "object", "additionalProperties": true }
-                }
-            },
-            "FormDefinition": {
-                "type": "object",
-                "required": ["name", "fields"],
-                "properties": {
-                    "name": { "type": "string", "minLength": 1 },
-                    "description": { "type": "string" },
-                    "honeypot": { "type": "string" },
-                    "notify": { "type": "object", "additionalProperties": true },
-                    "webhook": { "type": "object", "additionalProperties": true },
-                    "inbox_roles": { "type": "array", "items": { "type": "string" } },
-                    "fields": {
-                        "type": "object",
-                        "additionalProperties": { "$ref": "#/$defs/Field" }
-                    }
-                }
-            },
-            "WebhookDefinition": {
-                "type": "object",
-                "required": ["name", "url", "events"],
-                "properties": {
-                    "name": { "type": "string", "minLength": 1 },
-                    "url": { "type": "string", "format": "uri" },
-                    "secret": { "type": "string" },
-                    "events": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "string",
-                            "enum": [
-                                "record.published",
-                                "record.unpublished",
-                                "record.deleted",
-                                "translation.published",
-                                "translation.unpublished",
-                                "review.requested",
-                                "review.approved",
-                                "review.rejected"
-                            ]
-                        }
-                    },
-                    "types": { "type": "array", "items": { "type": "string" } }
-                }
-            }
+            "LocalesConfig": locales_config,
+            "LocalisationPolicy": localisation_policy,
+            "SeoPreset": seo_preset,
+            "RecordAdmin": record_admin,
+            "CollectionPermissions": collection_permissions,
+            "RecordType": record_type_def,
+            "FieldAdmin": field_admin,
+            "BlockVariant": block_variant,
+            "Field": field_def,
+            "FormNotify": form_notify,
+            "FormDefinition": form_def,
+            "WebhookDefinition": webhook_def
         }
     })
 }
@@ -1757,6 +1856,372 @@ forms:
         assert!(sdl_a.contains("type QueryRoot"));
         assert!(sdl_a.contains("listDocumentsPage"));
         assert!(sdl_a.contains("searchDocumentsPage"));
+    }
+
+    /// Minimal Draft 2020-12 JSON Schema evaluator used by differential tests to verify
+    /// generated JSON Schema and config-schema documents against `schema::validate` and
+    /// real Rust serde deserialisation without adding an external dependency.
+    fn matches_json_schema(root: &Value, schema: &Value, instance: &Value) -> Result<(), String> {
+        let Some(obj) = schema.as_object() else {
+            return Ok(());
+        };
+        if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
+            let target = resolve_json_pointer(root, reference)
+                .ok_or_else(|| format!("unresolved $ref '{reference}'"))?;
+            return matches_json_schema(root, target, instance);
+        }
+        if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
+            let passed = one_of
+                .iter()
+                .filter(|branch| matches_json_schema(root, branch, instance).is_ok())
+                .count();
+            if passed != 1 {
+                return Err(format!(
+                    "expected exactly 1 oneOf branch to match, got {passed}"
+                ));
+            }
+        }
+        if let Some(expected_const) = obj.get("const") {
+            if instance != expected_const {
+                return Err(format!("expected const {expected_const}, got {instance}"));
+            }
+        }
+        if let Some(enum_values) = obj.get("enum").and_then(Value::as_array) {
+            if !enum_values.contains(instance) {
+                return Err(format!("value {instance} not in enum {enum_values:?}"));
+            }
+        }
+        if let Some(expected_type) = obj.get("type") {
+            let types: Vec<&str> = match expected_type {
+                Value::String(s) => vec![s.as_str()],
+                Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let matches_type = types.iter().any(|ty| match *ty {
+                "null" => instance.is_null(),
+                "boolean" => instance.is_boolean(),
+                "integer" => instance.is_i64() || instance.is_u64(),
+                "number" => instance.is_number(),
+                "string" => instance.is_string(),
+                "array" => instance.is_array(),
+                "object" => instance.is_object(),
+                _ => false,
+            });
+            if !matches_type {
+                return Err(format!("expected type {types:?}, got {instance}"));
+            }
+        }
+        if let Some(s) = instance.as_str() {
+            let len = s.chars().count();
+            if let Some(min_len) = obj.get("minLength").and_then(Value::as_u64) {
+                if (len as u64) < min_len {
+                    return Err(format!("string length {len} < minLength {min_len}"));
+                }
+            }
+            if let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64) {
+                if (len as u64) > max_len {
+                    return Err(format!("string length {len} > maxLength {max_len}"));
+                }
+            }
+        }
+        if let Some(n) = instance.as_f64() {
+            if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
+                if n < min {
+                    return Err(format!("number {n} < minimum {min}"));
+                }
+            }
+            if let Some(max) = obj.get("maximum").and_then(Value::as_f64) {
+                if n > max {
+                    return Err(format!("number {n} > maximum {max}"));
+                }
+            }
+        }
+        if let Some(arr) = instance.as_array() {
+            if let Some(min_items) = obj.get("minItems").and_then(Value::as_u64) {
+                if (arr.len() as u64) < min_items {
+                    return Err(format!("array len {} < minItems {min_items}", arr.len()));
+                }
+            }
+            if let Some(item_schema) = obj.get("items") {
+                for (idx, item) in arr.iter().enumerate() {
+                    matches_json_schema(root, item_schema, item)
+                        .map_err(|e| format!("[{idx}]: {e}"))?;
+                }
+            }
+        }
+        if let Some(map) = instance.as_object() {
+            if let Some(req) = obj.get("required").and_then(Value::as_array) {
+                for key in req.iter().filter_map(Value::as_str) {
+                    if !map.contains_key(key) {
+                        return Err(format!("missing required property '{key}'"));
+                    }
+                }
+            }
+            let props = obj.get("properties").and_then(Value::as_object);
+            let addl = obj.get("additionalProperties");
+            for (k, v) in map {
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    matches_json_schema(root, prop_schema, v).map_err(|e| format!(".{k}: {e}"))?;
+                } else if let Some(addl_schema) = addl {
+                    if addl_schema == &Value::Bool(false) {
+                        return Err(format!("unexpected additional property '{k}'"));
+                    }
+                    if addl_schema.is_object() {
+                        matches_json_schema(root, addl_schema, v)
+                            .map_err(|e| format!(".{k}: {e}"))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_json_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
+        let rest = pointer.strip_prefix("#/")?;
+        let mut current = root;
+        for segment in rest.split('/') {
+            current = current.get(segment)?;
+        }
+        Some(current)
+    }
+
+    #[test]
+    fn differential_blocks_and_components_agree_between_validator_json_schema_and_typescript() {
+        let yaml = r#"
+components:
+  promo_banner:
+    name: Promo Banners
+    singular_name: Promo Banner
+    fields:
+      headline: { type: text, required: true }
+collections:
+  pages:
+    name: Pages
+    singular_name: Page
+    seo: true
+    fields:
+      title: { type: text, required: true, max_length: 100 }
+      sections:
+        type: block
+        blocks:
+          hero:
+            fields:
+              heading: { type: text, required: true }
+              cta_label: { type: text }
+          banner:
+            component: promo_banner
+"#;
+        let registry = Registry::from_yaml(yaml).unwrap();
+        schema::validate::validate_registry(&registry).unwrap();
+
+        let json_schema = generate_json_schema(&registry);
+        let pages_data_schema = &json_schema["$defs"]["PagesData"];
+
+        // Valid payload: inline block uses `{ type, data }`, reference uses `{ type, ref }`.
+        let valid_payload = json!({
+            "title": "Landing",
+            "sections": [
+                {
+                    "type": "hero",
+                    "data": { "heading": "Welcome", "cta_label": "Start" }
+                },
+                {
+                    "type": "banner",
+                    "ref": "comp-123"
+                }
+            ],
+            "seo": { "title": "Landing SEO" }
+        });
+        assert!(
+            schema::validate::validate("pages", &valid_payload, &registry).is_ok(),
+            "runtime validator must accept canonical block/component shape"
+        );
+        assert!(
+            matches_json_schema(&json_schema, pages_data_schema, &valid_payload).is_ok(),
+            "generated JSON Schema must accept canonical block/component shape: {:?}",
+            matches_json_schema(&json_schema, pages_data_schema, &valid_payload)
+        );
+
+        // Counterexample 1: flat inline block (old codegen bug) must fail BOTH.
+        let flat_inline = json!({
+            "title": "Landing",
+            "sections": [{ "type": "hero", "heading": "Welcome" }]
+        });
+        assert!(schema::validate::validate("pages", &flat_inline, &registry).is_err());
+        assert!(matches_json_schema(&json_schema, pages_data_schema, &flat_inline).is_err());
+
+        // Counterexample 2: `{ type, component, record }` (old codegen bug) must fail BOTH.
+        let legacy_ref = json!({
+            "title": "Landing",
+            "sections": [{ "type": "banner", "component": "promo_banner", "record": "comp-123" }]
+        });
+        assert!(schema::validate::validate("pages", &legacy_ref, &registry).is_err());
+        assert!(matches_json_schema(&json_schema, pages_data_schema, &legacy_ref).is_err());
+
+        // TypeScript output must also match `{ readonly type: "hero"; readonly data: { ... } }`
+        // and `{ readonly type: "banner"; readonly ref: string }`.
+        let ts = generate_typescript(&registry);
+        assert!(
+            ts.contains("readonly type: \"hero\";\n    readonly data: {\n"),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("{ readonly type: \"banner\"; readonly ref: string }"),
+            "{ts}"
+        );
+        assert!(!ts.contains("readonly record: string"), "{ts}");
+    }
+
+    #[test]
+    fn differential_config_schema_matches_real_rust_schema_parser_and_starter_yaml() {
+        let config_schema = generate_config_schema();
+
+        // 1. Validate the repository's real starter schema and kitchen-sink schema.
+        let kitchen_sink_yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+  fallbacks:
+    pl: [en]
+taxonomies:
+  tags:
+    name: Tags
+    singular_name: Tag
+    hierarchical: true
+    fields:
+      title: { type: text, required: true }
+components:
+  callout:
+    name: Callouts
+    singular_name: Callout
+    fields:
+      body: { type: textarea, required: true }
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    taxonomies: [tags]
+    versioning: true
+    seo:
+      title: title
+      description: summary
+    workflow: approval
+    publish_on_approve: true
+    admin:
+      layout: sections
+    permissions:
+      approve: [admin]
+      request_review: [editor, admin]
+      hidden_from_public: [internal_notes]
+    localisation:
+      mode: fields
+      fallback: chain
+      public_fallback: default
+    fields:
+      title:
+        type: text
+        required: true
+        localized: true
+        searchable: true
+        admin: { placement: main, tab: Content, section: Header, collapsible: true, label: Title }
+      summary: { type: textarea, max_length: 300 }
+      internal_notes: { type: textarea }
+      cover: { type: image, folder: hero-images, accept: [jpg, webp] }
+      specs:
+        type: table
+        cells: [text, link]
+        header: row
+        max_rows: 20
+        max_columns: 6
+        caption: true
+      blocks:
+        type: block
+        blocks:
+          note:
+            fields:
+              text: { type: text, required: true }
+          box:
+            component: callout
+forms:
+  contact:
+    name: Contact
+    submit_label: Send
+    confirmation: Thanks!
+    webhook_url: https://example.invalid/form-hook
+    retention_days: 90
+    notify:
+      to: [ops@example.invalid]
+      subject: New contact
+    fields:
+      email: { type: email, required: true }
+webhooks:
+  - name: rebuild
+    url: https://example.invalid/hook
+    events: [record.published, review.decided]
+    types: "*"
+"#;
+        // Must pass Rust Registry parser + validator AND generated config-schema.
+        let reg = Registry::from_yaml(kitchen_sink_yaml).unwrap();
+        schema::validate::validate_registry(&reg).unwrap();
+        let kitchen_json: Value = serde_yaml::from_str(kitchen_sink_yaml).unwrap();
+        assert!(
+            matches_json_schema(&config_schema, &config_schema, &kitchen_json).is_ok(),
+            "config-schema must accept valid kitchen-sink YAML: {:?}",
+            matches_json_schema(&config_schema, &config_schema, &kitchen_json)
+        );
+
+        // Also validate the workspace root contenttypes.yaml if present.
+        let root_yaml_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contenttypes.yaml");
+        if root_yaml_path.is_file() {
+            let text = std::fs::read_to_string(&root_yaml_path).unwrap();
+            let doc: Value = serde_yaml::from_str(&text).unwrap();
+            assert!(
+                matches_json_schema(&config_schema, &config_schema, &doc).is_ok(),
+                "config-schema must accept repository contenttypes.yaml: {:?}",
+                matches_json_schema(&config_schema, &config_schema, &doc)
+            );
+        }
+
+        // Negative cases: MUST be rejected by BOTH Rust parser and config-schema.
+        let invalid_cases = [
+            // Legacy bogus workflow object
+            r#"
+collections:
+  a:
+    name: A
+    singular_name: A
+    workflow: { require_approval: true }
+    fields:
+      title: { type: text }
+"#,
+            // Non-existent webhook event name
+            r#"
+webhooks:
+  - name: bad
+    url: https://example.invalid/hook
+    events: [review.approved]
+"#,
+            // Missing required singular_name
+            r#"
+collections:
+  a:
+    name: A
+    fields:
+      title: { type: text }
+"#,
+        ];
+        for invalid_yaml in invalid_cases {
+            assert!(
+                Registry::from_yaml(invalid_yaml).is_err(),
+                "Rust parser must reject invalid YAML:\n{invalid_yaml}"
+            );
+            let doc: Value = serde_yaml::from_str(invalid_yaml).unwrap();
+            assert!(
+                matches_json_schema(&config_schema, &config_schema, &doc).is_err(),
+                "config-schema must reject invalid YAML:\n{invalid_yaml}"
+            );
+        }
     }
 }
 

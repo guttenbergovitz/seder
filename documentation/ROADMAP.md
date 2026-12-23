@@ -197,6 +197,17 @@ are implemented.
   (`seder codegen graphql`), and incremental build manifest endpoint
   (`GET /api/v1/manifest` with `schema_version`, public `content_hash`,
   outbound `references`, and `304` ETags for Hugo, Zola, and Astro).
+- **Implemented (Guarantee Drift Remediation — Wave 1, `seder-drn`):**
+  strictly read-only DB opening (`create_readonly_repository`) for `verify`,
+  `schema-plan`, exports, and dry-run commands (`seder-drn.1`); atomic
+  claim-and-transactional-commit REST `Idempotency-Key` with crash-recovery
+  sentinel (`seder-drn.2`); block/component codegen and `config-schema` parity
+  with differential tests (`seder-drn.3`); transactional `*_audited` GraphQL
+  mutations (`seder-drn.4`); single-snapshot transactional `/api/v1/manifest`
+  (`seder-drn.5`); verbatim draft `ETag` (`"<rev>-<hex>"`) ↔ `If-Match`
+  alignment (`seder-drn.6`); and transactional FTS inside `apply_migration`
+  plus fast `validate_record` without per-record registry re-validation
+  (`seder-drn.7`).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 
