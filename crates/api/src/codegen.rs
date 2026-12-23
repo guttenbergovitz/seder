@@ -351,7 +351,7 @@ pub fn generate_openapi(registry: &Registry) -> Value {
     let if_match_param = json!({
         "name": "If-Match",
         "in": "header",
-        "description": "Quoted revision number (for example \"3\") or * for optimistic concurrency.",
+        "description": "Optimistic concurrency precondition: quoted revision (for example \"3\"), verbatim draft ETag (\"3-<hex>\"), or *. Enforces revision-based optimistic locking across representations; use If-None-Match for representation-hash HTTP caching.",
         "schema": { "type": "string" }
     });
     let idempotency_key_param = json!({
@@ -1858,131 +1858,25 @@ forms:
         assert!(sdl_a.contains("searchDocumentsPage"));
     }
 
-    /// Minimal Draft 2020-12 JSON Schema evaluator used by differential tests to verify
-    /// generated JSON Schema and config-schema documents against `schema::validate` and
-    /// real Rust serde deserialisation without adding an external dependency.
-    fn matches_json_schema(root: &Value, schema: &Value, instance: &Value) -> Result<(), String> {
-        let Some(obj) = schema.as_object() else {
-            return Ok(());
-        };
-        if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
-            let target = resolve_json_pointer(root, reference)
-                .ok_or_else(|| format!("unresolved $ref '{reference}'"))?;
-            return matches_json_schema(root, target, instance);
-        }
-        if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
-            let passed = one_of
-                .iter()
-                .filter(|branch| matches_json_schema(root, branch, instance).is_ok())
-                .count();
-            if passed != 1 {
-                return Err(format!(
-                    "expected exactly 1 oneOf branch to match, got {passed}"
-                ));
-            }
-        }
-        if let Some(expected_const) = obj.get("const") {
-            if instance != expected_const {
-                return Err(format!("expected const {expected_const}, got {instance}"));
-            }
-        }
-        if let Some(enum_values) = obj.get("enum").and_then(Value::as_array) {
-            if !enum_values.contains(instance) {
-                return Err(format!("value {instance} not in enum {enum_values:?}"));
-            }
-        }
-        if let Some(expected_type) = obj.get("type") {
-            let types: Vec<&str> = match expected_type {
-                Value::String(s) => vec![s.as_str()],
-                Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
-                _ => Vec::new(),
-            };
-            let matches_type = types.iter().any(|ty| match *ty {
-                "null" => instance.is_null(),
-                "boolean" => instance.is_boolean(),
-                "integer" => instance.is_i64() || instance.is_u64(),
-                "number" => instance.is_number(),
-                "string" => instance.is_string(),
-                "array" => instance.is_array(),
-                "object" => instance.is_object(),
-                _ => false,
-            });
-            if !matches_type {
-                return Err(format!("expected type {types:?}, got {instance}"));
-            }
-        }
-        if let Some(s) = instance.as_str() {
-            let len = s.chars().count();
-            if let Some(min_len) = obj.get("minLength").and_then(Value::as_u64) {
-                if (len as u64) < min_len {
-                    return Err(format!("string length {len} < minLength {min_len}"));
-                }
-            }
-            if let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64) {
-                if (len as u64) > max_len {
-                    return Err(format!("string length {len} > maxLength {max_len}"));
-                }
-            }
-        }
-        if let Some(n) = instance.as_f64() {
-            if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
-                if n < min {
-                    return Err(format!("number {n} < minimum {min}"));
-                }
-            }
-            if let Some(max) = obj.get("maximum").and_then(Value::as_f64) {
-                if n > max {
-                    return Err(format!("number {n} > maximum {max}"));
-                }
-            }
-        }
-        if let Some(arr) = instance.as_array() {
-            if let Some(min_items) = obj.get("minItems").and_then(Value::as_u64) {
-                if (arr.len() as u64) < min_items {
-                    return Err(format!("array len {} < minItems {min_items}", arr.len()));
-                }
-            }
-            if let Some(item_schema) = obj.get("items") {
-                for (idx, item) in arr.iter().enumerate() {
-                    matches_json_schema(root, item_schema, item)
-                        .map_err(|e| format!("[{idx}]: {e}"))?;
-                }
-            }
-        }
-        if let Some(map) = instance.as_object() {
-            if let Some(req) = obj.get("required").and_then(Value::as_array) {
-                for key in req.iter().filter_map(Value::as_str) {
-                    if !map.contains_key(key) {
-                        return Err(format!("missing required property '{key}'"));
-                    }
-                }
-            }
-            let props = obj.get("properties").and_then(Value::as_object);
-            let addl = obj.get("additionalProperties");
-            for (k, v) in map {
-                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
-                    matches_json_schema(root, prop_schema, v).map_err(|e| format!(".{k}: {e}"))?;
-                } else if let Some(addl_schema) = addl {
-                    if addl_schema == &Value::Bool(false) {
-                        return Err(format!("unexpected additional property '{k}'"));
-                    }
-                    if addl_schema.is_object() {
-                        matches_json_schema(root, addl_schema, v)
-                            .map_err(|e| format!(".{k}: {e}"))?;
-                    }
-                }
-            }
-        }
-        Ok(())
+    /// Validates `schema` against the official Draft 2020-12 meta-schema and compiles an
+    /// independent validator via the `jsonschema` crate (dev-dependency only).
+    fn compile_draft_2020_12(schema: &Value) -> jsonschema::Validator {
+        jsonschema::meta::validate(schema).unwrap_or_else(|error| {
+            panic!("generated schema failed Draft 2020-12 meta-schema: {error}")
+        });
+        jsonschema::draft202012::new(schema).unwrap_or_else(|error| {
+            panic!("generated schema failed Draft 2020-12 compilation: {error}")
+        })
     }
 
-    fn resolve_json_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
-        let rest = pointer.strip_prefix("#/")?;
-        let mut current = root;
-        for segment in rest.split('/') {
-            current = current.get(segment)?;
-        }
-        Some(current)
+    /// Compiles a standalone Draft 2020-12 validator rooted at `#/$defs/{def_name}` of `root`.
+    fn compile_def_validator(root: &Value, def_name: &str) -> jsonschema::Validator {
+        let wrapper = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": root["$defs"],
+            "$ref": format!("#/$defs/{def_name}")
+        });
+        compile_draft_2020_12(&wrapper)
     }
 
     #[test]
@@ -2015,7 +1909,17 @@ collections:
         schema::validate::validate_registry(&registry).unwrap();
 
         let json_schema = generate_json_schema(&registry);
-        let pages_data_schema = &json_schema["$defs"]["PagesData"];
+        let root_validator = compile_draft_2020_12(&json_schema);
+        let pages_validator = compile_def_validator(&json_schema, "PagesData");
+
+        // Also ensure every OpenAPI 3.1 component schema compiles as valid Draft 2020-12.
+        let openapi = generate_openapi(&registry);
+        let openapi_components = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "components": openapi["components"],
+            "$ref": "#/components/schemas/PagesData"
+        });
+        let openapi_pages_validator = compile_draft_2020_12(&openapi_components);
 
         // Valid payload: inline block uses `{ type, data }`, reference uses `{ type, ref }`.
         let valid_payload = json!({
@@ -2032,31 +1936,53 @@ collections:
             ],
             "seo": { "title": "Landing SEO" }
         });
+        let valid_envelope = json!({
+            "id": "page-1",
+            "revision": 1,
+            "type": "pages",
+            "data": valid_payload,
+            "derived_fields": [],
+            "seo_overridden_fields": [],
+            "created_at": "1700000000",
+            "updated_at": "1700000000"
+        });
+        assert!(
+            root_validator.validate(&valid_envelope).is_ok(),
+            "root Draft 2020-12 schema must accept canonical PagesRecord envelope: {:?}",
+            root_validator.validate(&valid_envelope)
+        );
         assert!(
             schema::validate::validate("pages", &valid_payload, &registry).is_ok(),
             "runtime validator must accept canonical block/component shape"
         );
         assert!(
-            matches_json_schema(&json_schema, pages_data_schema, &valid_payload).is_ok(),
-            "generated JSON Schema must accept canonical block/component shape: {:?}",
-            matches_json_schema(&json_schema, pages_data_schema, &valid_payload)
+            pages_validator.validate(&valid_payload).is_ok(),
+            "independent Draft 2020-12 JSON Schema must accept canonical block/component shape: {:?}",
+            pages_validator.validate(&valid_payload)
+        );
+        assert!(
+            openapi_pages_validator.validate(&valid_payload).is_ok(),
+            "OpenAPI 3.1 component schema must accept canonical block/component shape: {:?}",
+            openapi_pages_validator.validate(&valid_payload)
         );
 
-        // Counterexample 1: flat inline block (old codegen bug) must fail BOTH.
+        // Counterexample 1: flat inline block (old codegen bug) must fail ALL THREE.
         let flat_inline = json!({
             "title": "Landing",
             "sections": [{ "type": "hero", "heading": "Welcome" }]
         });
         assert!(schema::validate::validate("pages", &flat_inline, &registry).is_err());
-        assert!(matches_json_schema(&json_schema, pages_data_schema, &flat_inline).is_err());
+        assert!(!pages_validator.is_valid(&flat_inline));
+        assert!(!openapi_pages_validator.is_valid(&flat_inline));
 
-        // Counterexample 2: `{ type, component, record }` (old codegen bug) must fail BOTH.
+        // Counterexample 2: `{ type, component, record }` (old codegen bug) must fail ALL THREE.
         let legacy_ref = json!({
             "title": "Landing",
             "sections": [{ "type": "banner", "component": "promo_banner", "record": "comp-123" }]
         });
         assert!(schema::validate::validate("pages", &legacy_ref, &registry).is_err());
-        assert!(matches_json_schema(&json_schema, pages_data_schema, &legacy_ref).is_err());
+        assert!(!pages_validator.is_valid(&legacy_ref));
+        assert!(!openapi_pages_validator.is_valid(&legacy_ref));
 
         // TypeScript output must also match `{ readonly type: "hero"; readonly data: { ... } }`
         // and `{ readonly type: "banner"; readonly ref: string }`.
@@ -2075,6 +2001,7 @@ collections:
     #[test]
     fn differential_config_schema_matches_real_rust_schema_parser_and_starter_yaml() {
         let config_schema = generate_config_schema();
+        let validator = compile_draft_2020_12(&config_schema);
 
         // 1. Validate the repository's real starter schema and kitchen-sink schema.
         let kitchen_sink_yaml = r#"
@@ -2160,14 +2087,14 @@ webhooks:
     events: [record.published, review.decided]
     types: "*"
 "#;
-        // Must pass Rust Registry parser + validator AND generated config-schema.
+        // Must pass Rust Registry parser + validator AND independent Draft 2020-12 config-schema.
         let reg = Registry::from_yaml(kitchen_sink_yaml).unwrap();
         schema::validate::validate_registry(&reg).unwrap();
         let kitchen_json: Value = serde_yaml::from_str(kitchen_sink_yaml).unwrap();
         assert!(
-            matches_json_schema(&config_schema, &config_schema, &kitchen_json).is_ok(),
-            "config-schema must accept valid kitchen-sink YAML: {:?}",
-            matches_json_schema(&config_schema, &config_schema, &kitchen_json)
+            validator.validate(&kitchen_json).is_ok(),
+            "independent Draft 2020-12 config-schema must accept valid kitchen-sink YAML: {:?}",
+            validator.validate(&kitchen_json)
         );
 
         // Also validate the workspace root contenttypes.yaml if present.
@@ -2177,13 +2104,13 @@ webhooks:
             let text = std::fs::read_to_string(&root_yaml_path).unwrap();
             let doc: Value = serde_yaml::from_str(&text).unwrap();
             assert!(
-                matches_json_schema(&config_schema, &config_schema, &doc).is_ok(),
-                "config-schema must accept repository contenttypes.yaml: {:?}",
-                matches_json_schema(&config_schema, &config_schema, &doc)
+                validator.validate(&doc).is_ok(),
+                "independent Draft 2020-12 config-schema must accept repository contenttypes.yaml: {:?}",
+                validator.validate(&doc)
             );
         }
 
-        // Negative cases: MUST be rejected by BOTH Rust parser and config-schema.
+        // Negative cases: MUST be rejected by BOTH Rust parser and independent config-schema.
         let invalid_cases = [
             // Legacy bogus workflow object
             r#"
@@ -2218,8 +2145,8 @@ collections:
             );
             let doc: Value = serde_yaml::from_str(invalid_yaml).unwrap();
             assert!(
-                matches_json_schema(&config_schema, &config_schema, &doc).is_err(),
-                "config-schema must reject invalid YAML:\n{invalid_yaml}"
+                !validator.is_valid(&doc),
+                "independent Draft 2020-12 config-schema must reject invalid YAML:\n{invalid_yaml}"
             );
         }
     }

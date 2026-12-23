@@ -27,7 +27,8 @@ fn map_app_error(error: application::ApplicationError) -> async_graphql::Error {
         | application::ApplicationError::RevisionConflict { .. }
         | application::ApplicationError::ScheduleConflict
         | application::ApplicationError::RecordReferenced(_)
-        | application::ApplicationError::ReviewRequired => "CONFLICT",
+        | application::ApplicationError::ReviewRequired
+        | application::ApplicationError::IdempotencyFenced => "CONFLICT",
         application::ApplicationError::Storage(_) => "INTERNAL_SERVER_ERROR",
     };
     gql_error(code, error.to_string())

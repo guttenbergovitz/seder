@@ -36,7 +36,7 @@ pub(super) async fn publish_content(
         Ok(expected) => expected,
         Err(response) => return *response,
     };
-    let idempotency_scope_key = match parse_idempotency_key(&headers) {
+    let idempotency_claim = match parse_idempotency_key(&headers) {
         Ok(Some(key)) => {
             let scope = idempotency_scope(
                 &user.id,
@@ -46,9 +46,11 @@ pub(super) async fn publish_content(
             );
             let req_hash = idempotency_hash(format!("publish:{expected:?}").as_bytes());
             match claim_idempotency(&state, &scope, &req_hash).await {
-                Ok(IdempotencyGate::Acquired) => Some(scope),
+                Ok(IdempotencyGate::Acquired { claim_token }) => Some((scope, claim_token)),
                 Ok(IdempotencyGate::Replay(replayed)) => return replayed,
-                Ok(IdempotencyGate::RecoverCreated(_)) => Some(scope),
+                Ok(IdempotencyGate::RecoverCreated { claim_token, .. }) => {
+                    Some((scope, claim_token))
+                }
                 Err(conflict) => return *conflict,
             }
         }
@@ -65,8 +67,8 @@ pub(super) async fn publish_content(
     ) {
         Ok(event) => event,
         Err(error) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             return map_app_error(error);
         }
@@ -74,19 +76,22 @@ pub(super) async fn publish_content(
     let body = match serialize_json_string(&json!({ "id": id, "published": true })) {
         Ok(body) => body,
         Err(response) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             return *response;
         }
     };
-    let idem_complete = idempotency_scope_key
-        .as_ref()
-        .map(|scope| storage::IdempotencyComplete {
-            scope_key: scope.clone(),
-            status_code: StatusCode::OK.as_u16(),
-            response_body: body.clone(),
-        });
+    let idem_complete =
+        idempotency_claim
+            .as_ref()
+            .map(|(scope, token)| storage::IdempotencyComplete {
+                scope_key: scope.clone(),
+                claim_token: token.clone(),
+                status_code: StatusCode::OK.as_u16(),
+                response_body: body.clone(),
+                pending_publish: false,
+            });
     let outcome = match expected {
         Some(revision) => {
             state
@@ -112,8 +117,8 @@ pub(super) async fn publish_content(
         )
             .into_response(),
         Ok(false) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             problem(
                 StatusCode::NOT_FOUND,
@@ -123,8 +128,8 @@ pub(super) async fn publish_content(
             )
         }
         Err(error) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             map_app_error(error)
         }
@@ -160,7 +165,7 @@ pub(super) async fn unpublish_content(
     ) {
         return forbidden_ownership_response(&user.role, &record_type);
     }
-    let idempotency_scope_key = match parse_idempotency_key(&headers) {
+    let idempotency_claim = match parse_idempotency_key(&headers) {
         Ok(Some(key)) => {
             let scope = idempotency_scope(
                 &user.id,
@@ -170,9 +175,11 @@ pub(super) async fn unpublish_content(
             );
             let req_hash = idempotency_hash(b"unpublish");
             match claim_idempotency(&state, &scope, &req_hash).await {
-                Ok(IdempotencyGate::Acquired) => Some(scope),
+                Ok(IdempotencyGate::Acquired { claim_token }) => Some((scope, claim_token)),
                 Ok(IdempotencyGate::Replay(replayed)) => return replayed,
-                Ok(IdempotencyGate::RecoverCreated(_)) => Some(scope),
+                Ok(IdempotencyGate::RecoverCreated { claim_token, .. }) => {
+                    Some((scope, claim_token))
+                }
                 Err(conflict) => return *conflict,
             }
         }
@@ -189,8 +196,8 @@ pub(super) async fn unpublish_content(
     ) {
         Ok(event) => event,
         Err(error) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             return map_app_error(error);
         }
@@ -198,19 +205,22 @@ pub(super) async fn unpublish_content(
     let body = match serialize_json_string(&json!({ "id": id, "published": false })) {
         Ok(body) => body,
         Err(response) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             return *response;
         }
     };
-    let idem_complete = idempotency_scope_key
-        .as_ref()
-        .map(|scope| storage::IdempotencyComplete {
-            scope_key: scope.clone(),
-            status_code: StatusCode::OK.as_u16(),
-            response_body: body.clone(),
-        });
+    let idem_complete =
+        idempotency_claim
+            .as_ref()
+            .map(|(scope, token)| storage::IdempotencyComplete {
+                scope_key: scope.clone(),
+                claim_token: token.clone(),
+                status_code: StatusCode::OK.as_u16(),
+                response_body: body.clone(),
+                pending_publish: false,
+            });
     match state
         .service
         .unpublish_audited_idempotent(&id, &audit, idem_complete.as_ref())
@@ -226,8 +236,8 @@ pub(super) async fn unpublish_content(
         )
             .into_response(),
         Ok(false) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             problem(
                 StatusCode::NOT_FOUND,
@@ -237,8 +247,8 @@ pub(super) async fn unpublish_content(
             )
         }
         Err(error) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             map_app_error(error)
         }

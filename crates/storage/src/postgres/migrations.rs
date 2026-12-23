@@ -174,6 +174,7 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
         &self,
         migration: &AppliedMigration,
         rewrites: &[MigrationRewrite],
+        lock_owner: Option<&str>,
     ) -> StorageResult<bool> {
         let now = Self::now()?;
         let mut client = self.pool.get().await?;
@@ -182,6 +183,29 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        if let Some(expected_owner) = lock_owner {
+            let existing: Option<String> = transaction
+                .query_opt(
+                    "SELECT value FROM schema_metadata WHERE key = 'migration_lock' FOR UPDATE",
+                    &[],
+                )
+                .await?
+                .map(|row| row.get(0));
+            let still_owner = existing
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|v| {
+                    v.get("owner")
+                        .and_then(Value::as_str)
+                        .map(|h| h == expected_owner)
+                })
+                .unwrap_or(false);
+            if !still_owner {
+                return Err(crate::StorageError::MigrationLockLost(
+                    expected_owner.to_owned(),
+                ));
+            }
+        }
         let mut bumped_records: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut pending_claims: Vec<(
@@ -398,6 +422,60 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
             .execute(
                 "INSERT INTO schema_metadata (key, value) VALUES ('migration_lock', $1)
                  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&payload],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    async fn renew_migration_lock(
+        &self,
+        owner: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> StorageResult<bool> {
+        let mut client = self.pool.get().await?;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute(
+                "LOCK TABLE schema_metadata IN SHARE ROW EXCLUSIVE MODE",
+                &[],
+            )
+            .await?;
+        let existing: Option<String> = transaction
+            .query_opt(
+                "SELECT value FROM schema_metadata WHERE key = 'migration_lock'",
+                &[],
+            )
+            .await?
+            .map(|row| row.get(0));
+        let can_renew = existing
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .is_some_and(|parsed| {
+                let holder = parsed.get("owner").and_then(Value::as_str).unwrap_or("");
+                let held_until = parsed
+                    .get("expires_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                holder == owner && held_until > now
+            });
+        if !can_renew {
+            return Ok(false);
+        }
+        let payload = serde_json::json!({
+            "owner": owner,
+            "expires_at": expires_at,
+        })
+        .to_string();
+        transaction
+            .execute(
+                "UPDATE schema_metadata SET value = $1 WHERE key = 'migration_lock'",
                 &[&payload],
             )
             .await?;

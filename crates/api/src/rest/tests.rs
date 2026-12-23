@@ -5818,6 +5818,7 @@ collections:
         status_code: 201,
         response_body: json!({ storage::IDEMPOTENCY_CREATED_ID_SENTINEL: existing.id }).to_string(),
         created_at: application::publication_clock().unwrap_or(0).to_string(),
+        claim_token: "recovery-token".into(),
     })
     .await
     .unwrap();
@@ -5852,12 +5853,12 @@ collections:
         "inflight-key",
     );
     let now = application::publication_clock().unwrap_or(0);
-    assert_eq!(
+    assert!(matches!(
         repo.claim_idempotency_key(&inflight_scope, &idempotency_hash(&payload_bytes), now)
             .await
             .unwrap(),
-        storage::IdempotencyClaim::Acquired
-    );
+        storage::IdempotencyClaim::Acquired { .. }
+    ));
     let (si, _, inflight_body) = send_json(
         &app,
         Request::builder()
@@ -5872,4 +5873,163 @@ collections:
     .await;
     assert_eq!(si, StatusCode::CONFLICT);
     assert_eq!(inflight_body["code"], "idempotency_in_progress");
+}
+
+#[tokio::test]
+async fn create_with_publish_recovers_crash_mid_flight_and_caches_publish_failure() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+  reviewed_docs:
+    name: Reviewed Docs
+    singular_name: Reviewed Doc
+    workflow: approval
+    fields:
+      title: { type: text, required: true }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let (app, editor_tok) = app_with_editor(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+        Arc::clone(&service),
+    )
+    .await;
+    let editor_id = "u-editor-contract".to_string();
+
+    // 1. Simulate a crash right after `POST /api/v1/content/articles` (`publish: true`) committed
+    //    the draft + pending-publish sentinel, BEFORE publish ran.
+    let payload = CreatePayload {
+        data: json!({ "title": "Crash Before Publish" }),
+        locale: None,
+        base_id: None,
+        publish: true,
+    };
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    let req_hash = idempotency_hash(&payload_bytes);
+    let existing = service
+        .create_draft_by(
+            "articles",
+            json!({ "title": "Crash Before Publish" }),
+            Some(editor_id.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(repo.read_published(&existing.id).await.unwrap().is_none());
+
+    let scope = idempotency_scope(
+        &editor_id,
+        "POST",
+        "/api/v1/content/articles",
+        "crash-pending-publish",
+    );
+    repo.store_idempotency_key(&storage::IdempotencyRecord {
+        scope_key: scope,
+        request_hash: req_hash,
+        status_code: 201,
+        response_body: json!({
+            storage::IDEMPOTENCY_CREATED_ID_SENTINEL: existing.id,
+            storage::IDEMPOTENCY_PENDING_PUBLISH_SENTINEL: true,
+        })
+        .to_string(),
+        created_at: application::publication_clock().unwrap_or(0).to_string(),
+        claim_token: "tok-recover-publish".into(),
+    })
+    .await
+    .unwrap();
+
+    let count_before = repo.list("articles", 100, 0).await.unwrap().len();
+    let (sr, hr, recovered) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "crash-pending-publish")
+            .body(Body::from(payload_bytes.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sr, StatusCode::CREATED);
+    assert_eq!(hr.get("idempotency-replayed").unwrap(), "true");
+    assert_eq!(recovered["id"], existing.id);
+    assert_eq!(recovered["status"], "published");
+    assert!(
+        repo.read_published(&existing.id).await.unwrap().is_some(),
+        "retrying after pending-publish sentinel must finish publishing the record"
+    );
+    assert_eq!(
+        repo.list("articles", 100, 0).await.unwrap().len(),
+        count_before,
+        "recovery retry must create zero duplicates"
+    );
+
+    // 2. When `publish: true` fails synchronously (approval workflow rejects publish with 409),
+    //    retrying with the same Idempotency-Key MUST replay 409 Conflict (never a false 201!).
+    let approval_payload = CreatePayload {
+        data: json!({ "title": "Needs Approval" }),
+        locale: None,
+        base_id: None,
+        publish: true,
+    };
+    let approval_bytes = serde_json::to_vec(&approval_payload).unwrap();
+    let (s1, h1, body1) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/reviewed_docs")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "approval-create-pub-key")
+            .body(Body::from(approval_bytes.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::CONFLICT);
+    assert_eq!(
+        h1.get(header::CONTENT_TYPE).unwrap(),
+        "application/problem+json"
+    );
+    assert_eq!(body1["code"], "draft_saved_not_published");
+    assert_eq!(body1["errors"]["saved_revision"], 1);
+    assert_eq!(repo.list("reviewed_docs", 100, 0).await.unwrap().len(), 1);
+
+    let (s2, h2, body2) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/reviewed_docs")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "approval-create-pub-key")
+            .body(Body::from(approval_bytes))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::CONFLICT);
+    assert_eq!(h2.get("idempotency-replayed").unwrap(), "true");
+    assert_eq!(
+        h2.get(header::CONTENT_TYPE).unwrap(),
+        "application/problem+json"
+    );
+    assert_eq!(body2["code"], "draft_saved_not_published");
+    assert_eq!(body2["errors"]["saved_revision"], 1);
+    assert_eq!(
+        repo.list("reviewed_docs", 100, 0).await.unwrap().len(),
+        1,
+        "replaying a failed create+publish must not create a duplicate draft"
+    );
 }

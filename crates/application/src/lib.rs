@@ -77,6 +77,7 @@ pub enum ApplicationError {
     RecordReferenced(InboundReference),
     InvalidQuery(String),
     NotFound(String),
+    IdempotencyFenced,
     Storage(StorageError),
 }
 
@@ -94,6 +95,7 @@ impl fmt::Display for ApplicationError {
             Self::RecordReferenced(reference) => reference.fmt(formatter),
             Self::InvalidQuery(message) => formatter.write_str(message),
             Self::NotFound(message) => formatter.write_str(message),
+            Self::IdempotencyFenced => formatter.write_str("The idempotency claim expired or was superseded by another request."),
             Self::Storage(error) => write!(formatter, "storage operation failed: {error}"),
         }
     }
@@ -284,6 +286,7 @@ fn record_write_error(error: StorageError) -> ApplicationError {
             ApplicationError::InvalidRelation(error.to_string())
         }
         StorageError::InboundReference(reference) => ApplicationError::RecordReferenced(*reference),
+        StorageError::IdempotencyFenced => ApplicationError::IdempotencyFenced,
         other => ApplicationError::Storage(other),
     }
 }

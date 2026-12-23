@@ -447,12 +447,12 @@ fn inspect_active_references(
     record_type: &str,
     draft: &str,
     published: Option<&str>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> StorageResult<()> {
     for (published, data) in [(false, Some(draft)), (true, published)] {
         if let Some(data) = data {
             let data = serde_json::from_str(data)?;
             if let Some(field_path) = inspect(target_type, record_type, &data) {
-                return Err(Box::new(InboundReference {
+                return Err(StorageError::from(InboundReference {
                     record_id: id.to_string(),
                     record_type: record_type.to_string(),
                     published,
@@ -693,21 +693,29 @@ pub struct IdempotencyRecord {
     pub status_code: u16,
     pub response_body: String,
     pub created_at: String,
+    /// Monotonic per-claim fencing token owned by the active request.
+    pub claim_token: String,
 }
 
 /// Time-to-live (in seconds) before an abandoned in-flight idempotency claim (`status_code = 0`)
 /// can be reclaimed by a retried request.
 pub const IDEMPOTENCY_IN_PROGRESS_TTL_SECS: i64 = 60;
 
-/// JSON field written by `create_checked_audited` when `IdempotencyComplete::response_body` is
+/// JSON field written by `create_record` when `IdempotencyComplete::response_body` is
 /// empty, recording the created record ID inside the same database transaction as the insert.
 pub const IDEMPOTENCY_CREATED_ID_SENTINEL: &str = "__seder_created_id";
+
+/// JSON boolean field recorded alongside [`IDEMPOTENCY_CREATED_ID_SENTINEL`] when `create`
+/// requested `publish: true`, so a crash between draft commit and publish finishes publishing
+/// on retry instead of replaying an unpublished `201 Created`.
+pub const IDEMPOTENCY_PENDING_PUBLISH_SENTINEL: &str = "__seder_pending_publish";
 
 /// Outcome of atomically claiming an `Idempotency-Key` slot before executing a mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdempotencyClaim {
-    /// This caller acquired the key and must complete it in the mutation transaction or release it.
-    Acquired,
+    /// This caller acquired the key with `claim_token` and must pass it to transaction
+    /// completion or release so a stale request cannot overwrite a reclaimed slot.
+    Acquired { claim_token: String },
     /// A completed mutation with the same key and request hash already committed.
     Replay(IdempotencyRecord),
     /// The same key was already claimed with a different request payload.
@@ -720,10 +728,15 @@ pub enum IdempotencyClaim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdempotencyComplete {
     pub scope_key: String,
+    /// Fencing token returned by [`WebhookAndFormRepository::claim_idempotency_key`].
+    pub claim_token: String,
     pub status_code: u16,
     /// Serialised JSON response body. When empty on record creation, storage records a sentinel
     /// containing the created record ID so retries never duplicate the record after a crash.
     pub response_body: String,
+    /// When `true` and `response_body` is empty on record creation, storage marks the sentinel
+    /// with [`IDEMPOTENCY_PENDING_PUBLISH_SENTINEL`] so a crash before publish completes safely.
+    pub pending_publish: bool,
 }
 
 /// One live record together with its published snapshot (when published) and publication metadata,

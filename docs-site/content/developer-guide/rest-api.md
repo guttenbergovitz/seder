@@ -219,10 +219,11 @@ ETag: "4"
   `304 Not Modified`.
 
 Draft reads and previews are always `private, no-store`. Authenticated draft
-reads (`?draft=true`) emit a strong `ETag` of the form `"<revision>-<hex>"`
-whose hash suffix distinguishes locales, roles, expansions, and formats for
-`If-None-Match` (`304 Not Modified`), while its leading revision can be passed
-verbatim in `If-Match`.
+reads (`?draft=true`) emit a strong `ETag` of the form `"<revision>-<hex>"`.
+The hash suffix distinguishes locales, roles, expansions, and formats for
+`If-None-Match` (`304 Not Modified`), while `If-Match` on writes and publishes
+compares the leading revision number (revision-based optimistic concurrency,
+not representation-byte equality).
 
 ## Writing records
 
@@ -273,11 +274,14 @@ PUT /api/v1/content/{type}/{id}
 
 Optimistic concurrency is available in two forms. Use `expected_revision` in the body,
 or `If-Match` in the header — either a bare/quoted revision (`"3"`) or the verbatim
-draft `ETag` returned by `GET ?draft=true` (`"3-<hex>"`). When the revision on the
-server is different, Seder returns `409 Conflict` and the current revision. Read the
-record first, and send the revision or draft `ETag` you read. `If-Match: *` asks for
-no check. A malformed `If-Match`, or one that names a different revision from
-`expected_revision`, returns `400 Bad Request` and changes nothing.
+draft `ETag` returned by `GET ?draft=true` (`"3-<hex>"`). `If-Match` enforces
+revision-based optimistic locking (comparing the leading revision number across
+representations rather than the representation hash suffix, which is reserved for
+`If-None-Match` caching). When the revision on the server is different, Seder returns
+`409 Conflict` and the current revision. Read the record first, and send the revision
+or draft `ETag` you read. `If-Match: *` asks for no check. A malformed `If-Match`, or
+one that names a different revision from `expected_revision`, returns `400 Bad Request`
+and changes nothing.
 
 Expanded reads (`?expand=…`) carry their own `ETag`, computed from the body that is sent,
 so a change to a related record invalidates the cached copy even when the record itself

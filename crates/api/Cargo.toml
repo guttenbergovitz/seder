@@ -32,8 +32,10 @@ aes-gcm = "0.10"
 data-encoding = "2"
 
 [dev-dependencies]
+async-trait = "0.1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+jsonschema = { version = "0.67.0", default-features = false }
 tower = { version = "0.5.3", features = ["util"] }
 [lints]
 workspace = true

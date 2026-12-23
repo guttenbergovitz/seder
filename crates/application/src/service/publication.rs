@@ -201,7 +201,7 @@ impl ContentService {
             .repository
             .unpublish_with_outbox_audited(id, outbox, audit, idempotency)
             .await
-            .map_err(ApplicationError::Storage)?;
+            .map_err(record_write_error)?;
         if unpublished {
             // All published rows of the record: the base and its translations.
             let _ = self

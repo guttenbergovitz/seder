@@ -389,13 +389,13 @@ impl crate::WebhookAndFormRepository for SqliteRepository {
     ) -> StorageResult<Option<crate::IdempotencyRecord>> {
         let scope_key = scope_key.to_string();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let record = conn
                 .query_row(
-                    "SELECT scope_key, request_hash, status_code, response_body, created_at
+                    "SELECT scope_key, request_hash, status_code, response_body, created_at, claim_token
                      FROM idempotency_keys WHERE scope_key = ?1",
                     params![&scope_key],
                     |row| {
@@ -406,26 +406,26 @@ impl crate::WebhookAndFormRepository for SqliteRepository {
                             status_code: u16::try_from(status).unwrap_or(200),
                             response_body: row.get(3)?,
                             created_at: row.get(4)?,
+                            claim_token: row.get(5)?,
                         })
                     },
                 )
                 .optional()?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(record)
+            Ok(record)
         })
         .await?
-        .map_err(Into::into)
     }
 
     async fn store_idempotency_key(&self, record: &crate::IdempotencyRecord) -> StorageResult<()> {
         let record = record.clone();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> StorageResult<()> {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             conn.execute(
-                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at, claim_token)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(scope_key) DO NOTHING",
                 params![
                     &record.scope_key,
@@ -433,12 +433,12 @@ impl crate::WebhookAndFormRepository for SqliteRepository {
                     i64::from(record.status_code),
                     &record.response_body,
                     &record.created_at,
+                    &record.claim_token,
                 ],
             )?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
+            Ok(())
         })
-        .await
-        ?.map_err(Into::into)
+        .await?
     }
 
     async fn claim_idempotency_key(
@@ -450,24 +450,25 @@ impl crate::WebhookAndFormRepository for SqliteRepository {
         let scope_key = scope_key.to_string();
         let request_hash = request_hash.to_string();
         let now_str = now_unix.to_string();
+        let claim_token = Self::generate_id()?;
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> StorageResult<IdempotencyClaim> {
             let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let inserted = tx.execute(
-                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at)
-                 VALUES (?1, ?2, 0, '', ?3)
+                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at, claim_token)
+                 VALUES (?1, ?2, 0, '', ?3, ?4)
                  ON CONFLICT(scope_key) DO NOTHING",
-                params![&scope_key, &request_hash, &now_str],
+                params![&scope_key, &request_hash, &now_str, &claim_token],
             )?;
             if inserted == 1 {
                 tx.commit()?;
-                return Ok::<_, Box<dyn Error + Send + Sync>>(IdempotencyClaim::Acquired);
+                return Ok(IdempotencyClaim::Acquired { claim_token });
             }
             let existing: crate::IdempotencyRecord = tx.query_row(
-                "SELECT scope_key, request_hash, status_code, response_body, created_at
+                "SELECT scope_key, request_hash, status_code, response_body, created_at, claim_token
                  FROM idempotency_keys WHERE scope_key = ?1",
                 params![&scope_key],
                 |row| {
@@ -478,6 +479,7 @@ impl crate::WebhookAndFormRepository for SqliteRepository {
                         status_code: u16::try_from(status).unwrap_or(0),
                         response_body: row.get(3)?,
                         created_at: row.get(4)?,
+                        claim_token: row.get(5)?,
                     })
                 },
             )?;
@@ -491,57 +493,71 @@ impl crate::WebhookAndFormRepository for SqliteRepository {
                     .is_ok_and(|ts| now_unix.saturating_sub(ts) > IDEMPOTENCY_IN_PROGRESS_TTL_SECS);
                 if stale {
                     tx.execute(
-                        "UPDATE idempotency_keys SET created_at = ?2 WHERE scope_key = ?1 AND status_code = 0",
-                        params![&scope_key, &now_str],
+                        "UPDATE idempotency_keys
+                         SET created_at = ?2, claim_token = ?3
+                         WHERE scope_key = ?1 AND status_code = 0",
+                        params![&scope_key, &now_str, &claim_token],
                     )?;
                     tx.commit()?;
-                    return Ok(IdempotencyClaim::Acquired);
+                    return Ok(IdempotencyClaim::Acquired { claim_token });
                 }
                 return Ok(IdempotencyClaim::InProgress);
             }
             Ok(IdempotencyClaim::Replay(existing))
         })
-        .await
-        ?.map_err(Into::into)
+        .await?
     }
 
-    async fn release_idempotency_key(&self, scope_key: &str) -> StorageResult<()> {
+    async fn release_idempotency_key(
+        &self,
+        scope_key: &str,
+        claim_token: &str,
+    ) -> StorageResult<()> {
         let scope_key = scope_key.to_string();
+        let claim_token = claim_token.to_string();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> StorageResult<()> {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             conn.execute(
-                "DELETE FROM idempotency_keys WHERE scope_key = ?1 AND status_code = 0",
-                params![&scope_key],
+                "DELETE FROM idempotency_keys
+                 WHERE scope_key = ?1 AND status_code = 0 AND claim_token = ?2",
+                params![&scope_key, &claim_token],
             )?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
+            Ok(())
         })
         .await?
-        .map_err(Into::into)
     }
 
     async fn complete_idempotency_key(
         &self,
         scope_key: &str,
+        claim_token: &str,
         status_code: u16,
         response_body: &str,
     ) -> StorageResult<()> {
         let scope_key = scope_key.to_string();
+        let claim_token = claim_token.to_string();
         let response_body = response_body.to_string();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> StorageResult<()> {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             conn.execute(
-                "UPDATE idempotency_keys SET status_code = ?2, response_body = ?3 WHERE scope_key = ?1",
-                params![&scope_key, i64::from(status_code), &response_body],
+                "UPDATE idempotency_keys
+                 SET status_code = ?2, response_body = ?3
+                 WHERE scope_key = ?1 AND claim_token = ?4",
+                params![
+                    &scope_key,
+                    i64::from(status_code),
+                    &response_body,
+                    &claim_token,
+                ],
             )?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(())
+            Ok(())
         })
-        .await
-        ?.map_err(Into::into)
+        .await?
     }
 }

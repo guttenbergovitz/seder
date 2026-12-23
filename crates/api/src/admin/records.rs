@@ -595,9 +595,28 @@ pub(super) async fn drawer_create_record(
         )
         .await;
     }
+    let actor = actor_name(&state, &session).await;
+    let create_audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "create",
+        &record_type,
+        "",
+        serde_json::json!({ "revision": 1 }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
     let record = match state
         .service
-        .create_draft_by(&record_type, data.clone(), Some(session.user_id.clone()))
+        .create_draft_audited(
+            &record_type,
+            data.clone(),
+            None,
+            None,
+            Some(session.user_id.clone()),
+            &create_audit,
+        )
         .await
     {
         Ok(record) => record,
@@ -620,7 +639,22 @@ pub(super) async fn drawer_create_record(
         }
     };
     let status = if form.intent == "publish" {
-        if let Err(error) = state.service.publish(&record.id).await {
+        let publish_audit = match state.service.build_audit_event(
+            Some(&session.user_id),
+            &actor,
+            "publish",
+            &record_type,
+            &record.id,
+            serde_json::json!({ "revision": record.revision }),
+        ) {
+            Ok(event) => event,
+            Err(error) => return internal_error(error),
+        };
+        if let Err(error) = state
+            .service
+            .publish_snapshot_audited(&record, &publish_audit)
+            .await
+        {
             if let Some(messages) = editor_error_messages(&error) {
                 return drawer_form_response(
                     &state,
@@ -740,7 +774,23 @@ pub(super) async fn drawer_update_record(
         )
         .await;
     }
-    let record = match state.service.update_draft(&id, data.clone()).await {
+    let actor = actor_name(&state, &session).await;
+    let update_audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "update",
+        &existing.record_type,
+        &id,
+        serde_json::json!({ "revision": null }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
+    let record = match state
+        .service
+        .update_draft_audited(&id, data.clone(), None, &update_audit)
+        .await
+    {
         Ok(record) => record,
         Err(error) => {
             if let Some(messages) = editor_error_messages(&error) {
@@ -761,7 +811,22 @@ pub(super) async fn drawer_update_record(
         }
     };
     let status = if form.intent == "publish" {
-        if let Err(error) = state.service.publish(&record.id).await {
+        let publish_audit = match state.service.build_audit_event(
+            Some(&session.user_id),
+            &actor,
+            "publish",
+            &existing.record_type,
+            &record.id,
+            serde_json::json!({ "revision": record.revision }),
+        ) {
+            Ok(event) => event,
+            Err(error) => return internal_error(error),
+        };
+        if let Err(error) = state
+            .service
+            .publish_snapshot_audited(&record, &publish_audit)
+            .await
+        {
             if let Some(messages) = editor_error_messages(&error) {
                 return drawer_form_response(
                     &state,
@@ -859,9 +924,28 @@ pub(super) async fn create_record(
         )
         .await;
     }
+    let actor = actor_name(&state, &session).await;
+    let create_audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "create",
+        &record_type,
+        "",
+        serde_json::json!({ "revision": 1 }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
     match state
         .service
-        .create_draft_by(&record_type, data, Some(session.user_id.clone()))
+        .create_draft_audited(
+            &record_type,
+            data,
+            None,
+            None,
+            Some(session.user_id.clone()),
+            &create_audit,
+        )
         .await
     {
         Ok(record) => finish_write(&state, &session, &record, &form.intent).await,

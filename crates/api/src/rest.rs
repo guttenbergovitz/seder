@@ -213,13 +213,18 @@ pub(super) fn idempotency_hash(bytes: &[u8]) -> String {
 
 /// Outcome of atomically claiming an `Idempotency-Key` slot before a REST mutation.
 pub(super) enum IdempotencyGate {
-    /// Caller owns the slot and must complete it in the mutation transaction or release it.
-    Acquired,
+    /// Caller owns the slot under `claim_token` and must pass it to transaction completion
+    /// or release so a stale request cannot overwrite a reclaimed slot.
+    Acquired { claim_token: String },
     /// A committed outcome was already stored; return this response immediately.
     Replay(Response),
     /// A `create` transaction committed and recorded its sentinel record ID before crashing;
-    /// the caller should reconstruct and cache the response for this existing record ID.
-    RecoverCreated(String),
+    /// the caller should finish any pending publish, then reconstruct and cache the response.
+    RecoverCreated {
+        record_id: String,
+        pending_publish: bool,
+        claim_token: String,
+    },
 }
 
 /// Atomically claims `(scope_key, request_hash)` before a mutation runs.
@@ -239,7 +244,9 @@ pub(super) async fn claim_idempotency(
         .await
         .map_err(|error| Box::new(map_app_error(ApplicationError::Storage(error))))?;
     match claim {
-        storage::IdempotencyClaim::Acquired => Ok(IdempotencyGate::Acquired),
+        storage::IdempotencyClaim::Acquired { claim_token } => {
+            Ok(IdempotencyGate::Acquired { claim_token })
+        }
         storage::IdempotencyClaim::Conflict => Err(Box::new(problem(
             StatusCode::CONFLICT,
             "Idempotency conflict",
@@ -258,7 +265,15 @@ pub(super) async fn claim_idempotency(
                     .get(storage::IDEMPOTENCY_CREATED_ID_SENTINEL)
                     .and_then(Value::as_str)
                 {
-                    return Ok(IdempotencyGate::RecoverCreated(created_id.to_owned()));
+                    let pending_publish = map
+                        .get(storage::IDEMPOTENCY_PENDING_PUBLISH_SENTINEL)
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    return Ok(IdempotencyGate::RecoverCreated {
+                        record_id: created_id.to_owned(),
+                        pending_publish,
+                        claim_token: record.claim_token,
+                    });
                 }
             }
             let status = StatusCode::from_u16(record.status_code).unwrap_or(StatusCode::OK);
@@ -271,15 +286,12 @@ pub(super) async fn claim_idempotency(
 }
 
 pub(super) fn replayed_json_response(status: StatusCode, body: String) -> Response {
-    let mut response = (
-        status,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )],
-        body,
-    )
-        .into_response();
+    let content_type = if status.is_client_error() || status.is_server_error() {
+        HeaderValue::from_static("application/problem+json")
+    } else {
+        HeaderValue::from_static("application/json")
+    };
+    let mut response = (status, [(header::CONTENT_TYPE, content_type)], body).into_response();
     response.headers_mut().insert(
         header::HeaderName::from_static("idempotency-replayed"),
         HeaderValue::from_static("true"),
@@ -288,11 +300,11 @@ pub(super) fn replayed_json_response(status: StatusCode, body: String) -> Respon
 }
 
 /// Releases an uncommitted in-progress idempotency claim when a mutation fails before commit.
-pub(super) async fn release_idempotency(state: &AppState, scope_key: &str) {
+pub(super) async fn release_idempotency(state: &AppState, scope_key: &str, claim_token: &str) {
     if let Err(error) = state
         .service
         .repository()
-        .release_idempotency_key(scope_key)
+        .release_idempotency_key(scope_key, claim_token)
         .await
     {
         eprintln!("Warning: failed to release idempotency key: {error}");
@@ -303,13 +315,14 @@ pub(super) async fn release_idempotency(state: &AppState, scope_key: &str) {
 pub(super) async fn complete_idempotency(
     state: &AppState,
     scope_key: &str,
+    claim_token: &str,
     status: StatusCode,
     response_body: &str,
 ) {
     if let Err(error) = state
         .service
         .repository()
-        .complete_idempotency_key(scope_key, status.as_u16(), response_body)
+        .complete_idempotency_key(scope_key, claim_token, status.as_u16(), response_body)
         .await
     {
         eprintln!("Warning: failed to update cached idempotency response: {error}");
@@ -368,6 +381,30 @@ fn problem(
     response
 }
 
+/// Builds the HTTP status and JSON body for a save-succeeded / publish-failed outcome so
+/// callers can both return it and persist it under an `Idempotency-Key`.
+pub(super) fn publish_after_save_error_payload(
+    revision: i64,
+    id: &str,
+    error: ApplicationError,
+) -> (StatusCode, Value) {
+    let detail = format!(
+        "Draft saved as revision {revision}, but publishing failed: {error}. \
+         Publish with POST /api/v1/content/{{type}}/{id}/publish and If-Match: {revision}."
+    );
+    let status = map_app_error(error).status();
+    let title = "Draft saved, not published";
+    let body = json!({
+        "type": "about:blank",
+        "title": title,
+        "status": status.as_u16(),
+        "code": problem_code(title),
+        "detail": detail,
+        "errors": { "saved_revision": revision },
+    });
+    (status, body)
+}
+
 /// A save succeeded but publishing it failed. The draft is kept, so the response keeps
 /// the status the error maps to and names the saved revision to publish next.
 pub(super) fn publish_after_save_error(
@@ -375,17 +412,13 @@ pub(super) fn publish_after_save_error(
     id: &str,
     error: ApplicationError,
 ) -> Response {
-    let detail = format!(
-        "Draft saved as revision {revision}, but publishing failed: {error}. \
-         Publish with POST /api/v1/content/{{type}}/{id}/publish and If-Match: {revision}."
+    let (status, body) = publish_after_save_error_payload(revision, id, error);
+    let mut response = (status, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
     );
-    let status = map_app_error(error).status();
-    problem(
-        status,
-        "Draft saved, not published",
-        detail,
-        Some(json!({ "saved_revision": revision })),
-    )
+    response
 }
 
 fn map_app_error(error: ApplicationError) -> Response {
@@ -451,6 +484,12 @@ fn map_app_error(error: ApplicationError) -> Response {
             StatusCode::BAD_REQUEST,
             "Invalid schedule",
             error.to_string(),
+            None,
+        ),
+        ApplicationError::IdempotencyFenced => problem(
+            StatusCode::CONFLICT,
+            "Idempotency fenced",
+            "The idempotency claim expired or was superseded by another request. Retry with the same key to observe the outcome.",
             None,
         ),
         ApplicationError::Storage(error) => {

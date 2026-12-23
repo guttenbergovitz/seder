@@ -31,6 +31,10 @@ pub enum StorageError {
     HierarchyCycle(HierarchyCycle),
     /// Account, email, or role constraint failure.
     Auth(AuthError),
+    /// An in-flight idempotency claim expired or was superseded by another request before commit.
+    IdempotencyFenced,
+    /// An exclusive migration lock was lost or superseded before the migration transaction committed.
+    MigrationLockLost(String),
     /// Stored database row contains corrupt or unrecognised data that cannot be trusted.
     CorruptData(String),
     /// Underlying database driver, I/O, or serialisation error.
@@ -59,6 +63,13 @@ impl fmt::Display for StorageError {
             Self::SlugConflict(err) => err.fmt(f),
             Self::HierarchyCycle(err) => err.fmt(f),
             Self::Auth(err) => err.fmt(f),
+            Self::IdempotencyFenced => {
+                f.write_str("idempotency claim expired or was superseded by another request")
+            }
+            Self::MigrationLockLost(owner) => write!(
+                f,
+                "migration lock held by '{owner}' was lost or superseded before commit"
+            ),
             Self::CorruptData(msg) => f.write_str(msg),
             Self::Backend(err) => err.fmt(f),
         }
@@ -75,7 +86,7 @@ impl Error for StorageError {
             Self::SlugConflict(err) => Some(err.as_ref()),
             Self::HierarchyCycle(err) => Some(err),
             Self::Auth(err) => Some(err),
-            Self::CorruptData(_) => None,
+            Self::IdempotencyFenced | Self::MigrationLockLost(_) | Self::CorruptData(_) => None,
             Self::Backend(err) => Some(err.as_ref()),
         }
     }

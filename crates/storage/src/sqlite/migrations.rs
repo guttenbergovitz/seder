@@ -209,9 +209,11 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
         &self,
         migration: &AppliedMigration,
         rewrites: &[MigrationRewrite],
+        lock_owner: Option<&str>,
     ) -> StorageResult<bool> {
         let migration = migration.clone();
         let rewrites = rewrites.to_vec();
+        let lock_owner = lock_owner.map(str::to_owned);
         let now = Self::now()?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
@@ -219,6 +221,29 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(expected_owner) = lock_owner.as_deref() {
+                let existing: Option<String> = transaction
+                    .query_row(
+                        "SELECT value FROM schema_metadata WHERE key = 'migration_lock'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let still_owner = existing
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| {
+                        v.get("owner")
+                            .and_then(Value::as_str)
+                            .map(|h| h == expected_owner)
+                    })
+                    .unwrap_or(false);
+                if !still_owner {
+                    return Err(Box::new(crate::StorageError::MigrationLockLost(
+                        expected_owner.to_owned(),
+                    )) as Box<dyn Error + Send + Sync>);
+                }
+            }
             let mut bumped_records: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             let mut pending_claims: Vec<(
@@ -421,6 +446,55 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
         })
         .await?
         .map_err(Into::into)
+    }
+
+    async fn renew_migration_lock(
+        &self,
+        owner: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> StorageResult<bool> {
+        let owner = owner.to_string();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<bool> {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM schema_metadata WHERE key = 'migration_lock'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let can_renew = existing
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .is_some_and(|parsed| {
+                    let holder = parsed.get("owner").and_then(Value::as_str).unwrap_or("");
+                    let held_until = parsed
+                        .get("expires_at")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    holder == owner && held_until > now
+                });
+            if !can_renew {
+                return Ok(false);
+            }
+            let payload = serde_json::json!({
+                "owner": owner,
+                "expires_at": expires_at,
+            })
+            .to_string();
+            transaction.execute(
+                "UPDATE schema_metadata SET value = ?1 WHERE key = 'migration_lock'",
+                params![&payload],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await?
     }
 
     async fn release_migration_lock(&self, owner: &str) -> StorageResult<()> {

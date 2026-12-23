@@ -239,6 +239,61 @@ fn storage_backends_implement_the_same_repository_methods() -> Res<()> {
 }
 
 #[test]
+fn api_mutation_surfaces_require_transactional_audit() -> Res<()> {
+    // Every user-facing content mutation surface (REST, GraphQL, MCP, Admin) must call an
+    // `*_audited` ContentService method carrying a required `&AuditEvent` instead of an
+    // unaudited convenience wrapper (`seder-hf5.5`).
+    let unaudited = [
+        ".create_draft(",
+        ".create_draft_by(",
+        ".update_draft(",
+        ".update_draft_expected(",
+        ".publish(",
+        ".publish_expected(",
+        ".publish_snapshot(",
+        ".unpublish(",
+        ".trash_record(",
+    ];
+    let api_src = root().join("crates/api/src");
+    let mut files = Vec::new();
+    for rel in ["graphql.rs", "mcp.rs"] {
+        files.push(api_src.join(rel));
+    }
+    for dir in ["rest", "admin"] {
+        for entry in fs::read_dir(api_src.join(dir))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "rs")
+                && path.file_name().is_none_or(|n| n != "tests.rs")
+            {
+                files.push(path);
+            }
+        }
+    }
+    let mut violations = Vec::new();
+    for path in files {
+        let text = fs::read_to_string(&path)?;
+        // Only inspect production code (stop at the first `#[cfg(test)]` module).
+        let prod = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        for (idx, line) in prod.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for forbidden in unaudited {
+                if line.contains(forbidden) {
+                    violations.push(format!("{}:{}: {}", path.display(), idx + 1, line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "API mutation handlers must use transactional `*_audited` methods with a required `&AuditEvent`:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
 fn manifest_parser_reads_every_dependency_form() {
     let manifest = r#"
 [package]

@@ -220,6 +220,23 @@ are implemented.
   `UpdateRecordCommand`, `PublishRecordCommand`); and replaced error-masking
   `unwrap_or_default()` sites in persisted `AccessScope` parsing, REST JSON
   serialisation, and Admin dashboard queries with explicit error propagation.
+- **Implemented (Fencing, Fault-Injection & Contract Hardening — Wave 3, `seder-hf5`):**
+  fencing tokens (`claim_token`) on `idempotency_keys` (`StorageError::IdempotencyFenced`
+  with full SQL rollback when a stale worker races past the 60s TTL) plus
+  crash-safe `create` + `publish: true` recovery and honest error caching
+  (`seder-hf5.1`); background migration lock renewal heartbeat
+  (`renew_migration_lock`), transactional lock-owner fencing inside
+  `apply_migration` (`StorageError::MigrationLockLost`), and cumulative
+  multi-file `--dry-run` simulation (`seder-hf5.2`); independent Draft 2020-12
+  `jsonschema` validation (dev-dependency only) across generated JSON Schema,
+  OpenAPI 3.1 components, and `config-schema` plus explicit revision-based
+  `If-Match` vs representation-hash `If-None-Match` documentation (`seder-hf5.3`);
+  dedicated fault-injection, concurrency, and recovery test suite
+  (`crates/api/tests/fault_injection.rs`, `seder-hf5.4`); and internal storage
+  `StorageResult` helper cleanup, narrowed `&dyn IdentityRepository` /
+  `&dyn RoleRepository` API modules, transactional audit on Admin create/drawer
+  writes, and static architecture guardrails banning unaudited API mutations
+  (`seder-hf5.5`).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 

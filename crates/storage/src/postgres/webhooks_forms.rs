@@ -319,7 +319,7 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
         let client = self.pool.get().await?;
         let row = client
             .query_opt(
-                "SELECT scope_key, request_hash, status_code, response_body, created_at
+                "SELECT scope_key, request_hash, status_code, response_body, created_at, claim_token
                  FROM idempotency_keys WHERE scope_key = $1",
                 &[&scope_key],
             )
@@ -332,6 +332,7 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
                 status_code: u16::try_from(status).unwrap_or(200),
                 response_body: row.get(3),
                 created_at: row.get(4),
+                claim_token: row.get(5),
             }
         }))
     }
@@ -341,8 +342,8 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
         let status = i32::from(record.status_code);
         client
             .execute(
-                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at)
-                 VALUES ($1, $2, $3, $4, $5)
+                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at, claim_token)
+                 VALUES ($1, $2, $3, $4, $5, $6)
                  ON CONFLICT (scope_key) DO NOTHING",
                 &[
                     &record.scope_key,
@@ -350,6 +351,7 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
                     &status,
                     &record.response_body,
                     &record.created_at,
+                    &record.claim_token,
                 ],
             )
             .await?;
@@ -363,6 +365,7 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
         now_unix: i64,
     ) -> StorageResult<IdempotencyClaim> {
         let now_str = now_unix.to_string();
+        let claim_token = Self::generate_id()?;
         let mut client = self.pool.get().await?;
         let tx = client
             .build_transaction()
@@ -371,19 +374,19 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
             .await?;
         let inserted = tx
             .execute(
-                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at)
-                 VALUES ($1, $2, 0, '', $3)
+                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at, claim_token)
+                 VALUES ($1, $2, 0, '', $3, $4)
                  ON CONFLICT (scope_key) DO NOTHING",
-                &[&scope_key, &request_hash, &now_str],
+                &[&scope_key, &request_hash, &now_str, &claim_token],
             )
             .await?;
         if inserted == 1 {
             tx.commit().await?;
-            return Ok(IdempotencyClaim::Acquired);
+            return Ok(IdempotencyClaim::Acquired { claim_token });
         }
         let row = tx
             .query_one(
-                "SELECT scope_key, request_hash, status_code, response_body, created_at
+                "SELECT scope_key, request_hash, status_code, response_body, created_at, claim_token
                  FROM idempotency_keys WHERE scope_key = $1 FOR UPDATE",
                 &[&scope_key],
             )
@@ -395,6 +398,7 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
             status_code: u16::try_from(status).unwrap_or(0),
             response_body: row.get(3),
             created_at: row.get(4),
+            claim_token: row.get(5),
         };
         if existing.request_hash != request_hash {
             return Ok(IdempotencyClaim::Conflict);
@@ -406,24 +410,31 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
                 .is_ok_and(|ts| now_unix.saturating_sub(ts) > IDEMPOTENCY_IN_PROGRESS_TTL_SECS);
             if stale {
                 tx.execute(
-                    "UPDATE idempotency_keys SET created_at = $2 WHERE scope_key = $1 AND status_code = 0",
-                    &[&scope_key, &now_str],
+                    "UPDATE idempotency_keys
+                     SET created_at = $2, claim_token = $3
+                     WHERE scope_key = $1 AND status_code = 0",
+                    &[&scope_key, &now_str, &claim_token],
                 )
                 .await?;
                 tx.commit().await?;
-                return Ok(IdempotencyClaim::Acquired);
+                return Ok(IdempotencyClaim::Acquired { claim_token });
             }
             return Ok(IdempotencyClaim::InProgress);
         }
         Ok(IdempotencyClaim::Replay(existing))
     }
 
-    async fn release_idempotency_key(&self, scope_key: &str) -> StorageResult<()> {
+    async fn release_idempotency_key(
+        &self,
+        scope_key: &str,
+        claim_token: &str,
+    ) -> StorageResult<()> {
         let client = self.pool.get().await?;
         client
             .execute(
-                "DELETE FROM idempotency_keys WHERE scope_key = $1 AND status_code = 0",
-                &[&scope_key],
+                "DELETE FROM idempotency_keys
+                 WHERE scope_key = $1 AND status_code = 0 AND claim_token = $2",
+                &[&scope_key, &claim_token],
             )
             .await?;
         Ok(())
@@ -432,6 +443,7 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
     async fn complete_idempotency_key(
         &self,
         scope_key: &str,
+        claim_token: &str,
         status_code: u16,
         response_body: &str,
     ) -> StorageResult<()> {
@@ -439,8 +451,10 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
         let status = i32::from(status_code);
         client
             .execute(
-                "UPDATE idempotency_keys SET status_code = $2, response_body = $3 WHERE scope_key = $1",
-                &[&scope_key, &status, &response_body],
+                "UPDATE idempotency_keys
+                 SET status_code = $2, response_body = $3
+                 WHERE scope_key = $1 AND claim_token = $4",
+                &[&scope_key, &status, &response_body, &claim_token],
             )
             .await?;
         Ok(())
