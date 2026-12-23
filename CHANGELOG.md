@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-24
+
 ### Added
 
 - Native SSG integrations with incremental builds (ADR 0097, `seder-dof`):
