@@ -44,7 +44,7 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 
 [dev-dependencies]
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 jsonschema = { version = "0.67.0", default-features = false }
 tower = { version = "0.5.3", features = ["util"] }
