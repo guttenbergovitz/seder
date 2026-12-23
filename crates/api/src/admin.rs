@@ -430,7 +430,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             get(ai_settings::page).post(ai_settings::update),
         )
         .route_layer(middleware::from_fn_with_state(
-            Arc::clone(state.service.repository()),
+            Arc::clone(&state.service),
             require_authentication,
         ));
 
@@ -457,7 +457,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         router.route(
             "/design-system",
             get(catalogue::page).route_layer(middleware::from_fn_with_state(
-                Arc::clone(state.service.repository()),
+                Arc::clone(&state.service),
                 require_authentication,
             )),
         )
@@ -470,7 +470,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             get(settings::page).post(settings::apply),
         )
         .route_layer(middleware::from_fn_with_state(
-            Arc::clone(state.service.repository()),
+            Arc::clone(&state.service),
             require_authentication,
         ))
         .with_state(Arc::clone(&runtime));
@@ -488,7 +488,7 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
 async fn actor_name(state: &AppState, session: &AuthenticatedSession) -> String {
     state
         .service
-        .repository()
+        .identity()
         .get_user_by_id(&session.user_id)
         .await
         .ok()

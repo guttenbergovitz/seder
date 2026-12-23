@@ -49,21 +49,13 @@ pub struct CanonicalRecordFile {
 /// Every live record of a type, read in pages. An export must not stop at a fixed
 /// count: a type past that count would otherwise be exported partially.
 async fn all_of_type(
-    repo: &dyn storage::Repository,
+    service: &ContentService,
     record_type: &str,
 ) -> Result<Vec<storage::Record>, Box<dyn Error + Send + Sync>> {
-    const PAGE: usize = 500;
-    let mut records = Vec::new();
-    let mut offset = 0;
-    loop {
-        let page = repo.list(record_type, PAGE, offset).await?;
-        let count = page.len();
-        records.extend(page);
-        if count < PAGE {
-            return Ok(records);
-        }
-        offset += count;
-    }
+    service
+        .all_draft_records(record_type)
+        .await
+        .map_err(Into::into)
 }
 
 fn default_version() -> u32 {
@@ -376,7 +368,6 @@ pub async fn export_dir(
     let root_canon = fs::canonicalize(dir)?;
     ensure_no_escaping_symlink(&root_canon, dir)?;
 
-    let repo = service.repository();
     let mut files_written = 0;
     let mut markdown_written = 0;
     let mut written_paths: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
@@ -392,7 +383,7 @@ pub async fn export_dir(
         let type_dir = dir.join(record_type);
         ensure_no_escaping_symlink(&root_canon, &type_dir)?;
 
-        let mut records = all_of_type(repo.as_ref(), record_type).await?;
+        let mut records = all_of_type(service, record_type).await?;
         records.sort_by(|a, b| a.id.cmp(&b.id));
 
         // First collect exportable items for this type so we can detect stem collisions upfront.
@@ -420,7 +411,7 @@ pub async fn export_dir(
             let snapshot = if published_only {
                 None
             } else {
-                repo.read_published(&record.id).await?
+                service.public_record(&record.id).await?
             };
             let effective_data = if published_only {
                 public_view
@@ -431,7 +422,7 @@ pub async fn export_dir(
             };
 
             let mut translations = BTreeMap::new();
-            for tr in repo.list_translations(&record.id).await? {
+            for tr in service.list_translations(&record.id).await? {
                 let tr_published = tr.published_data.is_some();
                 if published_only && !tr_published {
                     continue;
@@ -754,10 +745,9 @@ pub async fn import_dir_with(
         }
     }
 
-    let repo = service.repository();
     let mut pending = Pending::new();
     for (_, item) in &parsed_files {
-        if repo.read(&item.id).await?.is_none() {
+        if service.preview(&item.id).await?.is_none() {
             pending.insert(item.id.clone(), item.record_type.clone());
         }
     }
@@ -1020,7 +1010,7 @@ pub async fn import_dir_with(
                     .into());
                 }
             } else {
-                let existing = repo.read(&reference.target_id).await?;
+                let existing = service.preview(&reference.target_id).await?;
                 let Some(existing) =
                     existing.filter(|rec| rec.record_type == reference.target_type)
                 else {
@@ -1045,39 +1035,30 @@ pub async fn import_dir_with(
 
     for vocab in touched_hierarchies {
         let mut graph: HashMap<String, Vec<String>> = HashMap::new();
-        let mut offset = 0usize;
-        loop {
-            let page = repo.list(vocab, 500, offset).await?;
-            let count = page.len();
-            offset += count;
-            for existing in page {
-                if doomed_map.contains_key(existing.id.as_str())
-                    || bundle_targets.contains_key(existing.id.as_str())
-                {
-                    continue;
-                }
-                let mut parents = Vec::new();
-                if let Some(p) = existing
+        for existing in service.all_draft_records(vocab).await? {
+            if doomed_map.contains_key(existing.id.as_str())
+                || bundle_targets.contains_key(existing.id.as_str())
+            {
+                continue;
+            }
+            let mut parents = Vec::new();
+            if let Some(p) = existing
+                .data
+                .get(schema::TAXONOMY_PARENT)
+                .and_then(Value::as_str)
+            {
+                parents.push(p.to_owned());
+            }
+            if let Some(pub_rec) = service.public_record(&existing.id).await? {
+                if let Some(p) = pub_rec
                     .data
                     .get(schema::TAXONOMY_PARENT)
                     .and_then(Value::as_str)
                 {
                     parents.push(p.to_owned());
                 }
-                if let Some(pub_rec) = repo.read_published(&existing.id).await? {
-                    if let Some(p) = pub_rec
-                        .data
-                        .get(schema::TAXONOMY_PARENT)
-                        .and_then(Value::as_str)
-                    {
-                        parents.push(p.to_owned());
-                    }
-                }
-                graph.insert(existing.id, parents);
             }
-            if count < 500 {
-                break;
-            }
+            graph.insert(existing.id, parents);
         }
         for entry in validated_items
             .iter()
@@ -1135,7 +1116,7 @@ pub async fn import_dir_with(
     for entry in validated_items {
         let item = entry.item;
         if let Some(id) = &entry.target {
-            if already_current(repo.as_ref(), id, &item).await? {
+            if already_current(service, id, &item).await? {
                 records_imported += 1;
                 if item.published {
                     records_published += 1;
@@ -1234,7 +1215,7 @@ pub async fn import_dir_with(
     }
 
     let prune_ids: Vec<String> = doomed.iter().map(|(id, _)| id.clone()).collect();
-    let outcome = repo
+    let outcome = service
         .apply_content_bundle(&bundle_records, &prune_ids)
         .await?;
     records_imported += outcome.records_written;
@@ -1243,7 +1224,9 @@ pub async fn import_dir_with(
     let records_pruned = outcome.records_pruned;
 
     for pruned_id in &prune_ids {
-        repo.delete_search_document(pruned_id, None, None).await?;
+        service
+            .delete_search_document(pruned_id, None, None)
+            .await?;
     }
     service.reindex_search().await?;
     Ok(ImportSummary {
@@ -1307,7 +1290,7 @@ async fn prune_candidates(
         if record_type == MEDIA_TYPE {
             continue;
         }
-        for record in all_of_type(service.repository().as_ref(), record_type).await? {
+        for record in all_of_type(service, record_type).await? {
             if !keep.contains(&record.id) {
                 doomed.push((record.id, record_type.to_string()));
             }
@@ -1319,23 +1302,23 @@ async fn prune_candidates(
 /// True when the store already holds this item's draft, live snapshot and translations.
 /// Writing it again would only add revisions and webhook deliveries, so the import skips it.
 async fn already_current(
-    repo: &dyn storage::Repository,
+    service: &ContentService,
     id: &str,
     item: &CanonicalRecordFile,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-    let Some(stored) = repo.read(id).await? else {
+    let Some(stored) = service.preview(id).await? else {
         return Ok(false);
     };
     if canonicalize_json(&stored.data) != canonicalize_json(&item.data) {
         return Ok(false);
     }
-    match (item.published, repo.read_published(id).await?) {
+    match (item.published, service.public_record(id).await?) {
         (true, Some(live))
             if canonicalize_json(&live.data) == canonicalize_json(snapshot_base(item)) => {}
         (false, None) => {}
         _ => return Ok(false),
     }
-    let stored_translations = repo.list_translations(id).await?;
+    let stored_translations = service.list_translations(id).await?;
     for (locale, tr) in &item.translations {
         let Some(stored) = stored_translations.iter().find(|t| &t.locale == locale) else {
             return Ok(false);
@@ -1522,8 +1505,7 @@ async fn check_import_identity(
         )
         .into());
     }
-    let repo = service.repository();
-    if let Some(existing) = repo.read(&item.id).await? {
+    if let Some(existing) = service.preview(&item.id).await? {
         if existing.record_type != item.record_type {
             return Err(format!(
                 "record '{}' is a '{}' here but the import declares '{}'",
@@ -1533,7 +1515,7 @@ async fn check_import_identity(
         }
         return Ok(Some(item.id.clone()));
     }
-    if repo.read_trashed(&item.id).await?.is_some() {
+    if service.read_trashed(&item.id).await?.is_some() {
         return Err(format!(
             "import record id '{}' is held by a trashed record; restore or purge it first",
             item.id
@@ -1541,8 +1523,8 @@ async fn check_import_identity(
         .into());
     }
     if registry.singletons.contains_key(&item.record_type) {
-        return Ok(repo
-            .list(&item.record_type, 1, 0)
+        return Ok(service
+            .draft_records(&item.record_type, 1, 0)
             .await?
             .into_iter()
             .next()
@@ -3104,7 +3086,10 @@ collections:
             .await
             .unwrap();
         }
-        let all = all_of_type(&repo, "articles").await.unwrap();
+        let repo: Arc<dyn Repository> = Arc::new(repo);
+        let registry = Arc::new(Registry::from_yaml("collections: {}").unwrap());
+        let service = ContentService::new(registry, repo);
+        let all = all_of_type(&service, "articles").await.unwrap();
         assert_eq!(all.len(), 10_003);
     }
 

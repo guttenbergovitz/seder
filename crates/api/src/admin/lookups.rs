@@ -150,8 +150,7 @@ pub(super) async fn navigation_records(
     }
     let limit = query.limit.unwrap_or(30).clamp(1, 50);
     let search = query.q.trim().to_lowercase();
-    // ponytail: scans up to 1000 drafts in memory for filtering; a repository search query is the upgrade.
-    let records = match state.service.draft_records(&record_type, 1000, 0).await {
+    let records = match state.service.all_draft_records(&record_type).await {
         Ok(records) => records,
         Err(error) => return internal_error(error),
     };

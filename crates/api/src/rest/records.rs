@@ -270,43 +270,33 @@ pub(super) async fn list_content(
                 Ok(pair) => pair,
                 Err(denied) => return *denied,
             };
-        let mut all_drafts = Vec::new();
-        let mut page_offset = 0usize;
-        const PAGE: usize = 200;
-        loop {
-            let chunk = match state
-                .service
-                .repository()
-                .list(&record_type, PAGE, page_offset)
-                .await
-            {
-                Ok(rows) => rows,
-                Err(error) => return map_app_error(ApplicationError::Storage(error)),
-            };
-            let count = chunk.len();
-            for rec in chunk {
-                if policy.allows_record(Action::Read, Some(&user.id), rec.created_by.as_deref()) {
-                    all_drafts.push(rec);
-                }
-            }
-            if count < PAGE {
-                break;
-            }
-            page_offset += PAGE;
-        }
-        let mut resolved_drafts = Vec::new();
-        for rec in all_drafts {
-            match state
-                .service
-                .preview_record_view_localized(&rec.id, query.locale.as_deref())
-                .await
-            {
-                Ok(Some(mut resolved)) => {
-                    resolved.record = policy.filter_read_record(resolved.record);
-                    resolved_drafts.push(resolved);
-                }
-                Ok(None) => {}
-                Err(error) => return map_app_error(error),
+        let all_drafts: Vec<storage::Record> = match state
+            .service
+            .all_draft_records(&record_type)
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|rec| {
+                    policy.allows_record(Action::Read, Some(&user.id), rec.created_by.as_deref())
+                })
+                .collect(),
+            Err(error) => return map_app_error(error),
+        };
+        let ordered_ids: Vec<String> = all_drafts.into_iter().map(|rec| rec.id).collect();
+        let mut resolved_map = match state
+            .service
+            .preview_record_views_localized_batch(&ordered_ids, query.locale.as_deref())
+            .await
+        {
+            Ok(map) => map,
+            Err(error) => return map_app_error(error),
+        };
+        let mut resolved_drafts = Vec::with_capacity(resolved_map.len());
+        for id in ordered_ids {
+            if let Some(mut resolved) = resolved_map.remove(&id) {
+                resolved.record = policy.filter_read_record(resolved.record);
+                resolved_drafts.push(resolved);
             }
         }
         let sliced: Vec<_> = resolved_drafts
@@ -315,22 +305,36 @@ pub(super) async fn list_content(
             .take(limit + 1)
             .collect();
         let has_next = sliced.len() > limit;
-        let mut items = Vec::with_capacity(sliced.len().min(limit));
-        for resolved in sliced.into_iter().take(limit) {
-            items.push(authored_record(&state, resolved).await);
+        let page_slice: Vec<_> = sliced.into_iter().take(limit).collect();
+        let page_ids: Vec<String> = page_slice.iter().map(|r| r.record.id.clone()).collect();
+        let pub_states = state
+            .service
+            .publication(&page_ids)
+            .await
+            .unwrap_or_default();
+        let mut items = Vec::with_capacity(page_slice.len());
+        for resolved in page_slice {
+            let id = resolved.record.id.clone();
+            let mut rest = RestRecord::from(resolved);
+            rest.status = pub_states
+                .get(&id)
+                .map(|publication| match publication.status {
+                    storage::PublicationStatus::Draft => "draft",
+                    storage::PublicationStatus::Published => "published",
+                    storage::PublicationStatus::Changed => "changed",
+                });
+            items.push(rest);
         }
         let budget = ExpandBudget::default();
         if !expand_specs.is_empty() {
-            for item in &mut items {
-                expand_rest_record(
-                    &state,
-                    item,
-                    query.locale.as_deref(),
-                    &expand_specs,
-                    &budget,
-                )
-                .await;
-            }
+            expand_rest_records_batch(
+                &state,
+                &mut items,
+                query.locale.as_deref(),
+                &expand_specs,
+                &budget,
+            )
+            .await;
         }
         let count = items.len();
         let body = match serialize_json_vec(&json!({
@@ -388,16 +392,14 @@ pub(super) async fn list_content(
             let mut items: Vec<RestRecord> = records.into_iter().map(RestRecord::from).collect();
             let budget = ExpandBudget::default();
             if !expand_specs.is_empty() {
-                for item in &mut items {
-                    expand_rest_record(
-                        &state,
-                        item,
-                        query.locale.as_deref(),
-                        &expand_specs,
-                        &budget,
-                    )
-                    .await;
-                }
+                expand_rest_records_batch(
+                    &state,
+                    &mut items,
+                    query.locale.as_deref(),
+                    &expand_specs,
+                    &budget,
+                )
+                .await;
             }
             let count = items.len();
             let cache_control = public_cache_control(&state, Some(&record_type));
@@ -648,7 +650,7 @@ pub(super) async fn get_singleton(
                 Ok(pair) => pair,
                 Err(denied) => return *denied,
             };
-        let draft = match state.service.repository().list(&record_type, 1, 0).await {
+        let draft = match state.service.draft_records(&record_type, 1, 0).await {
             Ok(records) => match records.into_iter().next() {
                 Some(record) => record,
                 None => {
@@ -660,7 +662,7 @@ pub(super) async fn get_singleton(
                     )
                 }
             },
-            Err(error) => return map_app_error(ApplicationError::Storage(error)),
+            Err(error) => return map_app_error(error),
         };
         if !policy.allows_record(Action::Read, Some(&user.id), draft.created_by.as_deref()) {
             return forbidden_ownership_response(&user.role, &record_type);

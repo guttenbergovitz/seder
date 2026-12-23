@@ -349,9 +349,11 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                             params![record_id],
                         )?;
                         for entry in entries {
+                            let title_folded = crate::fold_search_text(&entry.title);
+                            let body_folded = crate::fold_search_text(&entry.body);
                             transaction.execute(
-                                "INSERT INTO records_fts (record_id, record_type, scope, locale, title, body)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                "INSERT INTO records_fts (record_id, record_type, scope, locale, title, body, title_folded, body_folded)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                                 params![
                                     &entry.record_id,
                                     &entry.record_type,
@@ -359,6 +361,8 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                                     &entry.locale,
                                     &entry.title,
                                     &entry.body,
+                                    &title_folded,
+                                    &body_folded,
                                 ],
                             )?;
                         }

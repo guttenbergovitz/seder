@@ -20,3 +20,4 @@ mod verify;
 pub use verify::{
     VerificationCategory, VerificationIssue, VerificationReport, VerificationSummary,
 };
+mod workspace;

@@ -16,17 +16,28 @@ impl crate::SearchRepository for PostgresRepository {
         body: &str,
     ) -> StorageResult<()> {
         let scope = scope.as_str();
+        let title_folded = crate::fold_search_text(title);
+        let body_folded = crate::fold_search_text(body);
         let client = self.pool.get().await?;
         client
             .execute(
                 "INSERT INTO records_search (record_id, scope, locale, record_type, title, body, search_vector)
-                 VALUES ($1, $2, $3, $4, $5, $6, setweight(to_tsvector('simple', $5), 'A') || setweight(to_tsvector('simple', $6), 'B'))
+                 VALUES ($1, $2, $3, $4, $5, $6, setweight(to_tsvector('simple', $7), 'A') || setweight(to_tsvector('simple', $8), 'B'))
                  ON CONFLICT (record_id, scope, locale) DO UPDATE SET
                     record_type = EXCLUDED.record_type,
                     title = EXCLUDED.title,
                     body = EXCLUDED.body,
                     search_vector = EXCLUDED.search_vector",
-                &[&id, &scope, &locale, &record_type, &title, &body],
+                &[
+                    &id,
+                    &scope,
+                    &locale,
+                    &record_type,
+                    &title,
+                    &body,
+                    &title_folded,
+                    &body_folded,
+                ],
             )
             .await?;
         Ok(())

@@ -879,13 +879,13 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(86_400);
     if idempotency_retention_secs > 0 {
-        let repo = Arc::clone(app_state.service.repository());
+        let service = Arc::clone(&app_state.service);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                 if let Ok(now) = publication_clock() {
                     let cutoff = now.saturating_sub(idempotency_retention_secs as i64);
-                    if let Err(error) = repo.purge_expired_idempotency_keys(cutoff).await {
+                    if let Err(error) = service.purge_expired_idempotency_keys(cutoff).await {
                         eprintln!("Idempotency key retention: {error}");
                     }
                 }
@@ -960,7 +960,7 @@ async fn graphql_handler(
     let mut inner = request.into_inner();
     if let Some(token) = bearer {
         if let Ok(Some(user)) =
-            auth::authenticate_bearer_token(state.service.repository().as_ref(), token).await
+            auth::authenticate_bearer_token(state.service.identity(), token).await
         {
             let can_create = user.role.can(application::Action::Create);
             inner = inner

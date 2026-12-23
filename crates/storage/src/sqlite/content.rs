@@ -174,6 +174,42 @@ impl crate::ContentRepository for SqliteRepository {
         .await?
     }
 
+    async fn read_batch(&self, ids: &[String]) -> StorageResult<HashMap<String, Record>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = ids.to_vec();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut found = HashMap::with_capacity(ids.len());
+            for chunk in ids.chunks(400) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by
+                     FROM records
+                     WHERE deleted_at IS NULL AND id IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let params_iter = chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::Text(id.clone()));
+                let rows = stmt.query_map(rusqlite::params_from_iter(params_iter), record_from_row)?;
+                for row in rows {
+                    let record = row?;
+                    found.insert(record.id.clone(), record);
+                }
+            }
+            Ok(found)
+        })
+        .await?
+    }
+
     async fn update_record(&self, command: UpdateRecordCommand<'_>) -> StorageResult<Record> {
         let UpdateRecordCommand {
             id,
@@ -1087,6 +1123,191 @@ impl crate::ContentRepository for SqliteRepository {
         .await?
     }
 
+    async fn read_published_batch(&self, ids: &[String]) -> StorageResult<HashMap<String, Record>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = ids.to_vec();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut found = HashMap::with_capacity(ids.len());
+            for chunk in ids.chunks(400) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
+                     FROM records r JOIN record_revisions v
+                       ON v.record_id = r.id AND v.revision = r.published_revision
+                     WHERE r.deleted_at IS NULL AND r.id IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let params_iter = chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::Text(id.clone()));
+                let rows = stmt.query_map(rusqlite::params_from_iter(params_iter), record_from_row)?;
+                for row in rows {
+                    let record = row?;
+                    found.insert(record.id.clone(), record);
+                }
+            }
+            Ok(found)
+        })
+        .await?
+    }
+
+    async fn find_record_ids_by_slug_claim(
+        &self,
+        record_type: &str,
+        field: &str,
+        value: &str,
+        source: crate::ClaimSource,
+    ) -> StorageResult<Vec<String>> {
+        let record_type = record_type.to_string();
+        let field = field.to_string();
+        let value = value.to_string();
+        let source = source.as_str().to_string();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT c.record_id
+                 FROM slug_claims c
+                 JOIN records r ON r.id = c.record_id
+                 WHERE c.record_type = ?1
+                   AND c.field = ?2
+                   AND c.value = ?3
+                   AND c.source = ?4
+                   AND r.deleted_at IS NULL
+                 ORDER BY c.record_id",
+            )?;
+            let rows = stmt.query_map(params![record_type, field, value, source], |row| {
+                row.get::<_, String>(0)
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await?
+    }
+
+    async fn collection_dashboard_stats(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+    ) -> StorageResult<HashMap<String, crate::CollectionDashboardStats>> {
+        if record_types.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let record_types = record_types.to_vec();
+        let created_by = created_by.map(str::to_owned);
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stats = HashMap::new();
+            for chunk in record_types.chunks(400) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut bound: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|rt| rusqlite::types::Value::Text(rt.clone()))
+                    .collect();
+                let mut sql = format!(
+                    "SELECT type,
+                            COUNT(*),
+                            COALESCE(SUM(CASE WHEN published_revision IS NOT NULL AND published_revision = revision THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN published_revision IS NULL OR published_revision != revision THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN publish_at IS NOT NULL OR unpublish_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+                     FROM records
+                     WHERE deleted_at IS NULL AND type IN ({placeholders})"
+                );
+                if let Some(ref owner) = created_by {
+                    bound.push(rusqlite::types::Value::Text(owner.clone()));
+                    sql.push_str(&format!(" AND created_by = ?{}", bound.len()));
+                }
+                sql.push_str(" GROUP BY type");
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;
+                while let Some(row) = rows.next()? {
+                    let rt: String = row.get(0)?;
+                    let total: i64 = row.get(1)?;
+                    let published: i64 = row.get(2)?;
+                    let pending: i64 = row.get(3)?;
+                    let scheduled: i64 = row.get(4)?;
+                    stats.insert(
+                        rt,
+                        crate::CollectionDashboardStats {
+                            total: usize::try_from(total).unwrap_or(0),
+                            published: usize::try_from(published).unwrap_or(0),
+                            pending: usize::try_from(pending).unwrap_or(0),
+                            scheduled: usize::try_from(scheduled).unwrap_or(0),
+                        },
+                    );
+                }
+            }
+            Ok(stats)
+        })
+        .await?
+    }
+
+    async fn recent_dashboard_records(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+        pending_only: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<Record>> {
+        if record_types.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let record_types = record_types.to_vec();
+        let created_by = created_by.map(str::to_owned);
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let placeholders = (1..=record_types.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut bound: Vec<rusqlite::types::Value> = record_types
+                .iter()
+                .map(|rt| rusqlite::types::Value::Text(rt.clone()))
+                .collect();
+            let mut sql = format!(
+                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by
+                 FROM records
+                 WHERE deleted_at IS NULL AND type IN ({placeholders})"
+            );
+            if let Some(ref owner) = created_by {
+                bound.push(rusqlite::types::Value::Text(owner.clone()));
+                sql.push_str(&format!(" AND created_by = ?{}", bound.len()));
+            }
+            if pending_only {
+                sql.push_str(" AND (published_revision IS NULL OR published_revision != revision)");
+            }
+            bound.push(rusqlite::types::Value::Integer(limit_i64));
+            sql.push_str(&format!(
+                " ORDER BY updated_at DESC, id ASC LIMIT ?{}",
+                bound.len()
+            ));
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bound), record_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await?
+    }
+
     async fn list_published(
         &self,
         record_type: &str,
@@ -1304,6 +1525,50 @@ impl crate::ContentRepository for SqliteRepository {
         })
         .await
         ?.map_err(Into::into)
+    }
+
+    async fn list_translations_batch(
+        &self,
+        record_ids: &[String],
+    ) -> StorageResult<HashMap<String, Vec<RecordTranslation>>> {
+        if record_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let record_ids = record_ids.to_vec();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut grouped: HashMap<String, Vec<RecordTranslation>> =
+                HashMap::with_capacity(record_ids.len());
+            for chunk in record_ids.chunks(400) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
+                     FROM record_translations
+                     WHERE record_id IN ({placeholders})
+                     ORDER BY record_id, locale"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let params_iter = chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::Text(id.clone()));
+                let mut rows = stmt.query(rusqlite::params_from_iter(params_iter))?;
+                while let Some(row) = rows.next()? {
+                    let translation = translation_from_row(row)?;
+                    grouped
+                        .entry(translation.record_id.clone())
+                        .or_default()
+                        .push(translation);
+                }
+            }
+            Ok(grouped)
+        })
+        .await?
     }
 
     async fn get_translation(

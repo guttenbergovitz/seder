@@ -66,7 +66,7 @@ pub(super) async fn update(
         )
         .await;
     };
-    if let Err(error) = mcp::save_mode(state.service.repository().as_ref(), mode).await {
+    if let Err(error) = mcp::save_mode_for_service(&state.service, mode).await {
         return internal_error(error);
     }
     let actor = super::actor_name(&state, &session).await;
@@ -98,7 +98,7 @@ async fn render_page(
     errors: Option<&[&str]>,
     status: StatusCode,
 ) -> Response {
-    let (mode, locked_by_env) = mcp::current_mode(state.service.repository().as_ref()).await;
+    let (mode, locked_by_env) = mcp::current_mode_for_service(&state.service).await;
     let csrf = escape_html(&session.csrf_token);
     let mode_tone = match mode {
         McpMode::Disabled => BadgeTone::Danger,

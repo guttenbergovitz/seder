@@ -5949,3 +5949,171 @@ collections:
         String::from_utf8_lossy(&reply)
     );
 }
+
+#[tokio::test]
+async fn epic7_dashboard_kpis_exceed_200_forms_inbox_paginates_and_embedded_public_html() {
+    use application::ContentService;
+    use serde_json::json;
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+forms:
+  contact:
+    name: Contact
+    fields:
+      message: { type: text, required: true }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+
+    // 1. Seed 210 articles (> 200 old dashboard cap): 105 published, 105 draft.
+    let mut first_published_id = String::new();
+    for i in 0..210usize {
+        let rec = service
+            .create_draft("articles", json!({ "title": format!("Story {i:03}") }))
+            .await
+            .unwrap();
+        if i < 105 {
+            assert!(service.publish(&rec.id).await.unwrap());
+            if first_published_id.is_empty() {
+                first_published_id = rec.id;
+            }
+        }
+    }
+
+    // 2. Seed 30 form submissions (exceeds 25-per-page inbox pagination).
+    for i in 0..30usize {
+        repo.create_form_submission(
+            &storage::FormSubmission {
+                id: format!("sub-{i:03}"),
+                form_key: "contact".into(),
+                data: json!({ "message": format!("Submission number {i:02}") }),
+                status: "unread".into(),
+                submitted_at: format!("{}", 1_700_000_000 + i),
+                ip_hash: None,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Use `./themes/default/templates/record.html` (absent in `crates/api/` cwd) to prove
+    // the embedded default template fallback works without a `themes/` directory (`seder-5lw`).
+    let graphql = crate::build_schema(Arc::clone(&registry), Arc::clone(&service));
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        graphql,
+        None,
+        None,
+        PathBuf::from("./themes/default/templates/record.html"),
+        false,
+    );
+    let admin_user = storage::User {
+        id: "admin-epic7".into(),
+        username: "admin".into(),
+        email: None,
+        password_hash: "unused".into(),
+        role: storage::Role::Admin,
+        active: true,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    };
+    repo.bootstrap_admin(&admin_user).await.unwrap();
+    let (raw_token, _) = crate::auth::create_browser_session(repo.as_ref(), &admin_user.id)
+        .await
+        .unwrap();
+    let cookie = format!("seder_session={raw_token}");
+    let app = auth_router(state, false);
+
+    // Dashboard displays exact 210 total and 105 published KPIs.
+    let dash_res = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/dashboard")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dash_res.status(), StatusCode::OK);
+    let dash_html = String::from_utf8(
+        to_bytes(dash_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        dash_html.contains(">210<"),
+        "dashboard must show exact 210 total KPI, not 200 cap"
+    );
+    assert!(
+        dash_html.contains(">105<"),
+        "dashboard must show exact 105 published KPI"
+    );
+
+    // Forms inbox paginates 30 submissions across Page 1 of 2 and Page 2 of 2.
+    let inbox_p2 = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/admin/forms/contact?page=2")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inbox_p2.status(), StatusCode::OK);
+    let inbox_html = String::from_utf8(
+        to_bytes(inbox_p2.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        inbox_html.contains("Page 2 of 2"),
+        "forms inbox must paginate cleanly across pages"
+    );
+
+    // Public HTML route succeeds with embedded fallback template (`seder-5lw`).
+    let public_res = app
+        .oneshot(
+            HttpRequest::builder()
+                .uri(format!("/articles/{first_published_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        public_res.status(),
+        StatusCode::OK,
+        "standalone binary without themes/ dir must render embedded fallback template"
+    );
+    let public_html = String::from_utf8(
+        to_bytes(public_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(public_html.contains("Story 000"));
+}

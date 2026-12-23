@@ -8,7 +8,7 @@ pub(super) async fn health() -> impl IntoResponse {
 
 pub(super) async fn ready(Extension(state): Extension<AppState>) -> Response {
     let version = env!("CARGO_PKG_VERSION");
-    match state.service.repository().count_users().await {
+    match state.service.identity().count_users().await {
         Ok(_) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, "no-store")],
@@ -138,73 +138,157 @@ pub(super) async fn dashboard(
     }
 
     let mut summaries: Vec<CollectionSummary<'_>> = Vec::new();
-    let mut total_entries = 0usize;
-    let mut published_entries = 0usize;
-    let mut pending_entries = 0usize;
-    let mut scheduled_entries = 0usize;
-    let mut pending_items: Vec<(storage::Record, String, PublicationStatus)> = Vec::new();
-    let mut recent_items: Vec<(storage::Record, String, PublicationStatus)> = Vec::new();
+    let mut all_scope_keys: Vec<String> = Vec::new();
+    let mut own_scope_keys: Vec<String> = Vec::new();
+    let mut policies: HashMap<&str, application::TypePolicy> = HashMap::new();
+    let mut readable_collections: Vec<(&str, &schema::RecordType)> = Vec::new();
 
     for (key, definition) in &state.registry.collections {
         if key == MEDIA_TYPE {
             continue;
         }
         let policy = state.service.resolve_policy(key, &session.role).await;
-        if !policy.scope_for(Action::Read).allows_any() {
-            continue;
+        match policy.scope_for(Action::Read) {
+            application::AccessScope::All => {
+                all_scope_keys.push(key.clone());
+                policies.insert(key.as_str(), policy);
+                readable_collections.push((key.as_str(), definition));
+            }
+            application::AccessScope::Own => {
+                own_scope_keys.push(key.clone());
+                policies.insert(key.as_str(), policy);
+                readable_collections.push((key.as_str(), definition));
+            }
+            application::AccessScope::None => {}
         }
-        // ponytail: scans up to 200 drafts per collection for dashboard metrics; an aggregate repository query is the upgrade.
-        let records: Vec<_> = match state.service.draft_records(key, 200, 0).await {
-            Ok(records) => records,
-            Err(error) => return internal_error(error),
-        }
-        .into_iter()
-        .filter(|record| {
-            policy.allows_record(
-                Action::Read,
-                Some(&session.user_id),
-                record.created_by.as_deref(),
-            )
-        })
-        .map(|record| policy.filter_read_record(record))
-        .collect();
-        let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
-        let pub_map = match state.service.publication(&ids).await {
-            Ok(map) => map,
+    }
+
+    let mut stats_by_type = match state
+        .service
+        .collection_dashboard_stats(&all_scope_keys, None)
+        .await
+    {
+        Ok(stats) => stats,
+        Err(error) => return internal_error(error),
+    };
+    if !own_scope_keys.is_empty() {
+        let own_stats = match state
+            .service
+            .collection_dashboard_stats(&own_scope_keys, Some(&session.user_id))
+            .await
+        {
+            Ok(stats) => stats,
             Err(error) => return internal_error(error),
         };
-        let mut col_published = 0usize;
-        for rec in records {
-            let publication = pub_map.get(&rec.id);
-            let status = publication
-                .map(|p| p.status)
-                .unwrap_or(PublicationStatus::Draft);
-            if publication.is_some_and(|p| {
-                p.schedule.publish_at.is_some() || p.schedule.unpublish_at.is_some()
-            }) {
-                scheduled_entries += 1;
-            }
-            if status == PublicationStatus::Published {
-                col_published += 1;
-                published_entries += 1;
-            } else {
-                pending_entries += 1;
-                pending_items.push((rec.clone(), definition.name.clone(), status));
-            }
-            total_entries += 1;
-            recent_items.push((rec, definition.name.clone(), status));
-        }
+        stats_by_type.extend(own_stats);
+    }
+
+    let mut total_entries = 0usize;
+    let mut published_entries = 0usize;
+    let mut pending_entries = 0usize;
+    let mut scheduled_entries = 0usize;
+    for (key, definition) in &readable_collections {
+        let col = stats_by_type.get(*key).cloned().unwrap_or_default();
+        total_entries += col.total;
+        published_entries += col.published;
+        pending_entries += col.pending;
+        scheduled_entries += col.scheduled;
         summaries.push(CollectionSummary {
-            key: key.as_str(),
+            key,
             name: definition.name.as_str(),
             singular_name: definition.singular_name.as_str(),
-            total: ids.len(),
-            published: col_published,
+            total: col.total,
+            published: col.published,
         });
     }
 
-    pending_items.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
-    recent_items.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
+    let mut raw_pending = match state
+        .service
+        .recent_dashboard_records(&all_scope_keys, None, true, 8)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return internal_error(error),
+    };
+    if !own_scope_keys.is_empty() {
+        match state
+            .service
+            .recent_dashboard_records(&own_scope_keys, Some(&session.user_id), true, 8)
+            .await
+        {
+            Ok(rows) => raw_pending.extend(rows),
+            Err(error) => return internal_error(error),
+        }
+    }
+    raw_pending.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    raw_pending.truncate(8);
+
+    let mut raw_recent = match state
+        .service
+        .recent_dashboard_records(&all_scope_keys, None, false, 6)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return internal_error(error),
+    };
+    if !own_scope_keys.is_empty() {
+        match state
+            .service
+            .recent_dashboard_records(&own_scope_keys, Some(&session.user_id), false, 6)
+            .await
+        {
+            Ok(rows) => raw_recent.extend(rows),
+            Err(error) => return internal_error(error),
+        }
+    }
+    raw_recent.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    raw_recent.truncate(6);
+
+    let mut display_ids: Vec<String> = raw_pending
+        .iter()
+        .chain(raw_recent.iter())
+        .map(|rec| rec.id.clone())
+        .collect();
+    display_ids.sort();
+    display_ids.dedup();
+    let pub_map = if display_ids.is_empty() {
+        HashMap::new()
+    } else {
+        match state.service.publication(&display_ids).await {
+            Ok(map) => map,
+            Err(error) => return internal_error(error),
+        }
+    };
+
+    let map_display =
+        |rows: Vec<storage::Record>| -> Vec<(storage::Record, String, PublicationStatus)> {
+            rows.into_iter()
+                .filter_map(|rec| {
+                    let policy = policies.get(rec.record_type.as_str())?;
+                    let type_name = state
+                        .registry
+                        .collections
+                        .get(&rec.record_type)
+                        .map(|def| def.name.clone())
+                        .unwrap_or_else(|| rec.record_type.clone());
+                    let status = pub_map
+                        .get(&rec.id)
+                        .map(|p| p.status)
+                        .unwrap_or(PublicationStatus::Draft);
+                    Some((policy.filter_read_record(rec), type_name, status))
+                })
+                .collect()
+        };
+    let pending_items = map_display(raw_pending);
+    let recent_items = map_display(raw_recent);
 
     let subtitle = if total_entries == 0 {
         String::from("No entries yet. Create your first document to begin.")

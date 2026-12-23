@@ -3788,6 +3788,67 @@ pub(crate) async fn verify_search_tiebreaker_and_safe_numeric_sort(repo: &dyn Re
         "equal-rank search hits must break ties by record_id ASC, locale ASC"
     );
 
+    // 1b. Diacritic-insensitive parity both ways, Polish `ł`/`Ł`, and prefix matching (`seder-4os.6`).
+    repo.upsert_search_document(
+        "diacritic-pl",
+        "articles",
+        SearchScope::Published,
+        "pl",
+        "Łódź i zażółć gęślą jaźń",
+        "Kraków café naïve über Straße",
+    )
+    .await
+    .unwrap();
+    repo.upsert_search_document(
+        "diacritic-ascii",
+        "articles",
+        SearchScope::Published,
+        "pl",
+        "Lodz zazolc gesla jazn",
+        "Krakow cafe naive uber Strasse",
+    )
+    .await
+    .unwrap();
+    for (query, prefix) in [
+        ("lodz", false),
+        ("Łódź", false),
+        ("zazolc", false),
+        ("zażółć", false),
+        ("cafe", false),
+        ("café", false),
+        ("strasse", false),
+        ("Straße", false),
+        ("zażó", true),
+        ("zazo", true),
+        ("łód", true),
+        ("lod", true),
+    ] {
+        let hits = repo
+            .search_documents(
+                query,
+                Some("articles"),
+                Some("pl"),
+                SearchScope::Published,
+                prefix,
+                10,
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["diacritic-ascii", "diacritic-pl"],
+            "diacritic parity failed for query='{query}' prefix={prefix}: {hits:?}"
+        );
+    }
+    // Original verbatim text is preserved for verification snapshots.
+    let entries = repo.list_search_index_entries().await.unwrap();
+    let pl_entry = entries
+        .iter()
+        .find(|e| e.record_id == "diacritic-pl")
+        .expect("diacritic-pl search entry stored");
+    assert_eq!(pl_entry.title, "Łódź i zażółć gęślą jaźń");
+
     // 2. Numeric sort over mixed numeric, null, missing, and non-numeric JSON values must never fail.
     let bad = repo
         .create(&CreateRecord {
@@ -3860,4 +3921,200 @@ pub(crate) async fn verify_search_tiebreaker_and_safe_numeric_sort(repo: &dyn Re
         "2.5 must sort before 10 when ascending: {:?}",
         sorted.iter().map(|r| (&r.id, &r.data)).collect::<Vec<_>>()
     );
+}
+
+/// Verifies `find_record_ids_by_slug_claim`, `collection_dashboard_stats` (>200 records),
+/// `recent_dashboard_records`, and batch reads (`read_batch`, `read_published_batch`,
+/// `list_translations_batch`) across SQLite and PostgreSQL (`seder-4os.3`, `.4`, `.5`).
+pub(crate) async fn verify_epic7_scale_and_batch_storage(repo: &dyn Repository) {
+    use serde_json::json;
+
+    // 1. Insert 215 records (>200 old cap): 100 published, 60 changed, 55 draft-only,
+    //    with 25 scheduled and split across two owners (`alice` and `bob`).
+    let mut all_ids = Vec::with_capacity(215);
+    let mut published_ids = Vec::new();
+    let mut target_slug_id = String::new();
+    for i in 0..215usize {
+        let owner = if i % 2 == 0 { "alice" } else { "bob" };
+        let slug = format!("article-{i:03}");
+        let draft_claims = vec![SlugClaim {
+            scope: ClaimScope::Record,
+            locale: String::new(),
+            field: "slug".into(),
+            value: slug.clone(),
+            source: ClaimSource::Draft,
+        }];
+        let pub_claims = vec![SlugClaim {
+            scope: ClaimScope::Record,
+            locale: String::new(),
+            field: "slug".into(),
+            value: slug.clone(),
+            source: ClaimSource::Published,
+        }];
+        let rec = repo
+            .create_checked(
+                &CreateRecord {
+                    record_type: "articles".into(),
+                    data: json!({"title": format!("Article {i}"), "slug": slug}),
+                    locale: None,
+                    base_id: None,
+                    created_by: Some(owner.into()),
+                },
+                Vec::new(),
+                false,
+                Some(draft_claims),
+                None,
+            )
+            .await
+            .unwrap();
+        if i == 210 {
+            target_slug_id = rec.id.clone();
+        }
+        if i < 160 {
+            assert!(repo
+                .publish_checked(
+                    &rec.id,
+                    Some(1),
+                    Vec::new(),
+                    Some(pub_claims),
+                    Vec::new(),
+                    false,
+                )
+                .await
+                .unwrap());
+            published_ids.push(rec.id.clone());
+        }
+        if (100..160).contains(&i) {
+            let updated_slug = format!("article-{i:03}-v2");
+            let updated_claims = vec![SlugClaim {
+                scope: ClaimScope::Record,
+                locale: String::new(),
+                field: "slug".into(),
+                value: updated_slug.clone(),
+                source: ClaimSource::Draft,
+            }];
+            repo.update_checked_revision(
+                &rec.id,
+                &UpdateRecord {
+                    data: json!({"title": format!("Article {i} v2"), "slug": updated_slug}),
+                },
+                Vec::new(),
+                None,
+                Some(1),
+                Some(updated_claims),
+            )
+            .await
+            .unwrap();
+        }
+        if i < 25 {
+            assert!(repo
+                .change_schedule(
+                    &rec.id,
+                    ScheduleChange {
+                        version: 1,
+                        publish_at: None,
+                        unpublish_at: Some(4_000_000_000),
+                        revision: 1,
+                    },
+                    Vec::new(),
+                )
+                .await
+                .unwrap());
+        }
+        all_ids.push(rec.id);
+    }
+
+    // Also create & publish one translation on `target_slug_id` (`i = 210` is draft-only, so publish it first).
+    let target_claims = vec![SlugClaim {
+        scope: ClaimScope::Record,
+        locale: String::new(),
+        field: "slug".into(),
+        value: "article-210".into(),
+        source: ClaimSource::Published,
+    }];
+    assert!(repo
+        .publish_checked(
+            &target_slug_id,
+            Some(1),
+            Vec::new(),
+            Some(target_claims),
+            Vec::new(),
+            false,
+        )
+        .await
+        .unwrap());
+    let pl_claims = vec![SlugClaim {
+        scope: ClaimScope::Translation,
+        locale: "pl".into(),
+        field: "slug".into(),
+        value: "artykul-210".into(),
+        source: ClaimSource::Draft,
+    }];
+    repo.upsert_translation(
+        &target_slug_id,
+        "pl",
+        &json!({"title": "Artykuł 210", "slug": "artykul-210"}),
+        Vec::new(),
+        Some(pl_claims),
+    )
+    .await
+    .unwrap();
+    assert!(repo
+        .publish_translation(&target_slug_id, "pl", Vec::new(), Some(1), Vec::new())
+        .await
+        .unwrap());
+
+    // 2. Dashboard aggregates across all 215 records (exceeds old 200 cap!).
+    //    Published clean = 100 (0..100) + 1 (210) = 101; pending = 60 (changed) + 54 (draft) = 114; scheduled = 25.
+    let stats_all = repo
+        .collection_dashboard_stats(&["articles".into()], None)
+        .await
+        .unwrap();
+    let art = stats_all.get("articles").expect("articles stats present");
+    assert_eq!(art.total, 215);
+    assert_eq!(art.published, 101);
+    assert_eq!(art.pending, 114);
+    assert_eq!(art.scheduled, 25);
+
+    // Owner-scoped aggregate (`alice` owns even indices 0, 2, ..., 214 => 108 records).
+    let stats_alice = repo
+        .collection_dashboard_stats(&["articles".into()], Some("alice"))
+        .await
+        .unwrap();
+    let alice = stats_alice.get("articles").expect("alice stats present");
+    assert_eq!(alice.total, 108);
+    assert_eq!(alice.published + alice.pending, 108);
+
+    // Recent dashboard records respect limit and pending_only.
+    let recent_pending = repo
+        .recent_dashboard_records(&["articles".into()], None, true, 8)
+        .await
+        .unwrap();
+    assert_eq!(recent_pending.len(), 8);
+
+    // 3. Slug lookup via `slug_claims` resolves both base and translation published slugs.
+    let base_hits = repo
+        .find_record_ids_by_slug_claim("articles", "slug", "article-210", ClaimSource::Published)
+        .await
+        .unwrap();
+    assert_eq!(base_hits, vec![target_slug_id.clone()]);
+    let tr_hits = repo
+        .find_record_ids_by_slug_claim("articles", "slug", "artykul-210", ClaimSource::Published)
+        .await
+        .unwrap();
+    assert_eq!(tr_hits, vec![target_slug_id.clone()]);
+
+    // 4. Batch reads return exact records and translations in constant query count.
+    let batch_ids = vec![
+        all_ids[0].clone(),
+        all_ids[105].clone(),
+        target_slug_id.clone(),
+    ];
+    let drafts = repo.read_batch(&batch_ids).await.unwrap();
+    assert_eq!(drafts.len(), 3);
+    let published = repo.read_published_batch(&batch_ids).await.unwrap();
+    assert_eq!(published.len(), 3);
+    let translations = repo.list_translations_batch(&batch_ids).await.unwrap();
+    assert_eq!(translations.get(&target_slug_id).map(Vec::len), Some(1));
+    assert!(!translations.contains_key(&all_ids[0]));
 }

@@ -130,6 +130,7 @@ pub struct MediaOriginal {
 }
 
 /// A stored snapshot with effective scalar values and their provenance.
+#[derive(Debug, Clone)]
 pub struct ResolvedRecord {
     pub record: Record,
     pub derived_fields: Vec<String>,

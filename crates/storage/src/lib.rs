@@ -235,6 +235,16 @@ impl SearchScope {
     }
 }
 
+/// Aggregate editorial counts for one content type, computed in storage without
+/// scanning every record into application memory (`seder-4os.3`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectionDashboardStats {
+    pub total: usize,
+    pub published: usize,
+    pub pending: usize,
+    pub scheduled: usize,
+}
+
 /// One row stored in the full-text search index (`records_fts` / `records_search`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredSearchEntry {
@@ -247,6 +257,16 @@ pub struct StoredSearchEntry {
 }
 
 /// One ranked full-text search hit returned by a repository backend.
+///
+/// # Ranking contract (`seder-4os.7`)
+///
+/// - Higher `rank` values always indicate a better match on every backend (SQLite negates FTS5
+///   `bm25`, PostgreSQL uses `ts_rank`).
+/// - Title matches are weighted higher than body matches on every backend (4:1 on SQLite FTS5,
+///   weight `A` vs `B` on PostgreSQL `tsvector`).
+/// - Equal ranks always break ties deterministically by `record_id ASC, locale ASC`.
+/// - Absolute `rank` magnitudes are backend-specific and should only be compared within one
+///   query response, never across backends or persisted as scores.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
     pub id: String,
@@ -265,13 +285,55 @@ pub const MAX_SEARCH_TOKENS: usize = 12;
 /// of stale search rows never silently truncate at a small storage clamp.
 pub const MAX_SEARCH_FETCH: usize = 2000;
 
-/// Extracts safe Unicode alphanumeric tokens from a raw user search string. Every token is
-/// returned; callers that accept user input check the count against `MAX_SEARCH_TOKENS`.
+/// Folds Unicode text into a deterministic, diacritic-insensitive lowercase form shared by
+/// both SQLite FTS5 and PostgreSQL `tsvector` indexing and querying (`seder-4os.6`).
+///
+/// Decomposes characters to Unicode NFD, strips combining diacritical marks, and folds
+/// non-decomposing Latin letters (`ł` → `l`, `đ`/`ð` → `d`, `ø` → `o`, `ß` → `ss`,
+/// `æ` → `ae`, `œ` → `oe`, `ħ` → `h`, `ŧ` → `t`, `ı` → `i`, `þ` → `th`).
+pub fn fold_search_text(input: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    let mut folded = String::with_capacity(input.len());
+    for ch in input.nfd() {
+        if matches!(
+            ch,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        ) {
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            match lower {
+                'ł' => folded.push('l'),
+                'đ' | 'ð' => folded.push('d'),
+                'ø' => folded.push('o'),
+                'ß' => folded.push_str("ss"),
+                'æ' => folded.push_str("ae"),
+                'œ' => folded.push_str("oe"),
+                'ħ' => folded.push('h'),
+                'ŧ' => folded.push('t'),
+                'ı' => folded.push('i'),
+                'þ' => folded.push_str("th"),
+                other => folded.push(other),
+            }
+        }
+    }
+    folded
+}
+
+/// Extracts safe, diacritic-folded Unicode alphanumeric tokens from a raw user search string.
+/// Every token is returned; callers that accept user input check the count against
+/// `MAX_SEARCH_TOKENS`.
 pub fn search_tokens(raw: &str) -> Vec<String> {
-    raw.split(|ch: char| !ch.is_alphanumeric())
+    fold_search_text(raw)
+        .split(|ch: char| !ch.is_alphanumeric())
         .map(str::trim)
         .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
+        .map(str::to_owned)
         .collect()
 }
 

@@ -852,14 +852,17 @@ impl SqliteRepository {
                 .into());
             }
 
-            // Ensure `records_fts` includes the `locale` column (ADR 0019 + locale-aware search).
+            // Ensure `records_fts` includes `locale` and folded search columns (`seder-4os.6`).
             // Since `records_fts` is a derived index rebuilt on startup, recreate if upgrading.
             {
                 let mut stmt = conn.prepare("PRAGMA table_info(records_fts)")?;
                 let cols: Vec<String> = stmt
                     .query_map([], |row| row.get::<_, String>(1))?
                     .collect::<Result<Vec<_>, _>>()?;
-                if !cols.is_empty() && !cols.iter().any(|c| c == "locale") {
+                if !cols.is_empty()
+                    && (!cols.iter().any(|c| c == "locale")
+                        || !cols.iter().any(|c| c == "title_folded"))
+                {
                     conn.execute("DROP TABLE IF EXISTS records_fts", [])?;
                 }
                 conn.execute(
@@ -868,9 +871,11 @@ impl SqliteRepository {
                         record_type UNINDEXED,
                         scope UNINDEXED,
                         locale UNINDEXED,
-                        title,
-                        body,
-                        tokenize='unicode61 remove_diacritics 2'
+                        title UNINDEXED,
+                        body UNINDEXED,
+                        title_folded,
+                        body_folded,
+                        tokenize='unicode61 remove_diacritics 0'
                     )",
                     [],
                 )?;
@@ -1084,6 +1089,8 @@ impl SqliteRepository {
             conn.execute_batch(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_slug_claims_unique_source
                     ON slug_claims (record_type, scope, locale, field, value, source);
+                 CREATE INDEX IF NOT EXISTS idx_slug_claims_lookup
+                    ON slug_claims (record_type, field, value, source);
                  DELETE FROM slug_claim_owners WHERE record_id NOT IN (SELECT id FROM records);
                  INSERT OR IGNORE INTO slug_claim_owners
                     (record_type, scope, locale, field, value, record_id)

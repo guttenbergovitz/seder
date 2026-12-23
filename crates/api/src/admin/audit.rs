@@ -10,11 +10,13 @@ pub(super) async fn audit_log_page(
     if !session.role.can_manage_users() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // ponytail: loads up to 500 audit events in memory for filtering; a repository filter query is the upgrade.
-    let all_events = match state.service.list_audit_events(500, 0).await {
+    const AUDIT_WINDOW: usize = 500;
+    let mut all_events = match state.service.list_audit_events(AUDIT_WINDOW + 1, 0).await {
         Ok(events) => events,
         Err(error) => return internal_error(error),
     };
+    let audit_truncated = all_events.len() > AUDIT_WINDOW;
+    all_events.truncate(AUDIT_WINDOW);
     let search_q = query.get("q").map(|s| s.trim()).unwrap_or_default();
     let actor_filter = query.get("actor").map(|s| s.trim()).unwrap_or_default();
     let action_filter = query.get("action").map(|s| s.trim()).unwrap_or_default();
@@ -84,10 +86,15 @@ pub(super) async fn audit_log_page(
     let mut content = String::from(
         "<div class='page-header'><div class='page-heading'><h1>Audit log</h1><p class='dashboard-subtitle'>Immutable trail of editorial publications, updates, restores, and administrative changes.</p></div></div><div class='ui-stack u-gap-large'>",
     );
+    let window_note = audit_truncated.then(|| format!("Showing most recent {AUDIT_WINDOW} events"));
     content.push_str(&ui::stat_grid(
         "Audit summary",
         &[
-            ("Matching events", total_matching.to_string(), None),
+            (
+                "Matching events",
+                total_matching.to_string(),
+                window_note.as_deref(),
+            ),
             ("Unique actors", actors.len().to_string(), None),
             ("Latest event", latest_time, None),
         ],
