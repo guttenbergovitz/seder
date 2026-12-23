@@ -639,17 +639,25 @@ pub trait WebhookAndFormRepository: Send + Sync {
         now: i64,
         limit: i64,
     ) -> StorageResult<Vec<WebhookDelivery>>;
-    /// Claims a due delivery for one worker: moves its `next_attempt_at` to
-    /// `lease_until` if it still holds `expected_next_attempt_at`. Returns `false`
-    /// when another worker already took it, so two instances never send it twice.
+    /// Claims a due delivery for one worker: increments `attempts` and moves its
+    /// `next_attempt_at` to `lease_until` if it still holds `expected_next_attempt_at`.
+    /// Returns `false` when another worker already took it, so two instances never send it
+    /// twice and crashes mid-send still count toward retry exhaustion.
     async fn claim_webhook_delivery(
         &self,
         id: i64,
         expected_next_attempt_at: i64,
         lease_until: i64,
     ) -> StorageResult<bool>;
-    /// Writes back the outcome of an attempt.
+    /// Writes back the outcome of an attempt unconditionally (legacy helper).
     async fn save_webhook_delivery(&self, delivery: &WebhookDelivery) -> StorageResult<()>;
+    /// Writes back the outcome of an attempt only while the delivery still holds
+    /// `expected_lease` and `status = 'pending'` (CAS fencing against slow workers).
+    async fn complete_webhook_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+        expected_lease: i64,
+    ) -> StorageResult<bool>;
     /// Most recent deliveries first, for the delivery history.
     async fn recent_webhook_deliveries(&self, limit: i64) -> StorageResult<Vec<WebhookDelivery>>;
     /// Deletes delivered and failed deliveries last updated before `updated_before`. Pending

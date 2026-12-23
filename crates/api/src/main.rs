@@ -536,6 +536,11 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     let schema_path = env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
     let schema_yaml = fs::read_to_string(&schema_path)?;
     let registry = Arc::new(schema_files::load(std::path::Path::new(&schema_path), None)?.registry);
+    // Validate webhook and form signing secrets before serving traffic so an unset `${VAR}`
+    // fails loudly at startup instead of turning into an unsigned delivery or runtime error.
+    if args.len() <= 1 {
+        application::webhooks::validate_secrets(&registry)?;
+    }
     if args.get(1).map(String::as_str) == Some("roles") {
         roles_cli::run_cli(repository.as_ref(), Some(&registry), &args).await?;
         return Ok(());

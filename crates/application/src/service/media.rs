@@ -117,10 +117,20 @@ impl ContentService {
             let _ = self.repository.delete(&record.id).await;
             return Err(ApplicationError::Storage(StorageError::from(error)));
         }
+        let outbox = self.outbox(schema::WebhookEvent::RecordPublished, &record)?;
         self.repository
-            .publish(&record.id)
+            .publish_record(storage::PublishRecordCommand {
+                id: &record.id,
+                expected_revision: Some(record.revision),
+                references: Vec::new(),
+                claims: None,
+                outbox,
+                require_approval: false,
+                audit: None,
+                idempotency: None,
+            })
             .await
-            .map_err(ApplicationError::Storage)?;
+            .map_err(record_write_error)?;
         self.index_record(&record, SearchScope::Published).await;
         Ok(record)
     }

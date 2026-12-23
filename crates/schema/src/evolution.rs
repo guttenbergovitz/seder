@@ -59,6 +59,7 @@ pub fn forms_projection(registry: &Registry) -> Result<String, serde_json::Error
             if let Some(object) = form.as_object_mut() {
                 object.remove("notify");
                 object.remove("webhook_url");
+                object.remove("webhook_secret");
             }
         }
     }

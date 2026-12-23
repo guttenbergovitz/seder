@@ -1573,6 +1573,7 @@ pub fn generate_config_schema() -> Value {
             "honeypot": { "type": "string" },
             "notify": { "$ref": "#/$defs/FormNotify" },
             "webhook_url": { "type": "string" },
+            "webhook_secret": { "type": "string" },
             "retention_days": { "type": "integer", "minimum": 0 },
             "inbox_roles": { "type": "array", "items": { "type": "string" } },
             "fields": {
