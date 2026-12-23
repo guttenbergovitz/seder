@@ -107,6 +107,21 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.55.0
+
+Minor release adding production observability and OpenTelemetry support (ADR 0096).
+All new telemetry exporters remain opt-in and require no breaking configuration changes:
+
+- **Structured logs (`LOG_FORMAT`, `RUST_LOG`):** server and background-worker diagnostics
+  now emit structured `tracing` events to `stderr` (`LOG_FORMAT=text` by default; set
+  `LOG_FORMAT=json` for JSON log aggregators).
+- **Opt-in Prometheus / OpenMetrics:** `GET /metrics` stays disabled by default (`404`).
+  Enable it on a dedicated internal port with `METRICS_BIND=127.0.0.1:9090` or on the main
+  server with `METRICS_ENABLED=1` and `METRICS_BEARER_TOKEN=...`.
+- **Opt-in OpenTelemetry OTLP/HTTP:** set `OTEL_EXPORTER_OTLP_ENDPOINT` (plus optional
+  `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_TRACES_SAMPLER_ARG`) to export
+  traces and metrics over OTLP/HTTP (`rustls` + `ring`, no gRPC or OpenSSL).
+
 ## Upgrading to 0.54.0
 
 Minor release delivering storage/PostgreSQL parity and background retention (Epic 5)

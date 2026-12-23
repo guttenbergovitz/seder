@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-23
+
 ### Added
 
 - Production observability and OpenTelemetry support (ADR 0096, `seder-avl`):
