@@ -105,8 +105,13 @@ component catalogue (`/design-system`).
 
 - **Media library (ADRs 0012, 0048–0052, 0067, 0080, 0081):** local uploads or
   optional S3-compatible durable storage (`MEDIA_S3_*` via pure-Rust AWS SigV4
-  for R2/Hetzner/B2/MinIO/AWS S3) with alt text, focal points, and
-  non-destructive master crop boxes, drag-and-drop gallery, inline
+  for R2/Hetzner/B2/MinIO/AWS S3, URL-validated endpoints including IPv6
+  loopback) with alt text, focal points, and non-destructive master crop boxes
+  (single-flight crop generation and bounded crop cache via
+  `MEDIA_CROP_CACHE_MAX_BYTES`), streaming original delivery from disk with
+  strong SHA-256 `ETag` / `304 Not Modified` and `Range` (`206` / `416`),
+  Office OOXML inspection rejecting macros, embedded OLE/ActiveX parts, and
+  non-hyperlink external relationships, drag-and-drop gallery, inline
   upload/picker drawers in editors, and Murklet `0.10.0` derivatives (`thumb`,
   `card`, `large`, blurred `lqip`, and custom TOML presets including
   `grayscale`, `blur`, `dpr`, and `sharpen`).
@@ -118,11 +123,11 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.53.0` + Epic 5)
+## Verification baseline (`v0.53.0` + Epic 5 + Epic 8)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (593 passing tests across the workspace, 52 ignored
+  `cargo test --workspace --locked` (600 passing tests across the workspace, 52 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
   0 orphans). Verified locally on macOS with live PostgreSQL (47 `storage` + 1 `application`
   pushdown + 1 `api` `seder verify --json` = 49 passing PostgreSQL tests) and Chromium
@@ -154,26 +159,23 @@ component catalogue (`/design-system`).
 
 ## Remaining work
 
-All planned slices under **ADR 0081** (`seder-aze.62`–`seder-aze.65`) are now
-implemented. Check `bd ready` for any newly filed tasks or follow-up items.
+All planned slices under **ADR 0081** (`seder-aze.62`–`seder-aze.65`) and every
+audit epic (`Epic 3`, `Epic 4`, `Epic 5`, `Epic 7`, `Epic 8`) are implemented.
+Check `bd ready` for any newly filed tasks or follow-up items (such as the
+documentation and pedantic lint ratchet under `seder-ykn`).
 
-Known gaps after 0.47.0:
+Operational boundaries to keep in mind:
 
-- Locale-aware lists and picker searches read a type page by page, so no record is missed,
-  but a search still reads every record of a type. Slug lookups and translation slug checks
-  use a storage prefilter; there is no translation-key or label index yet.
-- A migration commits in one transaction, updates `slug_claims` atomically in
-  that transaction, refreshes the live search index for touched records, and
-  holds an exclusive migrator lock for the run. A multi-file directory run is
-  still committed one migration file per transaction: files before a failure
-  stay applied, and the failed file is retried as a whole.
-- PostgreSQL uses a startup-validated, health-checked connection pool
-  (`SEDER_POSTGRES_POOL_SIZE` `1..=128`, plus `SEDER_POSTGRES_CONNECT_TIMEOUT_MS`,
-  `SEDER_POSTGRES_LOCK_TIMEOUT_MS` and `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS`) that
-  automatically replaces closed connections on checkout.
-- Core content mutations (create, update, publish, unpublish, restore revision, and trash)
-  persist their `audit_events` row inside the mutation transaction on both SQLite and
-  PostgreSQL so an audit write failure rolls back the mutation.
-- Webhook and form-notification deliveries are stored in the same transaction as the change
-  that caused them, so a refused change queues nothing. Delivery is at least once: every retry
-  carries the same `X-Seder-Delivery` header, so a receiver dedupes on that.
+- **SQLite vs PostgreSQL:** SQLite is supported as a single-writer local WAL
+  store; multi-instance deployments require PostgreSQL.
+- **Multi-file migrations:** each migration file commits in one transaction
+  (updating `slug_claims`, search rows, and revision history atomically under
+  an exclusive fenced migrator lock); in a multi-file directory run, files
+  applied before a failing file remain applied and the failed file is retried
+  as a whole.
+- **Webhook delivery:** at-least-once outbox delivery with per-record FIFO
+  ordering and lease CAS; every retry carries the same `event_id` and
+  `X-Seder-Delivery` header so receivers can deduplicate cleanly.
+- **Locale-aware listing:** slug lookups use indexed `slug_claims` prefilters,
+  while locale-filtered listings scan records page by page without a dedicated
+  translation-key index yet.

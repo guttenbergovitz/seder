@@ -1,0 +1,19 @@
+Seder is dual-licensed under either of:
+
+- Apache License, Version 2.0 (`LICENSE-APACHE` or https://www.apache.org/licenses/LICENSE-2.0)
+- MIT License (`LICENSE-MIT` or https://opensource.org/licenses/MIT)
+
+at your option.
+
+## Contributions
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in Seder by you, as defined in the Apache-2.0 licence, shall be
+dual-licensed as above, without any additional terms or conditions.
+
+## Third-party components
+
+Compiled binaries and container images embed third-party Rust crates, TipTap
+rich-text editor assets, and DM family fonts under the SIL Open Font License
+1.1. See `THIRD-PARTY-NOTICES.md` and the font licence texts under
+`crates/api/src/admin/assets/fonts/` for full attribution and licence details.

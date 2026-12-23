@@ -5,17 +5,22 @@ use super::{
     ui::{button, escape_html, icon, ButtonVariant, Icon},
     AppState, AuthenticatedSession,
 };
-use application::{ApplicationError, MediaOriginal};
+use application::{ApplicationError, MediaOriginalHandle};
 use axum::{
     body::Body,
     extract::{Multipart, Path},
-    http::HeaderMap,
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Json, Redirect, Response},
     Extension,
 };
 use serde_json::Value;
+use std::io::SeekFrom;
 use storage::Record;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
+
+/// Chunk size used when streaming media originals from disk.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Request body ceiling: the largest accepted file plus form overhead.
 /// The configured media limit is checked again in the service.
@@ -259,7 +264,7 @@ async fn file_response(
     if name == "original" {
         // Editors may omit the extension; public paths must name the stored format.
         let file = (published_only || !extension.is_empty()).then_some(file);
-        return original_response(state, id, file, published_only).await;
+        return original_response(state, id, file, published_only, headers).await;
     }
     match state
         .service
@@ -277,8 +282,13 @@ async fn original_response(
     id: &str,
     file: Option<&str>,
     published_only: bool,
+    request_headers: &HeaderMap,
 ) -> Response {
-    let original = match state.service.media_original(id, published_only).await {
+    let original = match state
+        .service
+        .media_original_handle(id, published_only)
+        .await
+    {
         Ok(Some(original)) => original,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(ApplicationError::NotFound(_)) => return StatusCode::NOT_FOUND.into_response(),
@@ -288,18 +298,100 @@ async fn original_response(
     if file.is_some_and(|file| file != format!("original.{}", original.kind.extension)) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    deliver(original, published_only)
+    deliver(original, published_only, request_headers).await
 }
 
-fn deliver(original: MediaOriginal, public: bool) -> Response {
-    let MediaOriginal {
-        bytes,
+async fn deliver(
+    original: MediaOriginalHandle,
+    public: bool,
+    request_headers: &HeaderMap,
+) -> Response {
+    let MediaOriginalHandle {
+        path,
+        size,
+        etag,
         kind,
         filename,
     } = original;
-    let mut response = Body::from(bytes).into_response();
+
+    let cache_control = HeaderValue::from_static(if public {
+        "public, max-age=3600"
+    } else {
+        "private, no-store"
+    });
+    let etag_header = HeaderValue::from_str(&etag).ok();
+
+    // Check `If-None-Match` before opening or reading the file on disk.
+    if if_none_match_matches(request_headers, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        let headers = response.headers_mut();
+        headers.insert(header::CACHE_CONTROL, cache_control);
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Some(value) = etag_header {
+            headers.insert(header::ETAG, value);
+        }
+        return response;
+    }
+
+    let range_decision = request_headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(|spec| parse_byte_range(spec, size));
+
+    let (status, range_slice) = match range_decision {
+        Some(RangeDecision::Satisfiable { start, end }) => {
+            (StatusCode::PARTIAL_CONTENT, Some((start, end)))
+        }
+        Some(RangeDecision::Unsatisfiable) => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            let headers = response.headers_mut();
+            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                headers.insert(header::CONTENT_RANGE, value);
+            }
+            if let Some(value) = etag_header {
+                headers.insert(header::ETAG, value);
+            }
+            return response;
+        }
+        Some(RangeDecision::Ignore) | None => (StatusCode::OK, None),
+    };
+
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(error) => return internal_error(ApplicationError::Storage(error.into())),
+    };
+
+    let (body, content_length) = if let Some((start, end)) = range_slice {
+        if let Err(error) = file.seek(SeekFrom::Start(start)).await {
+            return internal_error(ApplicationError::Storage(error.into()));
+        }
+        let len = end - start + 1;
+        let stream = ReaderStream::with_capacity(file.take(len), STREAM_CHUNK_BYTES);
+        (Body::from_stream(stream), len)
+    } else {
+        let stream = ReaderStream::with_capacity(file, STREAM_CHUNK_BYTES);
+        (Body::from_stream(stream), size)
+    };
+
+    let mut response = (status, body).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind.mime));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(value) = HeaderValue::from_str(&content_length.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    if let Some((start, end)) = range_slice {
+        if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
+            headers.insert(header::CONTENT_RANGE, value);
+        }
+    }
+    if let Some(value) = etag_header {
+        headers.insert(header::ETAG, value);
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -314,14 +406,7 @@ fn deliver(original: MediaOriginal, public: bool) -> Response {
     }
     // ponytail: an hour of caching means unpublishing can take that long to
     // reach clients and CDNs; versioned URLs or purges are the upgrade.
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(if public {
-            "public, max-age=3600"
-        } else {
-            "private, no-store"
-        }),
-    );
+    headers.insert(header::CACHE_CONTROL, cache_control);
     let ascii: String = filename
         .chars()
         .map(|character| {
@@ -347,6 +432,91 @@ fn deliver(original: MediaOriginal, public: bool) -> Response {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
     response
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RangeDecision {
+    Satisfiable { start: u64, end: u64 },
+    Unsatisfiable,
+    Ignore,
+}
+
+/// Parses a single HTTP `Range: bytes=...` header (RFC 9110 §14.1.2).
+/// Multi-range specifications and unknown units fall back to serving `200 OK`.
+fn parse_byte_range(header_value: &str, total_size: u64) -> RangeDecision {
+    let trimmed = header_value.trim();
+    let Some(unit_and_spec) = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+    else {
+        return RangeDecision::Ignore;
+    };
+    // Multi-range requests are ignored per RFC 9110 §14.2 (return full 200).
+    if unit_and_spec.contains(',') {
+        return RangeDecision::Ignore;
+    }
+    let Some((start_str, end_str)) = unit_and_spec.trim().split_once('-') else {
+        return RangeDecision::Unsatisfiable;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if total_size == 0 {
+        return RangeDecision::Unsatisfiable;
+    }
+    if start_str.is_empty() {
+        // Suffix byte range: `-<length>`
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return RangeDecision::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return RangeDecision::Unsatisfiable;
+        }
+        let start = total_size.saturating_sub(suffix);
+        return RangeDecision::Satisfiable {
+            start,
+            end: total_size - 1,
+        };
+    }
+    let Ok(start) = start_str.parse::<u64>() else {
+        return RangeDecision::Unsatisfiable;
+    };
+    if start >= total_size {
+        return RangeDecision::Unsatisfiable;
+    }
+    if end_str.is_empty() {
+        return RangeDecision::Satisfiable {
+            start,
+            end: total_size - 1,
+        };
+    }
+    let Ok(end) = end_str.parse::<u64>() else {
+        return RangeDecision::Unsatisfiable;
+    };
+    if end < start {
+        return RangeDecision::Unsatisfiable;
+    }
+    RangeDecision::Satisfiable {
+        start,
+        end: end.min(total_size - 1),
+    }
+}
+
+/// Evaluates `If-None-Match` using RFC 9110 weak comparison.
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let current = current_etag.strip_prefix("W/").unwrap_or(current_etag);
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        raw.split(',').any(|candidate| {
+            let trimmed = candidate.trim();
+            if trimmed == "*" {
+                return true;
+            }
+            let normalized = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+            normalized == current
+        })
+    })
 }
 
 /// Path to a published original, as API clients and themes link to it.
@@ -477,5 +647,142 @@ mod public_path_tests {
             public_path("abc", &pdf, None).unwrap(),
             "/media/abc/original.pdf"
         );
+    }
+
+    #[test]
+    fn byte_range_parser_handles_standard_suffix_and_invalid_ranges() {
+        use super::{parse_byte_range, RangeDecision};
+
+        assert_eq!(
+            parse_byte_range("bytes=0-3", 10),
+            RangeDecision::Satisfiable { start: 0, end: 3 }
+        );
+        assert_eq!(
+            parse_byte_range("bytes=5-999", 10),
+            RangeDecision::Satisfiable { start: 5, end: 9 }
+        );
+        assert_eq!(
+            parse_byte_range("bytes=6-", 10),
+            RangeDecision::Satisfiable { start: 6, end: 9 }
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-4", 10),
+            RangeDecision::Satisfiable { start: 6, end: 9 }
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-40", 10),
+            RangeDecision::Satisfiable { start: 0, end: 9 }
+        );
+        assert_eq!(
+            parse_byte_range("bytes=10-12", 10),
+            RangeDecision::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=5-3", 10),
+            RangeDecision::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-0", 10),
+            RangeDecision::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=0-0", 0),
+            RangeDecision::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=0-1, 2-3", 10),
+            RangeDecision::Ignore
+        );
+        assert_eq!(parse_byte_range("items=0-5", 10), RangeDecision::Ignore);
+    }
+
+    #[tokio::test]
+    async fn deliver_streams_ranges_and_short_circuits_not_modified() {
+        use application::{media::MediaKind, MediaOriginalHandle};
+        use axum::body::to_bytes;
+        use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+
+        let dir = std::env::temp_dir().join(format!("seder-media-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("sample.txt");
+        let payload = b"0123456789abcdef";
+        std::fs::write(&file_path, payload).unwrap();
+
+        let make_handle = || MediaOriginalHandle {
+            path: file_path.clone(),
+            size: payload.len() as u64,
+            etag: "\"abc123\"".to_string(),
+            kind: MediaKind::from_mime("text/plain").unwrap(),
+            filename: "sample.txt".to_string(),
+        };
+
+        // 200 OK streams the whole file with ETag and Accept-Ranges.
+        let response = super::deliver(make_handle(), true, &HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::ACCEPT_RANGES).unwrap(),
+            "bytes"
+        );
+        assert_eq!(response.headers().get(header::ETAG).unwrap(), "\"abc123\"");
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "16"
+        );
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], payload);
+
+        // 304 Not Modified matches strong or weak ETag without opening the file.
+        let mut inm = HeaderMap::new();
+        inm.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("W/\"abc123\""),
+        );
+        let mut non_existent_handle = make_handle();
+        non_existent_handle.path = dir.join("never-opened.txt");
+        let not_modified = super::deliver(non_existent_handle, true, &inm).await;
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            not_modified.headers().get(header::ETAG).unwrap(),
+            "\"abc123\""
+        );
+        let empty = to_bytes(not_modified.into_body(), 1024).await.unwrap();
+        assert!(empty.is_empty());
+
+        // 206 Partial Content serves the exact requested byte slice.
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(header::RANGE, HeaderValue::from_static("bytes=2-6"));
+        let partial = super::deliver(make_handle(), true, &range_headers).await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 2-6/16"
+        );
+        assert_eq!(partial.headers().get(header::CONTENT_LENGTH).unwrap(), "5");
+        let slice = to_bytes(partial.into_body(), 1024).await.unwrap();
+        assert_eq!(&slice[..], b"23456");
+
+        // Suffix range serves the final 4 bytes.
+        let mut suffix_headers = HeaderMap::new();
+        suffix_headers.insert(header::RANGE, HeaderValue::from_static("bytes=-4"));
+        let suffix = super::deliver(make_handle(), true, &suffix_headers).await;
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            suffix.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 12-15/16"
+        );
+        let tail = to_bytes(suffix.into_body(), 1024).await.unwrap();
+        assert_eq!(&tail[..], b"cdef");
+
+        // Unsatisfiable range returns 416 with total size in Content-Range.
+        let mut bad_range = HeaderMap::new();
+        bad_range.insert(header::RANGE, HeaderValue::from_static("bytes=100-200"));
+        let unsatisfiable = super::deliver(make_handle(), true, &bad_range).await;
+        assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            unsatisfiable.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */16"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

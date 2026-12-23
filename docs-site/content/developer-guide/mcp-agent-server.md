@@ -85,13 +85,13 @@ Resources are read-only, and are listed with `resources/list`.
 | --- | --- |
 | `seder://schema` | The content schema, without operator settings (see below). |
 | `seder://schema/{key}` | The schema of one type, without operator settings (see below). |
+| `seder://llms.txt` | The published content index, in the same form as `/llms.txt`. |
+| `seder://content/{type}/{slug_or_id}` | One record, by slug or ID. |
 
 The schema views are the same for every token, whatever its role. They leave out webhook
 secrets and target URLs, form notification recipients and webhook URLs, constants,
 permissions (including `hidden_from_public`) and preview URL templates. Field definitions
 stay. Read these settings from the server configuration, not from MCP.
-| `seder://llms.txt` | The published content index, in the same form as `/llms.txt`. |
-| `seder://content/{type}/{slug_or_id}` | One record, by slug or ID. |
 
 `resources/templates/list` returns the URI templates.
 

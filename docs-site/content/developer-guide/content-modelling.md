@@ -12,12 +12,6 @@ the search index. There is no second copy to keep in step.
 This page is the reference. For each field type, see [Field types](@/developer-guide/field-types.md).
 For rich text and tables, see [Rich text, tables and embeds](@/developer-guide/rich-text-and-embeds.md).
 
-{% notice() %}
-**Known issue.** The `locales:` section is currently rejected by the schema loader,
-so localisation cannot yet be configured from YAML. The behaviour below describes
-the intended design. See [Localisation architecture](@/developer-guide/localisation-architecture.md).
-{% end %}
-
 ## Files and imports
 
 Seder reads one root file, `SCHEMA_PATH` (default `./contenttypes.yaml`). A root
@@ -253,6 +247,13 @@ Limits of the list:
 - Published-only exports and the git mirror leave out hidden fields, including inside
   translations.
 - Signed-in readers with the MCP or REST draft views still see hidden fields, as their role allows.
+
+**`hidden_from_public` vs role field rule `hidden`:** `hidden_from_public` in YAML
+applies to anonymous public consumers (public REST/GraphQL, public search, webhooks,
+and published-only exports), while signed-in editors still see and edit those fields.
+To hide a field from specific signed-in roles across Admin, REST, GraphQL, and MCP,
+set that field to **Hidden** under **Settings → Roles & permissions** (see
+[Accounts, roles and permissions](@/user-guide/accounts-and-roles.md)).
 
 ## Constants
 
