@@ -26,7 +26,7 @@ npm packages (and their transitive ProseMirror dependencies, all MIT-licensed):
 | `@tiptap/pm` | `3.35.2` | `MIT` |
 | `@tiptap/starter-kit` | `3.35.2` | `MIT` |
 
-## Rust dependencies (452 crates)
+## Rust dependencies (494 crates)
 
 Generated from `Cargo.lock` via `cargo metadata --locked --format-version 1`.
 All crate licences are checked in CI against `deny.toml` via `cargo deny --locked check`.
@@ -43,6 +43,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `android_system_properties` | `0.1.7` | `MIT OR Apache-2.0` | <https://github.com/nical/android_system_properties> |
 | `annotate-snippets` | `0.12.18` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/annotate-snippets-rs> |
 | `anstyle` | `1.0.15` | `MIT OR Apache-2.0` | <https://github.com/rust-cli/anstyle.git> |
+| `anyhow` | `1.0.105` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/anyhow> |
 | `argon2` | `0.5.3` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/password-hashes/tree/master/argon2> |
 | `arrayvec` | `0.7.9` | `MIT OR Apache-2.0` | <https://github.com/bluss/arrayvec> |
 | `ascii_utils` | `0.9.3` | `MPL-2.0` | <https://github.com/tredoe/ascii_utils> |
@@ -91,6 +92,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `constant_time_eq` | `0.6.2` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | <https://codeberg.org/cesarb/constant_time_eq> |
 | `cookie` | `0.18.4` | `MIT OR Apache-2.0` | <https://github.com/SergioBenitez/cookie-rs> |
 | `cookie_store` | `0.22.1` | `MIT OR Apache-2.0` | <https://github.com/pfernie/cookie_store> |
+| `core-foundation` | `0.10.1` | `MIT OR Apache-2.0` | <https://github.com/servo/core-foundation-rs> |
 | `core-foundation-sys` | `0.8.7` | `MIT OR Apache-2.0` | <https://github.com/servo/core-foundation-rs> |
 | `cpubits` | `0.1.1` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/utils> |
 | `cpufeatures` | `0.2.17` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/utils> |
@@ -155,6 +157,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `form_urlencoded` | `1.2.3` | `MIT OR Apache-2.0` | <https://github.com/servo/rust-url> |
 | `futures-channel` | `0.3.33` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/futures-rs> |
 | `futures-core` | `0.3.33` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/futures-rs> |
+| `futures-executor` | `0.3.33` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/futures-rs> |
 | `futures-io` | `0.3.33` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/futures-rs> |
 | `futures-lite` | `2.6.1` | `Apache-2.0 OR MIT` | <https://github.com/smol-rs/futures-lite> |
 | `futures-macro` | `0.3.33` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/futures-rs> |
@@ -169,6 +172,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `gif` | `0.14.2` | `MIT OR Apache-2.0` | <https://github.com/image-rs/image-gif> |
 | `granit-parser` | `3.1.1` | `MIT OR Apache-2.0` | <https://github.com/bourumir-wyngs/granit-parser> |
 | `group` | `0.14.0` | `MIT/Apache-2.0` | <https://github.com/zkcrypto/group> |
+| `h2` | `0.4.21` | `MIT` | <https://github.com/hyperium/h2> |
 | `handlebars` | `6.4.3` | `MIT` | <https://github.com/sunng87/handlebars-rust> |
 | `hashbrown` | `0.12.3` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/hashbrown> |
 | `hashbrown` | `0.17.1` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/hashbrown> |
@@ -186,6 +190,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `httpdate` | `1.0.3` | `MIT OR Apache-2.0` | <https://github.com/pyfisch/httpdate> |
 | `hybrid-array` | `0.4.13` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hybrid-array> |
 | `hyper` | `1.11.0` | `MIT` | <https://github.com/hyperium/hyper> |
+| `hyper-rustls` | `0.27.11` | `Apache-2.0 OR ISC OR MIT` | <https://github.com/rustls/hyper-rustls> |
 | `hyper-util` | `0.1.20` | `MIT` | <https://github.com/hyperium/hyper-util> |
 | `iana-time-zone` | `0.1.65` | `MIT OR Apache-2.0` | <https://github.com/strawlab/iana-time-zone> |
 | `iana-time-zone-haiku` | `0.1.2` | `MIT OR Apache-2.0` | <https://github.com/strawlab/iana-time-zone> |
@@ -206,6 +211,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `indexmap` | `2.14.0` | `Apache-2.0 OR MIT` | <https://github.com/indexmap-rs/indexmap> |
 | `Inflector` | `0.11.4` | `BSD-2-Clause` | <https://github.com/whatisinternet/inflector> |
 | `inout` | `0.1.4` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/utils> |
+| `ipnet` | `2.12.3` | `MIT OR Apache-2.0` | <https://github.com/krisprice/ipnet> |
 | `itertools` | `0.14.0` | `MIT OR Apache-2.0` | <https://github.com/rust-itertools/itertools> |
 | `itoa` | `1.0.18` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/itoa> |
 | `jiff` | `0.2.46` | `Unlicense OR MIT` | <https://github.com/BurntSushi/jiff> |
@@ -218,6 +224,10 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `jiff-tzdb` | `1.0.0` | `Unlicense OR MIT` | <https://github.com/BurntSushi/jiff> |
 | `jiff-tzdb-platform` | `0.1.3` | `Unlicense OR MIT` | <https://github.com/BurntSushi/jiff> |
 | `jiff-tzdb-platform` | `1.0.0` | `Unlicense OR MIT` | <https://github.com/BurntSushi/jiff> |
+| `jni` | `0.22.5` | `MIT OR Apache-2.0` | <https://github.com/jni-rs/jni-rs> |
+| `jni-macros` | `0.22.5` | `MIT OR Apache-2.0` | <https://github.com/jni-rs/jni-rs> |
+| `jni-sys` | `0.4.1` | `MIT OR Apache-2.0` | <https://github.com/jni-rs/jni-sys> |
+| `jni-sys-macros` | `0.4.1` | `MIT OR Apache-2.0` | <https://github.com/jni-rs/jni-sys> |
 | `js-sys` | `0.3.103` | `MIT OR Apache-2.0` | <https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys> |
 | `jsonschema` | `0.67.0` | `MIT` | <https://github.com/Stranger6667/jsonschema> |
 | `jsonschema-graph` | `0.67.0` | `MIT` | <https://github.com/Stranger6667/jsonschema> |
@@ -234,6 +244,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `litrs` | `1.1.0` | `MIT OR Apache-2.0` | <https://github.com/LukasKalbertodt/litrs> |
 | `lock_api` | `0.4.14` | `MIT OR Apache-2.0` | <https://github.com/Amanieu/parking_lot> |
 | `log` | `0.4.33` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/log> |
+| `matchers` | `0.2.0` | `MIT` | <https://github.com/hawkw/matchers> |
 | `matchit` | `0.8.4` | `MIT AND BSD-3-Clause` | <https://github.com/ibraheemdev/matchit> |
 | `md-5` | `0.11.0` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |
 | `memchr` | `2.8.3` | `Unlicense OR MIT` | <https://github.com/BurntSushi/memchr> |
@@ -250,6 +261,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `nix` | `0.32.0` | `MIT` | <https://github.com/nix-rust/nix> |
 | `nohash-hasher` | `0.2.0` | `Apache-2.0 OR MIT` | <https://github.com/paritytech/nohash-hasher> |
 | `nom` | `8.0.0` | `MIT` | <https://github.com/rust-bakery/nom> |
+| `nu-ansi-term` | `0.50.3` | `MIT` | <https://github.com/nushell/nu-ansi-term> |
 | `num-bigint` | `0.4.8` | `MIT OR Apache-2.0` | <https://github.com/rust-num/num-bigint> |
 | `num-bigint-dig` | `0.8.6` | `MIT/Apache-2.0` | <https://github.com/dignifiedquire/num-bigint> |
 | `num-conv` | `0.2.2` | `MIT OR Apache-2.0` | <https://github.com/jhpratt/num-conv> |
@@ -264,6 +276,12 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | <https://github.com/matklad/once_cell> |
 | `opaque-debug` | `0.3.1` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/utils> |
 | `openidconnect` | `4.1.0` | `MIT` | <https://github.com/ramosbugs/openidconnect-rs> |
+| `openssl-probe` | `0.2.2` | `MIT OR Apache-2.0` | <https://github.com/rustls/openssl-probe> |
+| `opentelemetry` | `0.33.1` | `Apache-2.0` | <https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry> |
+| `opentelemetry-http` | `0.33.1` | `Apache-2.0` | <https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-http> |
+| `opentelemetry-otlp` | `0.33.1` | `Apache-2.0` | <https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-otlp> |
+| `opentelemetry-proto` | `0.33.1` | `Apache-2.0` | <https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-proto> |
+| `opentelemetry_sdk` | `0.33.1` | `Apache-2.0` | <https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk> |
 | `ordered-float` | `2.10.1` | `MIT` | <https://github.com/reem/rust-ordered-float> |
 | `outref` | `0.5.2` | `MIT` | <https://github.com/Nugine/outref> |
 | `p256` | `0.14.0` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/elliptic-curves> |
@@ -300,6 +318,8 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `primeorder` | `0.14.0` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/elliptic-curves> |
 | `proc-macro-crate` | `3.5.0` | `MIT OR Apache-2.0` | <https://github.com/bkchr/proc-macro-crate> |
 | `proc-macro2` | `1.0.107` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/proc-macro2> |
+| `prost` | `0.14.6` | `Apache-2.0` | <https://github.com/tokio-rs/prost> |
+| `prost-derive` | `0.14.6` | `Apache-2.0` | <https://github.com/tokio-rs/prost> |
 | `pxfm` | `0.2.1` | `BSD-3-Clause OR Apache-2.0` | <https://github.com/awxkee/pxfm> |
 | `quick-error` | `2.0.1` | `MIT/Apache-2.0` | <http://github.com/tailhook/quick-error> |
 | `quote` | `1.0.47` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/quote> |
@@ -321,6 +341,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `regex` | `1.13.2` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/regex> |
 | `regex-automata` | `0.4.19` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/regex> |
 | `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/regex> |
+| `reqwest` | `0.13.5` | `MIT OR Apache-2.0` | <https://github.com/seanmonstar/reqwest> |
 | `rfc6979` | `0.6.0` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/signatures> |
 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | <https://github.com/briansmith/ring> |
 | `rsa` | `0.9.10` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/RSA> |
@@ -329,14 +350,20 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `rustc_version` | `0.4.1` | `MIT OR Apache-2.0` | <https://github.com/djc/rustc-version-rs> |
 | `rustix` | `1.1.4` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | <https://github.com/bytecodealliance/rustix> |
 | `rustls` | `0.23.49` | `Apache-2.0 OR ISC OR MIT` | <https://github.com/rustls/rustls> |
+| `rustls-native-certs` | `0.8.5` | `Apache-2.0 OR ISC OR MIT` | <https://github.com/rustls/rustls-native-certs> |
 | `rustls-pki-types` | `1.16.0` | `MIT OR Apache-2.0` | <https://github.com/rustls/pki-types> |
+| `rustls-platform-verifier` | `0.7.1` | `MIT OR Apache-2.0` | <https://github.com/rustls/rustls-platform-verifier> |
+| `rustls-platform-verifier-android` | `0.2.0` | `MIT OR Apache-2.0` | <https://github.com/rustls/rustls-platform-verifier> |
 | `rustls-webpki` | `0.103.17` | `ISC` | <https://github.com/rustls/webpki> |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/rustversion> |
 | `ryu` | `1.0.23` | `Apache-2.0 OR BSL-1.0` | <https://github.com/dtolnay/ryu> |
+| `schannel` | `0.1.31` | `MIT` | <https://github.com/steffengy/schannel-rs> |
 | `schemars` | `0.9.0` | `MIT` | <https://github.com/GREsau/schemars> |
 | `schemars` | `1.2.3` | `MIT` | <https://github.com/GREsau/schemars> |
 | `scopeguard` | `1.2.0` | `MIT OR Apache-2.0` | <https://github.com/bluss/scopeguard> |
 | `sec1` | `0.8.1` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/formats> |
+| `security-framework` | `3.7.0` | `MIT OR Apache-2.0` | <https://github.com/kornelski/rust-security-framework> |
+| `security-framework-sys` | `2.17.0` | `MIT OR Apache-2.0` | <https://github.com/kornelski/rust-security-framework> |
 | `semver` | `1.0.28` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/semver> |
 | `serde` | `1.0.230` | `MIT OR Apache-2.0` | <https://github.com/serde-rs/serde> |
 | `serde-saphyr` | `3.1.0` | `MIT OR Apache-2.0` | <https://github.com/bourumir-wyngs/serde-saphyr> |
@@ -354,11 +381,14 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `sha1` | `0.10.7` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |
 | `sha2` | `0.11.0` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |
+| `sharded-slab` | `0.1.7` | `MIT` | <https://github.com/hawkw/sharded-slab> |
 | `shlex` | `2.0.1` | `MIT OR Apache-2.0` | <https://github.com/comex/rust-shlex> |
 | `signal-hook-registry` | `1.4.8` | `MIT OR Apache-2.0` | <https://github.com/vorner/signal-hook> |
 | `signature` | `2.2.0` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/traits/tree/master/signature> |
 | `signature` | `3.0.0` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/traits> |
 | `simd-adler32` | `0.3.10` | `MIT` | <https://github.com/mcountryman/simd-adler32> |
+| `simd_cesu8` | `1.2.1` | `Apache-2.0 OR MIT` | <https://github.com/seancroach/simd_cesu8> |
+| `simdutf8` | `0.1.5` | `MIT OR Apache-2.0` | <https://github.com/rusticstuff/simdutf8> |
 | `siphasher` | `1.0.3` | `MIT/Apache-2.0` | <https://github.com/jedisct1/rust-siphash> |
 | `slab` | `0.4.12` | `MIT` | <https://github.com/tokio-rs/slab> |
 | `smallvec` | `1.15.2` | `MIT OR Apache-2.0` | <https://github.com/servo/rust-smallvec> |
@@ -385,6 +415,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/thiserror> |
 | `thiserror-impl` | `1.0.69` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/thiserror> |
 | `thiserror-impl` | `2.0.21` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/thiserror> |
+| `thread_local` | `1.1.10` | `MIT OR Apache-2.0` | <https://github.com/Amanieu/thread_local-rs> |
 | `time` | `0.3.55` | `MIT OR Apache-2.0` | <https://github.com/time-rs/time> |
 | `time-core` | `0.1.9` | `MIT OR Apache-2.0` | <https://github.com/time-rs/time> |
 | `time-macros` | `0.2.32` | `MIT OR Apache-2.0` | <https://github.com/time-rs/time> |
@@ -406,11 +437,16 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `toml_parser` | `1.1.2+spec-1.1.0` | `MIT OR Apache-2.0` | <https://github.com/toml-rs/toml> |
 | `toml_write` | `0.1.2` | `MIT OR Apache-2.0` | <https://github.com/toml-rs/toml> |
 | `tower` | `0.5.3` | `MIT` | <https://github.com/tower-rs/tower> |
+| `tower-http` | `0.6.11` | `MIT` | <https://github.com/tower-rs/tower-http> |
 | `tower-layer` | `0.3.3` | `MIT` | <https://github.com/tower-rs/tower> |
 | `tower-service` | `0.3.3` | `MIT` | <https://github.com/tower-rs/tower> |
 | `tracing` | `0.1.44` | `MIT` | <https://github.com/tokio-rs/tracing> |
 | `tracing-attributes` | `0.1.31` | `MIT` | <https://github.com/tokio-rs/tracing> |
 | `tracing-core` | `0.1.36` | `MIT` | <https://github.com/tokio-rs/tracing> |
+| `tracing-opentelemetry` | `0.34.0` | `MIT` | <https://github.com/tokio-rs/tracing-opentelemetry> |
+| `tracing-serde` | `0.2.1` | `MIT` | <https://github.com/tokio-rs/tracing> |
+| `tracing-subscriber` | `0.3.24` | `MIT` | <https://github.com/tokio-rs/tracing> |
+| `try-lock` | `0.2.5` | `MIT` | <https://github.com/seanmonstar/try-lock> |
 | `tungstenite` | `0.29.0` | `MIT OR Apache-2.0` | <https://github.com/snapview/tungstenite-rs> |
 | `typed-path` | `0.13.0` | `MIT OR Apache-2.0` | <https://github.com/chipsenkbeil/typed-path> |
 | `typenum` | `1.20.1` | `MIT OR Apache-2.0` | <https://github.com/paholg/typenum> |
@@ -431,18 +467,23 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `utf8_iter` | `1.1.0` | `Apache-2.0 OR MIT` | <https://github.com/hsivonen/utf8_iter> |
 | `utf_types` | `1.0.0` | `Apache-2.0 OR MIT` | <https://github.com/hsivonen/utf_types> |
 | `uuid-simd` | `0.8.0` | `MIT` | <https://github.com/Nugine/simd> |
+| `valuable` | `0.1.1` | `MIT` | <https://github.com/tokio-rs/valuable> |
 | `vcpkg` | `0.2.15` | `MIT/Apache-2.0` | <https://github.com/mcgoo/vcpkg-rs> |
 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | <https://github.com/SergioBenitez/version_check> |
 | `vsimd` | `0.8.0` | `MIT` | <https://github.com/Nugine/simd> |
+| `want` | `0.3.2` | `MIT` | <https://github.com/seanmonstar/want> |
 | `wasi` | `0.11.1+wasi-snapshot-preview1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | <https://github.com/bytecodealliance/wasi> |
 | `wasi` | `0.14.7+wasi-0.2.4` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | <https://github.com/bytecodealliance/wasi-rs> |
 | `wasip2` | `1.0.4+wasi-0.2.12` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | <https://github.com/bytecodealliance/wasi-rs> |
 | `wasite` | `1.0.2` | `Apache-2.0 OR BSL-1.0 OR MIT` | <https://github.com/ardaku/wasite> |
 | `wasm-bindgen` | `0.2.126` | `MIT OR Apache-2.0` | <https://github.com/wasm-bindgen/wasm-bindgen> |
+| `wasm-bindgen-futures` | `0.4.76` | `MIT OR Apache-2.0` | <https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures> |
 | `wasm-bindgen-macro` | `0.2.126` | `MIT OR Apache-2.0` | <https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro> |
 | `wasm-bindgen-macro-support` | `0.2.126` | `MIT OR Apache-2.0` | <https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro-support> |
 | `wasm-bindgen-shared` | `0.2.126` | `MIT OR Apache-2.0` | <https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared> |
 | `web-sys` | `0.3.103` | `MIT OR Apache-2.0` | <https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys> |
+| `web-time` | `1.1.0` | `MIT OR Apache-2.0` | <https://github.com/daxpedda/web-time> |
+| `webpki-root-certs` | `1.0.12` | `CDLA-Permissive-2.0` | <https://github.com/rustls/webpki-roots> |
 | `webpki-roots` | `0.26.11` | `CDLA-Permissive-2.0` | <https://github.com/rustls/webpki-roots> |
 | `webpki-roots` | `1.0.12` | `CDLA-Permissive-2.0` | <https://github.com/rustls/webpki-roots> |
 | `weezl` | `0.1.12` | `MIT OR Apache-2.0` | <https://github.com/image-rs/weezl> |
@@ -450,6 +491,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `windows-core` | `0.62.2` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
 | `windows-implement` | `0.60.2` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
 | `windows-interface` | `0.59.3` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-link` | `0.100.0` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
 | `windows-link` | `0.2.1` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
 | `windows-result` | `0.4.1` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
 | `windows-strings` | `0.5.1` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |

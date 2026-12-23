@@ -483,6 +483,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             crate::limits::Limits::from_env(),
             crate::limits::enforce,
         ))
+        .layer(middleware::from_fn_with_state(
+            crate::metrics::global_metrics(),
+            crate::telemetry::http_observability_layer,
+        ))
 }
 
 async fn actor_name(state: &AppState, session: &AuthenticatedSession) -> String {
@@ -498,7 +502,7 @@ async fn actor_name(state: &AppState, session: &AuthenticatedSession) -> String 
 }
 
 fn internal_error(error: impl std::fmt::Display) -> Response {
-    eprintln!("request failed: {error}");
+    tracing::error!(error = %error, "Admin request failed");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 

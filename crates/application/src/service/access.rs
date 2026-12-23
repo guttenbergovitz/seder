@@ -19,9 +19,11 @@ impl ContentService {
             Ok(None) => {}
             // A failed lookup must not widen access to the fallback defaults.
             Err(error) => {
-                eprintln!(
-                    "role policy lookup failed for '{}' on '{record_type}': {error}",
-                    role.as_str()
+                tracing::error!(
+                    role = role.as_str(),
+                    record_type = record_type,
+                    error = %error,
+                    "Role policy lookup failed; denying access"
                 );
                 return TypePolicy::deny_all();
             }

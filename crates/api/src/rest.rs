@@ -285,6 +285,7 @@ pub(super) async fn claim_idempotency(
 }
 
 pub(super) fn replayed_json_response(status: StatusCode, body: String) -> Response {
+    crate::metrics::global_metrics().record_idempotency_replay();
     let content_type = if status.is_client_error() || status.is_server_error() {
         HeaderValue::from_static("application/problem+json")
     } else {
@@ -305,7 +306,7 @@ pub(super) async fn release_idempotency(state: &AppState, scope_key: &str, claim
         .release_idempotency_key(scope_key, claim_token)
         .await
     {
-        eprintln!("Warning: failed to release idempotency key: {error}");
+        tracing::warn!(error = %error, "Failed to release idempotency key");
     }
 }
 
@@ -322,7 +323,7 @@ pub(super) async fn complete_idempotency(
         .complete_idempotency_key(scope_key, claim_token, status.as_u16(), response_body)
         .await
     {
-        eprintln!("Warning: failed to update cached idempotency response: {error}");
+        tracing::warn!(error = %error, "Failed to update cached idempotency response");
     }
 }
 
@@ -330,7 +331,7 @@ pub(super) async fn complete_idempotency(
 /// Problem Details response instead of masking serialisation failures with an empty body.
 pub(super) fn serialize_json_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Box<Response>> {
     serde_json::to_vec(value).map_err(|error| {
-        eprintln!("REST JSON serialisation error: {error}");
+        tracing::error!(error = %error, "REST JSON serialisation failed");
         Box::new(problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Internal server error",
@@ -344,7 +345,7 @@ pub(super) fn serialize_json_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Box
 /// response instead of masking serialisation failures with an empty string.
 pub(super) fn serialize_json_string<T: Serialize>(value: &T) -> Result<String, Box<Response>> {
     serde_json::to_string(value).map_err(|error| {
-        eprintln!("REST JSON serialisation error: {error}");
+        tracing::error!(error = %error, "REST JSON serialisation failed");
         Box::new(problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Internal server error",
@@ -490,7 +491,7 @@ fn map_app_error(error: ApplicationError) -> Response {
             None,
         ),
         ApplicationError::Storage(error) => {
-            eprintln!("REST storage error: {error}");
+            tracing::error!(error = %error, "REST storage error");
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error",
@@ -526,7 +527,7 @@ async fn authenticate_bearer(state: &AppState, headers: &HeaderMap) -> Result<Us
             None,
         ))),
         Err(error) => {
-            eprintln!("REST auth error: {error}");
+            tracing::error!(error = %error, "REST bearer authentication lookup failed");
             Err(Box::new(problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error",

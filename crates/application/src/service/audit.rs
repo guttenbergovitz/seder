@@ -58,12 +58,12 @@ impl ContentService {
         ) {
             Ok(event) => event,
             Err(error) => {
-                eprintln!("Warning: audit event not recorded: {error}");
+                tracing::warn!(error = %error, "Audit event could not be built");
                 return;
             }
         };
         if let Err(error) = self.repository.append_audit_event(&event).await {
-            eprintln!("Warning: audit event {} not recorded: {error}", event.id);
+            tracing::warn!(event_id = %event.id, error = %error, "Audit event could not be recorded");
         }
     }
 

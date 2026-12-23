@@ -150,6 +150,24 @@ settings panel is locked to the environment.
 | `AI_MODEL` | provider default | Model name. |
 | `AI_API_KEY` | unset | Provider key. Optional for a local Ollama. It is never sent to the browser. |
 
+## Observability and OpenTelemetry
+
+See [Observability and OpenTelemetry](@/developer-guide/observability.md) for the
+full metric catalogue and collector setup.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LOG_FORMAT` | `text` | Server log output format on `stderr`: `text` or `json`. |
+| `RUST_LOG` | `seder=info,application=info,storage=info,warn` | `tracing` log level filter. |
+| `METRICS_ENABLED` | `0` | Set `1`/`true` to expose Prometheus/OpenMetrics at `GET /metrics` on the main server. Off by default. |
+| `METRICS_BEARER_TOKEN` | unset | Static Bearer token required on `GET /metrics` (checked in constant time). |
+| `METRICS_BIND` | unset | Dedicated internal `host:port` listener serving only `/metrics` and `/health` (for example `127.0.0.1:9090`). |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Base OTLP/HTTP endpoint (for example `http://127.0.0.1:4318`). Setting this enables OpenTelemetry trace and metric export. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | unset | Signal-specific OTLP/HTTP endpoints overriding the base URL. |
+| `OTEL_SERVICE_NAME` | `seder` | Service name attached to OpenTelemetry spans and metrics. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | unset | Comma-separated `key=value` headers sent to the OTLP collector. |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Parent-based trace sampling ratio between `0.0` and `1.0`. |
+
 ## Command-line subcommands
 
 The `seder` binary runs the server and a set of operational commands. All of

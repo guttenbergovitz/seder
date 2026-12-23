@@ -146,7 +146,7 @@ impl ContentService {
         }
         if let (true, Some(store), Some(kind)) = (purged, &self.media, media_kind) {
             if let Err(error) = store.purge(id, kind).await {
-                eprintln!("failed to purge media variants of {id}: {error}");
+                tracing::warn!(media_id = %id, error = %error, "Failed to purge media variants");
             }
         }
         Ok(purged)

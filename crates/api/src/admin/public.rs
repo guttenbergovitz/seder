@@ -111,9 +111,10 @@ pub(super) async fn render_template(
             EMBEDDED_DEFAULT_TEMPLATE.to_owned()
         }
         Err(error) => {
-            eprintln!(
-                "failed to read template {}: {error}",
-                state.template_path.display()
+            tracing::error!(
+                template_path = %state.template_path.display(),
+                error = %error,
+                "Failed to read public HTML template"
             );
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
@@ -125,7 +126,7 @@ pub(super) async fn render_template(
     {
         Ok(html) => Html(html).into_response(),
         Err(error) => {
-            eprintln!("failed to render template: {error}");
+            tracing::error!(error = %error, "Failed to render public HTML template");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
