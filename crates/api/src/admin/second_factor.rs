@@ -416,7 +416,7 @@ pub(super) async fn confirm(
         Err(error) => return internal_error(error),
     };
     match repository
-        .confirm_totp(&session.user_id, step, &digests)
+        .confirm_totp(&session.user_id, &record.secret, step, &digests)
         .await
     {
         Ok(true) => {
@@ -526,7 +526,7 @@ mod flow_tests {
         let (shown, digests) = totp::recovery_codes().unwrap();
         let confirmed_at_step = auth::now_unix() / 30 - 5;
         assert!(repository
-            .confirm_totp(&user.id, confirmed_at_step, &digests)
+            .confirm_totp(&user.id, &sealed, confirmed_at_step, &digests)
             .await
             .unwrap());
         (router, repository, secret, shown)

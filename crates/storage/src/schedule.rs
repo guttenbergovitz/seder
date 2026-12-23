@@ -36,7 +36,7 @@ pub struct DuePublication {
 pub(crate) const COLUMNS: [(&str, &str); 5] = [
     ("publish_at", "BIGINT"),
     ("unpublish_at", "BIGINT"),
-    ("scheduled_revision", "INTEGER"),
+    ("scheduled_revision", "BIGINT"),
     ("schedule_version", "BIGINT NOT NULL DEFAULT 0"),
     ("schedule_error", "TEXT"),
 ];

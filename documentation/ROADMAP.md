@@ -316,6 +316,20 @@ are implemented.
   (`seder-4os.8`); removed public `ContentService::repository()` enforced by
   `crates/api/tests/architecture.rs` (`seder-4os.10`, `.11`); and embedded the
   default public HTML template fallback for standalone binaries (`seder-5lw`).
+- **Implemented (Storage & Multi-Instance Closure, Perf & Admin Table Fix — Epic 5 `seder-l58`, Epic 4 tail `seder-9nx.22`/`.25`, `seder-a7k`, `seder-1l3`):**
+  switched `create_draft` slug disambiguation and uniqueness checks to indexed
+  `slug_claims` lookups eliminating O(N²) slowdowns (`seder-a7k`); fixed Admin
+  collection table flex truncation preventing Status badge overlap (`seder-1l3`);
+  purged legacy operator secrets from stored checkpoints even on refused startup
+  (`seder-9nx.22`) and added parent-directory `fsync` + byte-check TOCTOU guard
+  to schema editor saves (`seder-9nx.25`); guarded `list_trashed` against
+  malformed `deleted_at` values (`seder-l58.10`); upgraded PostgreSQL revision
+  columns to `BIGINT` with deterministic `COLLATE "C"` ordering (`seder-l58.11`);
+  narrowed PostgreSQL singleton/hierarchy locks to per-type advisory xact locks
+  (`seder-l58.14`); bound `confirm_totp` to the verified pending secret
+  (`seder-l58.20`); added configurable retention sweeps for expired sessions,
+  revoked API tokens, and audit events (`seder-l58.18`); and documented the
+  explicit SQLite single-writer WAL model (`seder-l58.15`).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 

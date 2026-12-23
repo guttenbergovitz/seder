@@ -90,6 +90,18 @@ The complete variable reference is in
 | `PREVIEW_TTL_SECONDS` | `900` | Token lifetime, clamped to 60 to 86 400 seconds. |
 | `PREVIEW_URL_TEMPLATE` | unset | Fallback preview URL for content types without `preview_url`. Placeholders: `{token}`, `{type}`, `{id}`, `{slug}`, `{locale}`. |
 
+## Retention
+
+Expired browser sessions are purged automatically every hour (active sessions
+are never removed). The remaining retention windows are configurable:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TRASH_RETENTION_DAYS` | unset | Automatically purge trashed records after this many days. Unset keeps trashed records until purged by hand. |
+| `IDEMPOTENCY_RETENTION_SECS` | `86400` | Age (seconds) after which completed REST `Idempotency-Key` rows are purged hourly (`0` disables). |
+| `REVOKED_TOKEN_RETENTION_DAYS` | `30` | Age (days) after which revoked personal API tokens are purged hourly (`0` disables; active tokens are never purged). |
+| `AUDIT_RETENTION_DAYS` | `0` | Optional age (days) after which old `audit_events` rows are purged hourly (`0` retains indefinitely). |
+
 ## Mail (forms)
 
 | Variable | Default | Purpose |

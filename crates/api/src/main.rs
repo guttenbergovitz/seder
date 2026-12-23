@@ -878,15 +878,45 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(86_400);
-    if idempotency_retention_secs > 0 {
+    // REVOKED_TOKEN_RETENTION_DAYS purges revoked API tokens older than N days
+    // (default 30; 0 disables). Active tokens are never purged (`seder-l58.18`).
+    let revoked_token_retention_days: u64 = env::var("REVOKED_TOKEN_RETENTION_DAYS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(30);
+    // AUDIT_RETENTION_DAYS optionally purges audit events older than N days
+    // (default 0 = retain indefinitely, `seder-l58.18`).
+    let audit_retention_days: u64 = env::var("AUDIT_RETENTION_DAYS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    {
         let service = Arc::clone(&app_state.service);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                 if let Ok(now) = publication_clock() {
-                    let cutoff = now.saturating_sub(idempotency_retention_secs as i64);
-                    if let Err(error) = service.purge_expired_idempotency_keys(cutoff).await {
-                        eprintln!("Idempotency key retention: {error}");
+                    if let Err(error) = service.purge_expired_sessions(now).await {
+                        eprintln!("Session retention: {error}");
+                    }
+                    if idempotency_retention_secs > 0 {
+                        let cutoff = now.saturating_sub(idempotency_retention_secs as i64);
+                        if let Err(error) = service.purge_expired_idempotency_keys(cutoff).await {
+                            eprintln!("Idempotency key retention: {error}");
+                        }
+                    }
+                    if revoked_token_retention_days > 0 {
+                        let cutoff =
+                            now.saturating_sub((revoked_token_retention_days as i64) * 86_400);
+                        if let Err(error) = service.purge_revoked_api_tokens(cutoff).await {
+                            eprintln!("API token retention: {error}");
+                        }
+                    }
+                    if audit_retention_days > 0 {
+                        let cutoff = now.saturating_sub((audit_retention_days as i64) * 86_400);
+                        if let Err(error) = service.purge_audit_events(cutoff).await {
+                            eprintln!("Audit retention: {error}");
+                        }
                     }
                 }
             }

@@ -326,6 +326,7 @@ async fn save(
     evaluation: &schema_change::Evaluation,
 ) -> Result<(), BoxError> {
     let staged = path.with_file_name(format!(".seder-schema-{}.tmp", random_token()?));
+    let original_bytes = fs::read(path)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -335,14 +336,31 @@ async fn save(
         file.set_permissions(fs::metadata(path)?.permissions())?;
         file.write_all(candidate.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         evaluation.record(repository).await?;
         let publish_file = || -> Result<(), BoxError> {
-            if editor.snapshot(&state.content_registry)?.version() != disk_version {
+            // Re-check both the schema tree version and the exact target bytes right before
+            // the atomic rename to close the save TOCTOU window (`seder-9nx.25`).
+            if editor.snapshot(&state.content_registry)?.version() != disk_version
+                || fs::read(path)? != original_bytes
+            {
                 return Err(
                     "The file changed during the save. Reload Settings and try again.".into(),
                 );
             }
             fs::rename(&staged, path)?;
+            // Fsync the parent directory entry so a power loss right after rename cannot
+            // drop the directory update (`seder-9nx.25`).
+            if let Some(parent) = path.parent() {
+                let dir_path = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                if let Ok(dir) = fs::File::open(dir_path) {
+                    dir.sync_all()?;
+                }
+            }
             Ok(())
         };
         if let Err(error) = publish_file() {

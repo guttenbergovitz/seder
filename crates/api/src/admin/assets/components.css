@@ -995,12 +995,20 @@
   background: var(--surface-raised);
 }
 .ui-bulk-bar[hidden] { display: none; }
-.ui-bulk-select-all,
-.record-title-cell {
+.ui-bulk-select-all {
   display: inline-flex;
   align-items: center;
   gap: var(--space-3);
   min-width: 0;
+}
+.record-title-cell {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 .ui-bulk-select-all input,
 .record-title-cell input[type='checkbox'] {

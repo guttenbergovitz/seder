@@ -234,6 +234,25 @@ impl crate::WebhookAndFormRepository for SqliteRepository {
         ?.map_err(Into::into)
     }
 
+    async fn purge_audit_events(&self, before_unix: i64) -> StorageResult<usize> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let deleted = conn.execute(
+                "DELETE FROM audit_events
+                 WHERE timestamp != ''
+                   AND timestamp NOT GLOB '*[^0-9]*'
+                   AND CAST(timestamp AS INTEGER) < ?1",
+                params![before_unix],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted)
+        })
+        .await?
+        .map_err(Into::into)
+    }
+
     async fn create_form_submission(
         &self,
         submission: &crate::FormSubmission,

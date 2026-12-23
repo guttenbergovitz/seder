@@ -1245,6 +1245,14 @@ h3 {
   text-transform: uppercase;
 }
 
+.record-table th:nth-child(2) {
+  width: 170px;
+}
+
+.record-table th:nth-child(3) {
+  width: 185px;
+}
+
 .record-table th:last-child {
   width: 115px;
   text-align: right;
@@ -1254,6 +1262,10 @@ h3 {
   padding: 17px 22px;
   border-top: 1px solid var(--border);
   vertical-align: middle;
+}
+
+.record-table td:first-child {
+  overflow: hidden;
 }
 
 .record-table tbody tr:first-child td {
@@ -1268,7 +1280,15 @@ h3 {
   display: flex;
   align-items: center;
   gap: 13px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
+}
+
+.record-title > span:last-child {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .record-icon {
@@ -1306,7 +1326,7 @@ h3 {
 
 .record-title small {
   display: block;
-  max-width: 340px;
+  max-width: 100%;
   margin-top: 4px;
   overflow: hidden;
   text-overflow: ellipsis;

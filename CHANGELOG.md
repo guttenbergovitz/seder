@@ -6,6 +6,25 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- Configurable background retention sweeps for expired browser sessions (hourly automatic), revoked personal API tokens (`REVOKED_TOKEN_RETENTION_DAYS`, default `30`, `0` disables), and optional audit event retention (`AUDIT_RETENTION_DAYS`, default `0` = retain indefinitely); active sessions and unrevoked tokens are never removed (`seder-l58.18`).
+- Documented Seder's explicit SQLite single-writer WAL model vs PostgreSQL multi-instance guidance in `docs-site/content/developer-guide/deployment.md` (`seder-l58.15`).
+
+### Changed
+
+- PostgreSQL revision columns (`records.revision`, `published_revision`, `scheduled_revision`, `record_revisions.revision`, `record_reviews.revision`, `record_revision_references.revision`) are now `BIGINT` (with idempotent startup `ALTER COLUMN` upgrade from `INTEGER`), and PostgreSQL text/ID ordering uses `COLLATE "C"` so sorting (`Zebra`/`abc`/`ąbc`) matches SQLite identically (`seder-l58.11`).
+- Narrowed PostgreSQL singleton and taxonomy hierarchy write locks from table-wide `LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE` to per-type / per-vocabulary transaction-scoped advisory locks (`pg_advisory_xact_lock`) so unrelated collections never serialise (`seder-l58.14`).
+- `confirm_totp` now binds confirmation to the verified pending secret (`WHERE user_id = ? AND confirmed = FALSE AND secret = ?`), refusing confirmation if another session rotated the pending secret in between (`seder-l58.20`).
+- Schema editor saves (`POST /admin/settings/schema`) now verify target file bytes before atomic rename and `fsync` the parent directory entry afterwards (`seder-9nx.25`).
+
+### Fixed
+
+- `ContentService::create_draft` and `update_draft` now check and disambiguate slugs via indexed `slug_claims` lookups (`find_record_ids_by_slug_claim`) instead of full collection scans, eliminating quadratic slowdowns on large collections (`seder-a7k`).
+- Fixed Admin collection table flex truncation so long record titles ellipsis cleanly instead of overlapping Status badges (`seder-1l3`).
+- `list_trashed` on SQLite and PostgreSQL now guards `deleted_at` numeric sorting against malformed values so non-numeric strings never raise PostgreSQL `22P02` errors or block Trash purge (`seder-l58.10`).
+- Legacy operator secrets in stored `schema_definition`/`schema_forms` checkpoints are now purged on startup even when schema validation stops with `NeedsAcknowledgement` or `Refuse` (`seder-9nx.22`).
+
 ## [0.53.0] - 2026-12-23
 
 ### Added
