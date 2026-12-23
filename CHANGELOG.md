@@ -6,6 +6,15 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-24
+
+### Added
+
+- Native SSG integrations with incremental builds (ADR 0097, `seder-dof`):
+  - `seder pull --url <url> --target zola|hugo --out <dir>` HTTP-only incremental sync subcommand consuming `GET /api/v1/manifest` with `If-None-Match` (`304 Not Modified`), `content_hash` diffs, cross-type `references` cascade invalidation, atomic Zola (`+++` TOML + non-destructive `_index.md`) and Hugo (`---` YAML) Markdown rendering, tracked-only stale deletion, `--dry-run`, and `--json`.
+  - Zero-dependency, strict TypeScript (zero `any`) Astro 5+ Content Layer loader under `integrations/astro/` (`@seder-cms/astro-loader`), verified in CI with `tsc --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess` and `node --test`.
+  - Developer handbook guide (`docs-site/content/developer-guide/ssg-integrations.md`) and CLI reference for `seder pull`.
+
 ## [0.56.0] - 2026-12-23
 
 ### Added

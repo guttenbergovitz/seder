@@ -107,6 +107,18 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.57.0
+
+Minor release adding native incremental static site generator integrations (ADR 0097)
+with zero breaking changes:
+
+- **`seder pull` for Zola and Hugo:** run `seder pull --url <url> --target zola|hugo --out ./content`
+  in CI or locally to pull only changed records (plus dependent records via manifest
+  `references`) with `304 Not Modified` short-circuiting and tracked-only cleanup.
+- **Astro 5+ Content Layer loader:** use `@seder-cms/astro-loader` in
+  `integrations/astro/` for zero-dependency, strict TypeScript incremental collection
+  loading paired with `seder codegen ts`.
+
 ## Upgrading to 0.56.0
 
 Minor release strengthening HTTP and API specification compliance without breaking

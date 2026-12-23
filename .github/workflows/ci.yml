@@ -52,6 +52,9 @@ jobs:
       - name: Type-check generated TypeScript SDK (tsc --strict)
         working-directory: crates/api/frontend
         run: npm run check:codegen-ts
+      - name: Type-check and test Astro Content Loader
+        working-directory: integrations/astro
+        run: npm run typecheck && npm run test
       - name: Install Chromium
         working-directory: crates/api/frontend
         run: npm exec -- playwright install --with-deps chromium
