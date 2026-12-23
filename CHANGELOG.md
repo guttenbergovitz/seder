@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-23
+
 ### Added
 
 - Single-flight crop source generation (`MediaStore::ensure_cropped_source`) and periodic crop-cache size enforcement (`MEDIA_CROP_CACHE_MAX_BYTES`, default 256 MiB, `seder-k9s.3`).

@@ -107,6 +107,26 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.54.0
+
+Minor release delivering storage/PostgreSQL parity and background retention (Epic 5)
+plus media streaming, pure-Rust YAML migration, Docker/release hardening, and
+documentation alignment (Epic 8). Check these before you upgrade:
+
+- **PostgreSQL `BIGINT` revisions & `COLLATE "C"` ordering:** on first start, PostgreSQL
+  automatically widens revision columns from `INTEGER` to `BIGINT` (`ALTER COLUMN`) and
+  applies `COLLATE "C"` sorting so text ordering matches SQLite.
+- **Background retention sweeps:** expired browser sessions are purged automatically
+  every hour; revoked API tokens default to 30-day retention (`REVOKED_TOKEN_RETENTION_DAYS`,
+  set `0` to disable) and audit events remain retained indefinitely unless
+  `AUDIT_RETENTION_DAYS` is set.
+- **Stricter S3 & Office checks:** `MEDIA_S3_FORCE_PATH_STYLE` now rejects non-boolean
+  values (use `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`), and Office uploads with
+  embedded OLE/ActiveX parts or non-hyperlink external `.rels` targets are refused.
+- **Non-root Docker image:** `docker/Dockerfile` now runs as unprivileged `USER seder`
+  with `/data` owned by `seder`. If you mount a host directory at `/data`, ensure the
+  container user can write to it.
+
 ## Upgrading to 0.53.0
 
 Minor release delivering scheduler/webhook/form hardening (Epic 3), scale and query

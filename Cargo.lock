@@ -106,7 +106,7 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "api"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "aes-gcm",
  "application",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "application"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
@@ -3094,7 +3094,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "schema"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "deunicode",
  "indexmap 2.14.0",
@@ -3465,7 +3465,7 @@ checksum = "d7beae5182595e9a8b683fa98c4317f956c9a2dec3b9716990d20023cc60c766"
 
 [[package]]
 name = "storage"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",
