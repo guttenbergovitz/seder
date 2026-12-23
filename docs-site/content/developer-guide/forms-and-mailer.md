@@ -21,6 +21,7 @@ forms:
     confirmation: Thank you. We will reply within two working days.
     honeypot: website
     webhook_url: https://hooks.example.com/seder-contact
+    webhook_secret: ${CONTACT_WEBHOOK_SECRET}
     notify:
       to: [team@example.com, triage@example.com]
       subject: "New enquiry from {{ name }}"
@@ -52,6 +53,7 @@ Form definitions reject unknown keys at startup, as content types do.
 | `retention_days` | unset | Recorded in the schema for your own retention policy. Seder does not delete submissions by itself. |
 | `inbox_roles` | editors and administrators | Role slugs that may read and export this form's submissions in the admin inbox. Administrators always may. Viewers are excluded unless listed. Each slug must be lowercase letters, digits, `-` or `_`. The form is hidden from the menu of any role not listed. Startup warns about a slug that matches no role. |
 | `webhook_url` | unset | Receives a JSON `POST` for each valid submission. |
+| `webhook_secret` | unset | Optional HMAC-SHA256 signing secret (literal or `${ENV_VAR}`) for `webhook_url`, sending `X-Seder-Signature` and `X-Seder-Signature-V2`. |
 | `notify` | unset | E-mail settings, below. |
 | `fields` | required | The fields, using the standard [field types](@/developer-guide/field-types.md). |
 
@@ -134,20 +136,20 @@ When `webhook_url` is set, Seder posts this JSON to it for each valid submission
 
 ```json
 {
+  "event_id": "4e81d0a29f6c47b1a0c58e3b7d1f2a90",
   "event": "form.submitted",
   "form": "contact",
   "submission": {
     "id": "0194f1c2-…",
-    "submitted_at": "2026-12-16T14:30:00Z",
+    "submitted_at": "2026-12-23T14:30:00Z",
     "data": { "name": "Ada Lovelace", "email": "ada@example.com", "topic": "general", "message": "Hello from the website." }
   }
 }
 ```
 
-Form webhooks are one-way notifications. They have no signature header, so
-protect the endpoint with an unguessable path, or check the source address at your
-proxy. Content lifecycle webhooks are different: they are signed. See
-[Content modelling](@/developer-guide/webhooks.md).
+Set `webhook_secret` (literal or `${ENV_VAR}`) to sign form webhooks with the same
+`X-Seder-Signature`, `X-Seder-Timestamp`, and `X-Seder-Signature-V2` headers used by
+content lifecycle webhooks. See [Webhooks](@/developer-guide/webhooks.md).
 
 ## The Admin Forms Inbox
 

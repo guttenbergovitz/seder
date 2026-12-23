@@ -736,6 +736,16 @@ impl WebhookAndFormRepository for FaultyRepository {
         self.inner.save_webhook_delivery(delivery).await
     }
 
+    async fn complete_webhook_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+        expected_lease: i64,
+    ) -> StorageResult<bool> {
+        self.inner
+            .complete_webhook_delivery(delivery, expected_lease)
+            .await
+    }
+
     async fn recent_webhook_deliveries(&self, limit: i64) -> StorageResult<Vec<WebhookDelivery>> {
         self.inner.recent_webhook_deliveries(limit).await
     }

@@ -2288,11 +2288,11 @@ webhooks:
         .save_translation(&article.id, "pl", json!({"title": "Cześć"}))
         .await
         .unwrap();
-    let due = |event: &'static str| {
+    let queued = |event: &'static str| {
         let repository = Arc::clone(&repository);
         async move {
             repository
-                .due_webhook_deliveries(crate::webhooks::unix_now() + 3_600, 50)
+                .recent_webhook_deliveries(50)
                 .await
                 .unwrap()
                 .into_iter()
@@ -2305,7 +2305,7 @@ webhooks:
         .publish_translation(&article.id, "pl")
         .await
         .unwrap());
-    let published = due("translation.published").await;
+    let published = queued("translation.published").await;
     assert_eq!(published.len(), 1, "one delivery per publish");
     assert!(
         published[0].body.contains("Cześć") && published[0].body.contains("\"locale\":\"pl\""),
@@ -2322,17 +2322,24 @@ webhooks:
         .unpublish_translation(&article.id, "pl")
         .await
         .unwrap());
-    let withdrawn = due("translation.unpublished").await;
+    let withdrawn = queued("translation.unpublished").await;
     assert_eq!(withdrawn.len(), 1);
     assert!(withdrawn[0].body.contains("Cześć"), "{}", withdrawn[0].body);
     assert!(!withdrawn[0].body.contains("Nowy szkic"));
+    // Per-record FIFO ordering holds `translation.unpublished` behind pending `translation.published`.
+    let due_now = repository
+        .due_webhook_deliveries(crate::webhooks::unix_now() + 3_600, 50)
+        .await
+        .unwrap();
+    assert!(due_now.iter().any(|d| d.event == "translation.published"));
+    assert!(!due_now.iter().any(|d| d.event == "translation.unpublished"));
 
     // Withdrawing nothing queues nothing.
     assert!(!service
         .unpublish_translation(&article.id, "pl")
         .await
         .unwrap());
-    assert_eq!(due("translation.unpublished").await.len(), 1);
+    assert_eq!(queued("translation.unpublished").await.len(), 1);
 }
 
 #[tokio::test]
@@ -5138,4 +5145,168 @@ collections:
         2,
         "null filter must match both explicit null and missing field"
     );
+}
+
+#[tokio::test]
+async fn epic3_scheduler_rejection_audit_duplicate_translation_and_media_webhook() {
+    let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    workflow: approval
+    localisation:
+      mode: document
+    fields:
+      title: { type: text, required: true }
+      slug: { type: slug, required: true }
+webhooks:
+  - name: site_hook
+    url: https://hooks.example.test/all
+    events: [record.published, translation.published]
+    secret: test-secret
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let media_dir = std::env::temp_dir().join(format!("seder-epic3-media-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&media_dir);
+    let service = ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository) as Arc<dyn Repository>,
+    )
+    .with_media_store(crate::media::MediaStore::new(&media_dir, 1024 * 1024));
+
+    // 1. Scheduler batch with one unapproved record (permanent rejection) and one approved
+    // record: both are processed, healthy record publishes, rejected record logs an audit row.
+    let unapproved = service
+        .create_draft("articles", json!({ "title": "Blocked", "slug": "blocked" }))
+        .await
+        .unwrap();
+    let approved = service
+        .create_draft(
+            "articles",
+            json!({ "title": "Approved", "slug": "approved" }),
+        )
+        .await
+        .unwrap();
+    // Approve both records to schedule them, then withdraw approval on the first so it hits
+    // a permanent `ReviewRequired` rejection at apply time while the second still publishes.
+    for rec in [&unapproved, &approved] {
+        service.request_review(&rec.id, "alice").await.unwrap();
+        service
+            .decide_review(&rec.id, crate::ReviewDecision::Approve, "bob", None)
+            .await
+            .unwrap();
+        service
+            .change_schedule(
+                &rec.id,
+                storage::ScheduleChange {
+                    version: 0,
+                    revision: rec.revision,
+                    publish_at: Some(100),
+                    unpublish_at: None,
+                },
+                50,
+            )
+            .await
+            .unwrap();
+    }
+    repository
+        .set_review_state(
+            &storage::ReviewState {
+                record_id: unapproved.id.clone(),
+                revision: unapproved.revision,
+                status: storage::ReviewStatus::InReview,
+                requested_by: Some("alice".into()),
+                decided_by: None,
+                note: None,
+                updated_at: "60".into(),
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    service.apply_due_schedules(200).await.unwrap();
+    assert!(service.public_record(&approved.id).await.unwrap().is_some());
+    assert!(service
+        .public_record(&unapproved.id)
+        .await
+        .unwrap()
+        .is_none());
+    let audits = repository.list_audit_events(20, 0).await.unwrap();
+    assert!(
+        audits.iter().any(|e| e.action == "scheduled.rejected"
+            && e.actor_username == "scheduler"
+            && e.resource_id == unapproved.id),
+        "permanent schedule rejection must write scheduled.rejected audit row: {audits:?}"
+    );
+
+    // 2. Republishing an already-live translation revision must not enqueue a duplicate webhook.
+    service
+        .save_translation(
+            &approved.id,
+            "pl",
+            json!({ "title": "Zatwierdzony", "slug": "zatwierdzony" }),
+        )
+        .await
+        .unwrap();
+    service.request_review(&approved.id, "alice").await.unwrap();
+    service
+        .decide_review(&approved.id, crate::ReviewDecision::Approve, "bob", None)
+        .await
+        .unwrap();
+    assert!(service
+        .publish_translation(&approved.id, "pl")
+        .await
+        .unwrap());
+    let before_dup = repository
+        .recent_webhook_deliveries(50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.event == "translation.published")
+        .count();
+    assert_eq!(before_dup, 1);
+    assert!(service
+        .publish_translation(&approved.id, "pl")
+        .await
+        .unwrap());
+    let after_dup = repository
+        .recent_webhook_deliveries(50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.event == "translation.published")
+        .count();
+    assert_eq!(
+        after_dup, 1,
+        "republishing unchanged translation revision must not enqueue duplicate webhook"
+    );
+
+    // 3. Uploading media publishes through the transactional outbox so matching webhooks fire.
+    let uploaded = service
+        .upload_media("hello.txt", b"hello world")
+        .await
+        .unwrap();
+    let media_hooks: Vec<_> = repository
+        .recent_webhook_deliveries(50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.subject.as_deref() == Some(uploaded.id.as_str()))
+        .collect();
+    assert_eq!(
+        media_hooks.len(),
+        1,
+        "media upload publication must enqueue matching record.published webhook"
+    );
+    let _ = std::fs::remove_dir_all(&media_dir);
 }

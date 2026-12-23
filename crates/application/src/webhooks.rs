@@ -67,6 +67,47 @@ pub fn resolve_secret(raw: Option<&str>) -> Option<String> {
     }
 }
 
+/// Validates that every configured webhook and form `webhook_secret` resolves to a non-empty
+/// value (refusing unset `${ENV_VAR}` references as a startup configuration error).
+pub fn validate_secrets(registry: &schema::Registry) -> Result<(), String> {
+    for webhook in &registry.webhooks {
+        if let Some(raw) = webhook.secret.as_deref().filter(|s| !s.trim().is_empty()) {
+            if resolve_secret(Some(raw)).is_none() {
+                return Err(format!(
+                    "webhook '{}' secret '{}' does not resolve to a non-empty value",
+                    webhook.name, raw
+                ));
+            }
+        }
+    }
+    for (form_key, form) in &registry.forms {
+        if let Some(raw) = form
+            .webhook_secret
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if resolve_secret(Some(raw)).is_none() {
+                return Err(format!(
+                    "form '{}' webhook_secret '{}' does not resolve to a non-empty value",
+                    form_key, raw
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn generate_event_id() -> String {
+    let mut bytes = [0_u8; 16];
+    let _ = getrandom::fill(&mut bytes);
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Formats the current UTC wall-clock time as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
 fn now_rfc3339() -> String {
     let secs = SystemTime::now()
@@ -91,12 +132,15 @@ fn now_rfc3339() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// Builds the ADR 0018 JSON payload for a content lifecycle event.
+/// Builds the ADR 0018 JSON payload for a content lifecycle event, including a unique
+/// `event_id` and the record `revision` for receiver deduplication and ordering.
 pub fn build_payload(event: WebhookEvent, record: &Record) -> Value {
     let mut payload = json!({
+        "event_id": generate_event_id(),
         "event": event.as_str(),
         "type": record.record_type,
         "id": record.id,
+        "revision": record.revision,
         "timestamp": now_rfc3339(),
         "data": record.data,
     });
@@ -188,13 +232,48 @@ async fn send_form_email(body: &str) -> Result<(), String> {
         .map(|_| ())
 }
 
-/// The durable row for a form submission posted to an endpoint.
+/// The durable row for a form submission posted to an endpoint (unsigned helper).
 pub fn form_webhook_delivery(
     url: &str,
     form_key: &str,
     submission: &crate::FormSubmission,
 ) -> storage::WebhookDelivery {
+    build_form_webhook_delivery(url, None, form_key, submission)
+}
+
+/// The durable row for a form submission posted to an endpoint, signed with `webhook_secret`
+/// (literal or `${ENV_VAR}`) when configured.
+pub fn form_webhook_delivery_signed(
+    url: &str,
+    raw_secret: Option<&str>,
+    form_key: &str,
+    submission: &crate::FormSubmission,
+) -> Result<storage::WebhookDelivery, String> {
+    let secret = match (raw_secret, resolve_secret(raw_secret)) {
+        (Some(raw), None) if !raw.trim().is_empty() => {
+            return Err(format!(
+                "form '{}' webhook_secret '{}' does not resolve to a non-empty value",
+                form_key, raw
+            ));
+        }
+        (_, resolved) => resolved,
+    };
+    Ok(build_form_webhook_delivery(
+        url,
+        secret.as_deref(),
+        form_key,
+        submission,
+    ))
+}
+
+fn build_form_webhook_delivery(
+    url: &str,
+    secret: Option<&str>,
+    form_key: &str,
+    submission: &crate::FormSubmission,
+) -> storage::WebhookDelivery {
     let body = serde_json::json!({
+        "event_id": generate_event_id(),
         "event": "form.submitted",
         "form": form_key,
         "submission": {
@@ -202,18 +281,21 @@ pub fn form_webhook_delivery(
             "submitted_at": submission.submitted_at,
             "data": submission.data,
         }
-    });
+    })
+    .to_string();
     let now = unix_now();
+    let signature = secret.map(|key| sign_payload(key, body.as_bytes()));
+    let signature_v2 = secret.map(|key| sign_payload(key, format!("{now}.{body}").as_bytes()));
     storage::WebhookDelivery {
         subject: Some(submission.id.clone()),
         id: 0,
         webhook: format!("form:{form_key}"),
         url: url.to_string(),
         event: "form.submitted".to_string(),
-        body: body.to_string(),
-        signature: None,
-        signature_v2: None,
-        signed_at: None,
+        body,
+        signature,
+        signature_v2,
+        signed_at: secret.map(|_| now),
         status: "pending".to_string(),
         attempts: 0,
         last_error: None,
@@ -223,22 +305,28 @@ pub fn form_webhook_delivery(
     }
 }
 
-/// Every delivery a form submission queues: its endpoint and its notification email,
-/// when each is configured. They are stored with the submission, in one transaction.
+/// Every delivery a form submission queues: its endpoint (signed when `webhook_secret` is
+/// configured) and its notification email (only when SMTP and recipients are configured).
+/// They are stored with the submission, in one transaction.
 pub fn form_submission_deliveries(
     form_key: &str,
     form: &schema::FormDefinition,
     submission: &crate::FormSubmission,
-    email_configured: bool,
-) -> Vec<storage::WebhookDelivery> {
+    email_deliverable: bool,
+) -> Result<Vec<storage::WebhookDelivery>, String> {
     let mut deliveries = Vec::new();
     if let Some(url) = &form.webhook_url {
-        deliveries.push(form_webhook_delivery(url, form_key, submission));
+        deliveries.push(form_webhook_delivery_signed(
+            url,
+            form.webhook_secret.as_deref(),
+            form_key,
+            submission,
+        )?);
     }
-    if email_configured {
+    if email_deliverable {
         deliveries.push(form_email_delivery(form_key, form, submission));
     }
-    deliveries
+    Ok(deliveries)
 }
 
 pub fn unix_now() -> i64 {
@@ -415,18 +503,18 @@ pub fn deliveries(
     let now = unix_now();
     let mut rows = Vec::with_capacity(matching.len());
     for webhook in &matching {
-        // A configured secret that does not resolve (unset `${VAR}`) must not turn
-        // into an unsigned delivery: skip this endpoint and report it.
+        // A configured secret that does not resolve (unset `${VAR}`) is a configuration
+        // error and must never turn into an unsigned delivery or be silently dropped.
         let secret = match (
             webhook.secret.as_deref(),
             resolve_secret(webhook.secret.as_deref()),
         ) {
             (Some(raw), None) if !raw.trim().is_empty() => {
-                eprintln!(
-                    "Webhook '{}' not delivered: its secret '{}' does not resolve to a value.",
+                return Err(format!(
+                    "webhook '{}' secret '{}' does not resolve to a non-empty value",
                     webhook.name, raw
-                );
-                continue;
+                )
+                .into());
             }
             (_, resolved) => resolved,
         };
@@ -438,7 +526,7 @@ pub fn deliveries(
             .as_deref()
             .map(|key| sign_payload(key, format!("{now}.{body}").as_bytes()));
         rows.push(storage::WebhookDelivery {
-            subject: None,
+            subject: Some(record.id.clone()),
             id: 0,
             webhook: webhook.name.clone(),
             url: webhook.url.clone(),
@@ -466,11 +554,11 @@ pub async fn process_due(
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
     let now = unix_now();
     let due = repository.due_webhook_deliveries(now, limit).await?;
-    let attempted = due.len();
+    let mut attempted = 0usize;
     for mut delivery in due {
-        // Claim before sending. A worker that dies mid-send leaves the lease to expire,
-        // so the delivery is retried later rather than lost; a second worker that finds
-        // the claim taken skips it.
+        // Claim before sending: `claim_webhook_delivery` atomically increments `attempts`
+        // and moves `next_attempt_at` to `lease_until`. A worker that crashes mid-send
+        // leaves the attempt counted and the lease to expire so retries stay bounded.
         let lease_until = now + DELIVERY_LEASE_SECS;
         if !repository
             .claim_webhook_delivery(delivery.id, delivery.next_attempt_at, lease_until)
@@ -478,7 +566,26 @@ pub async fn process_due(
         {
             continue;
         }
+        delivery.attempts += 1;
         delivery.next_attempt_at = lease_until;
+
+        // If previous mid-flight crashes already exhausted all attempts, mark failed cleanly.
+        if delivery.attempts > MAX_ATTEMPTS {
+            delivery.status = "failed".to_string();
+            delivery.attempts = MAX_ATTEMPTS;
+            delivery.updated_at = unix_now();
+            delivery.last_error = Some(
+                delivery
+                    .last_error
+                    .unwrap_or_else(|| "delivery exhausted attempts across worker crashes".into()),
+            );
+            let _ = repository
+                .complete_webhook_delivery(&delivery, lease_until)
+                .await?;
+            continue;
+        }
+
+        attempted += 1;
         let delivery_id = delivery.id;
         let url = delivery.url.clone();
         let event = delivery.event.clone();
@@ -499,9 +606,8 @@ pub async fn process_due(
             .await
             .map_err(|e| format!("webhook task join error: {e}"))?
         };
-        let now = unix_now();
-        delivery.attempts += 1;
-        delivery.updated_at = now;
+        let finished_at = unix_now();
+        delivery.updated_at = finished_at;
         match outcome {
             Ok(()) => {
                 delivery.status = "delivered".to_string();
@@ -513,11 +619,15 @@ pub async fn process_due(
                     delivery.status = "failed".to_string();
                 } else {
                     let wait = BACKOFF_SECS[(delivery.attempts - 1) as usize];
-                    delivery.next_attempt_at = now + wait;
+                    delivery.next_attempt_at = finished_at + wait;
                 }
             }
         }
-        repository.save_webhook_delivery(&delivery).await?;
+        // CAS against our acquired lease so a slow worker whose lease expired cannot
+        // overwrite a newer worker's delivery state.
+        let _ = repository
+            .complete_webhook_delivery(&delivery, lease_until)
+            .await?;
     }
     Ok(attempted)
 }
@@ -568,10 +678,73 @@ mod tests {
         assert_eq!(payload["event"], "record.published");
         assert_eq!(payload["type"], "articles");
         assert_eq!(payload["id"], "rec-1");
+        assert_eq!(payload["revision"], 2);
+        assert!(payload["event_id"]
+            .as_str()
+            .is_some_and(|id| id.len() == 32));
         assert_eq!(payload["data"]["title"], "Hello");
         assert!(payload["timestamp"]
             .as_str()
             .is_some_and(|ts| ts.ends_with('Z') && ts.len() == 20));
+    }
+
+    #[test]
+    fn validate_secrets_refuses_unresolved_env_vars_and_form_webhooks_sign_payloads() {
+        let bad_registry = schema::Registry::from_yaml(
+            r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text }
+webhooks:
+  - name: deploy
+    url: https://hooks.example.test/deploy
+    events: [record.published]
+    secret: "${SEDER_TEST_UNSET_SECRET_XYZ}"
+"#,
+        )
+        .unwrap();
+        assert!(validate_secrets(&bad_registry).is_err());
+
+        let bad_form = schema::Registry::from_yaml(
+            r#"
+forms:
+  contact:
+    name: Contact
+    webhook_url: https://hooks.example.test/form
+    webhook_secret: "${SEDER_TEST_UNSET_FORM_SECRET_XYZ}"
+    fields:
+      email: { type: email }
+"#,
+        )
+        .unwrap();
+        assert!(validate_secrets(&bad_form).is_err());
+
+        let submission = crate::FormSubmission {
+            id: "sub-42".into(),
+            form_key: "contact".into(),
+            data: json!({ "email": "ada@example.test" }),
+            status: "unread".into(),
+            submitted_at: "1700000000".into(),
+            ip_hash: None,
+        };
+        let signed = form_webhook_delivery_signed(
+            "https://hooks.example.test/form",
+            Some("form-signing-secret"),
+            "contact",
+            &submission,
+        )
+        .unwrap();
+        assert_eq!(
+            signed.signature.as_deref(),
+            Some(sign_payload("form-signing-secret", signed.body.as_bytes()).as_str())
+        );
+        assert!(signed.signature_v2.is_some());
+        assert!(signed.signed_at.is_some());
+        let parsed: Value = serde_json::from_str(&signed.body).unwrap();
+        assert!(parsed["event_id"].as_str().is_some_and(|s| s.len() == 32));
     }
 
     #[test]

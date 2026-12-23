@@ -44,11 +44,19 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
         let client = self.pool.get().await?;
         let rows = client
             .query(
-                "SELECT id, webhook, url, event, body, signature, status, attempts, last_error,
-                        next_attempt_at, created_at, updated_at, subject, signature_v2, signed_at
-                   FROM webhook_deliveries
-                  WHERE status = 'pending' AND next_attempt_at <= $1
-                  ORDER BY next_attempt_at, id
+                "SELECT d.id, d.webhook, d.url, d.event, d.body, d.signature, d.status, d.attempts,
+                        d.last_error, d.next_attempt_at, d.created_at, d.updated_at, d.subject,
+                        d.signature_v2, d.signed_at
+                   FROM webhook_deliveries d
+                  WHERE d.status = 'pending' AND d.next_attempt_at <= $1
+                    AND (d.subject IS NULL OR NOT EXISTS (
+                        SELECT 1 FROM webhook_deliveries earlier
+                         WHERE earlier.webhook = d.webhook
+                           AND earlier.subject = d.subject
+                           AND earlier.status = 'pending'
+                           AND earlier.id < d.id
+                    ))
+                  ORDER BY d.next_attempt_at, d.id
                   LIMIT $2",
                 &[&now, &limit],
             )
@@ -77,6 +85,32 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
         Ok(())
     }
 
+    async fn complete_webhook_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+        expected_lease: i64,
+    ) -> StorageResult<bool> {
+        let client = self.pool.get().await?;
+        let changed = client
+            .execute(
+                "UPDATE webhook_deliveries
+                    SET status = $1, attempts = $2, last_error = $3,
+                        next_attempt_at = $4, updated_at = $5
+                  WHERE id = $6 AND next_attempt_at = $7 AND status = 'pending'",
+                &[
+                    &delivery.status,
+                    &delivery.attempts,
+                    &delivery.last_error,
+                    &delivery.next_attempt_at,
+                    &delivery.updated_at,
+                    &delivery.id,
+                    &expected_lease,
+                ],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
     async fn claim_webhook_delivery(
         &self,
         id: i64,
@@ -86,7 +120,8 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
         let client = self.pool.get().await?;
         let changed = client
             .execute(
-                "UPDATE webhook_deliveries SET next_attempt_at = $3
+                "UPDATE webhook_deliveries
+                    SET next_attempt_at = $3, attempts = attempts + 1
                   WHERE id = $1 AND next_attempt_at = $2 AND status = 'pending'",
                 &[&id, &expected_next_attempt_at, &lease_until],
             )

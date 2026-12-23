@@ -118,15 +118,16 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.52.0`)
+## Verification baseline (`v0.52.0` + Epic 3)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (582 passing tests across the workspace, 50 ignored
+  `cargo test --workspace --locked` (584 passing tests across the workspace, 50 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
   0 orphans). Verified locally on macOS with live PostgreSQL (45 `storage` + 1 `application`
-  pushdown + 1 `api` `seder verify --json` = 47 passing PostgreSQL tests) and Chromium
-  Playwright (40 passing browser tests).
+  pushdown + 1 `api` `seder verify --json` = 47 passing PostgreSQL tests); Chromium
+  Playwright (40 passing browser tests) was last verified on `v0.52.0` (Epic 3 changes are
+  backend and documentation only).
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
   `#[allow]` remains. `task lint:ratchet` reports `missing_docs` and pedantic debt (beads
