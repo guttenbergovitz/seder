@@ -107,6 +107,29 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.53.0
+
+Minor release delivering scheduler/webhook/form hardening (Epic 3), scale and query
+optimisations, SQLite/PostgreSQL search diacritic parity, clean `ContentService`
+boundaries (Epic 7), and standalone binary default HTML template embedding. Check these
+before you upgrade:
+
+- **Unresolved webhook secrets now stop startup:** every `${ENV_VAR}` placeholder in
+  content `webhooks:` or form `webhook_secret` is validated at server startup and enqueue
+  time instead of being silently skipped. Make sure every referenced environment variable
+  is set before starting `0.53.0`.
+- **Automatic search index and slug-lookup upgrades:** on first start, SQLite recreates
+  `records_fts` with `title_folded`/`body_folded` columns and both backends add
+  `idx_slug_claims_lookup` on `slug_claims`; startup `reindex_search` rebuilds the folded
+  search index automatically (SQLite and PostgreSQL now fold diacritics — including Polish
+  `ł`/`Ł`, `đ`/`Đ`, `ø`/`Ø`, and `ß` → `ss` — identically).
+- **Optional HMAC-SHA256 form webhook signing:** add `webhook_secret` to any form in
+  `contenttypes.yaml` to sign outbound form deliveries with `X-Seder-Signature`,
+  `X-Seder-Timestamp`, and `X-Seder-Signature-V2`.
+- **Standalone binary HTML fallback:** `themes/default/templates/record.html` is now
+  embedded in the `seder` binary as a fallback when running without a `themes/` directory
+  on disk.
+
 ## Upgrading to 0.52.0
 
 Minor release delivering the Content Engineering guarantees contract (ADR 0093),

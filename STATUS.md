@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-23
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.52.0
+**Release:** 0.53.0
 
 ## Verified implementation
 
@@ -118,7 +118,7 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.52.0` + Epics 3 & 7)
+## Verification baseline (`v0.53.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
