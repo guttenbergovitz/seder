@@ -66,7 +66,7 @@ component catalogue (`/design-system`).
 
 ### APIs, forms, and access control
 
-- **Headless APIs:** REST `/api/v1` (ADR 0069, with RFC 9110 `ETag` / `304 Not Modified` and `Cache-Control`, `/api/v1/openapi.json`, `seder codegen ts`, bounded `?expand=` under ADR 0082, opt-in `CORS_ALLOWED_ORIGINS`, and YAML content lifecycle `webhooks:` under ADR 0018), GraphQL `/graphql` (ADR 0058),
+- **Headless APIs:** REST `/api/v1` (ADRs 0069, 0094, 0095, with RFC 9110 body-hash `ETag` / `304 Not Modified`, `Cache-Control`, persisted `Idempotency-Key` on SQLite and PostgreSQL, `/api/v1/openapi.json`, `/api/v1/schema.json`, `/api/v1/manifest` incremental SSG build manifest, `seder codegen ts|openapi|json-schema|config-schema|graphql`, bounded `?expand=` under ADR 0082, opt-in `CORS_ALLOWED_ORIGINS`, and YAML content lifecycle `webhooks:` under ADR 0018), GraphQL `/graphql` (ADR 0058, with `extensions.code`, `listDocumentsPage`/`searchDocumentsPage`, and batched `assets`/publication preloading),
   native Streamable HTTP MCP `/mcp` (ADR 0077), LLM-friendly delivery
   (`/llms.txt`, `/llms-full.txt`, `Accept: text/markdown` / `?format=markdown`,
   and MCP Resources `seder://llms.txt` & `seder://content/{type}/{slug_or_id}`
@@ -119,7 +119,7 @@ component catalogue (`/design-system`).
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (544 passing tests across the workspace, 44 ignored
+  `cargo test --workspace --locked` (546 passing tests across the workspace, 44 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
   0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 40 passing
   tests). The Playwright suite was not run for this backend/API-only wave.

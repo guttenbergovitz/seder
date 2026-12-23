@@ -934,6 +934,89 @@ pub fn generate_openapi(registry: &Registry) -> Value {
             }
         }),
     );
+    schemas.insert(
+        "SederManifestReference".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "type": { "type": "string" },
+                "id": { "type": "string" }
+            },
+            "required": ["type", "id"]
+        }),
+    );
+    schemas.insert(
+        "SederManifestItem".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "type": { "type": "string" },
+                "slug": { "type": ["string", "null"] },
+                "locale": { "type": ["string", "null"] },
+                "resolved_locale": { "type": ["string", "null"] },
+                "revision": { "type": "integer", "minimum": 1 },
+                "updated_at": { "type": "string" },
+                "content_hash": { "type": "string" },
+                "references": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/SederManifestReference" }
+                }
+            },
+            "required": ["id", "type", "revision", "updated_at", "content_hash", "references"]
+        }),
+    );
+    schemas.insert(
+        "SederManifest".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "schema_version": { "type": "string" },
+                "items": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/SederManifestItem" }
+                }
+            },
+            "required": ["schema_version", "items"]
+        }),
+    );
+    paths.insert(
+        "/api/v1/schema.json".into(),
+        json!({
+            "get": {
+                "summary": "Standalone JSON Schema Draft 2020-12 for the active content model and forms",
+                "responses": {
+                    "200": { "description": "JSON Schema Draft 2020-12 document" },
+                    "304": { "description": "Not Modified (matching If-None-Match ETag)" }
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/v1/manifest".into(),
+        json!({
+            "get": {
+                "summary": "Incremental build manifest of published records with content hashes and dependency references",
+                "parameters": [
+                    { "name": "type", "in": "query", "schema": { "type": "string" } },
+                    locale_param
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Published content manifest",
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/SederManifest" }
+                            }
+                        }
+                    },
+                    "304": { "description": "Not Modified (matching If-None-Match ETag)" },
+                    "400": { "description": "Bad Request", "content": problem_content },
+                    "404": { "description": "Unknown content type", "content": problem_content }
+                }
+            }
+        }),
+    );
     paths.insert(
         "/api/v1/audit".into(),
         json!({
@@ -1193,12 +1276,315 @@ pub fn generate_typescript(registry: &Registry) -> String {
     out
 }
 
-/// Runs `seder codegen ts|openapi [--out <path>] [--schema <path>] [--force]`.
+/// Rewrites JSON Pointer `$ref` prefixes (e.g. `#/components/schemas/` -> `#/$defs/`) so
+/// OpenAPI 3.1 and standalone JSON Schema Draft 2020-12 share one schema generator.
+fn rewrite_schema_refs(value: Value, from_prefix: &str, to_prefix: &str) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    if k == "$ref" {
+                        if let Value::String(s) = v {
+                            if let Some(rest) = s.strip_prefix(from_prefix) {
+                                return (k, Value::String(format!("{to_prefix}{rest}")));
+                            }
+                            return (k, Value::String(s));
+                        }
+                    }
+                    (k, rewrite_schema_refs(v, from_prefix, to_prefix))
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| rewrite_schema_refs(item, from_prefix, to_prefix))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Generates a standalone JSON Schema Draft 2020-12 document describing every content
+/// type and form in `registry` (ADR 0095).
+pub fn generate_json_schema(registry: &Registry) -> Value {
+    let openapi = generate_openapi(registry);
+    let defs = openapi
+        .get("components")
+        .and_then(|c| c.get("schemas"))
+        .cloned()
+        .map(|schemas| rewrite_schema_refs(schemas, "#/components/schemas/", "#/$defs/"))
+        .unwrap_or_else(|| Value::Object(Map::new()));
+
+    let record_refs: Vec<Value> = registry
+        .all_types()
+        .map(|(key, _)| json!({ "$ref": format!("#/$defs/{}Record", pascal_case(key)) }))
+        .collect();
+
+    let mut root = Map::new();
+    root.insert(
+        "$schema".into(),
+        Value::String("https://json-schema.org/draft/2020-12/schema".into()),
+    );
+    root.insert(
+        "$id".into(),
+        Value::String("https://seder.cms/schemas/content-model.json".into()),
+    );
+    root.insert(
+        "title".into(),
+        Value::String("Seder CMS Content Model".into()),
+    );
+    root.insert(
+        "description".into(),
+        Value::String(
+            "Standalone JSON Schema Draft 2020-12 generated from contenttypes.yaml (ADR 0095)."
+                .into(),
+        ),
+    );
+    if !record_refs.is_empty() {
+        root.insert("oneOf".into(), Value::Array(record_refs));
+    }
+    root.insert("$defs".into(), defs);
+    Value::Object(root)
+}
+
+/// Generates a JSON Schema Draft 2020-12 describing Seder's `contenttypes.yaml` schema
+/// format for IDE autocompletion and offline CI validation (ADR 0095).
+pub fn generate_config_schema() -> Value {
+    let field_types = [
+        "text",
+        "textarea",
+        "richtext",
+        "slug",
+        "date",
+        "datetime",
+        "email",
+        "url",
+        "number",
+        "select",
+        "integer",
+        "boolean",
+        "set",
+        "collection",
+        "block",
+        "relation",
+        "file",
+        "image",
+        "table",
+        "video",
+        "json",
+        "location",
+    ];
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://seder.cms/schemas/contenttypes-config.json",
+        "title": "Seder CMS contenttypes.yaml Schema",
+        "description": "JSON Schema Draft 2020-12 for validating and editing Seder CMS YAML content models (ADR 0095).",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "imports": {
+                "type": "array",
+                "description": "Relative YAML files imported into this schema (ADR 0064).",
+                "items": { "type": "string", "minLength": 1 }
+            },
+            "locales": { "$ref": "#/$defs/LocalesConfig" },
+            "collections": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/RecordType" }
+            },
+            "singletons": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/RecordType" }
+            },
+            "taxonomies": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/RecordType" }
+            },
+            "components": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/RecordType" }
+            },
+            "forms": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/FormDefinition" }
+            },
+            "webhooks": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/WebhookDefinition" }
+            }
+        },
+        "$defs": {
+            "LocalesConfig": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["default", "supported"],
+                "properties": {
+                    "default": { "type": "string", "minLength": 1 },
+                    "supported": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string", "minLength": 1 }
+                    },
+                    "fallbacks": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "array",
+                            "items": { "type": "string", "minLength": 1 }
+                        }
+                    }
+                }
+            },
+            "LocalisationPolicy": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mode": { "type": "string", "enum": ["shared", "fields", "document"] },
+                    "fallback": { "type": "string", "enum": ["none", "default", "chain"] },
+                    "public_fallback": { "type": "string", "enum": ["none", "default", "chain"] }
+                }
+            },
+            "RecordType": {
+                "type": "object",
+                "required": ["name", "fields"],
+                "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "singular_name": { "type": "string" },
+                    "label": { "type": "string" },
+                    "seo": { "type": ["boolean", "object"] },
+                    "hierarchical": { "type": "boolean" },
+                    "preview_url": { "type": "string" },
+                    "localisation": { "$ref": "#/$defs/LocalisationPolicy" },
+                    "workflow": {
+                        "type": "object",
+                        "properties": {
+                            "require_approval": { "type": "boolean" },
+                            "publish_on_approve": { "type": "boolean" }
+                        }
+                    },
+                    "permissions": {
+                        "type": "object",
+                        "properties": {
+                            "hidden_from_public": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            }
+                        }
+                    },
+                    "constants": {
+                        "type": "object",
+                        "additionalProperties": true
+                    },
+                    "admin": {
+                        "type": "object",
+                        "additionalProperties": true
+                    },
+                    "fields": {
+                        "type": "object",
+                        "additionalProperties": { "$ref": "#/$defs/Field" }
+                    }
+                }
+            },
+            "Field": {
+                "type": "object",
+                "required": ["type"],
+                "properties": {
+                    "type": { "type": "string", "enum": field_types },
+                    "required": { "type": "boolean" },
+                    "localized": { "type": "boolean" },
+                    "searchable": { "type": "boolean" },
+                    "fallback": { "type": "string" },
+                    "max_length": { "type": "integer", "minimum": 1 },
+                    "min": { "type": "number" },
+                    "max": { "type": "number" },
+                    "default": {},
+                    "uses": { "type": "string" },
+                    "options": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "multiple": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "to": { "type": "string" },
+                    "filter": { "type": "object", "additionalProperties": true },
+                    "accept": { "type": "array", "items": { "type": "string" } },
+                    "fields": {
+                        "type": "object",
+                        "additionalProperties": { "$ref": "#/$defs/Field" }
+                    },
+                    "blocks": {
+                        "type": "object",
+                        "additionalProperties": { "type": "object" }
+                    },
+                    "shape": { "type": "string", "enum": ["object", "array", "any"] },
+                    "write": { "type": "string", "enum": ["api", "all"] },
+                    "max_bytes": { "type": "integer", "minimum": 1 },
+                    "max_depth": { "type": "integer", "minimum": 1 },
+                    "admin": { "type": "object", "additionalProperties": true }
+                }
+            },
+            "FormDefinition": {
+                "type": "object",
+                "required": ["name", "fields"],
+                "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "description": { "type": "string" },
+                    "honeypot": { "type": "string" },
+                    "notify": { "type": "object", "additionalProperties": true },
+                    "webhook": { "type": "object", "additionalProperties": true },
+                    "inbox_roles": { "type": "array", "items": { "type": "string" } },
+                    "fields": {
+                        "type": "object",
+                        "additionalProperties": { "$ref": "#/$defs/Field" }
+                    }
+                }
+            },
+            "WebhookDefinition": {
+                "type": "object",
+                "required": ["name", "url", "events"],
+                "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "url": { "type": "string", "format": "uri" },
+                    "secret": { "type": "string" },
+                    "events": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "record.published",
+                                "record.unpublished",
+                                "record.deleted",
+                                "translation.published",
+                                "translation.unpublished",
+                                "review.requested",
+                                "review.approved",
+                                "review.rejected"
+                            ]
+                        }
+                    },
+                    "types": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }
+    })
+}
+
+/// Generates the deterministic GraphQL Schema Definition Language (SDL) without opening
+/// a database (ADR 0095).
+pub fn generate_graphql_sdl() -> String {
+    let mut sdl = crate::graphql::limited_schema_builder().finish().sdl();
+    if !sdl.ends_with('\n') {
+        sdl.push('\n');
+    }
+    sdl
+}
+
+/// Runs `seder codegen ts|openapi|json-schema|config-schema|graphql [--out <path>] [--schema <path>] [--force]`.
 pub fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let target = args
-        .get(2)
-        .map(String::as_str)
-        .ok_or("usage: seder codegen ts|openapi [--out <path>] [--schema <path>] [--force]")?;
+    let target = args.get(2).map(String::as_str).ok_or(
+        "usage: seder codegen ts|openapi|json-schema|config-schema|graphql [--out <path>] [--schema <path>] [--force]",
+    )?;
     let mut out_path: Option<std::path::PathBuf> = None;
     let mut force = false;
     let mut schema_path =
@@ -1221,13 +1607,25 @@ pub fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
         }
         idx += 1;
     }
-    let loaded = crate::schema_files::load(std::path::Path::new(&schema_path), None)?;
     let rendered = match target {
-        "ts" | "typescript" => generate_typescript(&loaded.registry),
-        "openapi" => serde_json::to_string_pretty(&generate_openapi(&loaded.registry))? + "\n",
+        "config-schema" => serde_json::to_string_pretty(&generate_config_schema())? + "\n",
+        "graphql" | "gql" => generate_graphql_sdl(),
+        "ts" | "typescript" | "openapi" | "json-schema" => {
+            let loaded = crate::schema_files::load(std::path::Path::new(&schema_path), None)?;
+            match target {
+                "ts" | "typescript" => generate_typescript(&loaded.registry),
+                "openapi" => {
+                    serde_json::to_string_pretty(&generate_openapi(&loaded.registry))? + "\n"
+                }
+                "json-schema" => {
+                    serde_json::to_string_pretty(&generate_json_schema(&loaded.registry))? + "\n"
+                }
+                _ => unreachable!(),
+            }
+        }
         other => {
             return Err(format!(
-                "unsupported codegen target '{other}' (expected 'ts' or 'openapi')"
+                "unsupported codegen target '{other}' (expected 'ts', 'openapi', 'json-schema', 'config-schema', or 'graphql')"
             )
             .into())
         }
@@ -1325,6 +1723,40 @@ forms:
         assert!(ts.contains("export interface SederContentMap"));
         assert!(ts.contains("export interface ContactFormSubmission"));
         assert!(!ts.contains(": any"));
+    }
+
+    #[test]
+    fn json_schema_config_schema_and_graphql_sdl_are_valid_and_deterministic() {
+        let registry = sample_registry();
+        let json_schema = generate_json_schema(&registry);
+        assert_eq!(
+            json_schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert!(json_schema["$defs"]["ArticlesData"].is_object());
+        assert!(json_schema["$defs"]["ArticlesRecord"].is_object());
+        assert!(json_schema["$defs"]["ContactFormSubmission"].is_object());
+        // Refs inside standalone JSON Schema must point at `$defs`, never OpenAPI components.
+        let rendered = serde_json::to_string(&json_schema).unwrap();
+        assert!(!rendered.contains("#/components/schemas/"));
+        assert!(rendered.contains("#/$defs/SederSeoValue"));
+
+        let config_schema = generate_config_schema();
+        assert_eq!(
+            config_schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        let field_enum = config_schema["$defs"]["Field"]["properties"]["type"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(field_enum.len(), 22);
+
+        let sdl_a = generate_graphql_sdl();
+        let sdl_b = generate_graphql_sdl();
+        assert_eq!(sdl_a, sdl_b, "GraphQL SDL export must be deterministic");
+        assert!(sdl_a.contains("type QueryRoot"));
+        assert!(sdl_a.contains("listDocumentsPage"));
+        assert!(sdl_a.contains("searchDocumentsPage"));
     }
 }
 

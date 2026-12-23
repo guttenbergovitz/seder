@@ -14,7 +14,7 @@ seder migrate [--dir <d>] [--dry-run] [--backup <path>]  Run ordered YAML data m
 seder schema-plan                     Compare the schema with stored data
 seder verify [--json]                 Verify records, slugs, relations, media and search index
 seder content export|import           Export or import canonical content files
-seder codegen ts|openapi              Generate TypeScript types or an OpenAPI 3.1 document
+seder codegen ts|openapi|json-schema|config-schema|graphql  Generate types, schemas, or GraphQL SDL
 seder backup <out.db> [--force]       Take a consistent SQLite backup
 seder roles export|import             Export or import custom roles and permissions
 seder reset-admin <username>          Reset or promote an administrator
@@ -142,15 +142,22 @@ keeps the ID it had in the export; a repeated or non-portable ID is refused. A f
 ```sh
 seder codegen ts --out ./types.d.ts
 seder codegen openapi --out ./openapi.json
+seder codegen json-schema --out ./content-model.schema.json
+seder codegen config-schema --out ./contenttypes.schema.json
+seder codegen graphql --out ./schema.graphql
 ```
 
 | Command | Output |
 | --- | --- |
-| `ts` | TypeScript declarations for each record type. |
-| `openapi` | An OpenAPI 3.1 document. See [REST API: OpenAPI](@/developer-guide/rest-api.md#openapi) for its coverage. |
+| `ts` | Strict TypeScript declarations (no `any`) for each record type and form. |
+| `openapi` | OpenAPI 3.1.0 specification covering every `/api/v1` route. See [REST API: OpenAPI](@/developer-guide/rest-api.md#openapi). |
+| `json-schema` | Standalone JSON Schema Draft 2020-12 (`$defs`) for content models and forms (also served at `GET /api/v1/schema.json`). |
+| `config-schema` | JSON Schema Draft 2020-12 for validating and autocompleting `contenttypes.yaml` in editors and CI (no schema file required). |
+| `graphql` | Deterministic GraphQL SDL (`.graphql`) exported without opening a database. |
 
-Both accept `--out <path>`, `--schema <path>` and `--force`. `--out` refuses an existing file
-unless `--force` is given. Without `--schema`, `SCHEMA_PATH` is used.
+All targets accept `--out <path>` and `--force`; schema-derived targets (`ts`, `openapi`,
+`json-schema`) also accept `--schema <path>` (defaulting to `SCHEMA_PATH`). `--out` refuses
+an existing file unless `--force` is given.
 
 ## `seder backup`
 
