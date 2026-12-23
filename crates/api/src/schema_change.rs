@@ -438,6 +438,7 @@ pub fn report(plan: &Plan) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use storage::prelude::*;
     use storage::{sqlite::SqliteRepository, CreateRecord, UpdateRecord};
 
     const BASE: &str = r#"

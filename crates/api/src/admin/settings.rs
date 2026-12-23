@@ -447,6 +447,7 @@ mod tests {
         http::{header, Request},
         Router,
     };
+    use storage::prelude::*;
     use storage::sqlite::SqliteRepository;
     use tower::ServiceExt;
 

@@ -128,7 +128,7 @@ pub(super) async fn welcome_page(
 pub(super) async fn dashboard(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
-) -> Html<String> {
+) -> Response {
     struct CollectionSummary<'a> {
         key: &'a str,
         name: &'a str,
@@ -154,23 +154,25 @@ pub(super) async fn dashboard(
             continue;
         }
         // ponytail: scans up to 200 drafts per collection for dashboard metrics; an aggregate repository query is the upgrade.
-        let records: Vec<_> = state
-            .service
-            .draft_records(key, 200, 0)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|record| {
-                policy.allows_record(
-                    Action::Read,
-                    Some(&session.user_id),
-                    record.created_by.as_deref(),
-                )
-            })
-            .map(|record| policy.filter_read_record(record))
-            .collect();
+        let records: Vec<_> = match state.service.draft_records(key, 200, 0).await {
+            Ok(records) => records,
+            Err(error) => return internal_error(error),
+        }
+        .into_iter()
+        .filter(|record| {
+            policy.allows_record(
+                Action::Read,
+                Some(&session.user_id),
+                record.created_by.as_deref(),
+            )
+        })
+        .map(|record| policy.filter_read_record(record))
+        .collect();
         let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
-        let pub_map = state.service.publication(&ids).await.unwrap_or_default();
+        let pub_map = match state.service.publication(&ids).await {
+            Ok(map) => map,
+            Err(error) => return internal_error(error),
+        };
         let mut col_published = 0usize;
         for rec in records {
             let publication = pub_map.get(&rec.id);
@@ -391,4 +393,5 @@ pub(super) async fn dashboard(
         &content,
         &session.csrf_token,
     ))
+    .into_response()
 }

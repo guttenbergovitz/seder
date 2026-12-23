@@ -1,0 +1,788 @@
+//! `MigrationAndMetaRepository` implementation for `PostgresRepository`.
+
+use super::*;
+use crate::StorageResult;
+use async_trait::async_trait;
+
+#[async_trait]
+impl crate::MigrationAndMetaRepository for PostgresRepository {
+    async fn get_metadata(&self, key: &str) -> StorageResult<Option<String>> {
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query("SELECT value FROM schema_metadata WHERE key = $1", &[&key])
+            .await?;
+
+        if let Some(row) = rows.first() {
+            Ok(Some(row.get(0)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn set_schema_checkpoint_if(
+        &self,
+        expected: Option<&str>,
+        hash: &str,
+        definition: &str,
+        forms: &str,
+    ) -> StorageResult<bool> {
+        let mut conn = self.pool.get().await?;
+        let transaction = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        // Serialises checkpoint writers; the row may not exist yet, so a row lock cannot.
+        transaction
+            .query_one(
+                "SELECT pg_advisory_xact_lock(hashtext('seder.schema_checkpoint'))",
+                &[],
+            )
+            .await?;
+        let stored: Option<String> = transaction
+            .query_opt(
+                "SELECT value FROM schema_metadata WHERE key = 'schema_hash'",
+                &[],
+            )
+            .await?
+            .map(|row| row.get(0));
+        if stored.as_deref() != expected {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        transaction
+            .execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('schema_hash', $1), ('schema_definition', $2), ('schema_forms', $3)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                &[&hash, &definition, &forms],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    async fn set_metadata(&self, key: &str, value: &str) -> StorageResult<()> {
+        let conn = self.pool.get().await?;
+        conn.execute(
+            "INSERT INTO schema_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2",
+            &[&key, &value],
+        ).await?;
+        Ok(())
+    }
+
+    async fn list_applied_migrations(&self) -> StorageResult<Vec<AppliedMigration>> {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT id, checksum, applied_at FROM schema_migrations ORDER BY id ASC",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| AppliedMigration {
+                id: row.get(0),
+                checksum: row.get(1),
+                applied_at: row.get(2),
+            })
+            .collect())
+    }
+
+    async fn record_migration(&self, migration: &AppliedMigration) -> StorageResult<()> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES ($1, $2, $3)",
+                &[&migration.id, &migration.checksum, &migration.applied_at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn rewrite_record_snapshots(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        draft: &Value,
+        published: Option<&Value>,
+        draft_references: &[RelationReference],
+        published_references: &[RelationReference],
+    ) -> StorageResult<bool> {
+        let draft_json = serde_json::to_string(draft)?;
+        let published_json = published.map(serde_json::to_string).transpose()?;
+        let now = Self::now()?;
+        let mut client = self.pool.get().await?;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let written = rewrite_record_in(
+            &transaction,
+            id,
+            expected_revision,
+            None,
+            (draft_json.as_str(), draft_references),
+            published_json
+                .as_deref()
+                .map(|json| (json, published_references)),
+            &now,
+        )
+        .await?;
+        if written {
+            transaction.commit().await?;
+        }
+        Ok(written)
+    }
+
+    async fn rewrite_translation_snapshots(
+        &self,
+        record_id: &str,
+        locale: &str,
+        expected_revision: i64,
+        draft: &Value,
+        published: Option<&Value>,
+    ) -> StorageResult<bool> {
+        let draft_json = serde_json::to_string(draft)?;
+        let published_json = published.map(serde_json::to_string).transpose()?;
+        let now = Self::now()?;
+        let mut client = self.pool.get().await?;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let written = rewrite_translation_in(
+            &transaction,
+            record_id,
+            locale,
+            expected_revision,
+            None,
+            &draft_json,
+            published_json.as_deref(),
+            &now,
+            true,
+        )
+        .await?;
+        if written {
+            transaction.commit().await?;
+        }
+        Ok(written)
+    }
+
+    async fn apply_migration(
+        &self,
+        migration: &AppliedMigration,
+        rewrites: &[MigrationRewrite],
+    ) -> StorageResult<bool> {
+        let now = Self::now()?;
+        let mut client = self.pool.get().await?;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let mut bumped_records: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut pending_claims: Vec<(
+            String,
+            &'static str,
+            Option<String>,
+            Vec<SlugClaim>,
+            Vec<SlugClaim>,
+        )> = Vec::new();
+        for rewrite in rewrites {
+            let written = match rewrite {
+                MigrationRewrite::TypeCount {
+                    record_type,
+                    expected,
+                } => {
+                    let count: i64 = transaction
+                        .query_one(
+                            "SELECT COUNT(*) FROM records WHERE type = $1",
+                            &[record_type],
+                        )
+                        .await?
+                        .get(0);
+                    count == *expected
+                }
+                MigrationRewrite::Translation {
+                    record_id,
+                    locale,
+                    expected_revision,
+                    expected_published,
+                    draft,
+                    published,
+                    draft_claims,
+                    published_claims,
+                } => {
+                    let bump_record = bumped_records.insert(record_id.clone());
+                    let ok = rewrite_translation_in(
+                        &transaction,
+                        record_id,
+                        locale,
+                        *expected_revision,
+                        Some(*expected_published),
+                        &serde_json::to_string(draft)?,
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref(),
+                        &now,
+                        bump_record,
+                    )
+                    .await?;
+                    if ok {
+                        pending_claims.push((
+                            record_id.clone(),
+                            "translation",
+                            Some(locale.clone()),
+                            draft_claims.clone(),
+                            published_claims.clone(),
+                        ));
+                    }
+                    ok
+                }
+                MigrationRewrite::Record {
+                    id,
+                    expected_revision,
+                    expected_published,
+                    draft,
+                    published,
+                    draft_references,
+                    published_references,
+                    draft_claims,
+                    published_claims,
+                } => {
+                    let ok = rewrite_record_in(
+                        &transaction,
+                        id,
+                        *expected_revision,
+                        Some(*expected_published),
+                        (
+                            serde_json::to_string(draft)?.as_str(),
+                            draft_references.as_slice(),
+                        ),
+                        published
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?
+                            .as_deref()
+                            .map(|json| (json, published_references.as_slice())),
+                        &now,
+                    )
+                    .await?;
+                    if ok {
+                        bumped_records.insert(id.clone());
+                        pending_claims.push((
+                            id.clone(),
+                            "record",
+                            None,
+                            draft_claims.clone(),
+                            published_claims.clone(),
+                        ));
+                    }
+                    ok
+                }
+                MigrationRewrite::ReplaceSearch { record_id, entries } => {
+                    transaction
+                        .execute(
+                            "DELETE FROM records_search WHERE record_id = $1",
+                            &[record_id],
+                        )
+                        .await?;
+                    for entry in entries {
+                        let scope = entry.scope.as_str();
+                        transaction
+                            .execute(
+                                "INSERT INTO records_search (record_id, scope, locale, record_type, title, body, search_vector)
+                                 VALUES ($1, $2, $3, $4, $5, $6, setweight(to_tsvector('simple', $5), 'A') || setweight(to_tsvector('simple', $6), 'B'))
+                                 ON CONFLICT (record_id, scope, locale) DO UPDATE SET
+                                    record_type = EXCLUDED.record_type,
+                                    title = EXCLUDED.title,
+                                    body = EXCLUDED.body,
+                                    search_vector = EXCLUDED.search_vector",
+                                &[
+                                    &entry.record_id,
+                                    &scope,
+                                    &entry.locale,
+                                    &entry.record_type,
+                                    &entry.title,
+                                    &entry.body,
+                                ],
+                            )
+                            .await?;
+                    }
+                    true
+                }
+            };
+            if !written {
+                // Dropping the transaction rolls back the rewrites already made.
+                return Ok(false);
+            }
+        }
+        for (record_id, scope, locale, draft_claims, published_claims) in &pending_claims {
+            write_slug_claims(
+                &transaction,
+                record_id,
+                scope,
+                locale.as_deref(),
+                "draft",
+                draft_claims,
+            )
+            .await?;
+            write_slug_claims(
+                &transaction,
+                record_id,
+                scope,
+                locale.as_deref(),
+                "published",
+                published_claims,
+            )
+            .await?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (id, checksum, applied_at) VALUES ($1, $2, $3)",
+                &[&migration.id, &migration.checksum, &migration.applied_at],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    async fn acquire_migration_lock(
+        &self,
+        owner: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> StorageResult<bool> {
+        let mut client = self.pool.get().await?;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute(
+                "LOCK TABLE schema_metadata IN SHARE ROW EXCLUSIVE MODE",
+                &[],
+            )
+            .await?;
+        let existing: Option<String> = transaction
+            .query_opt(
+                "SELECT value FROM schema_metadata WHERE key = 'migration_lock'",
+                &[],
+            )
+            .await?
+            .map(|row| row.get(0));
+        if let Some(raw) = existing {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                let held_until = parsed
+                    .get("expires_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let holder = parsed.get("owner").and_then(Value::as_str).unwrap_or("");
+                if held_until > now && holder != owner {
+                    return Ok(false);
+                }
+            }
+        }
+        let payload = serde_json::json!({
+            "owner": owner,
+            "expires_at": expires_at,
+        })
+        .to_string();
+        transaction
+            .execute(
+                "INSERT INTO schema_metadata (key, value) VALUES ('migration_lock', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&payload],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    async fn release_migration_lock(&self, owner: &str) -> StorageResult<()> {
+        let mut client = self.pool.get().await?;
+        let transaction = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        transaction
+            .execute(
+                "LOCK TABLE schema_metadata IN SHARE ROW EXCLUSIVE MODE",
+                &[],
+            )
+            .await?;
+        let existing: Option<String> = transaction
+            .query_opt(
+                "SELECT value FROM schema_metadata WHERE key = 'migration_lock'",
+                &[],
+            )
+            .await?
+            .map(|row| row.get(0));
+        if let Some(raw) = existing {
+            let matches = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("owner").and_then(Value::as_str).map(|h| h == owner))
+                .unwrap_or(false);
+            if matches {
+                transaction
+                    .execute(
+                        "DELETE FROM schema_metadata WHERE key = 'migration_lock'",
+                        &[],
+                    )
+                    .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn apply_content_bundle(
+        &self,
+        records: &[crate::ImportBundleRecord],
+        prune_ids: &[String],
+    ) -> StorageResult<crate::ImportBundleOutcome> {
+        let now = Self::now()?;
+        let mut client = self.pool.get().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let mut outcome = crate::ImportBundleOutcome::default();
+        let mut all_references: Vec<RelationReference> = Vec::new();
+        let mut pending_claims: Vec<(
+            String,
+            &'static str,
+            Option<String>,
+            Vec<SlugClaim>,
+            Vec<SlugClaim>,
+        )> = Vec::new();
+
+        for item in records {
+            let existing = tx
+                .query_opt(
+                    "SELECT type, revision, first_published_at, deleted_at FROM records WHERE id = $1 FOR UPDATE",
+                    &[&item.id],
+                )
+                .await?;
+            let (record_id, base_revision, existing_first_pub) = match existing {
+                Some(row) if row.get::<_, Option<String>>(3).is_some() => {
+                    return Err(format!(
+                        "import record id '{}' is held by a trashed record; restore or purge it first",
+                        item.id
+                    )
+                    .into());
+                }
+                Some(row) => {
+                    let existing_type: String = row.get(0);
+                    let rev: i32 = row.get(1);
+                    let first_pub: Option<String> = row.get(2);
+                    if existing_type != item.record_type {
+                        return Err(format!(
+                            "record '{}' is a '{}' here but the import declares '{}'",
+                            item.id, existing_type, item.record_type
+                        )
+                        .into());
+                    }
+                    (item.id.clone(), Some(rev), first_pub)
+                }
+                None => {
+                    if item.singleton {
+                        let existing_singleton = tx
+                            .query_opt(
+                                "SELECT id, revision, first_published_at FROM records
+                                 WHERE type = $1 AND deleted_at IS NULL LIMIT 1 FOR UPDATE",
+                                &[&item.record_type],
+                            )
+                            .await?;
+                        if let Some(row) = existing_singleton {
+                            (row.get(0), Some(row.get(1)), row.get(2))
+                        } else {
+                            (item.id.clone(), None, None)
+                        }
+                    } else {
+                        (item.id.clone(), None, None)
+                    }
+                }
+            };
+
+            let draft_json = serde_json::to_string(&item.draft_data)?;
+            let distinct_pub_json = if item.published {
+                item.published_data
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?
+            } else {
+                None
+            };
+
+            let (final_rev, pub_rev): (i32, Option<i32>) =
+                match (base_revision, item.published, &distinct_pub_json) {
+                    (None, true, Some(_)) => (2, Some(1)),
+                    (None, true, None) => (1, Some(1)),
+                    (None, false, _) => (1, None),
+                    (Some(rev), true, Some(_)) => (rev + 2, Some(rev + 1)),
+                    (Some(rev), true, None) => (rev + 1, Some(rev + 1)),
+                    (Some(rev), false, _) => (rev + 1, None),
+                };
+            let first_pub = if item.published {
+                Some(existing_first_pub.unwrap_or_else(|| now.clone()))
+            } else {
+                existing_first_pub
+            };
+            let last_pub = if item.published {
+                Some(now.clone())
+            } else {
+                None
+            };
+
+            if base_revision.is_none() {
+                tx.execute(
+                    "INSERT INTO records
+                        (id, type, data, created_at, updated_at, locale, base_id, revision, published_revision, first_published_at, last_published_at, created_by)
+                     VALUES ($1, $2, $3, $4, $4, $5, NULL, $6, $7, $8, $9, NULL)",
+                    &[
+                        &record_id,
+                        &item.record_type,
+                        &draft_json,
+                        &now,
+                        &item.locale,
+                        &final_rev,
+                        &pub_rev,
+                        &first_pub,
+                        &last_pub,
+                    ],
+                )
+                .await?;
+            } else {
+                tx.execute(
+                    "UPDATE records
+                     SET data = $1, updated_at = $2, locale = COALESCE($3, locale),
+                         revision = $4, published_revision = $5,
+                         first_published_at = COALESCE($6, first_published_at),
+                         last_published_at = CASE WHEN $7::TEXT IS NOT NULL THEN $7 ELSE last_published_at END
+                     WHERE id = $8",
+                    &[
+                        &draft_json,
+                        &now,
+                        &item.locale,
+                        &final_rev,
+                        &pub_rev,
+                        &first_pub,
+                        &last_pub,
+                        &record_id,
+                    ],
+                )
+                .await?;
+            }
+
+            if let (Some(p_rev), Some(p_json)) = (pub_rev, &distinct_pub_json) {
+                tx.execute(
+                    "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                     VALUES ($1, $2, $3, $4)",
+                    &[&record_id, &p_rev, p_json, &now],
+                )
+                .await?;
+                write_revision_references(&tx, &record_id, p_rev, &item.published_references)
+                    .await?;
+                all_references.extend(item.published_references.iter().cloned());
+            }
+            tx.execute(
+                "INSERT INTO record_revisions (record_id, revision, data, created_at)
+                 VALUES ($1, $2, $3, $4)",
+                &[&record_id, &final_rev, &draft_json, &now],
+            )
+            .await?;
+            write_revision_references(&tx, &record_id, final_rev, &item.draft_references).await?;
+            all_references.extend(item.draft_references.iter().cloned());
+
+            tx.execute(
+                "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'record'",
+                &[&record_id],
+            )
+            .await?;
+            pending_claims.push((
+                record_id.clone(),
+                "record",
+                None,
+                item.draft_claims.clone(),
+                if item.published {
+                    item.published_claims.clone()
+                } else {
+                    Vec::new()
+                },
+            ));
+
+            for tr in &item.translations {
+                let tr_draft_json = serde_json::to_string(&tr.draft_data)?;
+                let tr_pub_json = if tr.published {
+                    Some(match &tr.published_data {
+                        Some(val) => serde_json::to_string(val)?,
+                        None => tr_draft_json.clone(),
+                    })
+                } else {
+                    None
+                };
+                let existing_tr_rev: Option<i64> = tx
+                    .query_opt(
+                        "SELECT revision FROM record_translations WHERE record_id = $1 AND locale = $2 FOR UPDATE",
+                        &[&record_id, &tr.locale],
+                    )
+                    .await?
+                    .map(|row| row.get(0));
+                let next_tr_rev = existing_tr_rev.map_or(1, |r| r + 1);
+                let tr_pub_rev = tr.published.then_some(next_tr_rev);
+                tx.execute(
+                    "INSERT INTO record_translations
+                        (record_id, locale, data, revision, published_revision, published_data, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (record_id, locale) DO UPDATE SET
+                        data = EXCLUDED.data,
+                        revision = EXCLUDED.revision,
+                        published_revision = EXCLUDED.published_revision,
+                        published_data = EXCLUDED.published_data,
+                        updated_at = EXCLUDED.updated_at",
+                    &[
+                        &record_id,
+                        &tr.locale,
+                        &tr_draft_json,
+                        &next_tr_rev,
+                        &tr_pub_rev,
+                        &tr_pub_json,
+                        &now,
+                    ],
+                )
+                .await?;
+                tx.execute(
+                    "DELETE FROM slug_claims WHERE record_id = $1 AND scope = 'translation' AND locale = $2",
+                    &[&record_id, &tr.locale],
+                )
+                .await?;
+                pending_claims.push((
+                    record_id.clone(),
+                    "translation",
+                    Some(tr.locale.clone()),
+                    tr.draft_claims.clone(),
+                    if tr.published {
+                        tr.published_claims.clone()
+                    } else {
+                        Vec::new()
+                    },
+                ));
+                outcome.translations_written += 1;
+            }
+
+            outcome.records_written += 1;
+            if item.published {
+                outcome.records_published += 1;
+            }
+        }
+
+        for prune_id in prune_ids {
+            let changed = tx
+                .execute(
+                    &format!(
+                        "UPDATE records SET deleted_at = $2, deleted_by = NULL, published_revision = NULL, {}
+                         WHERE id = $1 AND deleted_at IS NULL",
+                        schedule::CLEAR
+                    ),
+                    &[prune_id, &now],
+                )
+                .await?;
+            if changed > 0 {
+                tx.execute(
+                    "UPDATE record_translations SET published_revision = NULL, published_data = NULL
+                     WHERE record_id = $1",
+                    &[prune_id],
+                )
+                .await?;
+                tx.execute(
+                    "DELETE FROM record_reviews WHERE record_id = $1",
+                    &[prune_id],
+                )
+                .await?;
+                tx.execute(
+                    "DELETE FROM slug_claims WHERE record_id = $1 AND (scope = 'record' OR source = 'published')",
+                    &[prune_id],
+                )
+                .await?;
+                outcome.records_pruned += 1;
+            }
+        }
+
+        check_relation_targets(&tx, all_references).await?;
+
+        for (record_id, scope, locale, draft_claims, published_claims) in &pending_claims {
+            write_slug_claims(
+                &tx,
+                record_id,
+                scope,
+                locale.as_deref(),
+                "draft",
+                draft_claims,
+            )
+            .await?;
+            write_slug_claims(
+                &tx,
+                record_id,
+                scope,
+                locale.as_deref(),
+                "published",
+                published_claims,
+            )
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    async fn list_record_types(&self) -> StorageResult<Vec<String>> {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT DISTINCT type FROM records WHERE deleted_at IS NULL ORDER BY type",
+                &[],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn list_slug_claims(&self) -> StorageResult<Vec<crate::StoredSlugClaim>> {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT record_type, scope, locale, field, value, source, record_id
+                 FROM slug_claims
+                 ORDER BY record_type, scope, locale, field, value, source, record_id",
+                &[],
+            )
+            .await?;
+        let mut claims = Vec::with_capacity(rows.len());
+        for row in rows {
+            let scope_str: String = row.get(1);
+            let source_str: String = row.get(5);
+            let scope = crate::ClaimScope::parse(&scope_str)
+                .ok_or_else(|| format!("unknown slug claim scope '{scope_str}'"))?;
+            let source = crate::ClaimSource::parse(&source_str)
+                .ok_or_else(|| format!("unknown slug claim source '{source_str}'"))?;
+            claims.push(crate::StoredSlugClaim {
+                record_type: row.get(0),
+                scope,
+                locale: row.get(2),
+                field: row.get(3),
+                value: row.get(4),
+                source,
+                record_id: row.get(6),
+            });
+        }
+        Ok(claims)
+    }
+}

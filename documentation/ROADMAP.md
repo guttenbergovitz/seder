@@ -208,6 +208,18 @@ are implemented.
   alignment (`seder-drn.6`); and transactional FTS inside `apply_migration`
   plus fast `validate_record` without per-record registry re-validation
   (`seder-drn.7`).
+- **Implemented (Structural Hygiene — Wave 2, `seder-4os.12`, `seder-4os.13`):**
+  split the monolithic `Repository` trait into six domain traits
+  (`ContentRepository`, `IdentityRepository`, `RoleRepository`,
+  `SearchRepository`, `WebhookAndFormRepository`, `MigrationAndMetaRepository`)
+  and split `sqlite` / `postgres` into matching domain modules guarded by
+  `crates/api/tests/architecture.rs`; replaced `Box<dyn Error + Send + Sync>`
+  on repository methods with typed `StorageError` (`StorageResult<T>`) and
+  exhaustive matching in `application` and `api`; replaced 7–8 argument write
+  methods with typed command structs (`CreateRecordCommand`,
+  `UpdateRecordCommand`, `PublishRecordCommand`); and replaced error-masking
+  `unwrap_or_default()` sites in persisted `AccessScope` parsing, REST JSON
+  serialisation, and Admin dashboard queries with explicit error propagation.
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 
