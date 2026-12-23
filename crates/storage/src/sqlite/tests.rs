@@ -1145,7 +1145,9 @@ mod slug_claims_tests {
                     ('rec-b', 'articles', '{}', '1', '1');
                 INSERT INTO slug_claims VALUES
                     ('articles', 'record', '', 'slug', 'shared', 'draft', 'rec-a'),
-                    ('articles', 'record', '', 'slug', 'shared', 'draft', 'rec-b');",
+                    ('articles', 'record', '', 'slug', 'shared', 'draft', 'rec-b'),
+                    ('articles', 'record', '', 'slug', 'live-url', 'draft', 'rec-a'),
+                    ('articles', 'record', '', 'slug', 'live-url', 'published', 'rec-b');",
             )
             .unwrap();
         }
@@ -1153,10 +1155,16 @@ mod slug_claims_tests {
         let claims = repo.list_slug_claims().await.unwrap();
         assert_eq!(
             claims.len(),
-            1,
-            "duplicate claim must be deduplicated on connect"
+            2,
+            "duplicate claims must be deduplicated on connect: {claims:?}"
         );
-        assert_eq!(claims[0].record_id, "rec-a");
+        let shared = claims.iter().find(|c| c.value == "shared").unwrap();
+        assert_eq!(shared.record_id, "rec-a");
+        let live = claims.iter().find(|c| c.value == "live-url").unwrap();
+        assert_eq!(
+            live.record_id, "rec-b",
+            "published claim must survive over a lexicographically smaller draft ID"
+        );
 
         // Literal UNIQUE constraint refuses a second owner directly at SQL level.
         let direct = Connection::open(path_str).unwrap();

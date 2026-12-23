@@ -281,6 +281,16 @@ are implemented.
   ZIP64 EOCD support, and added `MAX_YAML_EXPANDED_BYTES` (`32 MiB`) to YAML
   alias expansion checks (`seder-rmc.3`); and aligned `docs-site` quick-start,
   install, CLI, and configuration pages (`seder-rmc.4`).
+- **Implemented (PostgreSQL Verify CI, Transactional Audit Closure & Hardening — Wave 7, `seder-aai`):**
+  added live PostgreSQL integration testing for the compiled `seder verify --json`
+  binary (`g02c_postgres_verify_passes_clean_and_detects_drift_read_only`) and
+  `application` query-pushdown parity in `.github/workflows/ci.yml` (`seder-aai.1`);
+  extended transactional `audit_events` to background scheduled publications/expiries
+  (`scheduled.publish`, `scheduled.unpublish`) and atomic `content.import` bundles
+  on SQLite and PostgreSQL (`seder-aai.2`); and masked internal storage errors in
+  GraphQL and `/llms*.txt`, prioritised live `published` claims during startup
+  legacy `slug_claims` deduplication, and purged legacy webhook secrets from
+  existing `schema_metadata` checkpoints on unchanged startup (`seder-aai.3`).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 

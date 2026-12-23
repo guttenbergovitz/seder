@@ -139,6 +139,35 @@ pub fn validate_pool_env() -> Result<(), String> {
     Ok(())
 }
 
+/// Creates an isolated PostgreSQL schema for integration tests and returns a `postgresql://`
+/// URI scoped to that schema via `options=-c%20search_path%3D<schema_name>`.
+pub async fn create_isolated_schema(
+    connection_string: &str,
+    schema_name: &str,
+) -> crate::StorageResult<String> {
+    if schema_name.is_empty()
+        || !schema_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(crate::StorageError::from(format!(
+            "invalid PostgreSQL schema name '{schema_name}'"
+        )));
+    }
+    let client = open_connection(connection_string, PoolConfig::default(), false).await?;
+    client
+        .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema_name}"))
+        .await?;
+    let sep = if connection_string.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    Ok(format!(
+        "{connection_string}{sep}options=-c%20search_path%3D{schema_name}"
+    ))
+}
+
 /// Idle interval after which a pooled PostgreSQL connection is probed with an empty query
 /// before reuse so half-open firewall/load-balancer drops are replaced transparently.
 const IDLE_PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -780,17 +809,21 @@ impl PostgresRepository {
             )
             .await?;
         // Deduplicate any legacy cross-record slug_claims before enforcing the unique index.
+        // Prefer keeping a live `published` claim over a `draft` claim so an unpublished draft
+        // with a lexicographically smaller ID never evicts a published URL.
         let dup_rows = client
             .query(
                 "SELECT c.record_type, c.scope, c.locale, c.field, c.value, c.record_id
                  FROM slug_claims c
                  WHERE c.record_id <> (
-                     SELECT MIN(c2.record_id) FROM slug_claims c2
+                     SELECT c2.record_id FROM slug_claims c2
                      WHERE c2.record_type = c.record_type
                        AND c2.scope = c.scope
                        AND c2.locale = c.locale
                        AND c2.field = c.field
                        AND c2.value = c.value
+                     ORDER BY CASE WHEN c2.source = 'published' THEN 0 ELSE 1 END, c2.record_id ASC
+                     LIMIT 1
                  )",
                 &[],
             )
@@ -824,9 +857,11 @@ impl PostgresRepository {
         client
             .execute(
                 "INSERT INTO slug_claim_owners (record_type, scope, locale, field, value, record_id)
-                 SELECT record_type, scope, locale, field, value, MIN(record_id)
+                 SELECT DISTINCT ON (record_type, scope, locale, field, value)
+                    record_type, scope, locale, field, value, record_id
                  FROM slug_claims
-                 GROUP BY record_type, scope, locale, field, value
+                 ORDER BY record_type, scope, locale, field, value,
+                    CASE WHEN source = 'published' THEN 0 ELSE 1 END, record_id ASC
                  ON CONFLICT DO NOTHING",
                 &[],
             )

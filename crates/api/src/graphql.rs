@@ -16,6 +16,10 @@ fn gql_error(code: &'static str, message: impl Into<String>) -> async_graphql::E
 }
 
 fn map_app_error(error: application::ApplicationError) -> async_graphql::Error {
+    if let application::ApplicationError::Storage(inner) = &error {
+        eprintln!("GraphQL storage error: {inner}");
+        return gql_error("INTERNAL_SERVER_ERROR", "Internal server error.");
+    }
     let code = match &error {
         application::ApplicationError::Validation(_)
         | application::ApplicationError::InvalidQuery(_)

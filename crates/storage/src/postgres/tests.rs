@@ -43,16 +43,25 @@ mod core_tests {
         (conn_str, schema)
     }
 
+    fn with_search_path(conn_str: &str, schema: &str) -> String {
+        if conn_str.starts_with("postgres://") || conn_str.starts_with("postgresql://") {
+            let sep = if conn_str.contains('?') { '&' } else { '?' };
+            format!("{conn_str}{sep}options=-c%20search_path%3D{schema}")
+        } else {
+            format!("{conn_str} options='-c search_path={schema}'")
+        }
+    }
+
     async fn open_in_schema_result(
         conn_str: &str,
         schema: &str,
     ) -> crate::StorageResult<PostgresRepository> {
-        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        let scoped = with_search_path(conn_str, schema);
         PostgresRepository::connect(&scoped).await
     }
 
     async fn open_in_schema(conn_str: &str, schema: &str) -> PostgresRepository {
-        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        let scoped = with_search_path(conn_str, schema);
         PostgresRepository::connect(&scoped)
             .await
             .unwrap_or_else(|error| {
@@ -204,7 +213,7 @@ mod core_tests {
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn readonly_open_reads_and_rejects_writes() {
         let (conn_str, schema) = new_test_schema().await;
-        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        let scoped = with_search_path(&conn_str, &schema);
         let writer = PostgresRepository::connect(&scoped).await.unwrap();
         let rec = writer
             .create(&CreateRecord {
@@ -259,7 +268,7 @@ mod core_tests {
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn external_lock_times_out_within_lock_timeout() {
         let (conn_str, schema) = new_test_schema().await;
-        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        let scoped = with_search_path(&conn_str, &schema);
         let repo = PostgresRepository::connect_with_config(
             &scoped,
             PoolConfig {
@@ -325,7 +334,7 @@ mod core_tests {
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn dead_pooled_connection_is_replaced_automatically() {
         let (conn_str, schema) = new_test_schema().await;
-        let scoped = format!("{conn_str} options='-c search_path={schema}'");
+        let scoped = with_search_path(&conn_str, &schema);
         let repo = PostgresRepository::connect_with_config(
             &scoped,
             PoolConfig {
@@ -734,7 +743,7 @@ mod core_tests {
             ))
             .await
             .unwrap();
-        let fresh = format!("{base} options='-c search_path={schema}'");
+        let fresh = with_search_path(&base, &schema);
 
         for round in 0..2 {
             let opens: Vec<_> = (0..8)
