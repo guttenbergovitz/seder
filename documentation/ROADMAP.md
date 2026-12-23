@@ -291,6 +291,15 @@ are implemented.
   GraphQL and `/llms*.txt`, prioritised live `published` claims during startup
   legacy `slug_claims` deduplication, and purged legacy webhook secrets from
   existing `schema_metadata` checkpoints on unchanged startup (`seder-aai.3`).
+- **Implemented (Scheduler, Webhooks, Forms & Reindex Hardening — Epic 3, `seder-59k`):**
+  isolated transient per-item scheduler errors and added `scheduled.rejected`
+  auditing (`seder-59k.10`, `.11`); guarded `reindex_search` against overwriting
+  fresher concurrent writes (`seder-59k.6`); added `event_id` and `revision` to
+  webhook payloads, per-record `(webhook, subject)` FIFO delivery ordering,
+  pre-send `attempts` persistence and lease CAS (`complete_webhook_delivery`),
+  media upload webhook emission, duplicate translation publish guards, startup
+  unresolved-secret errors, HMAC-SHA256 form `webhook_secret` signing, and
+  deterministic SMTP `Message-ID`s (`seder-59k.15`–`.24`).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 

@@ -1415,6 +1415,73 @@ pub(crate) async fn verify_webhook_retention_and_submission_deletes(repo: &dyn R
     assert!(after
         .iter()
         .any(|d| d.updated_at == 30 && d.status == "pending"));
+
+    // Per-(webhook, subject) FIFO ordering, pre-send attempt persistence, and lease CAS.
+    let first_id = repo
+        .enqueue_webhook_delivery(&WebhookDelivery {
+            attempts: 0,
+            next_attempt_at: 100,
+            ..delivery("pending", 100, Some("rec-order-1"))
+        })
+        .await
+        .unwrap();
+    let second_id = repo
+        .enqueue_webhook_delivery(&WebhookDelivery {
+            attempts: 0,
+            next_attempt_at: 100,
+            ..delivery("pending", 100, Some("rec-order-1"))
+        })
+        .await
+        .unwrap();
+    let other_subject_id = repo
+        .enqueue_webhook_delivery(&WebhookDelivery {
+            attempts: 0,
+            next_attempt_at: 100,
+            ..delivery("pending", 100, Some("rec-order-2"))
+        })
+        .await
+        .unwrap();
+
+    // `second_id` must stay gated behind `first_id`, while `other_subject_id` is eligible.
+    let due_now = repo.due_webhook_deliveries(100, 50).await.unwrap();
+    let due_ids: Vec<i64> = due_now.iter().map(|d| d.id).collect();
+    assert!(due_ids.contains(&first_id));
+    assert!(!due_ids.contains(&second_id));
+    assert!(due_ids.contains(&other_subject_id));
+
+    // Claiming persists `attempts = 1` before sending and moves `next_attempt_at` to lease.
+    assert!(repo
+        .claim_webhook_delivery(first_id, 100, 160)
+        .await
+        .unwrap());
+    let claimed = repo
+        .recent_webhook_deliveries(50)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == first_id)
+        .unwrap();
+    assert_eq!(claimed.attempts, 1);
+    assert_eq!(claimed.next_attempt_at, 160);
+
+    // Stale lease CAS completion must be rejected; matching lease succeeds and unlocks `second_id`.
+    let mut done_first = claimed.clone();
+    done_first.status = "delivered".into();
+    done_first.updated_at = 105;
+    assert!(!repo
+        .complete_webhook_delivery(&done_first, 999)
+        .await
+        .unwrap());
+    assert!(repo
+        .complete_webhook_delivery(&done_first, 160)
+        .await
+        .unwrap());
+
+    let due_after = repo.due_webhook_deliveries(100, 50).await.unwrap();
+    assert!(
+        due_after.iter().any(|d| d.id == second_id),
+        "second delivery for rec-order-1 must unlock once first is delivered"
+    );
 }
 
 pub(crate) async fn verify_outbox_commits_with_the_change(repo: &dyn Repository) {

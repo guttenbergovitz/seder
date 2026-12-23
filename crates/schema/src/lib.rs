@@ -136,6 +136,9 @@ pub struct FormDefinition {
     pub notify: Option<FormNotify>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_url: Option<String>,
+    /// Optional HMAC-SHA256 signing secret (literal or `${ENV_VAR}`) for `webhook_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
     /// Role slugs that may read and export this form's submissions in the admin inbox.

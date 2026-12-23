@@ -335,32 +335,66 @@ impl ContentService {
                 published.iter().map(|r| (r.id.as_str(), r)).collect();
 
             for record in &drafts {
-                let locale = self.base_search_locale(record).to_owned();
+                // Re-check current draft revision before writing so a concurrent live update
+                // cannot be overwritten with stale snapshot text from earlier in the scan.
+                let live_draft = match self.repository.read(&record.id).await {
+                    Ok(Some(live)) => live,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        failures.push(format!("{}: {error}", record.id));
+                        continue;
+                    }
+                };
+                let locale = self.base_search_locale(&live_draft).to_owned();
                 valid_keys.insert((record.id.clone(), SearchScope::Draft, locale));
-                if let Err(error) = self.index_record_checked(record, SearchScope::Draft).await {
-                    failures.push(format!("{}: {error}", record.id));
+                if live_draft.revision == record.revision {
+                    if let Err(error) = self.index_record_checked(record, SearchScope::Draft).await
+                    {
+                        failures.push(format!("{}: {error}", record.id));
+                    }
+                    count += 1;
                 }
-                count += 1;
                 if let Ok(translations) = self.repository.list_translations(&record.id).await {
                     for translation in &translations {
+                        let live_tr = match self
+                            .repository
+                            .get_translation(&record.id, &translation.locale)
+                            .await
+                        {
+                            Ok(Some(live)) => live,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                failures.push(format!(
+                                    "{} ({}): {error}",
+                                    record.id, translation.locale
+                                ));
+                                continue;
+                            }
+                        };
                         valid_keys.insert((
                             record.id.clone(),
                             SearchScope::Draft,
                             translation.locale.clone(),
                         ));
-                        if let Err(error) = self
-                            .index_translation_checked(
-                                record,
-                                &translation.locale,
-                                &translation.data,
-                                SearchScope::Draft,
-                            )
-                            .await
+                        if live_tr.revision == translation.revision
+                            && live_draft.revision == record.revision
                         {
-                            failures
-                                .push(format!("{} ({}): {error}", record.id, translation.locale));
+                            if let Err(error) = self
+                                .index_translation_checked(
+                                    record,
+                                    &translation.locale,
+                                    &translation.data,
+                                    SearchScope::Draft,
+                                )
+                                .await
+                            {
+                                failures.push(format!(
+                                    "{} ({}): {error}",
+                                    record.id, translation.locale
+                                ));
+                            }
+                            count += 1;
                         }
-                        count += 1;
                         if let Some(published_data) = &translation.published_data {
                             if let Some(pub_base) = published_by_id.get(record.id.as_str()) {
                                 valid_keys.insert((
@@ -368,21 +402,23 @@ impl ContentService {
                                     SearchScope::Published,
                                     translation.locale.clone(),
                                 ));
-                                if let Err(error) = self
-                                    .index_translation_checked(
-                                        pub_base,
-                                        &translation.locale,
-                                        published_data,
-                                        SearchScope::Published,
-                                    )
-                                    .await
-                                {
-                                    failures.push(format!(
-                                        "{} ({}): {error}",
-                                        record.id, translation.locale
-                                    ));
+                                if live_tr.published_revision == translation.published_revision {
+                                    if let Err(error) = self
+                                        .index_translation_checked(
+                                            pub_base,
+                                            &translation.locale,
+                                            published_data,
+                                            SearchScope::Published,
+                                        )
+                                        .await
+                                    {
+                                        failures.push(format!(
+                                            "{} ({}): {error}",
+                                            record.id, translation.locale
+                                        ));
+                                    }
+                                    count += 1;
                                 }
-                                count += 1;
                             }
                         }
                     }
@@ -391,15 +427,25 @@ impl ContentService {
                 }
             }
             for record in &published {
-                let locale = self.base_search_locale(record).to_owned();
+                let live_pub = match self.repository.read_published(&record.id).await {
+                    Ok(Some(live)) => live,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        failures.push(format!("{}: {error}", record.id));
+                        continue;
+                    }
+                };
+                let locale = self.base_search_locale(&live_pub).to_owned();
                 valid_keys.insert((record.id.clone(), SearchScope::Published, locale));
-                if let Err(error) = self
-                    .index_record_checked(record, SearchScope::Published)
-                    .await
-                {
-                    failures.push(format!("{}: {error}", record.id));
+                if live_pub.revision == record.revision {
+                    if let Err(error) = self
+                        .index_record_checked(record, SearchScope::Published)
+                        .await
+                    {
+                        failures.push(format!("{}: {error}", record.id));
+                    }
+                    count += 1;
                 }
-                count += 1;
             }
         }
         // Purge orphaned search rows left behind by trashed/deleted records or removed locales.

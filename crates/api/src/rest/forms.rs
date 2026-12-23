@@ -144,12 +144,23 @@ pub(super) async fn submit_form(
     // The endpoint delivery and the notification email are stored with the submission,
     // in one transaction: a restart after the response does not lose either.
     let mailer = application::mailer::Mailer::from_env();
-    let outbox = application::webhooks::form_submission_deliveries(
+    let outbox = match application::webhooks::form_submission_deliveries(
         &form_key,
         &form,
         &submission,
-        mailer.is_configured(),
-    );
+        mailer.has_recipients_for(&form),
+    ) {
+        Ok(outbox) => outbox,
+        Err(error) => {
+            eprintln!("Form webhook configuration error for '{form_key}': {error}");
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Form delivery configuration error",
+                "Form delivery could not be prepared.",
+                None,
+            );
+        }
+    };
     if let Err(error) = state
         .service
         .create_form_submission(&submission, outbox)

@@ -193,6 +193,9 @@ impl ContentService {
             .read_published(id)
             .await
             .map_err(ApplicationError::Storage)?;
+        if record_snapshot.is_none() && idempotency.is_none() {
+            return Ok(false);
+        }
         let outbox = match &record_snapshot {
             Some(record) => self.outbox(schema::WebhookEvent::RecordUnpublished, record)?,
             None => Vec::new(),
@@ -368,6 +371,7 @@ impl ContentService {
 
     pub async fn apply_due_schedules(&self, now: i64) -> Result<(), ApplicationError> {
         const BATCH: i64 = 50;
+        let mut first_transient_error: Option<ApplicationError> = None;
         loop {
             let due = self
                 .repository
@@ -375,6 +379,7 @@ impl ContentService {
                 .await
                 .map_err(ApplicationError::Storage)?;
             let full = due.len() == BATCH as usize;
+            let mut progressed = 0usize;
             for action in due {
                 let prepared = if action.expires {
                     Ok((Vec::new(), None))
@@ -447,6 +452,7 @@ impl ContentService {
                     // Superseded by a newer schedule or change: nothing applied, nothing to index.
                     Ok(false) => continue,
                     Ok(true) => {
+                        progressed += 1;
                         // Search and the mirror follow scheduled changes like any other: the
                         // published index must reflect the exact published snapshot (never a
                         // newer draft saved after scheduling), and the mirror must notice.
@@ -487,15 +493,62 @@ impl ContentService {
                     Err(ApplicationError::ReviewRequired) => {
                         "The scheduled revision is not approved.".to_owned()
                     }
-                    Err(error) => return Err(error),
+                    // Isolate transient/unexpected per-item errors so healthy due records in the
+                    // same batch still publish instead of being starved behind one failing item.
+                    Err(error) => {
+                        eprintln!(
+                            "Scheduled publication failed transiently for {} '{}': {error}",
+                            action.record_type, action.id
+                        );
+                        if first_transient_error.is_none() {
+                            first_transient_error = Some(error);
+                        }
+                        continue;
+                    }
                 };
-                self.repository
+                if let Err(error) = self
+                    .repository
                     .fail_due_publication(&action, &message)
                     .await
-                    .map_err(ApplicationError::Storage)?;
+                {
+                    eprintln!(
+                        "Failed to record schedule rejection for {} '{}': {error}",
+                        action.record_type, action.id
+                    );
+                    if first_transient_error.is_none() {
+                        first_transient_error = Some(ApplicationError::Storage(error));
+                    }
+                    continue;
+                }
+                progressed += 1;
+                eprintln!(
+                    "Scheduled publication rejected for {} '{}': {message}",
+                    action.record_type, action.id
+                );
+                if let Ok(event) = self.build_audit_event(
+                    None,
+                    "scheduler",
+                    "scheduled.rejected",
+                    &action.record_type,
+                    &action.id,
+                    serde_json::json!({
+                        "revision": action.revision,
+                        "reason": message,
+                    }),
+                ) {
+                    if let Err(error) = self.repository.append_audit_event(&event).await {
+                        eprintln!(
+                            "Failed to audit schedule rejection for {} '{}': {error}",
+                            action.record_type, action.id
+                        );
+                    }
+                }
             }
-            if !full {
-                return Ok(());
+            if !full || progressed == 0 {
+                return match first_transient_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
             }
         }
     }

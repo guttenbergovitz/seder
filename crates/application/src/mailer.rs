@@ -128,6 +128,15 @@ impl Mailer {
         self.config.is_some()
     }
 
+    /// True when SMTP is configured and the form has at least one notification recipient
+    /// (either on the form definition or via `SMTP_TO`). Avoids enqueueing dead email rows.
+    pub fn has_recipients_for(&self, form: &FormDefinition) -> bool {
+        let Some(cfg) = &self.config else {
+            return false;
+        };
+        form.notify.as_ref().is_some_and(|n| !n.to.is_empty()) || !cfg.default_to.is_empty()
+    }
+
     pub fn host_summary(&self) -> Option<String> {
         self.config
             .as_ref()
@@ -205,8 +214,10 @@ impl Mailer {
             .from
             .parse()
             .map_err(|e| format!("invalid SMTP_FROM address: {e}"))?;
+        let message_id = form_message_id(&submission.id, &cfg.from);
         let mut builder = Message::builder()
             .from(from_box)
+            .message_id(Some(message_id))
             .subject(rendered.subject)
             .header(ContentType::TEXT_PLAIN);
         for recipient in recipients {
@@ -316,6 +327,30 @@ pub async fn send_form_webhook(
     .map_err(|e| format!("webhook task failed: {e}"))?
 }
 
+/// Deterministic RFC 5322 `Message-ID` derived from `submission_id` and the sender domain
+/// so retried SMTP deliveries carry the same identifier for downstream deduplication.
+pub(crate) fn form_message_id(submission_id: &str, from_header: &str) -> String {
+    let domain = from_header
+        .rsplit_once('@')
+        .map(|(_, d)| d.trim().trim_end_matches('>'))
+        .filter(|d| {
+            !d.is_empty()
+                && d.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        })
+        .unwrap_or("seder.local");
+    let clean_id: String = submission_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let local = if clean_id.is_empty() {
+        "submission"
+    } else {
+        clean_id.as_str()
+    };
+    format!("<seder-form-{local}@{domain}>")
+}
+
 fn format_plain_value(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -367,6 +402,14 @@ forms:
         assert_eq!(rendered.reply_to.as_deref(), Some("ada@example.com"));
         assert!(rendered.body.contains("name: Ada Lovelace"));
         assert!(rendered.body.contains("message: Hello!"));
+        assert_eq!(
+            form_message_id("sub-1", "Seder <noreply@cms.example.org>"),
+            "<seder-form-sub-1@cms.example.org>"
+        );
+        assert_eq!(
+            form_message_id("sub-1", "Seder <noreply@cms.example.org>"),
+            form_message_id("sub-1", "noreply@cms.example.org")
+        );
     }
 }
 

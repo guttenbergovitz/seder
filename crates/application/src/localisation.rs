@@ -973,6 +973,11 @@ impl ContentService {
         else {
             return Ok(false);
         };
+        // Guard against duplicate lifecycle events: republishing an already-live translation
+        // revision is an idempotent no-op and must not enqueue duplicate webhooks.
+        if translation.published_revision == Some(translation.revision) {
+            return Ok(true);
+        }
         let definition = self.registry.get_type(&record.record_type).ok_or_else(|| {
             ApplicationError::NotFound(format!("unknown type '{}'", record.record_type))
         })?;

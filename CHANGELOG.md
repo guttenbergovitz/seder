@@ -6,6 +6,27 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+
+- Form webhooks now support optional HMAC-SHA256 signing via `webhook_secret` (literal or `${ENV_VAR}`, stripped from `schema_forms` checkpoints and MCP schema views), sending `X-Seder-Signature`, `X-Seder-Timestamp`, and `X-Seder-Signature-V2` alongside content webhooks (`seder-59k.21`).
+- Content and form webhook payloads now carry a unique `event_id` (plus `revision` on content lifecycle events) for receiver-side deduplication and ordering (`seder-59k.16`).
+- Per-record FIFO webhook delivery ordering on SQLite and PostgreSQL (`due_webhook_deliveries` holds back later pending deliveries for the same `(webhook, subject)` until earlier ones reach `delivered` or `failed`, `seder-59k.17`).
+
+### Changed
+
+- `claim_webhook_delivery` now persists `attempts = attempts + 1` atomically before sending, and `complete_webhook_delivery` enforces compare-and-swap against the acquired lease so worker crashes stay bounded by the retry budget and stale workers cannot clobber newer outcomes (`seder-59k.19`).
+- Unresolved `${ENV_VAR}` webhook or form `webhook_secret` values are now rejected as configuration errors at server startup and enqueue time rather than silently skipped (`seder-59k.23`).
+- Media upload publication (`upload_media`) now publishes through the transactional outbox so matching `record.published` webhooks fire consistently (`seder-59k.15`).
+- Form notification e-mails now carry a deterministic RFC 5322 `Message-ID` (`<seder-form-<submission_id>@<domain>>`) across retries and are queued only when SMTP is configured with at least one recipient (`seder-59k.22`).
+- Updated `docs-site/content/developer-guide/webhooks.md` and `forms-and-mailer.md` to match exact outbox, ordering, lease-CAS, and form-signing semantics (`seder-59k.24`).
+
+### Fixed
+
+- `apply_due_schedules` now isolates transient per-item errors so healthy due records in the same batch still publish, and logs + audits permanent schedule rejections (`scheduled.rejected` in `audit_events`, `seder-59k.10`, `seder-59k.11`).
+- `reindex_search` now re-checks each record's and translation's live revision before writing so concurrent fresher edits are not overwritten with stale text (`seder-59k.6`).
+- Republishing an already-live translation revision (`publish_translation`) is now an idempotent no-op without enqueuing duplicate `translation.published` webhooks (`seder-59k.18`).
+- SQLite `enqueue_webhook_delivery` now persists the `subject` column consistently with PostgreSQL.
+
 ## [0.52.0] - 2026-12-23
 
 ### Added
