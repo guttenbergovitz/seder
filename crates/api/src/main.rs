@@ -489,8 +489,8 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
                 );
             }
         }
-        let summary = migrate::run_migrations(
-            repository.as_ref(),
+        let summary = migrate::run_migrations_with_heartbeat(
+            Arc::clone(&repository),
             &migrations,
             &registry,
             &schema_yaml,

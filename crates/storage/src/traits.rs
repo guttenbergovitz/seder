@@ -688,13 +688,19 @@ pub trait WebhookAndFormRepository: Send + Sync {
         request_hash: &str,
         now_unix: i64,
     ) -> StorageResult<IdempotencyClaim>;
-    /// Releases an in-progress (`status_code = 0`) idempotency claim after a failed mutation.
+    /// Releases an in-progress (`status_code = 0`) idempotency claim after a failed mutation,
+    /// fenced to `claim_token` so a stale request cannot delete a reclaimed slot.
     /// Never removes a completed (`status_code > 0`) entry.
-    async fn release_idempotency_key(&self, scope_key: &str) -> StorageResult<()>;
-    /// Updates the cached response payload for an already-claimed or committed idempotency key.
+    async fn release_idempotency_key(
+        &self,
+        scope_key: &str,
+        claim_token: &str,
+    ) -> StorageResult<()>;
+    /// Updates the cached response payload for an idempotency key owned by `claim_token`.
     async fn complete_idempotency_key(
         &self,
         scope_key: &str,
+        claim_token: &str,
         status_code: u16,
         response_body: &str,
     ) -> StorageResult<()>;
@@ -720,15 +726,30 @@ pub trait MigrationAndMetaRepository: Send + Sync {
     /// Writes every rewrite in order and records the migration, in one transaction. Returns
     /// `Ok(false)` and writes nothing when any rewrite finds its record or translation at a
     /// different revision, so a migration is either applied whole or not at all.
+    ///
+    /// When `lock_owner` is `Some(owner)`, the transaction verifies that `owner` still holds
+    /// `schema_metadata['migration_lock']` (under write/row lock) before committing; if the
+    /// lease was lost or superseded, returns [`crate::StorageError::MigrationLockLost`] and
+    /// rolls back every rewrite.
     async fn apply_migration(
         &self,
         migration: &AppliedMigration,
         rewrites: &[MigrationRewrite],
+        lock_owner: Option<&str>,
     ) -> StorageResult<bool>;
     /// Acquires an exclusive migration lease for `owner` until `expires_at` (Unix seconds).
     /// Returns `Ok(true)` if the lease was free or expired at `now`; `Ok(false)` if another
     /// live runner currently holds it.
     async fn acquire_migration_lock(
+        &self,
+        owner: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> StorageResult<bool>;
+    /// Extends an active migration lease held by `owner` to `expires_at` (Unix seconds).
+    /// Returns `Ok(true)` if `owner` still holds an unexpired lease at `now`, or `Ok(false)`
+    /// if the lease is missing, expired, or held by another runner.
+    async fn renew_migration_lock(
         &self,
         owner: &str,
         expires_at: i64,

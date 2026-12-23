@@ -162,6 +162,50 @@ fn hex_sha256(bytes: &[u8]) -> String {
 
 /// Lease duration (in seconds) for the exclusive migrator lock.
 const MIGRATION_LOCK_TTL_SECS: i64 = 600;
+/// Heartbeat renewal cadence (one third of the lease TTL).
+const MIGRATION_LOCK_RENEW_INTERVAL_SECS: u64 = (MIGRATION_LOCK_TTL_SECS / 3) as u64;
+
+/// Aborts the background migration-lock heartbeat task automatically when dropped.
+struct HeartbeatGuard(tokio::task::AbortHandle);
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_migration_heartbeat(
+    repository: std::sync::Arc<dyn Repository>,
+    owner: String,
+) -> HeartbeatGuard {
+    let handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+            MIGRATION_LOCK_RENEW_INTERVAL_SECS,
+        ));
+        // Skip the immediate first tick; the lock was just acquired.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let Ok(now) = publication_clock() else {
+                break;
+            };
+            match repository
+                .renew_migration_lock(&owner, now + MIGRATION_LOCK_TTL_SECS, now)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!("Warning: migration lock held by '{owner}' was lost before renewal.");
+                    break;
+                }
+                Err(error) => {
+                    eprintln!("Warning: failed to renew migration lock '{owner}': {error}");
+                }
+            }
+        }
+    });
+    HeartbeatGuard(handle.abort_handle())
+}
 
 fn generate_lock_owner() -> Result<String, Box<dyn Error + Send + Sync>> {
     let mut bytes = [0u8; 16];
@@ -204,20 +248,25 @@ pub fn format_dry_run_plan(summary: &MigrationSummary) -> String {
     out
 }
 
-/// Runs pending migrations from `dir` against `repository`.
-/// When `dry_run` is true, simulates every transformation without mutating storage.
-/// When `dry_run` is false, acquires an exclusive migrator lock, applies migrations,
-/// updates slug claims and search index entries, records them in `schema_migrations`,
-/// and verifies that the resulting data passes `schema_change::check` against `registry`.
-pub async fn run_migrations(
-    repository: &dyn Repository,
+/// Runs pending migrations from `dir` against `repository`, renewing the exclusive migrator
+/// lease on a background heartbeat for long-running migrations.
+pub async fn run_migrations_with_heartbeat(
+    repository: std::sync::Arc<dyn Repository>,
     migrations: &[LoadedMigration],
     registry: &Registry,
     schema_yaml: &str,
     dry_run: bool,
 ) -> Result<MigrationSummary, Box<dyn Error + Send + Sync>> {
     if dry_run {
-        return run_migrations_inner(repository, migrations, registry, schema_yaml, true).await;
+        return run_migrations_inner(
+            repository.as_ref(),
+            migrations,
+            registry,
+            schema_yaml,
+            None,
+            true,
+        )
+        .await;
     }
 
     let owner = generate_lock_owner()?;
@@ -231,7 +280,63 @@ pub async fn run_migrations(
                 .into(),
         );
     }
-    let result = run_migrations_inner(repository, migrations, registry, schema_yaml, false).await;
+    let _heartbeat = spawn_migration_heartbeat(std::sync::Arc::clone(&repository), owner.clone());
+    let result = run_migrations_inner(
+        repository.as_ref(),
+        migrations,
+        registry,
+        schema_yaml,
+        Some(&owner),
+        false,
+    )
+    .await;
+    drop(_heartbeat);
+    let release_result = repository.release_migration_lock(&owner).await;
+    match (result, release_result) {
+        (Ok(summary), Ok(())) => Ok(summary),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(release_error)) => Err(Box::new(release_error)),
+    }
+}
+
+/// Runs pending migrations from `dir` against `repository`.
+/// When `dry_run` is true, simulates every transformation cumulatively without mutating storage.
+/// When `dry_run` is false, acquires an exclusive migrator lock, applies migrations with
+/// transactional owner fencing, updates slug claims and search index entries, records them in
+/// `schema_migrations`, and verifies that the resulting data passes `schema_change::check`.
+#[cfg(test)]
+pub async fn run_migrations(
+    repository: &dyn Repository,
+    migrations: &[LoadedMigration],
+    registry: &Registry,
+    schema_yaml: &str,
+    dry_run: bool,
+) -> Result<MigrationSummary, Box<dyn Error + Send + Sync>> {
+    if dry_run {
+        return run_migrations_inner(repository, migrations, registry, schema_yaml, None, true)
+            .await;
+    }
+
+    let owner = generate_lock_owner()?;
+    let now = publication_clock()?;
+    let acquired = repository
+        .acquire_migration_lock(&owner, now + MIGRATION_LOCK_TTL_SECS, now)
+        .await?;
+    if !acquired {
+        return Err(
+            "another migration is already in progress; wait for it to finish before running `seder migrate`"
+                .into(),
+        );
+    }
+    let result = run_migrations_inner(
+        repository,
+        migrations,
+        registry,
+        schema_yaml,
+        Some(&owner),
+        false,
+    )
+    .await;
     let release_result = repository.release_migration_lock(&owner).await;
     match (result, release_result) {
         (Ok(summary), Ok(())) => Ok(summary),
@@ -245,6 +350,7 @@ async fn run_migrations_inner(
     migrations: &[LoadedMigration],
     registry: &Registry,
     schema_yaml: &str,
+    lock_owner: Option<&str>,
     dry_run: bool,
 ) -> Result<MigrationSummary, Box<dyn Error + Send + Sync>> {
     let applied = repository.list_applied_migrations().await?;
@@ -317,44 +423,74 @@ async fn run_migrations_inner(
         }
     }
 
-    for migration in pending {
-        // Every operation of one migration works on the same staged state, and the whole
-        // migration is committed at once: it is applied in full or not at all.
-        let types: BTreeSet<&str> = migration
-            .spec
-            .operations
+    if dry_run {
+        // Dry-run accumulates simulated mutations across every pending migration file so later
+        // files observe earlier renames/conversions and catch cross-file conflicts accurately.
+        let all_types: BTreeSet<&str> = pending
             .iter()
+            .flat_map(|migration| migration.spec.operations.iter())
             .map(MigrationOp::record_type)
             .collect();
-        let mut staged = Staged::load(repository, &types).await?;
-        for op in &migration.spec.operations {
-            let (rec_count, trans_count) = apply_operation(&mut staged, op)?;
-            summary.records_updated += rec_count;
-            summary.translations_updated += trans_count;
+        let mut staged = Staged::load(repository, &all_types).await?;
+        for migration in pending {
+            for op in &migration.spec.operations {
+                let (rec_count, trans_count) = apply_operation(&mut staged, op)?;
+                summary.records_updated += rec_count;
+                summary.translations_updated += trans_count;
+            }
+            summary.applied_ids.push(migration.id.clone());
         }
-        // The schema did not change, so the startup check does not look at the stored data.
-        // Refuse the migration here if a rewritten record or translation no longer validates.
-        validate_staged(registry, &staged).map_err(|errors| {
-            format!(
-                "migration '{}' would leave invalid data, nothing was written: {}",
-                migration.id,
-                errors.join("; ")
-            )
-        })?;
-        if !dry_run {
+        if !summary.applied_ids.is_empty() {
+            let last_id = summary
+                .applied_ids
+                .last()
+                .map(String::as_str)
+                .unwrap_or("dry-run");
+            validate_staged(registry, &staged).map_err(|errors| {
+                format!(
+                    "migration '{last_id}' would leave invalid data, nothing was written: {}",
+                    errors.join("; ")
+                )
+            })?;
+        }
+    } else {
+        for migration in pending {
+            // Every operation of one migration works on the same staged state, and the whole
+            // migration is committed at once: it is applied in full or not at all.
+            let types: BTreeSet<&str> = migration
+                .spec
+                .operations
+                .iter()
+                .map(MigrationOp::record_type)
+                .collect();
+            let mut staged = Staged::load(repository, &types).await?;
+            for op in &migration.spec.operations {
+                let (rec_count, trans_count) = apply_operation(&mut staged, op)?;
+                summary.records_updated += rec_count;
+                summary.translations_updated += trans_count;
+            }
+            // The schema did not change, so the startup check does not look at the stored data.
+            // Refuse the migration here if a rewritten record or translation no longer validates.
+            validate_staged(registry, &staged).map_err(|errors| {
+                format!(
+                    "migration '{}' would leave invalid data, nothing was written: {}",
+                    migration.id,
+                    errors.join("; ")
+                )
+            })?;
             let applied = AppliedMigration {
                 id: migration.id.clone(),
                 checksum: migration.checksum.clone(),
                 applied_at: publication_clock()?.to_string(),
             };
             if !repository
-                .apply_migration(&applied, &staged.rewrites(registry))
+                .apply_migration(&applied, &staged.rewrites(registry), lock_owner)
                 .await?
             {
                 return Err(changed_during_migration(&migration.id).into());
             }
+            summary.applied_ids.push(migration.id.clone());
         }
-        summary.applied_ids.push(migration.id.clone());
     }
 
     if !dry_run {
@@ -1466,7 +1602,11 @@ collections:
         // Unpublished between the read and the commit: refused, nothing recorded.
         service.unpublish(&record.id).await.unwrap();
         let refused = repo
-            .apply_migration(&applied("0001_a.yaml"), &[rewrite(Some(live.revision))])
+            .apply_migration(
+                &applied("0001_a.yaml"),
+                &[rewrite(Some(live.revision))],
+                None,
+            )
             .await
             .unwrap();
         assert!(
@@ -1491,6 +1631,7 @@ collections:
                     record_type: "articles".to_string(),
                     expected: count,
                 }],
+                None,
             )
             .await
             .unwrap();
@@ -1522,6 +1663,7 @@ collections:
                         published_claims: Vec::new(),
                     },
                 ],
+                None,
             )
             .await
             .unwrap();
@@ -1889,6 +2031,83 @@ operations:
                 .is_err()
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dry_run_chains_state_across_multiple_pending_migration_files() {
+        let v1_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      raw_count: {type: text}
+"#;
+        let v2_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      count: {type: integer}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        let reg_v2 = Registry::from_yaml(v2_yaml).unwrap();
+        let svc = ContentService::new(reg_v1, Arc::clone(&repo));
+        svc.create_draft("articles", json!({"title": "Item", "raw_count": "42"}))
+            .await
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "seder-mig-multifile-dryrun-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // File 1 renames raw_count -> count (still text "42").
+        fs::write(
+            dir.join("0001_rename_count.yaml"),
+            "description: Rename raw_count to count\noperations:\n  - op: rename_field\n    record_type: articles\n    from: raw_count\n    to: count\n",
+        )
+        .unwrap();
+        // File 2 converts count -> integer (only sees "42" if dry-run chains file 1's state!).
+        fs::write(
+            dir.join("0002_cast_count.yaml"),
+            "description: Convert count to integer\noperations:\n  - op: convert_field\n    record_type: articles\n    field: count\n    to: integer\n",
+        )
+        .unwrap();
+        let migrations = load_migrations(&dir).unwrap();
+        let summary = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, true)
+            .await
+            .unwrap();
+        assert!(summary.dry_run);
+        assert_eq!(summary.applied_ids.len(), 2);
+        assert_eq!(
+            summary.records_updated, 2,
+            "file 2 must observe and convert the field renamed by file 1 during dry-run"
+        );
+
+        // Now add a third file that conflicts with the output of file 1/2 (renaming count -> title):
+        // cumulative dry-run must catch the cross-file conflict immediately.
+        fs::write(
+            dir.join("0003_conflict.yaml"),
+            "description: Conflicting rename onto title\noperations:\n  - op: rename_field\n    record_type: articles\n    from: count\n    to: title\n",
+        )
+        .unwrap();
+        let migrations_conflict = load_migrations(&dir).unwrap();
+        assert!(
+            run_migrations(repo.as_ref(), &migrations_conflict, &reg_v2, v2_yaml, true)
+                .await
+                .is_err(),
+            "cumulative dry-run must detect a cross-file rename conflict"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -2347,6 +2566,83 @@ collections:
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dry_run_chains_state_across_multiple_pending_migration_files() {
+        let v1_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      raw_count: {type: text}
+"#;
+        let v2_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      count: {type: integer}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        let reg_v2 = Registry::from_yaml(v2_yaml).unwrap();
+        let svc = ContentService::new(reg_v1, Arc::clone(&repo));
+        svc.create_draft("articles", json!({"title": "Item", "raw_count": "42"}))
+            .await
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "seder-mig-multifile-dryrun-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // File 1 renames raw_count -> count (still text "42").
+        fs::write(
+            dir.join("0001_rename_count.yaml"),
+            "description: Rename raw_count to count\noperations:\n  - op: rename_field\n    record_type: articles\n    from: raw_count\n    to: count\n",
+        )
+        .unwrap();
+        // File 2 converts count -> integer (only sees "42" if dry-run chains file 1's state!).
+        fs::write(
+            dir.join("0002_cast_count.yaml"),
+            "description: Convert count to integer\noperations:\n  - op: convert_field\n    record_type: articles\n    field: count\n    to: integer\n",
+        )
+        .unwrap();
+        let migrations = load_migrations(&dir).unwrap();
+        let summary = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, true)
+            .await
+            .unwrap();
+        assert!(summary.dry_run);
+        assert_eq!(summary.applied_ids.len(), 2);
+        assert_eq!(
+            summary.records_updated, 2,
+            "file 2 must observe and convert the field renamed by file 1 during dry-run"
+        );
+
+        // Now add a third file that conflicts with the output of file 1/2 (renaming count -> title):
+        // cumulative dry-run must catch the cross-file conflict immediately.
+        fs::write(
+            dir.join("0003_conflict.yaml"),
+            "description: Conflicting rename onto title\noperations:\n  - op: rename_field\n    record_type: articles\n    from: count\n    to: title\n",
+        )
+        .unwrap();
+        let migrations_conflict = load_migrations(&dir).unwrap();
+        assert!(
+            run_migrations(repo.as_ref(), &migrations_conflict, &reg_v2, v2_yaml, true)
+                .await
+                .is_err(),
+            "cumulative dry-run must detect a cross-file rename conflict"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-23
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, Guarantee Drift Remediation Wave 1, and Structural Hygiene Wave 2)
+**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, Guarantee Drift Remediation Wave 1, Structural Hygiene Wave 2, and Fencing / Fault-Injection / Contract Hardening Wave 3)
 
 ## Verified implementation
 
@@ -36,11 +36,13 @@ component catalogue (`/design-system`).
   migrations/imports, and exports, opt-in development schema editor in
   Settings (ADR 0063), and explicit data migrations (`seder migrate`) for
   renames, conversions, and localisation toggles (ADR 0016) with canonical
-  checksums, history/ordering checks, an exclusive migrator lock (SQLite and
-  PostgreSQL), single revision bumps across translations, atomic `slug_claims`
-  and transactional full-text search index updates inside `apply_migration`,
-  lossless/destructive dry-run classification, and pre-apply SQLite snapshots
-  (`--backup`).
+  checksums, history/ordering checks, an exclusive migrator lock with background
+  lease-renewal heartbeat and transactional owner fencing (`renew_migration_lock`
+  + `StorageError::MigrationLockLost`, SQLite and PostgreSQL), cumulative
+  multi-file `--dry-run` simulation, single revision bumps across translations,
+  atomic `slug_claims` and transactional full-text search index updates inside
+  `apply_migration`, lossless/destructive dry-run classification, and pre-apply
+  SQLite snapshots (`--backup`).
 
 ### Localisation, publishing, and search
 
@@ -120,18 +122,23 @@ component catalogue (`/design-system`).
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (556 passing tests across the workspace, 48 ignored
+  `cargo test --workspace --locked` (565 passing tests across the workspace, 48 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
   0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 44 passing
   tests). The Playwright suite was not run for this backend/API-only wave.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
   `#[allow]` remains. `task lint:ratchet` reports `missing_docs` and pedantic debt (beads
-  epic `seder-ykn`). `crates/api/tests/architecture.rs` guards layering and storage parity,
-  and `crates/api/tests/guarantees_matrix.rs` verifies every guarantee row in
-  `docs-site/content/developer-guide/guarantees.md`. `task audit` (`cargo deny --locked check`)
-  passes cleanly and gates CI via pinned `EmbarkStudios/cargo-deny-action` alongside weekly
-  Dependabot updates (`.github/dependabot.yml`).
+  epic `seder-ykn`). `crates/api/tests/architecture.rs` guards layering, storage parity,
+  and transactional `*_audited` enforcement across all API mutation surfaces;
+  `crates/api/tests/guarantees_matrix.rs` verifies every guarantee row in
+  `docs-site/content/developer-guide/guarantees.md`; `crates/api/tests/fault_injection.rs`
+  verifies fencing races, injected storage/search faults, recovery, and concurrent manifest
+  consistency; and `crates/api/src/codegen.rs` validates generated schemas against the
+  official Draft 2020-12 meta-schema via `jsonschema` (`[dev-dependencies]` only).
+  `task audit` (`cargo deny --locked check`) passes cleanly and gates CI via pinned
+  `EmbarkStudios/cargo-deny-action` alongside weekly Dependabot updates
+  (`.github/dependabot.yml`).
 - **Browser regression suite (`npm --prefix crates/api/frontend run test:browser`):**
   38 Playwright tests in Chromium covering editorial workflows, rich text,
   media & inline drawers, localisation, navigation & icon rail, root welcome

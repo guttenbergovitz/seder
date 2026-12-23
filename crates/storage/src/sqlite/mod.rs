@@ -9,6 +9,7 @@ use crate::{
     ClaimScope, ClaimSource, IdempotencyClaim, IdempotencyComplete, MigrationRewrite,
     PublishedManifestRow, PublishedManifestSnapshot, SlugClaim, SlugConflict, TotpRecord,
     WebhookDelivery, IDEMPOTENCY_CREATED_ID_SENTINEL, IDEMPOTENCY_IN_PROGRESS_TTL_SECS,
+    IDEMPOTENCY_PENDING_PUBLISH_SENTINEL,
 };
 use crate::{PublishedSelect, RevisionRow};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -341,6 +342,24 @@ pub(super) fn ensure_user_column(
     Ok(())
 }
 
+pub(super) fn ensure_idempotency_column(
+    connection: &Connection,
+    column: &str,
+    declaration: &str,
+) -> crate::StorageResult<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(idempotency_keys)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|name| name == column) {
+        connection.execute(
+            &format!("ALTER TABLE idempotency_keys ADD COLUMN {declaration}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 /// Publishing a translation copies its draft claims to the published source. Storage
 /// copies rather than asking the application, because the draft already passed the
 /// clash check against every source.
@@ -348,7 +367,7 @@ pub(super) fn copy_translation_claims(
     conn: &Connection,
     record_id: &str,
     locale: &str,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     conn.execute(
         "DELETE FROM slug_claims
          WHERE record_id = ?1 AND scope = 'translation' AND locale = ?2 AND source = 'published'",
@@ -370,7 +389,7 @@ pub(super) fn copy_translation_claims(
 pub(super) fn insert_webhook_delivery(
     transaction: &rusqlite::Transaction<'_>,
     delivery: &WebhookDelivery,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     transaction.execute(
         "INSERT INTO webhook_deliveries
             (webhook, url, event, body, signature, status, attempts, last_error,
@@ -403,7 +422,7 @@ pub(super) fn insert_audit_event(
     event: &AuditEvent,
     fallback_resource_id: Option<&str>,
     resolved_revision: Option<i64>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     let resource_id = if event.resource_id.is_empty() {
         fallback_resource_id.unwrap_or("")
     } else {
@@ -434,7 +453,7 @@ pub(super) fn write_slug_claims(
     locale: Option<&str>,
     source: &str,
     claims: &[SlugClaim],
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     let record_type: String = conn.query_row(
         "SELECT type FROM records WHERE id = ?1",
         params![record_id],
@@ -464,7 +483,7 @@ pub(super) fn write_slug_claims(
             |row| row.get(0),
         )?;
         if owner != record_id {
-            return Err(Box::new(SlugConflict {
+            return Err(crate::StorageError::from(SlugConflict {
                 field: claim.field.clone(),
                 value: claim.value.clone(),
             }));
@@ -481,7 +500,7 @@ pub(super) fn write_slug_claims(
 pub(super) fn check_relation_targets(
     connection: &Connection,
     references: Vec<RelationReference>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     let mut statement = connection
         .prepare("SELECT type, data FROM records WHERE id = ?1 AND deleted_at IS NULL")?;
     for reference in references {
@@ -489,11 +508,11 @@ pub(super) fn check_relation_targets(
             .query_row([&reference.target_id], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         let Some((_, data)) = target.filter(|(kind, _)| kind == &reference.target_type) else {
-            return Err(Box::new(InvalidReference(reference)));
+            return Err(crate::StorageError::from(InvalidReference(reference)));
         };
         if !reference.filter.is_empty() && !reference.matches_filter(&serde_json::from_str(&data)?)
         {
-            return Err(Box::new(InvalidReference(reference)));
+            return Err(crate::StorageError::from(InvalidReference(reference)));
         }
     }
     Ok(())
@@ -503,7 +522,7 @@ pub(super) fn parent_graph(
     connection: &Connection,
     vocabulary: &str,
     field: &str,
-) -> Result<HashMap<String, Vec<String>>, Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<HashMap<String, Vec<String>>> {
     let mut graph = HashMap::new();
     let mut statement = connection.prepare(&format!("{}?1", hierarchy::ACTIVE_EDGES))?;
     let mut rows = statement.query([vocabulary])?;
@@ -523,7 +542,7 @@ pub(super) fn check_inbound_references(
     connection: &Connection,
     id: &str,
     inspector: &ReferenceInspector,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     let Some(target_type): Option<String> = connection
         .query_row("SELECT type FROM records WHERE id = ?1", [id], |row| {
             row.get(0)
@@ -749,7 +768,8 @@ impl SqliteRepository {
                     request_hash TEXT NOT NULL,
                     status_code INTEGER NOT NULL,
                     response_body TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    claim_token TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at
                     ON idempotency_keys(created_at);
@@ -880,6 +900,7 @@ impl SqliteRepository {
             ensure_record_column(&conn, "last_published_at", "last_published_at TEXT")?;
             ensure_record_column(&conn, "deleted_at", "deleted_at TEXT")?;
             ensure_record_column(&conn, "deleted_by", "deleted_by TEXT")?;
+            ensure_idempotency_column(&conn, "claim_token", "claim_token TEXT NOT NULL DEFAULT ''")?;
             for (column, declaration) in schedule::COLUMNS {
                 ensure_record_column(&conn, column, &format!("{column} {declaration}"))?;
             }
@@ -1155,7 +1176,7 @@ pub(super) fn rewrite_record_in(
     draft: (&str, &[RelationReference]),
     published: Option<(&str, &[RelationReference])>,
     now: &str,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<bool> {
     let (draft_json, draft_references) = draft;
     let (revision, published_revision): (i64, Option<i64>) = conn.query_row(
         "SELECT revision, published_revision FROM records WHERE id = ?1",
@@ -1226,7 +1247,7 @@ pub(super) fn rewrite_translation_in(
     published_json: Option<&str>,
     now: &str,
     bump_record: bool,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<bool> {
     let published_now: Option<Option<i64>> = conn
         .query_row(
             "SELECT published_revision FROM record_translations WHERE record_id = ?1 AND locale = ?2",
@@ -1279,24 +1300,46 @@ pub(super) fn rewrite_translation_in(
 
 /// Completes a claimed idempotency key inside the caller's open SQLite transaction so
 /// record creation/publication and replay persistence commit or roll back together.
+///
+/// Enforces ownership via `claim_token` and `status_code = 0`: if the claim expired and was
+/// reclaimed by another worker, returns [`crate::StorageError::IdempotencyFenced`] so the
+/// surrounding SQL transaction rolls back cleanly.
 pub(super) fn complete_idempotency_in(
     tx: &rusqlite::Transaction<'_>,
     idem: &IdempotencyComplete,
     created_id: Option<&str>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     let body = if idem.response_body.is_empty() {
         if let Some(id) = created_id {
-            serde_json::json!({ IDEMPOTENCY_CREATED_ID_SENTINEL: id }).to_string()
+            if idem.pending_publish {
+                serde_json::json!({
+                    IDEMPOTENCY_CREATED_ID_SENTINEL: id,
+                    IDEMPOTENCY_PENDING_PUBLISH_SENTINEL: true,
+                })
+                .to_string()
+            } else {
+                serde_json::json!({ IDEMPOTENCY_CREATED_ID_SENTINEL: id }).to_string()
+            }
         } else {
             String::new()
         }
     } else {
         idem.response_body.clone()
     };
-    tx.execute(
-        "UPDATE idempotency_keys SET status_code = ?2, response_body = ?3 WHERE scope_key = ?1",
-        params![&idem.scope_key, i64::from(idem.status_code), &body],
+    let updated = tx.execute(
+        "UPDATE idempotency_keys
+         SET status_code = ?2, response_body = ?3
+         WHERE scope_key = ?1 AND status_code = 0 AND claim_token = ?4",
+        params![
+            &idem.scope_key,
+            i64::from(idem.status_code),
+            &body,
+            &idem.claim_token,
+        ],
     )?;
+    if updated == 0 {
+        return Err(crate::StorageError::IdempotencyFenced);
+    }
     Ok(())
 }
 

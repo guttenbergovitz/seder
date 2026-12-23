@@ -809,8 +809,8 @@ pub(super) async fn create_content(
     if let Err(fields) = policy.check_write_data(&payload.data, None) {
         return forbidden_fields_response(&fields);
     }
-    let mut recovered_id: Option<String> = None;
-    let idempotency_scope_key = match parse_idempotency_key(&headers) {
+    let mut recovered: Option<(String, bool)> = None;
+    let idempotency_claim = match parse_idempotency_key(&headers) {
         Ok(Some(key)) => {
             let scope = idempotency_scope(
                 &user.id,
@@ -824,11 +824,15 @@ pub(super) async fn create_content(
             };
             let req_hash = idempotency_hash(&req_bytes);
             match claim_idempotency(&state, &scope, &req_hash).await {
-                Ok(IdempotencyGate::Acquired) => Some(scope),
+                Ok(IdempotencyGate::Acquired { claim_token }) => Some((scope, claim_token)),
                 Ok(IdempotencyGate::Replay(replayed)) => return replayed,
-                Ok(IdempotencyGate::RecoverCreated(existing_id)) => {
-                    recovered_id = Some(existing_id);
-                    Some(scope)
+                Ok(IdempotencyGate::RecoverCreated {
+                    record_id,
+                    pending_publish,
+                    claim_token,
+                }) => {
+                    recovered = Some((record_id, pending_publish));
+                    Some((scope, claim_token))
                 }
                 Err(conflict) => return *conflict,
             }
@@ -836,7 +840,49 @@ pub(super) async fn create_content(
         Ok(None) => None,
         Err(bad) => return *bad,
     };
-    if let Some(created_id) = recovered_id {
+    if let Some((created_id, pending_publish)) = recovered {
+        if pending_publish {
+            let existing = match state.service.preview(&created_id).await {
+                Ok(Some(existing)) => existing,
+                Ok(None) => {
+                    return problem(
+                        StatusCode::NOT_FOUND,
+                        "Not found",
+                        format!("Record '{created_id}' was not found in '{record_type}'."),
+                        None,
+                    )
+                }
+                Err(error) => return map_app_error(error),
+            };
+            let publish_outcome = match state.service.build_audit_event(
+                Some(&user.id),
+                &user.username,
+                "publish",
+                &record_type,
+                &existing.id,
+                json!({ "revision": existing.revision }),
+            ) {
+                Ok(publish_audit) => {
+                    state
+                        .service
+                        .publish_snapshot_audited(&existing, &publish_audit)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = publish_outcome {
+                let (err_status, err_value) =
+                    super::publish_after_save_error_payload(existing.revision, &existing.id, error);
+                let err_body = match serialize_json_string(&err_value) {
+                    Ok(body) => body,
+                    Err(response) => return *response,
+                };
+                if let Some((scope, token)) = idempotency_claim.as_ref() {
+                    complete_idempotency(&state, scope, token, err_status, &err_body).await;
+                }
+                return replayed_json_response(err_status, err_body);
+            }
+        }
         return match state
             .service
             .preview_record_view_localized(&created_id, payload.locale.as_deref())
@@ -849,8 +895,8 @@ pub(super) async fn create_content(
                     Ok(body) => body,
                     Err(response) => return *response,
                 };
-                if let Some(scope) = idempotency_scope_key.as_deref() {
-                    complete_idempotency(&state, scope, StatusCode::CREATED, &body).await;
+                if let Some((scope, token)) = idempotency_claim.as_ref() {
+                    complete_idempotency(&state, scope, token, StatusCode::CREATED, &body).await;
                 }
                 replayed_json_response(StatusCode::CREATED, body)
             }
@@ -873,19 +919,22 @@ pub(super) async fn create_content(
     ) {
         Ok(event) => event,
         Err(error) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             return map_app_error(error);
         }
     };
-    let idem_complete = idempotency_scope_key
-        .as_ref()
-        .map(|scope| storage::IdempotencyComplete {
-            scope_key: scope.clone(),
-            status_code: StatusCode::CREATED.as_u16(),
-            response_body: String::new(),
-        });
+    let idem_complete =
+        idempotency_claim
+            .as_ref()
+            .map(|(scope, token)| storage::IdempotencyComplete {
+                scope_key: scope.clone(),
+                claim_token: token.clone(),
+                status_code: StatusCode::CREATED.as_u16(),
+                response_body: String::new(),
+                pending_publish: payload.publish,
+            });
     let record = match state
         .service
         .create_draft_audited_idempotent(
@@ -901,14 +950,14 @@ pub(super) async fn create_content(
     {
         Ok(record) => record,
         Err(error) => {
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                release_idempotency(&state, scope).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                release_idempotency(&state, scope, token).await;
             }
             return map_app_error(error);
         }
     };
     if payload.publish {
-        let publish_audit = match state.service.build_audit_event(
+        let publish_outcome = match state.service.build_audit_event(
             Some(&user.id),
             &user.username,
             "publish",
@@ -916,17 +965,33 @@ pub(super) async fn create_content(
             &record.id,
             json!({ "revision": record.revision }),
         ) {
-            Ok(event) => event,
-            Err(error) => {
-                return super::publish_after_save_error(record.revision, &record.id, error)
+            Ok(publish_audit) => {
+                state
+                    .service
+                    .publish_snapshot_audited(&record, &publish_audit)
+                    .await
             }
+            Err(error) => Err(error),
         };
-        if let Err(error) = state
-            .service
-            .publish_snapshot_audited(&record, &publish_audit)
-            .await
-        {
-            return super::publish_after_save_error(record.revision, &record.id, error);
+        if let Err(error) = publish_outcome {
+            let (err_status, err_value) =
+                super::publish_after_save_error_payload(record.revision, &record.id, error);
+            let err_body = match serialize_json_string(&err_value) {
+                Ok(body) => body,
+                Err(response) => return *response,
+            };
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                complete_idempotency(&state, scope, token, err_status, &err_body).await;
+            }
+            return (
+                err_status,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/problem+json"),
+                )],
+                err_body,
+            )
+                .into_response();
         }
     }
     let created_locale = record.locale.clone();
@@ -943,8 +1008,8 @@ pub(super) async fn create_content(
                 Ok(body) => body,
                 Err(response) => return *response,
             };
-            if let Some(scope) = idempotency_scope_key.as_deref() {
-                complete_idempotency(&state, scope, StatusCode::CREATED, &body).await;
+            if let Some((scope, token)) = idempotency_claim.as_ref() {
+                complete_idempotency(&state, scope, token, StatusCode::CREATED, &body).await;
             }
             (
                 StatusCode::CREATED,

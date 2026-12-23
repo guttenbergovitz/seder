@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-use storage::{AccessScope, FieldAccess, Repository, RoleDefinition, RolePermission};
+use storage::{AccessScope, FieldAccess, RoleDefinition, RolePermission, RoleRepository};
 
 const BUNDLE_VERSION: u32 = 1;
 
@@ -84,7 +84,7 @@ pub struct ImportOptions {
 }
 
 pub async fn run_cli(
-    repo: &dyn Repository,
+    repo: &dyn RoleRepository,
     registry: Option<&Registry>,
     args: &[String],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -266,7 +266,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error + Sen
 
 /// Exports roles and their permissions from one consistent database snapshot.
 pub async fn export_roles(
-    repo: &dyn Repository,
+    repo: &dyn RoleRepository,
     include_system: bool,
 ) -> Result<RolesBundle, Box<dyn Error + Send + Sync>> {
     let snapshot = repo.export_roles_snapshot().await?;
@@ -417,7 +417,7 @@ pub fn validate_bundle_against_registry(
 }
 
 pub async fn import_roles(
-    repo: &dyn Repository,
+    repo: &dyn RoleRepository,
     registry: &Registry,
     bundle: &RolesBundle,
     options: ImportOptions,
@@ -569,7 +569,6 @@ fn unix_now_string() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use storage::prelude::*;
     use storage::sqlite::SqliteRepository;
 
     fn sample_registry() -> Registry {

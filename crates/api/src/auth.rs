@@ -11,7 +11,7 @@ use std::{
     error::Error,
     time::{SystemTime, UNIX_EPOCH},
 };
-use storage::Repository;
+use storage::IdentityRepository;
 
 /// Default browser session lifetime: 7 days (ADR 0017).
 pub const SESSION_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
@@ -77,7 +77,7 @@ pub async fn verify_password(hash: String, password: String) -> Result<bool, Str
 /// Provisions the initial administrator from `ADMIN_USERNAME` and
 /// `ADMIN_PASSWORD` only when the user store is empty (ADR 0066).
 pub async fn bootstrap_initial_admin(
-    repository: &dyn Repository,
+    repository: &dyn IdentityRepository,
     username: &str,
     password_hash: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
@@ -102,7 +102,7 @@ pub async fn bootstrap_initial_admin(
 /// Explicit operator recovery path when all administrator credentials are lost
 /// (ADR 0066).
 pub async fn recover_admin(
-    repository: &dyn Repository,
+    repository: &dyn IdentityRepository,
     username: &str,
     password: String,
 ) -> Result<User, Box<dyn Error + Send + Sync>> {
@@ -126,7 +126,7 @@ pub async fn recover_admin(
 
 /// Creates a persisted browser session and returns `(raw_cookie_token, csrf_token)`.
 pub async fn create_browser_session(
-    repository: &dyn Repository,
+    repository: &dyn IdentityRepository,
     user_id: &str,
 ) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
     let raw_token = random_hex(32)?;
@@ -145,7 +145,7 @@ pub async fn create_browser_session(
 
 /// Creates a persisted personal API bearer token and returns `(token_record, raw_bearer_token)`.
 pub async fn create_user_api_token(
-    repository: &dyn Repository,
+    repository: &dyn IdentityRepository,
     user_id: &str,
     name: &str,
 ) -> Result<(ApiToken, String), Box<dyn Error + Send + Sync>> {
@@ -164,7 +164,7 @@ pub async fn create_user_api_token(
 
 /// Authenticates an API bearer token against persisted user tokens.
 pub async fn authenticate_bearer_token(
-    repository: &dyn Repository,
+    repository: &dyn IdentityRepository,
     raw_token: &str,
 ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
     let token_hash = hash_token(raw_token);

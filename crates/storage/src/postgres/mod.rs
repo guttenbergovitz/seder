@@ -9,7 +9,7 @@ use crate::{
 use crate::{
     IdempotencyClaim, IdempotencyComplete, MigrationRewrite, PublishedManifestRow,
     PublishedManifestSnapshot, TotpRecord, WebhookDelivery, IDEMPOTENCY_CREATED_ID_SENTINEL,
-    IDEMPOTENCY_IN_PROGRESS_TTL_SECS,
+    IDEMPOTENCY_IN_PROGRESS_TTL_SECS, IDEMPOTENCY_PENDING_PUBLISH_SENTINEL,
 };
 use crate::{PublishedSelect, RevisionRow};
 use serde_json::Value;
@@ -197,7 +197,7 @@ impl Pool {
 pub(super) async fn insert_webhook_delivery(
     transaction: &Transaction<'_>,
     delivery: &WebhookDelivery,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     transaction
         .execute(
             "INSERT INTO webhook_deliveries
@@ -232,7 +232,7 @@ pub(super) async fn insert_audit_event(
     event: &AuditEvent,
     fallback_resource_id: Option<&str>,
     resolved_revision: Option<i64>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     let resource_id = if event.resource_id.is_empty() {
         fallback_resource_id.unwrap_or("")
     } else {
@@ -265,7 +265,7 @@ pub(super) async fn write_slug_claims(
     locale: Option<&str>,
     source: &str,
     claims: &[SlugClaim],
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     let record_type: String = transaction
         .query_one("SELECT type FROM records WHERE id = $1", &[&record_id])
         .await?
@@ -307,7 +307,7 @@ pub(super) async fn write_slug_claims(
             .await?
             .get(0);
         if owner != record_id {
-            return Err(Box::new(SlugConflict {
+            return Err(crate::StorageError::from(SlugConflict {
                 field: claim.field.clone(),
                 value: claim.value.clone(),
             }));
@@ -328,7 +328,7 @@ pub(super) async fn copy_translation_claims(
     transaction: &Transaction<'_>,
     record_id: &str,
     locale: &str,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     transaction
         .execute(
             "DELETE FROM slug_claims
@@ -350,7 +350,7 @@ pub(super) async fn copy_translation_claims(
 pub(super) async fn check_relation_targets(
     transaction: &Transaction<'_>,
     references: Vec<RelationReference>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     // Lock before reading the targets. Filtered writes must also exclude
     // concurrent target edits until the source write is committed.
     let lock = if references
@@ -371,12 +371,12 @@ pub(super) async fn check_relation_targets(
             .await?;
         let Some(target) = target.filter(|row| row.get::<_, &str>(0) == reference.target_type)
         else {
-            return Err(Box::new(InvalidReference(reference)));
+            return Err(crate::StorageError::from(InvalidReference(reference)));
         };
         if !reference.filter.is_empty()
             && !reference.matches_filter(&serde_json::from_str(target.get::<_, &str>(1))?)
         {
-            return Err(Box::new(InvalidReference(reference)));
+            return Err(crate::StorageError::from(InvalidReference(reference)));
         }
     }
     Ok(())
@@ -425,7 +425,7 @@ pub(super) async fn check_inbound_references(
     transaction: &Transaction<'_>,
     id: &str,
     inspector: &ReferenceInspector,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     let Some(target) = transaction
         .query_opt("SELECT type FROM records WHERE id = $1", &[&id])
         .await?
@@ -814,8 +814,15 @@ impl PostgresRepository {
                     request_hash TEXT NOT NULL,
                     status_code INTEGER NOT NULL,
                     response_body TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    claim_token TEXT NOT NULL DEFAULT ''
                 )",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
+                "ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS claim_token TEXT NOT NULL DEFAULT ''",
                 &[],
             )
             .await?;
@@ -1275,7 +1282,7 @@ pub(super) async fn write_revision_references(
     record_id: &str,
     revision: i32,
     references: &[RelationReference],
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     for reference in references {
         transaction
             .execute(
@@ -1296,7 +1303,7 @@ pub(super) async fn rewrite_record_in(
     draft: (&str, &[RelationReference]),
     published: Option<(&str, &[RelationReference])>,
     now: &str,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<bool> {
     let (draft_json, draft_references) = draft;
     let row = transaction
         .query_one(
@@ -1381,7 +1388,7 @@ pub(super) async fn rewrite_translation_in(
     published_json: Option<&str>,
     now: &str,
     bump_record: bool,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<bool> {
     let published_now: Option<Option<i64>> = transaction
         .query_opt(
             "SELECT published_revision FROM record_translations WHERE record_id = $1 AND locale = $2 FOR UPDATE",
@@ -1446,27 +1453,41 @@ pub(super) async fn rewrite_translation_in(
 pub(super) async fn require_assignable_role(
     tx: &tokio_postgres::Transaction<'_>,
     slug: &str,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     if tx
         .query_opt("SELECT slug FROM roles WHERE slug = $1 FOR SHARE", &[&slug])
         .await?
         .is_none()
     {
-        return Err(Box::new(AuthError::UnknownRole(slug.to_string())));
+        return Err(crate::StorageError::from(AuthError::UnknownRole(
+            slug.to_string(),
+        )));
     }
     Ok(())
 }
 
 /// Completes a claimed idempotency key inside the caller's open PostgreSQL transaction so
 /// record creation/publication and replay persistence commit or roll back together.
+///
+/// Enforces ownership via `claim_token` and `status_code = 0`: if the claim expired and was
+/// reclaimed by another worker, returns [`crate::StorageError::IdempotencyFenced`] so the
+/// surrounding SQL transaction rolls back cleanly.
 pub(super) async fn complete_idempotency_in(
     tx: &Transaction<'_>,
     idem: &IdempotencyComplete,
     created_id: Option<&str>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> crate::StorageResult<()> {
     let body = if idem.response_body.is_empty() {
         if let Some(id) = created_id {
-            serde_json::json!({ IDEMPOTENCY_CREATED_ID_SENTINEL: id }).to_string()
+            if idem.pending_publish {
+                serde_json::json!({
+                    IDEMPOTENCY_CREATED_ID_SENTINEL: id,
+                    IDEMPOTENCY_PENDING_PUBLISH_SENTINEL: true,
+                })
+                .to_string()
+            } else {
+                serde_json::json!({ IDEMPOTENCY_CREATED_ID_SENTINEL: id }).to_string()
+            }
         } else {
             String::new()
         }
@@ -1474,11 +1495,17 @@ pub(super) async fn complete_idempotency_in(
         idem.response_body.clone()
     };
     let status = i32::from(idem.status_code);
-    tx.execute(
-        "UPDATE idempotency_keys SET status_code = $2, response_body = $3 WHERE scope_key = $1",
-        &[&idem.scope_key, &status, &body],
-    )
-    .await?;
+    let updated = tx
+        .execute(
+            "UPDATE idempotency_keys
+             SET status_code = $2, response_body = $3
+             WHERE scope_key = $1 AND status_code = 0 AND claim_token = $4",
+            &[&idem.scope_key, &status, &body, &idem.claim_token],
+        )
+        .await?;
+    if updated == 0 {
+        return Err(crate::StorageError::IdempotencyFenced);
+    }
     Ok(())
 }
 

@@ -1507,7 +1507,7 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             published_claims: Vec::new(),
         },
     ];
-    assert!(!repo.apply_migration(&applied, &stale).await.unwrap());
+    assert!(!repo.apply_migration(&applied, &stale, None).await.unwrap());
     assert_eq!(
         repo.read(&ids[0].0).await.unwrap().unwrap().data["title"],
         "First"
@@ -1538,7 +1538,10 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
             published_claims: Vec::new(),
         },
     ];
-    assert!(repo.apply_migration(&applied, &current).await.unwrap());
+    assert!(repo
+        .apply_migration(&applied, &current, None)
+        .await
+        .unwrap());
     assert_eq!(
         repo.read(&ids[0].0).await.unwrap().unwrap().data["title"],
         "Renamed"
@@ -2127,15 +2130,28 @@ pub(crate) async fn verify_migration_lock_and_single_bump(repo: &dyn Repository)
         .acquire_migration_lock("runner-b", 250, 150)
         .await
         .unwrap());
-    // Wrong owner cannot release runner-a's lock.
+    // Wrong owner cannot renew or release runner-a's lock; owning runner can renew.
+    assert!(!repo
+        .renew_migration_lock("runner-b", 300, 150)
+        .await
+        .unwrap());
+    assert!(repo
+        .renew_migration_lock("runner-a", 250, 150)
+        .await
+        .unwrap());
+    // Renewal after expiry is refused even for runner-a.
+    assert!(!repo
+        .renew_migration_lock("runner-a", 400, 250)
+        .await
+        .unwrap());
     repo.release_migration_lock("runner-b").await.unwrap();
     assert!(!repo
-        .acquire_migration_lock("runner-b", 250, 150)
+        .acquire_migration_lock("runner-b", 260, 150)
         .await
         .unwrap());
     // Expired lock can be taken over by runner-b.
     assert!(repo
-        .acquire_migration_lock("runner-b", 300, 200)
+        .acquire_migration_lock("runner-b", 300, 250)
         .await
         .unwrap());
     // runner-a releasing must not drop runner-b's lease.
@@ -2235,7 +2251,35 @@ pub(crate) async fn verify_migration_lock_and_single_bump(repo: &dyn Repository)
             published_claims: Vec::new(),
         },
     ];
-    assert!(repo.apply_migration(&applied, &rewrites).await.unwrap());
+    // Transactional fencing: if runner-b holds the lock, runner-a's fenced apply_migration
+    // fails with StorageError::MigrationLockLost and rolls back every rewrite and claim.
+    assert!(repo
+        .acquire_migration_lock("runner-b", 500, 300)
+        .await
+        .unwrap());
+    let fenced_err = repo
+        .apply_migration(&applied, &rewrites, Some("runner-a"))
+        .await;
+    assert!(
+        matches!(fenced_err, Err(crate::StorageError::MigrationLockLost(ref owner)) if owner == "runner-a"),
+        "superseded migrator must fail with MigrationLockLost, got {fenced_err:?}"
+    );
+    assert_eq!(
+        repo.read(&base.id).await.unwrap().unwrap().revision,
+        rev_before,
+        "fenced migration must roll back record rewrites"
+    );
+    assert!(
+        repo.list_applied_migrations().await.unwrap().is_empty(),
+        "fenced migration must not record schema_migrations"
+    );
+
+    // Current lock owner succeeds cleanly.
+    assert!(repo
+        .apply_migration(&applied, &rewrites, Some("runner-b"))
+        .await
+        .unwrap());
+    repo.release_migration_lock("runner-b").await.unwrap();
     let rev_after = repo.read(&base.id).await.unwrap().unwrap().revision;
     assert_eq!(
         rev_after,
@@ -2787,6 +2831,7 @@ pub(crate) async fn verify_idempotency_keys_and_publish_idempotency(repo: &dyn R
         status_code: 201,
         response_body: r#"{"id":"rec-1"}"#.to_string(),
         created_at: "1700000000".to_string(),
+        claim_token: "tok-1".to_string(),
     };
     repo.store_idempotency_key(&first).await.unwrap();
     let second = IdempotencyRecord {
@@ -2795,6 +2840,7 @@ pub(crate) async fn verify_idempotency_keys_and_publish_idempotency(repo: &dyn R
         status_code: 201,
         response_body: r#"{"id":"rec-2"}"#.to_string(),
         created_at: "1700000001".to_string(),
+        claim_token: "tok-2".to_string(),
     };
     repo.store_idempotency_key(&second).await.unwrap();
     let loaded = repo
@@ -2913,14 +2959,20 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
         repo.claim_idempotency_key(scope, hash_a, now),
     );
     let results = [c1.unwrap(), c2.unwrap(), c3.unwrap()];
+    let acquired_tokens: Vec<String> = results
+        .iter()
+        .filter_map(|c| match c {
+            IdempotencyClaim::Acquired { claim_token } => Some(claim_token.clone()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        results
-            .iter()
-            .filter(|c| matches!(c, IdempotencyClaim::Acquired))
-            .count(),
+        acquired_tokens.len(),
         1,
         "exactly one concurrent caller must acquire the idempotency slot"
     );
+    let token_0 = acquired_tokens[0].clone();
+    assert!(!token_0.is_empty());
     assert_eq!(
         results
             .iter()
@@ -2938,28 +2990,84 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
         IdempotencyClaim::Conflict
     );
 
-    // 3. Releasing an in-progress claim allows a fresh claim.
-    repo.release_idempotency_key(scope).await.unwrap();
+    // 3. Releasing with a wrong token is a no-op; releasing with the owning token frees the slot.
+    repo.release_idempotency_key(scope, "wrong-token")
+        .await
+        .unwrap();
     assert_eq!(
         repo.claim_idempotency_key(scope, hash_a, now)
             .await
             .unwrap(),
-        IdempotencyClaim::Acquired
+        IdempotencyClaim::InProgress,
+        "wrong claim_token must not release another owner's in-progress slot"
     );
+    repo.release_idempotency_key(scope, &token_0).await.unwrap();
+    let token_stale = match repo
+        .claim_idempotency_key(scope, hash_a, now)
+        .await
+        .unwrap()
+    {
+        IdempotencyClaim::Acquired { claim_token } => claim_token,
+        other => panic!("expected Acquired after release, got {other:?}"),
+    };
 
-    // 4. Stale in-progress claims past TTL are reclaimed atomically.
+    // 4. Stale in-progress claims past TTL are reclaimed with a fresh fencing token, and
+    // the superseded worker is fenced out with StorageError::IdempotencyFenced + full rollback!
+    let token_winner = match repo
+        .claim_idempotency_key(scope, hash_a, now + IDEMPOTENCY_IN_PROGRESS_TTL_SECS + 1)
+        .await
+        .unwrap()
+    {
+        IdempotencyClaim::Acquired { claim_token } => claim_token,
+        other => panic!("expected Acquired after TTL expiry, got {other:?}"),
+    };
+    assert_ne!(token_stale, token_winner);
+
+    let count_before_fenced = repo.list("articles", 100, 0).await.unwrap().len();
+    let stale_attempt = repo
+        .create_record(CreateRecordCommand {
+            record: &CreateRecord {
+                record_type: "articles".into(),
+                data: json!({"title": "Stale Worker Must Roll Back"}),
+                locale: None,
+                base_id: None,
+                created_by: Some("user-1".into()),
+            },
+            references: Vec::new(),
+            singleton: false,
+            claims: None,
+            fixed_id: None,
+            audit: None,
+            idempotency: Some(&IdempotencyComplete {
+                scope_key: scope.to_string(),
+                claim_token: token_stale.clone(),
+                status_code: 201,
+                response_body: String::new(),
+                pending_publish: false,
+            }),
+        })
+        .await;
+    assert!(
+        matches!(stale_attempt, Err(crate::StorageError::IdempotencyFenced)),
+        "superseded worker must fail with StorageError::IdempotencyFenced, got {stale_attempt:?}"
+    );
     assert_eq!(
-        repo.claim_idempotency_key(scope, hash_a, now + IDEMPOTENCY_IN_PROGRESS_TTL_SECS + 1)
-            .await
-            .unwrap(),
-        IdempotencyClaim::Acquired
+        repo.list("articles", 100, 0).await.unwrap().len(),
+        count_before_fenced,
+        "fenced worker transaction must roll back its record insert"
     );
+    // Stale worker releasing its expired token must NOT delete the winner's slot.
+    repo.release_idempotency_key(scope, &token_stale)
+        .await
+        .unwrap();
 
-    // 5. Atomic completion inside create_checked_audited writes the sentinel ID in the same txn.
+    // 5. Winning worker completes atomically inside create_record (including pending_publish flag).
     let create_complete = IdempotencyComplete {
         scope_key: scope.to_string(),
+        claim_token: token_winner.clone(),
         status_code: 201,
         response_body: String::new(),
+        pending_publish: true,
     };
     let created = repo
         .create_record(CreateRecordCommand {
@@ -2981,7 +3089,9 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
         .unwrap();
 
     // Release must never delete a completed idempotency record.
-    repo.release_idempotency_key(scope).await.unwrap();
+    repo.release_idempotency_key(scope, &token_winner)
+        .await
+        .unwrap();
     let replay = repo
         .claim_idempotency_key(scope, hash_a, now + 200)
         .await
@@ -2989,14 +3099,19 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
     match replay {
         IdempotencyClaim::Replay(rec) => {
             assert_eq!(rec.status_code, 201);
+            assert_eq!(rec.claim_token, token_winner);
             let parsed: Value = serde_json::from_str(&rec.response_body).unwrap();
             assert_eq!(parsed[IDEMPOTENCY_CREATED_ID_SENTINEL], created.id);
+            assert_eq!(parsed[IDEMPOTENCY_PENDING_PUBLISH_SENTINEL], true);
         }
         other => panic!("expected Replay after atomic create, got {other:?}"),
     }
 
-    // Upgrading the cached envelope via complete_idempotency_key updates the replay body.
-    repo.complete_idempotency_key(scope, 201, r#"{"id":"full-envelope"}"#)
+    // Wrong token cannot overwrite the cached envelope; owning token can.
+    repo.complete_idempotency_key(scope, &token_stale, 201, r#"{"id":"hijacked"}"#)
+        .await
+        .unwrap();
+    repo.complete_idempotency_key(scope, &token_winner, 201, r#"{"id":"full-envelope"}"#)
         .await
         .unwrap();
     match repo
@@ -3010,14 +3125,16 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
         other => panic!("expected upgraded Replay, got {other:?}"),
     }
 
-    // 6. Atomic completion inside publish_checked_audited & unpublish_with_outbox_audited.
+    // 6. Atomic completion inside publish_record & unpublish_with_outbox_audited.
     let pub_scope = "actor-atomic:POST:/publish:key-1";
-    assert_eq!(
-        repo.claim_idempotency_key(pub_scope, hash_a, now)
-            .await
-            .unwrap(),
-        IdempotencyClaim::Acquired
-    );
+    let pub_token = match repo
+        .claim_idempotency_key(pub_scope, hash_a, now)
+        .await
+        .unwrap()
+    {
+        IdempotencyClaim::Acquired { claim_token } => claim_token,
+        other => panic!("expected Acquired, got {other:?}"),
+    };
     let pub_body = format!(r#"{{"id":"{}","published":true}}"#, created.id);
     assert!(repo
         .publish_record(PublishRecordCommand {
@@ -3030,8 +3147,10 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
             audit: None,
             idempotency: Some(&IdempotencyComplete {
                 scope_key: pub_scope.to_string(),
+                claim_token: pub_token,
                 status_code: 200,
                 response_body: pub_body.clone(),
+                pending_publish: false,
             }),
         })
         .await
@@ -3045,12 +3164,14 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
 
     // Re-publish of the same live revision with a fresh key also completes atomically.
     let pub_scope_2 = "actor-atomic:POST:/publish:key-2";
-    assert_eq!(
-        repo.claim_idempotency_key(pub_scope_2, hash_a, now)
-            .await
-            .unwrap(),
-        IdempotencyClaim::Acquired
-    );
+    let pub_token_2 = match repo
+        .claim_idempotency_key(pub_scope_2, hash_a, now)
+        .await
+        .unwrap()
+    {
+        IdempotencyClaim::Acquired { claim_token } => claim_token,
+        other => panic!("expected Acquired, got {other:?}"),
+    };
     assert!(repo
         .publish_record(PublishRecordCommand {
             id: &created.id,
@@ -3062,8 +3183,10 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
             audit: None,
             idempotency: Some(&IdempotencyComplete {
                 scope_key: pub_scope_2.to_string(),
+                claim_token: pub_token_2,
                 status_code: 200,
                 response_body: pub_body.clone(),
+                pending_publish: false,
             }),
         })
         .await
@@ -3077,12 +3200,14 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
 
     // Unpublish completes atomically inside its transaction too.
     let unpub_scope = "actor-atomic:POST:/unpublish:key-1";
-    assert_eq!(
-        repo.claim_idempotency_key(unpub_scope, hash_a, now)
-            .await
-            .unwrap(),
-        IdempotencyClaim::Acquired
-    );
+    let unpub_token = match repo
+        .claim_idempotency_key(unpub_scope, hash_a, now)
+        .await
+        .unwrap()
+    {
+        IdempotencyClaim::Acquired { claim_token } => claim_token,
+        other => panic!("expected Acquired, got {other:?}"),
+    };
     let unpub_body = format!(r#"{{"id":"{}","published":false}}"#, created.id);
     assert!(repo
         .unpublish_with_outbox_audited(
@@ -3091,8 +3216,10 @@ pub(crate) async fn verify_atomic_idempotency_and_concurrency(repo: &dyn Reposit
             None,
             Some(&IdempotencyComplete {
                 scope_key: unpub_scope.to_string(),
+                claim_token: unpub_token,
                 status_code: 200,
                 response_body: unpub_body.clone(),
+                pending_publish: false,
             }),
         )
         .await
@@ -3259,6 +3386,7 @@ pub(crate) async fn verify_migration_replaces_search_atomically(repo: &dyn Repos
                     published_claims: Vec::new(),
                 },
             ],
+            None,
         )
         .await
         .unwrap();
@@ -3321,6 +3449,7 @@ pub(crate) async fn verify_migration_replaces_search_atomically(repo: &dyn Repos
                     }],
                 },
             ],
+            None,
         )
         .await
         .unwrap();
