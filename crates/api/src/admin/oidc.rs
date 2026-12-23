@@ -88,8 +88,8 @@ pub(super) async fn callback(
             .await;
         }
     };
-    let repository = state.service.repository();
-    let user = match match_identity(repository.as_ref(), oidc.config(), &identity).await {
+    let repository = state.service.identity();
+    let user = match match_identity(repository, oidc.config(), &identity).await {
         Ok(Matched::User(user)) => user,
         Ok(Matched::Rejected(reason)) => {
             return sso_failure(&state, &ip_key, &ip_user_key, reason).await
@@ -98,7 +98,7 @@ pub(super) async fn callback(
     };
 
     limiter.clear_user(&ip_user_key);
-    let (token, _) = match auth::create_browser_session(repository.as_ref(), &user.id).await {
+    let (token, _) = match auth::create_browser_session(repository, &user.id).await {
         Ok(tokens) => tokens,
         Err(error) => return internal_error(error),
     };
@@ -150,7 +150,7 @@ async fn sso_failure(state: &AppState, ip_key: &str, ip_user_key: &str, reason: 
 /// Links a verified identity to a local account. A `sub` alone never matches: an
 /// account is found by its verified email, then the identity is stored (ADR 0084).
 async fn match_identity(
-    repository: &dyn storage::Repository,
+    repository: &dyn storage::IdentityRepository,
     config: &OidcConfig,
     identity: &VerifiedIdentity,
 ) -> Result<Matched, Box<dyn Error + Send + Sync>> {

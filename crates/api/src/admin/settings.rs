@@ -484,13 +484,13 @@ mod tests {
         };
         let _ = state
             .service
-            .repository()
+            .identity()
             .bootstrap_admin(&admin_user)
             .await
             .unwrap();
         state
             .service
-            .repository()
+            .identity()
             .create_session(&storage::Session {
                 token_hash: crate::auth::hash_token("test"),
                 user_id: "admin-test".into(),

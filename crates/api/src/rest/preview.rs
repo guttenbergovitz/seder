@@ -96,7 +96,7 @@ pub(super) async fn get_signed_preview(
     };
     // The issuer as they are now: a deactivated or deleted issuer ends the link, and the
     // policy is their current role, not the one they had when the link was minted.
-    let issuer = match state.service.repository().get_user_by_id(uid).await {
+    let issuer = match state.service.identity().get_user_by_id(uid).await {
         Ok(Some(user)) if user.active => user,
         Ok(_) => {
             return problem(

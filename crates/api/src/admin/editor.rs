@@ -236,8 +236,7 @@ async fn editor_response_inner(
         Some(id) => super::review::review_view(state, record_type, id, policy, viewer).await,
         None => None,
     };
-    let (ai_settings, _) =
-        application::ai::current_settings(state.service.repository().as_ref()).await;
+    let (ai_settings, _) = state.service.ai_settings().await;
     let ai_enabled = ai_settings.is_enabled();
     (
         status,

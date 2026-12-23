@@ -239,6 +239,13 @@ fn storage_backends_implement_the_same_repository_methods() -> Res<()> {
 }
 
 #[test]
+fn api_never_reaches_for_raw_service_repository() -> Res<()> {
+    // `crates/api` must go through `ContentService` use-cases (or narrow `.identity()`),
+    // never bypassing application rules via `.repository()` (`seder-4os.11`).
+    assert_sources_omit("api", &[".repository()"])
+}
+
+#[test]
 fn api_mutation_surfaces_require_transactional_audit() -> Res<()> {
     // Every user-facing content mutation surface (REST, GraphQL, MCP, Admin) must call an
     // `*_audited` ContentService method carrying a required `&AuditEvent` instead of an

@@ -8,12 +8,17 @@ to the product contract.
 
 ### Added
 
+- Indexed slug lookup via `slug_claims` (`idx_slug_claims_lookup` + `find_record_ids_by_slug_claim`) with exact value verification replacing linear scans in `public_record_by_slug` (`seder-4os.4`).
+- Storage-level dashboard editorial aggregates (`collection_dashboard_stats` and `recent_dashboard_records` on SQLite and PostgreSQL) replacing the 200-record per-collection scan on `/admin/dashboard` (`seder-4os.3`).
+- Batched storage and application reads (`read_batch`, `read_published_batch`, `list_translations_batch`, `public_record_views_localized_batch`, `preview_record_views_localized_batch`, `expand_rest_records_batch`) so pages of up to 100 records with `?expand=` and localisation resolve in a constant number of storage queries (`seder-4os.5`).
 - Form webhooks now support optional HMAC-SHA256 signing via `webhook_secret` (literal or `${ENV_VAR}`, stripped from `schema_forms` checkpoints and MCP schema views), sending `X-Seder-Signature`, `X-Seder-Timestamp`, and `X-Seder-Signature-V2` alongside content webhooks (`seder-59k.21`).
 - Content and form webhook payloads now carry a unique `event_id` (plus `revision` on content lifecycle events) for receiver-side deduplication and ordering (`seder-59k.16`).
 - Per-record FIFO webhook delivery ordering on SQLite and PostgreSQL (`due_webhook_deliveries` holds back later pending deliveries for the same `(webhook, subject)` until earlier ones reach `delivered` or `failed`, `seder-59k.17`).
 
 ### Changed
 
+- Removed public `ContentService::repository()` so `crates/api` accesses only domain use-cases and narrow `.identity()` (enforced by `api_never_reaches_for_raw_service_repository` in `crates/api/tests/architecture.rs`, `seder-4os.10`, `seder-4os.11`).
+- Documented the full-text search diacritic folding and ranking tiebreaker contract (`ORDER BY rank DESC, record_id ASC, locale ASC`) in `docs-site/content/developer-guide/rest-api.md` and `storage::SearchHit` (`seder-4os.7`).
 - `claim_webhook_delivery` now persists `attempts = attempts + 1` atomically before sending, and `complete_webhook_delivery` enforces compare-and-swap against the acquired lease so worker crashes stay bounded by the retry budget and stale workers cannot clobber newer outcomes (`seder-59k.19`).
 - Unresolved `${ENV_VAR}` webhook or form `webhook_secret` values are now rejected as configuration errors at server startup and enqueue time rather than silently skipped (`seder-59k.23`).
 - Media upload publication (`upload_media`) now publishes through the transactional outbox so matching `record.published` webhooks fire consistently (`seder-59k.15`).
@@ -22,6 +27,10 @@ to the product contract.
 
 ### Fixed
 
+- Full-text search now folds Unicode diacritics identically on SQLite FTS5 and PostgreSQL `tsvector` — including Polish `ł`/`Ł`, `đ`/`Đ`, `ø`/`Ø`, `ß` → `ss`, and prefix queries — while preserving original verbatim text for `seder verify` snapshots (`seder-4os.6`).
+- SQLite `upsert_search_document` now wraps `DELETE` + `INSERT` inside a transaction so a failed insert rolls back without losing the previous search index row (`seder-4os.8`).
+- Removed silent `2000`/`1000`/`200` caps in Admin record lists, navigation pane, and Forms Inbox (adding `?page=` pagination on Forms Inbox and explicit truncation notice on the Audit Log 500-event window, `seder-4os.2`).
+- Embedded `themes/default/templates/record.html` as a compile-time fallback so standalone `seder` binaries without a `themes/` directory render deprecated public HTML routes with `200 OK` instead of `500` (`seder-5lw`).
 - `apply_due_schedules` now isolates transient per-item errors so healthy due records in the same batch still publish, and logs + audits permanent schedule rejections (`scheduled.rejected` in `audit_events`, `seder-59k.10`, `seder-59k.11`).
 - `reindex_search` now re-checks each record's and translation's live revision before writing so concurrent fresher edits are not overwritten with stale text (`seder-59k.6`).
 - Republishing an already-live translation revision (`publish_translation`) is now an idempotent no-op without enqueuing duplicate `translation.published` webhooks (`seder-59k.18`).

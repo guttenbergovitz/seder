@@ -54,7 +54,7 @@ pub(super) async fn page(
         Err(error) => return internal_error(error),
     };
     let has_next = items.len() > PAGE_SIZE;
-    let repository = state.service.repository();
+    let repository = state.service.identity();
 
     let mut rows = String::new();
     for item in items.into_iter().take(PAGE_SIZE) {

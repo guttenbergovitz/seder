@@ -1,6 +1,7 @@
 //! Bounded relation and media expansion for `?expand=`.
 
 use super::*;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(super) const MAX_EXPAND_SPECS: usize = 16;
@@ -132,46 +133,6 @@ impl ExpandBudget {
     }
 }
 
-pub(super) async fn resolve_single_expanded_target(
-    state: &AppState,
-    field_def: &schema::Field,
-    target_id: &str,
-    locale: Option<&str>,
-    visited: &std::collections::HashSet<String>,
-    budget: &ExpandBudget,
-) -> Option<(RestRecord, bool)> {
-    if visited.contains(target_id) || !budget.take() {
-        return None;
-    }
-    match field_def {
-        schema::Field::Relation { to, .. } => {
-            let resolved = state
-                .service
-                .public_record_view_localized(target_id, locale)
-                .await
-                .map(|found| found.map(|r| state.service.public_resolved_view(r)))
-                .ok()??;
-            if resolved.record.record_type != *to {
-                return None;
-            }
-            Some((RestRecord::from(resolved), false))
-        }
-        schema::Field::Image(_) | schema::Field::File(_) => {
-            let resolved = state
-                .service
-                .public_record_view_localized(target_id, None)
-                .await
-                .map(|found| found.map(|r| state.service.public_resolved_view(r)))
-                .ok()??;
-            if resolved.record.record_type != schema::MEDIA_TYPE {
-                return None;
-            }
-            Some((RestRecord::from(resolved), true))
-        }
-        _ => None,
-    }
-}
-
 pub(super) fn expanded_record_to_value(record: RestRecord, is_media: bool) -> Value {
     let mut val = serde_json::to_value(&record).unwrap_or(Value::Null);
     if is_media {
@@ -194,68 +155,170 @@ pub(super) async fn expand_rest_record(
     specs: &[ExpandSpec],
     budget: &ExpandBudget,
 ) {
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(record.id.clone());
-    expand_rest_record_depth(state, record, locale, specs, &visited, 0, budget).await;
+    expand_rest_records_batch(state, std::slice::from_mut(record), locale, specs, budget).await;
 }
 
-pub(super) fn expand_rest_record_depth<'a>(
-    state: &'a AppState,
-    record: &'a mut RestRecord,
-    locale: Option<&'a str>,
-    specs: &'a [ExpandSpec],
-    visited: &'a std::collections::HashSet<String>,
-    depth: usize,
-    budget: &'a ExpandBudget,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-    Box::pin(async move {
-        if depth >= 2 || specs.is_empty() {
-            return;
-        }
-        let Some(def) = state.content_registry.get_type(&record.record_type) else {
-            return;
-        };
-        let mut grouped: std::collections::BTreeMap<&str, Vec<ExpandSpec>> =
-            std::collections::BTreeMap::new();
-        for spec in specs {
-            let entry = grouped.entry(spec.field.as_str()).or_default();
-            if let Some(nested) = &spec.nested {
-                entry.push(ExpandSpec {
-                    field: nested.clone(),
-                    nested: None,
-                });
+/// Expands `?expand=` across a whole page of REST records in a constant number of storage
+/// queries (at most one batch per expansion depth, `seder-4os.5`), preserving `ExpandBudget`
+/// truncation and cycle protection.
+pub(super) async fn expand_rest_records_batch(
+    state: &AppState,
+    records: &mut [RestRecord],
+    locale: Option<&str>,
+    specs: &[ExpandSpec],
+    budget: &ExpandBudget,
+) {
+    if records.is_empty() || specs.is_empty() {
+        return;
+    }
+
+    let mut grouped: std::collections::BTreeMap<&str, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for spec in specs {
+        let entry = grouped.entry(spec.field.as_str()).or_default();
+        if let Some(nested) = &spec.nested {
+            if !entry.contains(nested) {
+                entry.push(nested.clone());
             }
         }
-        for (field_name, nested_specs) in grouped {
-            let Some(field_def) = def.fields.get(field_name) else {
+    }
+
+    // 1. Collect every depth-1 relation and media target ID across the entire page.
+    let mut rel_ids_d1: Vec<String> = Vec::new();
+    let mut media_ids_d1: Vec<String> = Vec::new();
+    for record in records.iter() {
+        let Some(def) = state.content_registry.get_type(&record.record_type) else {
+            continue;
+        };
+        for field_name in grouped.keys() {
+            let Some(field_def) = def.fields.get(*field_name) else {
                 continue;
             };
-            let Some(raw_val) = record.data.get(field_name).cloned() else {
+            let Some(raw_val) = record.data.get(*field_name) else {
+                continue;
+            };
+            let bucket = match field_def {
+                schema::Field::Relation { .. } => &mut rel_ids_d1,
+                schema::Field::Image(_) | schema::Field::File(_) => &mut media_ids_d1,
+                _ => continue,
+            };
+            collect_target_ids(raw_val, bucket);
+        }
+    }
+    let resolved_rel_d1 = state
+        .service
+        .public_record_views_localized_batch(&rel_ids_d1, locale)
+        .await
+        .unwrap_or_default();
+    let resolved_media_d1 = state
+        .service
+        .public_record_views_localized_batch(&media_ids_d1, None)
+        .await
+        .unwrap_or_default();
+
+    // 2. Collect every depth-2 target ID referenced by the resolved depth-1 relation targets.
+    let has_nested = grouped.values().any(|nested| !nested.is_empty());
+    let (resolved_rel_d2, resolved_media_d2) = if has_nested {
+        let mut rel_ids_d2: Vec<String> = Vec::new();
+        let mut media_ids_d2: Vec<String> = Vec::new();
+        for record in records.iter() {
+            let Some(def) = state.content_registry.get_type(&record.record_type) else {
+                continue;
+            };
+            for (field_name, nested_fields) in &grouped {
+                if nested_fields.is_empty() {
+                    continue;
+                }
+                let Some(schema::Field::Relation { to, .. }) = def.fields.get(*field_name) else {
+                    continue;
+                };
+                let Some(target_def) = state.content_registry.get_type(to) else {
+                    continue;
+                };
+                let Some(raw_val) = record.data.get(*field_name) else {
+                    continue;
+                };
+                let mut ids = Vec::new();
+                collect_target_ids(raw_val, &mut ids);
+                for target_id in ids {
+                    let Some(resolved) = resolved_rel_d1.get(&target_id) else {
+                        continue;
+                    };
+                    if resolved.record.record_type != *to {
+                        continue;
+                    }
+                    for nested_field in nested_fields {
+                        let Some(nested_def) = target_def.fields.get(nested_field) else {
+                            continue;
+                        };
+                        let Some(nested_val) = resolved.record.data.get(nested_field) else {
+                            continue;
+                        };
+                        let bucket = match nested_def {
+                            schema::Field::Relation { .. } => &mut rel_ids_d2,
+                            schema::Field::Image(_) | schema::Field::File(_) => &mut media_ids_d2,
+                            _ => continue,
+                        };
+                        collect_target_ids(nested_val, bucket);
+                    }
+                }
+            }
+        }
+        let r2 = state
+            .service
+            .public_record_views_localized_batch(&rel_ids_d2, locale)
+            .await
+            .unwrap_or_default();
+        let m2 = state
+            .service
+            .public_record_views_localized_batch(&media_ids_d2, None)
+            .await
+            .unwrap_or_default();
+        (r2, m2)
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
+
+    // 3. Assemble `_expanded` purely in memory, enforcing cycle protection and `ExpandBudget`.
+    for record in records.iter_mut() {
+        let Some(def) = state.content_registry.get_type(&record.record_type) else {
+            continue;
+        };
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(record.id.clone());
+
+        for (field_name, nested_fields) in &grouped {
+            let Some(field_def) = def.fields.get(*field_name) else {
+                continue;
+            };
+            let Some(raw_val) = record.data.get(*field_name).cloned() else {
                 continue;
             };
             match raw_val {
                 Value::String(target_id) => {
-                    if let Some((mut target, is_media)) = resolve_single_expanded_target(
-                        state, field_def, &target_id, locale, visited, budget,
-                    )
-                    .await
-                    {
-                        if !nested_specs.is_empty() && !is_media {
+                    if let Some((mut target, is_media)) = lookup_expanded_target(
+                        field_def,
+                        &target_id,
+                        &visited,
+                        budget,
+                        &resolved_rel_d1,
+                        &resolved_media_d1,
+                    ) {
+                        if !nested_fields.is_empty() && !is_media {
                             let mut next_visited = visited.clone();
                             next_visited.insert(target.id.clone());
-                            expand_rest_record_depth(
+                            hydrate_nested(
                                 state,
                                 &mut target,
-                                locale,
-                                &nested_specs,
+                                nested_fields,
                                 &next_visited,
-                                depth + 1,
                                 budget,
-                            )
-                            .await;
+                                &resolved_rel_d2,
+                                &resolved_media_d2,
+                            );
                         }
                         record.expanded.insert(
-                            field_name.to_string(),
+                            (*field_name).to_string(),
                             expanded_record_to_value(target, is_media),
                         );
                     }
@@ -266,36 +329,138 @@ pub(super) fn expand_rest_record_depth<'a>(
                         let Some(target_id) = item.as_str() else {
                             continue;
                         };
-                        if let Some((mut target, is_media)) = resolve_single_expanded_target(
-                            state, field_def, target_id, locale, visited, budget,
-                        )
-                        .await
-                        {
-                            if !nested_specs.is_empty() && !is_media {
+                        if let Some((mut target, is_media)) = lookup_expanded_target(
+                            field_def,
+                            target_id,
+                            &visited,
+                            budget,
+                            &resolved_rel_d1,
+                            &resolved_media_d1,
+                        ) {
+                            if !nested_fields.is_empty() && !is_media {
                                 let mut next_visited = visited.clone();
                                 next_visited.insert(target.id.clone());
-                                expand_rest_record_depth(
+                                hydrate_nested(
                                     state,
                                     &mut target,
-                                    locale,
-                                    &nested_specs,
+                                    nested_fields,
                                     &next_visited,
-                                    depth + 1,
                                     budget,
-                                )
-                                .await;
+                                    &resolved_rel_d2,
+                                    &resolved_media_d2,
+                                );
                             }
                             resolved_items.push(expanded_record_to_value(target, is_media));
                         }
                     }
                     record
                         .expanded
-                        .insert(field_name.to_string(), Value::Array(resolved_items));
+                        .insert((*field_name).to_string(), Value::Array(resolved_items));
                 }
                 _ => {}
             }
         }
-    })
+    }
+}
+
+fn collect_target_ids(raw_val: &Value, out: &mut Vec<String>) {
+    match raw_val {
+        Value::String(id) => out.push(id.clone()),
+        Value::Array(items) => {
+            for item in items.iter().take(MAX_EXPAND_ITEMS_PER_FIELD) {
+                if let Some(id) = item.as_str() {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lookup_expanded_target(
+    field_def: &schema::Field,
+    target_id: &str,
+    visited: &std::collections::HashSet<String>,
+    budget: &ExpandBudget,
+    relations: &HashMap<String, ResolvedRecord>,
+    media: &HashMap<String, ResolvedRecord>,
+) -> Option<(RestRecord, bool)> {
+    if visited.contains(target_id) || !budget.take() {
+        return None;
+    }
+    match field_def {
+        schema::Field::Relation { to, .. } => {
+            let resolved = relations.get(target_id)?;
+            if resolved.record.record_type != *to {
+                return None;
+            }
+            Some((RestRecord::from(resolved.clone()), false))
+        }
+        schema::Field::Image(_) | schema::Field::File(_) => {
+            let resolved = media.get(target_id)?;
+            if resolved.record.record_type != schema::MEDIA_TYPE {
+                return None;
+            }
+            Some((RestRecord::from(resolved.clone()), true))
+        }
+        _ => None,
+    }
+}
+
+fn hydrate_nested(
+    state: &AppState,
+    target: &mut RestRecord,
+    nested_fields: &[String],
+    visited: &std::collections::HashSet<String>,
+    budget: &ExpandBudget,
+    relations_d2: &HashMap<String, ResolvedRecord>,
+    media_d2: &HashMap<String, ResolvedRecord>,
+) {
+    let Some(def) = state.content_registry.get_type(&target.record_type) else {
+        return;
+    };
+    for nested_field in nested_fields {
+        let Some(field_def) = def.fields.get(nested_field) else {
+            continue;
+        };
+        let Some(raw_val) = target.data.get(nested_field).cloned() else {
+            continue;
+        };
+        match raw_val {
+            Value::String(id) => {
+                if let Some((nested_target, is_media)) =
+                    lookup_expanded_target(field_def, &id, visited, budget, relations_d2, media_d2)
+                {
+                    target.expanded.insert(
+                        nested_field.clone(),
+                        expanded_record_to_value(nested_target, is_media),
+                    );
+                }
+            }
+            Value::Array(items) => {
+                let mut resolved_items = Vec::new();
+                for item in items.iter().take(MAX_EXPAND_ITEMS_PER_FIELD) {
+                    let Some(id) = item.as_str() else {
+                        continue;
+                    };
+                    if let Some((nested_target, is_media)) = lookup_expanded_target(
+                        field_def,
+                        id,
+                        visited,
+                        budget,
+                        relations_d2,
+                        media_d2,
+                    ) {
+                        resolved_items.push(expanded_record_to_value(nested_target, is_media));
+                    }
+                }
+                target
+                    .expanded
+                    .insert(nested_field.clone(), Value::Array(resolved_items));
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

@@ -118,16 +118,15 @@ component catalogue (`/design-system`).
   `/design-system` Atomic Design catalogue (69 specimens across Foundations,
   Atoms, Molecules, Organisms, Layouts, Templates, and Pages).
 
-## Verification baseline (`v0.52.0` + Epic 3)
+## Verification baseline (`v0.52.0` + Epics 3 & 7)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (584 passing tests across the workspace, 50 ignored
+  `cargo test --workspace --locked` (590 passing tests across the workspace, 51 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
-  0 orphans). Verified locally on macOS with live PostgreSQL (45 `storage` + 1 `application`
-  pushdown + 1 `api` `seder verify --json` = 47 passing PostgreSQL tests); Chromium
-  Playwright (40 passing browser tests) was last verified on `v0.52.0` (Epic 3 changes are
-  backend and documentation only).
+  0 orphans). Verified locally on macOS with live PostgreSQL (46 `storage` + 1 `application`
+  pushdown + 1 `api` `seder verify --json` = 48 passing PostgreSQL tests) and Chromium
+  Playwright (40 passing browser tests).
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
   `#[allow]` remains. `task lint:ratchet` reports `missing_docs` and pedantic debt (beads
@@ -146,7 +145,7 @@ component catalogue (`/design-system`).
   media & inline drawers, localisation, navigation & icon rail, root welcome
   page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
   `/design-system` catalogue across light and dark themes.
-- **PostgreSQL integration tests:** 47 PostgreSQL tests (45 in `crates/storage`,
+- **PostgreSQL integration tests:** 48 PostgreSQL tests (46 in `crates/storage`,
   1 query-pushdown parity test in `crates/application`, and 1 compiled `seder verify --json`
   test in `crates/api/tests/guarantees_matrix.rs`) run automatically against a live
   `postgres:16-alpine` service container in GitHub Actions (`.github/workflows/ci.yml`),

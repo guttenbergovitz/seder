@@ -1,13 +1,13 @@
 //! Domain-scoped storage repository traits composed into [`Repository`] (`seder-4os.12`).
 
 use crate::{
-    ApiToken, AppliedMigration, AuditEvent, ClaimScope, ClaimSource, CreateRecord,
-    CreateRecordCommand, DuePublication, FormSubmission, HierarchyParent, IdempotencyClaim,
-    IdempotencyComplete, IdempotencyRecord, ImportBundleOutcome, ImportBundleRecord,
-    MigrationRewrite, PasswordReset, Publication, PublishRecordCommand, PublishedManifestSnapshot,
-    PublishedSelect, Record, RecordRevision, RecordTranslation, ReferenceInspector,
-    RelationReference, ReviewState, RevisionRow, Role, RoleDefinition, RolePermission,
-    ScheduleChange, SearchHit, SearchScope, Session, SlugClaim, StorageResult,
+    ApiToken, AppliedMigration, AuditEvent, ClaimScope, ClaimSource, CollectionDashboardStats,
+    CreateRecord, CreateRecordCommand, DuePublication, FormSubmission, HierarchyParent,
+    IdempotencyClaim, IdempotencyComplete, IdempotencyRecord, ImportBundleOutcome,
+    ImportBundleRecord, MigrationRewrite, PasswordReset, Publication, PublishRecordCommand,
+    PublishedManifestSnapshot, PublishedSelect, Record, RecordRevision, RecordTranslation,
+    ReferenceInspector, RelationReference, ReviewState, RevisionRow, Role, RoleDefinition,
+    RolePermission, ScheduleChange, SearchHit, SearchScope, Session, SlugClaim, StorageResult,
     StoreVerificationSnapshot, StoredSearchEntry, StoredSlugClaim, TotpRecord, TrashedRecord,
     UpdateRecord, UpdateRecordCommand, User, WebhookDelivery,
 };
@@ -61,6 +61,9 @@ pub trait ContentRepository: Send + Sync {
     async fn create_record(&self, command: CreateRecordCommand<'_>) -> StorageResult<Record>;
 
     async fn read(&self, id: &str) -> StorageResult<Option<Record>>;
+
+    /// Fetches draft (live) records for every existing ID in `ids` in constant query count.
+    async fn read_batch(&self, ids: &[String]) -> StorageResult<HashMap<String, Record>>;
 
     async fn update(&self, id: &str, record: &UpdateRecord) -> StorageResult<Record> {
         self.update_with_references(id, record, Vec::new()).await
@@ -318,6 +321,37 @@ pub trait ContentRepository: Send + Sync {
 
     async fn read_published(&self, id: &str) -> StorageResult<Option<Record>>;
 
+    /// Fetches published snapshots for every published ID in `ids` in constant query count.
+    async fn read_published_batch(&self, ids: &[String]) -> StorageResult<HashMap<String, Record>>;
+
+    /// Distinct live record IDs holding a slug claim for `(record_type, field, value, source)`.
+    /// Callers still verify the resolved record's actual field value against `value`.
+    async fn find_record_ids_by_slug_claim(
+        &self,
+        record_type: &str,
+        field: &str,
+        value: &str,
+        source: ClaimSource,
+    ) -> StorageResult<Vec<String>>;
+
+    /// Aggregate editorial counts per content type for live (non-trashed) records, optionally
+    /// scoped to records created by `created_by`.
+    async fn collection_dashboard_stats(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+    ) -> StorageResult<HashMap<String, CollectionDashboardStats>>;
+
+    /// Most recently updated live records across `record_types`, optionally scoped to
+    /// `created_by` and/or restricted to pending records (draft or changed).
+    async fn recent_dashboard_records(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+        pending_only: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<Record>>;
+
     async fn list_published(
         &self,
         record_type: &str,
@@ -365,6 +399,12 @@ pub trait ContentRepository: Send + Sync {
     ) -> StorageResult<Vec<RevisionRow>>;
 
     async fn list_translations(&self, record_id: &str) -> StorageResult<Vec<RecordTranslation>>;
+
+    /// Fetches all translations for every record ID in `record_ids` in constant query count.
+    async fn list_translations_batch(
+        &self,
+        record_ids: &[String],
+    ) -> StorageResult<HashMap<String, Vec<RecordTranslation>>>;
 
     async fn get_translation(
         &self,

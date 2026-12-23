@@ -104,7 +104,8 @@ impl ContentService {
         self
     }
 
-    pub fn repository(&self) -> &Arc<dyn Repository> {
+    #[cfg(test)]
+    pub(crate) fn repository(&self) -> &Arc<dyn Repository> {
         &self.repository
     }
 

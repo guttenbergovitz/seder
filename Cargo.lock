@@ -3428,6 +3428,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
+ "unicode-normalization",
  "webpki-roots 1.0.12",
 ]
 

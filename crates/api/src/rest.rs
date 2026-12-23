@@ -239,10 +239,9 @@ pub(super) async fn claim_idempotency(
     let now_unix = application::publication_clock().unwrap_or(0);
     let claim = state
         .service
-        .repository()
         .claim_idempotency_key(scope_key, request_hash, now_unix)
         .await
-        .map_err(|error| Box::new(map_app_error(ApplicationError::Storage(error))))?;
+        .map_err(|error| Box::new(map_app_error(error)))?;
     match claim {
         storage::IdempotencyClaim::Acquired { claim_token } => {
             Ok(IdempotencyGate::Acquired { claim_token })
@@ -303,7 +302,6 @@ pub(super) fn replayed_json_response(status: StatusCode, body: String) -> Respon
 pub(super) async fn release_idempotency(state: &AppState, scope_key: &str, claim_token: &str) {
     if let Err(error) = state
         .service
-        .repository()
         .release_idempotency_key(scope_key, claim_token)
         .await
     {
@@ -321,7 +319,6 @@ pub(super) async fn complete_idempotency(
 ) {
     if let Err(error) = state
         .service
-        .repository()
         .complete_idempotency_key(scope_key, claim_token, status.as_u16(), response_body)
         .await
     {
@@ -520,7 +517,7 @@ async fn authenticate_bearer(state: &AppState, headers: &HeaderMap) -> Result<Us
             None,
         )));
     };
-    match auth::authenticate_bearer_token(state.service.repository().as_ref(), token).await {
+    match auth::authenticate_bearer_token(state.service.identity(), token).await {
         Ok(Some(user)) => Ok(user),
         Ok(None) => Err(Box::new(problem(
             StatusCode::UNAUTHORIZED,

@@ -104,20 +104,18 @@ impl ContentService {
             && definition.localisation_policy().mode
                 != schema::localisation::LocalisationMode::Shared;
         if uses_policy_localisation {
-            // A slug with no JSON escaping appears verbatim in the stored text, so the
-            // storage prefilter cannot miss it. Other slugs fall back to a full read.
-            let ids = if slug_needs_no_escaping(slug) {
-                self.repository
-                    .record_ids_mentioning(record_type, slug)
-                    .await
-                    .map_err(ApplicationError::Storage)?
-            } else {
-                self.all_records(record_type, false)
-                    .await?
-                    .into_iter()
-                    .map(|record| record.id)
-                    .collect()
-            };
+            // Resolve through indexed `slug_claims` (O(log N)) and verify the resolved
+            // localized record still carries the exact requested slug (`seder-4os.4`).
+            let ids = self
+                .repository
+                .find_record_ids_by_slug_claim(
+                    record_type,
+                    slug_field,
+                    slug,
+                    storage::ClaimSource::Published,
+                )
+                .await
+                .map_err(ApplicationError::Storage)?;
             for id in ids {
                 if let Some(resolved) = self.public_record_view_localized(&id, locale).await? {
                     if resolved.record.data.get(slug_field).and_then(Value::as_str) == Some(slug) {
@@ -149,39 +147,44 @@ impl ContentService {
         } else {
             None
         };
-        let mut offset = 0;
-        const PAGE: usize = 200;
+        // Resolve through indexed `slug_claims` and verify the published record's slug
+        // value and locale match (`seder-4os.4`).
+        let ids = self
+            .repository
+            .find_record_ids_by_slug_claim(
+                record_type,
+                slug_field,
+                slug,
+                storage::ClaimSource::Published,
+            )
+            .await
+            .map_err(ApplicationError::Storage)?;
+        let published_by_id = self
+            .repository
+            .read_published_batch(&ids)
+            .await
+            .map_err(ApplicationError::Storage)?;
         let mut shared_fallback: Option<Record> = None;
-        loop {
-            let records = self
-                .repository
-                .list_published(record_type, PAGE, offset)
-                .await
-                .map_err(ApplicationError::Storage)?;
-            let count = records.len();
-            for record in records.into_iter().map(|r| self.public_record_view(r)) {
-                if record.data.get(slug_field).and_then(Value::as_str) != Some(slug) {
-                    continue;
-                }
-                if record.locale.as_deref() == locale {
-                    let mut resolved = self.resolve_record(record).await?;
-                    if let Some((requested, default_locale)) = shared_locale_meta {
-                        resolved.requested_locale = Some(requested);
-                        resolved.resolved_locale = Some(default_locale);
-                    }
-                    return Ok(Some(resolved));
-                }
-                if shared_locale_meta.is_some()
-                    && record.locale.is_none()
-                    && shared_fallback.is_none()
-                {
-                    shared_fallback = Some(record);
-                }
+        for id in ids {
+            let Some(raw) = published_by_id.get(&id).cloned() else {
+                continue;
+            };
+            let record = self.public_record_view(raw);
+            if record.data.get(slug_field).and_then(Value::as_str) != Some(slug) {
+                continue;
             }
-            if count < PAGE {
-                break;
+            if record.locale.as_deref() == locale {
+                let mut resolved = self.resolve_record(record).await?;
+                if let Some((requested, default_locale)) = shared_locale_meta {
+                    resolved.requested_locale = Some(requested);
+                    resolved.resolved_locale = Some(default_locale);
+                }
+                return Ok(Some(resolved));
             }
-            offset += PAGE;
+            if shared_locale_meta.is_some() && record.locale.is_none() && shared_fallback.is_none()
+            {
+                shared_fallback = Some(record);
+            }
         }
         if let (Some(record), Some((requested, default_locale))) =
             (shared_fallback, shared_locale_meta)
@@ -506,6 +509,42 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// Every draft record of `record_type`, read page by page without a silent cap (`seder-4os.2`).
+    pub async fn all_draft_records(
+        &self,
+        record_type: &str,
+    ) -> Result<Vec<Record>, ApplicationError> {
+        self.all_records(record_type, false).await
+    }
+
+    /// Aggregate editorial KPI counts per collection, computed in storage without scanning
+    /// every record into memory (`seder-4os.3`).
+    pub async fn collection_dashboard_stats(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+    ) -> Result<HashMap<String, storage::CollectionDashboardStats>, ApplicationError> {
+        self.repository
+            .collection_dashboard_stats(record_types, created_by)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// Most recently updated live records across `record_types`, optionally scoped to
+    /// `created_by` and/or restricted to unpublished/changed drafts (`seder-4os.3`).
+    pub async fn recent_dashboard_records(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+        pending_only: bool,
+        limit: usize,
+    ) -> Result<Vec<Record>, ApplicationError> {
+        self.repository
+            .recent_dashboard_records(record_types, created_by, pending_only, limit)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
     /// The record's configured label, falling back to its ID.
     pub fn record_label(&self, record: &Record) -> String {
         self.registry
@@ -662,22 +701,33 @@ impl ContentService {
         if needed.is_empty() {
             return Ok(vec![BTreeMap::new(); records.len()]);
         }
+        let needed_ids: Vec<String> = needed.into_iter().collect();
         let published = mode == RenderMode::Published;
         let presets = self
             .media
             .as_ref()
             .map_or(&[][..], MediaStore::preset_names);
         let public_base = self.media.as_ref().and_then(MediaStore::public_base);
-        let media_records = self.all_records(MEDIA_TYPE, published).await?;
-        let mut by_id: HashMap<String, Value> = HashMap::new();
-        for record in media_records {
-            if !needed.contains(&record.id) {
+        let media_records = if published {
+            self.repository
+                .read_published_batch(&needed_ids)
+                .await
+                .map_err(ApplicationError::Storage)?
+        } else {
+            self.repository
+                .read_batch(&needed_ids)
+                .await
+                .map_err(ApplicationError::Storage)?
+        };
+        let mut by_id: HashMap<String, Value> = HashMap::with_capacity(media_records.len());
+        for (id, record) in media_records {
+            if record.record_type != MEDIA_TYPE {
                 continue;
             }
             if let Some(asset) =
                 media::asset_json(&record.id, &record.data, published, presets, public_base)
             {
-                by_id.insert(record.id, asset);
+                by_id.insert(id, asset);
             }
         }
         Ok(per_record_ids
@@ -800,12 +850,13 @@ impl ContentService {
         }
         let mut records: Vec<ResolvedRecord> = if uses_policy_localisation {
             let all_records = self.all_records(record_type, false).await?;
-            let mut resolved_list = Vec::new();
-            for record in all_records {
-                if let Some(resolved) = self
-                    .public_record_view_localized(&record.id, query.locale)
-                    .await?
-                {
+            let ordered_ids: Vec<String> = all_records.into_iter().map(|r| r.id).collect();
+            let mut resolved_map = self
+                .public_record_views_localized_batch(&ordered_ids, query.locale)
+                .await?;
+            let mut resolved_list = Vec::with_capacity(resolved_map.len());
+            for id in ordered_ids {
+                if let Some(resolved) = resolved_map.remove(&id) {
                     if let Some(target) = &target {
                         let has_ref =
                             record_references(&self.registry, record_type, &resolved.record.data)
@@ -1077,15 +1128,6 @@ fn option_list(
         })
         .take(limit)
         .collect()
-}
-
-/// True when `value` is stored in JSON exactly as written, so a substring search of the
-/// stored text finds it. Quotes, backslashes and control characters are escaped in JSON.
-fn slug_needs_no_escaping(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c != '"' && c != '\\' && !c.is_control())
 }
 
 /// Rows fetched per storage call when a whole type is read.

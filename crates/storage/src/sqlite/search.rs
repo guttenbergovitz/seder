@@ -21,20 +21,33 @@ impl crate::SearchRepository for SqliteRepository {
         let locale = locale.to_string();
         let title = title.to_string();
         let body = body.to_string();
+        let title_folded = crate::fold_search_text(&title);
+        let body_folded = crate::fold_search_text(&body);
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let conn = conn
+            let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2 AND locale = ?3",
                 params![&id, &scope, &locale],
             )?;
-            conn.execute(
-                "INSERT INTO records_fts (record_id, record_type, scope, locale, title, body)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![&id, &record_type, &scope, &locale, &title, &body],
+            tx.execute(
+                "INSERT INTO records_fts (record_id, record_type, scope, locale, title, body, title_folded, body_folded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &id,
+                    &record_type,
+                    &scope,
+                    &locale,
+                    &title,
+                    &body,
+                    &title_folded,
+                    &body_folded
+                ],
             )?;
+            tx.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
         .await?
@@ -108,8 +121,8 @@ impl crate::SearchRepository for SqliteRepository {
             // BM25 returns negative values (more negative = better match); negate so higher = better.
             let mut sql = String::from(
                 "SELECT record_id, record_type, locale,
-                        -bm25(records_fts, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank,
-                        snippet(records_fts, 5, '', '', '…', 18) AS snippet
+                        -bm25(records_fts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 1.0) AS rank,
+                        snippet(records_fts, 7, '', '', '…', 18) AS snippet
                  FROM records_fts
                  WHERE records_fts MATCH ?1 AND scope = ?2",
             );

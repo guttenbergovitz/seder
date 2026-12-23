@@ -6033,3 +6033,214 @@ collections:
         "replaying a failed create+publish must not create a duplicate draft"
     );
 }
+
+#[tokio::test]
+async fn epic7_page_of_100_with_depth2_expand_and_cross_surface_audit_parity() {
+    let yaml = r#"
+collections:
+  teams:
+    name: Teams
+    singular_name: Team
+    fields:
+      name: { type: text, required: true }
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: { type: text, required: true }
+      team: { type: relation, to: teams }
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+      slug: { type: slug, uses: title }
+      author: { type: relation, to: authors }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = crate::build_schema(Arc::clone(&registry), Arc::clone(&service));
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        PathBuf::from("./themes/default/templates/record.html"),
+        false,
+    );
+
+    let team = service
+        .create_draft("teams", json!({ "name": "Editorial" }))
+        .await
+        .unwrap();
+    assert!(service.publish(&team.id).await.unwrap());
+    let author = service
+        .create_draft("authors", json!({ "name": "Ada", "team": team.id }))
+        .await
+        .unwrap();
+    assert!(service.publish(&author.id).await.unwrap());
+
+    for i in 0..100usize {
+        let art = service
+            .create_draft(
+                "articles",
+                json!({
+                    "title": format!("Dispatch {i:03}"),
+                    "slug": format!("dispatch-{i:03}"),
+                    "author": author.id,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&art.id).await.unwrap());
+    }
+
+    let app = Router::new()
+        .nest("/api/v1", super::router())
+        .route("/graphql", axum::routing::post(crate::graphql_handler))
+        .merge(crate::mcp::router())
+        .layer(Extension(state));
+
+    // 1. Page of 100 with depth-2 ?expand=author.team hydrates cleanly (`seder-4os.5`).
+    let (status, _, body) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=100&expand=author.team")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    assert_eq!(items[0]["_expanded"]["author"]["data"]["name"], "Ada");
+    assert_eq!(
+        items[0]["_expanded"]["author"]["_expanded"]["team"]["data"]["name"],
+        "Editorial"
+    );
+    assert_eq!(
+        items[99]["_expanded"]["author"]["_expanded"]["team"]["data"]["name"],
+        "Editorial"
+    );
+
+    // 2. Slug lookup via indexed `slug_claims` resolves article 99 cleanly (`seder-4os.4`).
+    let (s_slug, _, slug_body) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles/by-slug/dispatch-099")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_slug, StatusCode::OK, "{slug_body}");
+    assert_eq!(slug_body["data"]["title"], "Dispatch 099");
+
+    // 3. Cross-surface audit parity (`seder-4os.10`): REST, GraphQL, and MCP creates each
+    //    produce identical draft state and exactly one transactional audit event.
+    let editor = storage::User {
+        id: "u-parity".into(),
+        username: "parity-editor".into(),
+        email: None,
+        password_hash: "unused".into(),
+        role: storage::Role::Editor,
+        active: true,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    };
+    repo.create_user(&editor).await.unwrap();
+    let (_, token) = crate::auth::create_user_api_token(repo.as_ref(), &editor.id, "parity")
+        .await
+        .unwrap();
+    crate::mcp::save_mode(repo.as_ref(), crate::mcp::McpMode::DraftWrite)
+        .await
+        .unwrap();
+
+    let before_audit = service.list_audit_events(50, 0).await.unwrap().len();
+
+    // REST create
+    let (s_rest, _, rest_created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/teams")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "data": { "name": "Via REST" } }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_rest, StatusCode::CREATED, "{rest_created}");
+
+    // GraphQL create
+    let (s_gql, _, gql_created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/graphql")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "query": r#"mutation { createDocument(type: "teams", data: { name: "Via GraphQL" }) { id } }"#
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_gql, StatusCode::OK, "{gql_created}");
+    assert!(gql_created["data"]["createDocument"]["id"].is_string());
+
+    // MCP create_draft
+    let (s_mcp, _, mcp_created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "create_draft",
+                        "arguments": {
+                            "type": "teams",
+                            "data": { "name": "Via MCP" }
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_mcp, StatusCode::OK, "{mcp_created}");
+
+    let after_audit = service.list_audit_events(50, 0).await.unwrap();
+    assert_eq!(
+        after_audit.len(),
+        before_audit + 3,
+        "REST, GraphQL, and MCP creates must each write exactly one audit event: {after_audit:?}"
+    );
+    assert!(
+        after_audit
+            .iter()
+            .take(3)
+            .all(|ev| ev.actor_username == "parity-editor" && ev.resource_type == "teams"),
+        "all three surfaces must attribute audit events identically: {after_audit:?}"
+    );
+}

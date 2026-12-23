@@ -301,7 +301,7 @@ async fn render_roles_index(
         Ok(roles) => roles,
         Err(error) => return internal_error(error),
     };
-    let users = match state.service.repository().list_users().await {
+    let users = match state.service.identity().list_users().await {
         Ok(users) => users,
         Err(error) => return internal_error(error),
     };

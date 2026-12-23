@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use application::{ApplicationError, ContentService, VerificationCategory};
@@ -40,6 +40,7 @@ struct FaultSwitches {
     fail_publish_record: AtomicBool,
     fail_apply_content_bundle: AtomicBool,
     fail_apply_migration: AtomicBool,
+    read_calls: AtomicUsize,
 }
 
 /// Decorator over any [`Repository`] that injects deterministic storage errors on selected
@@ -67,7 +68,13 @@ impl ContentRepository for FaultyRepository {
     }
 
     async fn read(&self, id: &str) -> StorageResult<Option<Record>> {
+        self.switches.read_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.read(id).await
+    }
+
+    async fn read_batch(&self, ids: &[String]) -> StorageResult<HashMap<String, Record>> {
+        self.switches.read_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_batch(ids).await
     }
 
     async fn update_record(&self, command: UpdateRecordCommand<'_>) -> StorageResult<Record> {
@@ -191,6 +198,7 @@ impl ContentRepository for FaultyRepository {
     }
 
     async fn publication(&self, ids: &[String]) -> StorageResult<HashMap<String, Publication>> {
+        self.switches.read_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.publication(ids).await
     }
 
@@ -238,7 +246,47 @@ impl ContentRepository for FaultyRepository {
     }
 
     async fn read_published(&self, id: &str) -> StorageResult<Option<Record>> {
+        self.switches.read_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.read_published(id).await
+    }
+
+    async fn read_published_batch(&self, ids: &[String]) -> StorageResult<HashMap<String, Record>> {
+        self.switches.read_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_published_batch(ids).await
+    }
+
+    async fn find_record_ids_by_slug_claim(
+        &self,
+        record_type: &str,
+        field: &str,
+        value: &str,
+        source: ClaimSource,
+    ) -> StorageResult<Vec<String>> {
+        self.inner
+            .find_record_ids_by_slug_claim(record_type, field, value, source)
+            .await
+    }
+
+    async fn collection_dashboard_stats(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+    ) -> StorageResult<HashMap<String, storage::CollectionDashboardStats>> {
+        self.inner
+            .collection_dashboard_stats(record_types, created_by)
+            .await
+    }
+
+    async fn recent_dashboard_records(
+        &self,
+        record_types: &[String],
+        created_by: Option<&str>,
+        pending_only: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<Record>> {
+        self.inner
+            .recent_dashboard_records(record_types, created_by, pending_only, limit)
+            .await
     }
 
     async fn list_published(
@@ -297,7 +345,16 @@ impl ContentRepository for FaultyRepository {
     }
 
     async fn list_translations(&self, record_id: &str) -> StorageResult<Vec<RecordTranslation>> {
+        self.switches.read_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.list_translations(record_id).await
+    }
+
+    async fn list_translations_batch(
+        &self,
+        record_ids: &[String],
+    ) -> StorageResult<HashMap<String, Vec<RecordTranslation>>> {
+        self.switches.read_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_translations_batch(record_ids).await
     }
 
     async fn get_translation(
@@ -1695,6 +1752,107 @@ async fn fi06_injected_migration_storage_fault_preserves_store_consistency_and_a
         report.is_ok(),
         "store must verify clean after recovered migration: {:?}",
         report.issues
+    );
+    Ok(())
+}
+
+/// Epic 7 (`seder-4os.5`): resolving 100 localized published records and their referenced
+/// media uses a constant number of storage queries rather than O(N) per-record queries.
+#[tokio::test]
+async fn epic7_batch_localization_and_media_use_constant_queries_for_100_records() -> Res {
+    let schema_yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation:
+      mode: fields
+    fields:
+      title: { type: text, required: true, localized: true }
+      slug: { type: slug, uses: title, localized: true }
+      cover: { type: image }
+"#;
+    let registry = Arc::new(Registry::from_yaml(schema_yaml)?);
+    let inner: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await?);
+    let (faulty, switches) = FaultyRepository::new(Arc::clone(&inner));
+    let service = ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&faulty) as Arc<dyn Repository>,
+    );
+
+    let media = inner
+        .create(&storage::CreateRecord {
+            record_type: schema::MEDIA_TYPE.into(),
+            data: json!({
+                "filename": "hero.jpg",
+                "mime": "image/jpeg",
+                "bytes": 1024,
+                "width": 800,
+                "height": 600,
+            }),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await?;
+    assert!(inner.publish(&media.id).await?);
+
+    let mut article_ids = Vec::with_capacity(100);
+    for i in 0..100usize {
+        let rec = service
+            .create_draft(
+                "articles",
+                json!({
+                    "title": format!("Article {i}"),
+                    "slug": format!("article-{i}"),
+                    "cover": media.id,
+                }),
+            )
+            .await?;
+        assert!(service.publish(&rec.id).await?);
+        service
+            .save_translation(
+                &rec.id,
+                "pl",
+                json!({
+                    "title": format!("Artykuł {i}"),
+                    "slug": format!("artykul-{i}"),
+                }),
+            )
+            .await?;
+        assert!(service.publish_translation(&rec.id, "pl").await?);
+        article_ids.push(rec.id);
+    }
+
+    // Reset counter right before resolving all 100 localized records + referenced media.
+    switches.read_calls.store(0, Ordering::SeqCst);
+    let batch = service
+        .public_record_views_localized_batch(&article_ids, Some("pl"))
+        .await?;
+    assert_eq!(batch.len(), 100);
+    for id in &article_ids {
+        assert!(batch[id].record.data["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Artykuł "));
+    }
+    let media_inputs: Vec<(String, Value)> = article_ids
+        .iter()
+        .map(|id| ("articles".to_owned(), batch[id].record.data.clone()))
+        .collect();
+    let media_maps = service
+        .referenced_media_batch(&media_inputs, application::RenderMode::Published)
+        .await?;
+    assert_eq!(media_maps.len(), 100);
+    assert!(media_maps.iter().all(|m| m.contains_key(&media.id)));
+
+    let total_reads = switches.read_calls.load(Ordering::SeqCst);
+    assert!(
+        total_reads <= 6,
+        "100 localized records + media batch must issue O(1) storage read calls, got {total_reads}"
     );
     Ok(())
 }

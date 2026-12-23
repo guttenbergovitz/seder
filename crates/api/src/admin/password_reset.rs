@@ -86,7 +86,7 @@ pub(super) async fn forgot(
 }
 
 async fn send_reset_link(state: &AppState, identifier: &str) -> Result<(), String> {
-    let repository = state.service.repository();
+    let repository = state.service.identity();
     let user = if identifier.contains('@') {
         repository.get_user_by_email(identifier).await
     } else {
@@ -156,7 +156,7 @@ pub(super) async fn reset(
     let now = auth::now_unix();
     let used = state
         .service
-        .repository()
+        .identity()
         .consume_password_reset(
             &auth::hash_token(&form.token),
             now,
