@@ -59,17 +59,22 @@ seder migrate --dir ./migrations --backup ./backups/before-migrate.db
 seder migrate --dir ./migrations
 ```
 
-Runs the ordered YAML data migrations in the directory. `--dry-run` reports what would
-change without writing and classifies each operation as `lossless` or `destructive`.
-Passing `--backup <path>` on SQLite takes a verified backup before applying and aborts
-without touching the database if the backup fails (on PostgreSQL, `--backup` is refused;
-back up with `pg_dump` or your database's snapshot tool first).
+Runs the ordered YAML data migrations in the directory. `--dry-run` validates each
+pending file sequentially (matching apply's per-file validation and slug-claim checks)
+without writing and classifies each operation as `lossless` or `destructive`. Empty
+`operations: []` files and `rename_field.from` typos against the stored schema are
+refused. Passing `--backup <path>` on SQLite takes a verified backup after acquiring
+the migrator lock when pending migrations exist and aborts without touching the
+database if the backup fails (on PostgreSQL, `--backup` is refused; back up with
+`pg_dump` or your database's snapshot tool first).
 
 Migration history is checked before any write: missing applied files, tampered files,
 and out-of-order migrations inserted before an already-applied ID are refused, while
 YAML reformatting preserves the canonical checksum. Apply holds an exclusive migrator
-lock, commits each file in one transaction with atomic `slug_claims` updates and a
-single revision bump per touched record, and refreshes the live search index. See
+lock with a background lease-renewal heartbeat and transactional owner fencing, commits
+each file in one transaction with atomic `slug_claims` and full-text search updates and
+a single revision bump per touched record, and honours `ACCEPT_SCHEMA_CHANGE=1` on the
+post-migration schema check. See
 [Upgrading and migrations](@/getting-started/upgrading.md#data-migrations).
 
 ## `seder schema-plan`
@@ -90,15 +95,17 @@ seder verify
 seder verify --json
 ```
 
-Reads `SCHEMA_PATH` and the database without writing anything, and checks five integrity
-categories:
+Reads `SCHEMA_PATH` and the database strictly read-only inside one consistent snapshot
+transaction (`DEFERRED` on SQLite; `REPEATABLE READ READ ONLY` on PostgreSQL) without
+writing anything, and checks five integrity categories:
 
 - **Schema and structure:** validates every draft, published snapshot and translation
   against `SCHEMA_PATH`, flags live records of removed types, duplicate singletons,
-  hierarchy cycles and missing published revisions.
-- **Slug claims:** compares `slug_claims` against live records, published snapshots and
-  translations (including retained draft translation claims for trashed records), flagging
-  missing, orphaned or duplicate claims.
+  hierarchy cycles, missing published revisions, and SQLite `PRAGMA quick_check` /
+  `PRAGMA foreign_key_check` errors.
+- **Slug claims:** compares `slug_claims` (and `slug_claim_owners` parity) against live
+  records, published snapshots and translations (including retained draft translation
+  claims for trashed records), flagging missing, orphaned or duplicate claims.
 - **Relations:** confirms every relation target exists, is not trashed and matches the
   declared target type.
 - **Media references:** confirms every media reference points to a live media record that
@@ -106,8 +113,10 @@ categories:
 - **Search index:** compares stored full-text search rows against expected rows for all
   drafts, published snapshots and translations, flagging missing, stale or orphaned rows.
 
-Exits `0` when zero issues are found and `1` when any check fails. Pass `--json` for
-machine-readable output in CI or cutover scripts. See
+Exits `0` when zero issues are found, `1` when integrity drift is detected, and `2` on
+CLI or runtime errors (for example a missing database or unreadable schema). Pass
+`--json` for machine-readable output in CI or cutover scripts (including
+`{"ok":false,"error":"..."}` on exit `2`). See
 [System guarantees](@/developer-guide/guarantees.md).
 
 ## `seder content`
@@ -217,10 +226,11 @@ described in [Accounts, roles and permissions](@/user-guide/accounts-and-roles.m
 seder reindex-search
 ```
 
-Rebuilds the full-text search index from stored drafts, published snapshots and translations.
+Rebuilds the full-text search index from stored drafts, published snapshots and translations,
+and purges orphaned search rows left behind by deleted records or removed locales.
 Nothing is republished and no webhook is sent. Use it when the log reports a search index write
-failure. The command prints how many rows it wrote, and exits with an error that lists every row
-it could not write.
+failure or `seder verify` reports search drift. The command prints how many rows it wrote, and
+exits with an error that lists every row it could not write.
 
 ## `seder reset-admin`
 

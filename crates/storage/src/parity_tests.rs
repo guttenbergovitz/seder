@@ -2121,13 +2121,38 @@ pub(crate) async fn verify_inspection_queries(repo: &dyn Repository) {
     assert_eq!(
         search_entries,
         vec![StoredSearchEntry {
-            record_id: article.id,
+            record_id: article.id.clone(),
             record_type: "articles".into(),
             scope: SearchScope::Draft,
             locale: String::new(),
             title: "Hello".into(),
             body: "Body text".into(),
         }]
+    );
+
+    // Single-snapshot verification read must report matching state with zero anomalies.
+    let snapshot = repo.verify_store_snapshot().await.unwrap();
+    assert_eq!(snapshot.record_types, vec!["articles".to_string()]);
+    assert_eq!(snapshot.live_records.len(), 1);
+    assert_eq!(snapshot.live_records[0].id, article.id);
+    assert_eq!(snapshot.trashed_records.len(), 1);
+    assert_eq!(snapshot.trashed_records[0].record.id, trashed.id);
+    assert_eq!(snapshot.slug_claims, claims);
+    assert_eq!(snapshot.search_entries, search_entries);
+    assert!(
+        snapshot.published_missing_revision_ids.is_empty(),
+        "unexpected missing published revisions: {:?}",
+        snapshot.published_missing_revision_ids
+    );
+    assert!(
+        snapshot.slug_claim_owner_anomalies.is_empty(),
+        "unexpected slug_claim_owner anomalies: {:?}",
+        snapshot.slug_claim_owner_anomalies
+    );
+    assert!(
+        snapshot.storage_integrity_errors.is_empty(),
+        "unexpected storage integrity errors: {:?}",
+        snapshot.storage_integrity_errors
     );
 }
 
@@ -3605,4 +3630,128 @@ pub(crate) async fn verify_migration_replaces_search_atomically(repo: &dyn Repos
         .await
         .unwrap();
     assert!(hits_old_after.is_empty());
+}
+
+/// Verifies deterministic search tie-breaking (`rank DESC, record_id ASC, locale ASC`) and
+/// safe numeric sorting on `list_published_matching` when non-numeric or `null` JSON values
+/// are present (preventing PostgreSQL `22P02` cast errors).
+pub(crate) async fn verify_search_tiebreaker_and_safe_numeric_sort(repo: &dyn Repository) {
+    use serde_json::json;
+
+    // 1. Equal-rank search documents must return in deterministic `(record_id ASC, locale ASC)` order.
+    for (id, locale) in [
+        ("tie-b", "pl"),
+        ("tie-a", "en"),
+        ("tie-b", "en"),
+        ("tie-a", ""),
+    ] {
+        repo.upsert_search_document(
+            id,
+            "articles",
+            SearchScope::Published,
+            locale,
+            "Uniform Tie Title",
+            "uniformtietoken",
+        )
+        .await
+        .unwrap();
+    }
+    let hits = repo
+        .search_documents(
+            "uniformtietoken",
+            Some("articles"),
+            None,
+            SearchScope::Published,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    let order: Vec<(&str, Option<&str>)> = hits
+        .iter()
+        .map(|hit| (hit.id.as_str(), hit.locale.as_deref()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("tie-a", None),
+            ("tie-a", Some("en")),
+            ("tie-b", Some("en")),
+            ("tie-b", Some("pl")),
+        ],
+        "equal-rank search hits must break ties by record_id ASC, locale ASC"
+    );
+
+    // 2. Numeric sort over mixed numeric, null, missing, and non-numeric JSON values must never fail.
+    let bad = repo
+        .create(&CreateRecord {
+            record_type: "scores".into(),
+            data: json!({"score": "not-a-number"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let null_rec = repo
+        .create(&CreateRecord {
+            record_type: "scores".into(),
+            data: json!({"score": null}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let low = repo
+        .create(&CreateRecord {
+            record_type: "scores".into(),
+            data: json!({"score": 2.5}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let high = repo
+        .create(&CreateRecord {
+            record_type: "scores".into(),
+            data: json!({"score": 10}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    for id in [&bad.id, &null_rec.id, &low.id, &high.id] {
+        assert!(repo.publish(id).await.unwrap());
+    }
+
+    let sorted = repo
+        .list_published_matching(
+            "scores",
+            &PublishedSelect {
+                equals: Vec::new(),
+                contains: Vec::new(),
+                locale: None,
+                references_to: None,
+                sort: Some(PublishedSort {
+                    field: "score".into(),
+                    ascending: true,
+                    numeric: true,
+                }),
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("numeric sort with non-numeric JSON value must not raise a cast error");
+    assert_eq!(sorted.len(), 4);
+    let low_pos = sorted.iter().position(|r| r.id == low.id).unwrap();
+    let high_pos = sorted.iter().position(|r| r.id == high.id).unwrap();
+    assert!(
+        low_pos < high_pos,
+        "2.5 must sort before 10 when ascending: {:?}",
+        sorted.iter().map(|r| (&r.id, &r.data)).collect::<Vec<_>>()
+    );
 }

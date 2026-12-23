@@ -322,18 +322,32 @@ impl ContentService {
     /// Rebuilds the full-text search index for all existing drafts, published snapshots,
     /// and persisted locale translations (`record_translations`).
     pub async fn reindex_search(&self) -> Result<usize, ApplicationError> {
-        // Best effort: every row is attempted, and failures are reported together at the end.
+        // Best effort: every live row is indexed, orphaned rows are purged, and failures are
+        // reported together at the end.
         let mut count = 0usize;
         let mut failures: Vec<String> = Vec::new();
+        let mut valid_keys: std::collections::BTreeSet<(String, SearchScope, String)> =
+            std::collections::BTreeSet::new();
         for (key, _) in self.registry.all_types() {
             let drafts = self.all_records(key, false).await?;
+            let published = self.all_records(key, true).await?;
+            let published_by_id: HashMap<&str, &Record> =
+                published.iter().map(|r| (r.id.as_str(), r)).collect();
+
             for record in &drafts {
+                let locale = self.base_search_locale(record).to_owned();
+                valid_keys.insert((record.id.clone(), SearchScope::Draft, locale));
                 if let Err(error) = self.index_record_checked(record, SearchScope::Draft).await {
                     failures.push(format!("{}: {error}", record.id));
                 }
                 count += 1;
                 if let Ok(translations) = self.repository.list_translations(&record.id).await {
                     for translation in &translations {
+                        valid_keys.insert((
+                            record.id.clone(),
+                            SearchScope::Draft,
+                            translation.locale.clone(),
+                        ));
                         if let Err(error) = self
                             .index_translation_checked(
                                 record,
@@ -348,29 +362,37 @@ impl ContentService {
                         }
                         count += 1;
                         if let Some(published_data) = &translation.published_data {
-                            if let Err(error) = self
-                                .index_translation_checked(
-                                    record,
-                                    &translation.locale,
-                                    published_data,
+                            if let Some(pub_base) = published_by_id.get(record.id.as_str()) {
+                                valid_keys.insert((
+                                    record.id.clone(),
                                     SearchScope::Published,
-                                )
-                                .await
-                            {
-                                failures.push(format!(
-                                    "{} ({}): {error}",
-                                    record.id, translation.locale
+                                    translation.locale.clone(),
                                 ));
+                                if let Err(error) = self
+                                    .index_translation_checked(
+                                        pub_base,
+                                        &translation.locale,
+                                        published_data,
+                                        SearchScope::Published,
+                                    )
+                                    .await
+                                {
+                                    failures.push(format!(
+                                        "{} ({}): {error}",
+                                        record.id, translation.locale
+                                    ));
+                                }
+                                count += 1;
                             }
-                            count += 1;
                         }
                     }
                 } else {
                     failures.push(format!("{}: translations could not be read", record.id));
                 }
             }
-            let published = self.all_records(key, true).await?;
             for record in &published {
+                let locale = self.base_search_locale(record).to_owned();
+                valid_keys.insert((record.id.clone(), SearchScope::Published, locale));
                 if let Err(error) = self
                     .index_record_checked(record, SearchScope::Published)
                     .await
@@ -378,6 +400,36 @@ impl ContentService {
                     failures.push(format!("{}: {error}", record.id));
                 }
                 count += 1;
+            }
+        }
+        // Purge orphaned search rows left behind by trashed/deleted records or removed locales.
+        if failures.is_empty() {
+            let existing = self
+                .repository
+                .list_search_index_entries()
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for entry in existing {
+                if !valid_keys.contains(&(
+                    entry.record_id.clone(),
+                    entry.scope,
+                    entry.locale.clone(),
+                )) {
+                    if let Err(error) = self
+                        .repository
+                        .delete_search_document(
+                            &entry.record_id,
+                            Some(entry.scope),
+                            Some(&entry.locale),
+                        )
+                        .await
+                    {
+                        failures.push(format!(
+                            "prune orphan {} ({}): {error}",
+                            entry.record_id, entry.locale
+                        ));
+                    }
+                }
             }
         }
         if failures.is_empty() {
@@ -437,17 +489,21 @@ impl ContentService {
                 "offset must be at most {MAX_SEARCH_OFFSET}."
             )));
         }
-        // One row beyond the page tells whether another page exists.
-        let mut results = self
-            .search_hits(
-                query,
-                record_type,
-                locale,
-                scope,
-                prefix,
-                offset + limit + 1,
-            )
-            .await?;
+        // One row beyond the page tells whether another page exists. Because `search_hits`
+        // drops stale or unpublished index entries, expand the fetch window when raw hits
+        // saturate the window before enough surviving results have been collected.
+        let needed = offset.saturating_add(limit).saturating_add(1);
+        let max_fetch = storage::MAX_SEARCH_FETCH;
+        let mut fetch = needed.min(max_fetch);
+        let mut results = loop {
+            let (resolved, raw_count) = self
+                .search_hits(query, record_type, locale, scope, prefix, fetch)
+                .await?;
+            if resolved.len() >= needed || raw_count < fetch || fetch >= max_fetch {
+                break resolved;
+            }
+            fetch = fetch.saturating_mul(2).min(max_fetch);
+        };
         let has_next = results.len() > offset + limit;
         results.drain(..offset.min(results.len()));
         results.truncate(limit);
@@ -462,14 +518,15 @@ impl ContentService {
         scope: SearchScope,
         prefix: bool,
         limit: usize,
-    ) -> Result<Vec<SearchResult>, ApplicationError> {
+    ) -> Result<(Vec<SearchResult>, usize), ApplicationError> {
         let locale = locale.map(str::trim).filter(|value| !value.is_empty());
         let hits = self
             .repository
             .search_documents(query, record_type, locale, scope, prefix, limit)
             .await
             .map_err(ApplicationError::Storage)?;
-        let mut results = Vec::with_capacity(hits.len());
+        let raw_count = hits.len();
+        let mut results = Vec::with_capacity(raw_count);
         for hit in hits {
             let hit_locale = hit.locale.clone();
             let resolved_record = if let Some(ref loc) = hit_locale {
@@ -534,6 +591,6 @@ impl ContentService {
                 snippet: hit.snippet,
             });
         }
-        Ok(results)
+        Ok((results, raw_count))
     }
 }

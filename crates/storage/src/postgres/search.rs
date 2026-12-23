@@ -88,7 +88,7 @@ impl crate::SearchRepository for PostgresRepository {
             return Ok(Vec::new());
         };
         let scope = scope.as_str();
-        let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
+        let limit = i64::try_from(limit.clamp(1, crate::MAX_SEARCH_FETCH)).unwrap_or(20);
         let client = self.pool.get().await?;
         let mut sql = String::from(
             "SELECT record_id, record_type, locale,
@@ -108,7 +108,10 @@ impl crate::SearchRepository for PostgresRepository {
             sql.push_str(&format!(" AND (locale = ${} OR locale = '')", params.len()));
         }
         params.push(&limit);
-        sql.push_str(&format!(" ORDER BY rank DESC LIMIT ${}", params.len()));
+        sql.push_str(&format!(
+            " ORDER BY rank DESC, record_id ASC, locale ASC LIMIT ${}",
+            params.len()
+        ));
 
         let rows = client.query(&sql, &params).await?;
         let mut hits = Vec::with_capacity(rows.len());

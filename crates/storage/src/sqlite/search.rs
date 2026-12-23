@@ -99,7 +99,7 @@ impl crate::SearchRepository for SqliteRepository {
         let record_type = record_type.map(str::to_string);
         let locale = locale.map(str::to_string);
         let scope = scope.as_str().to_string();
-        let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
+        let limit = i64::try_from(limit.clamp(1, crate::MAX_SEARCH_FETCH)).unwrap_or(20);
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -126,7 +126,10 @@ impl crate::SearchRepository for SqliteRepository {
                 sql.push_str(&format!(" AND (locale = ?{} OR locale = '')", bound.len()));
             }
             bound.push(rusqlite::types::Value::Integer(limit));
-            sql.push_str(&format!(" ORDER BY rank DESC LIMIT ?{}", bound.len()));
+            sql.push_str(&format!(
+                " ORDER BY rank DESC, record_id ASC, locale ASC LIMIT ?{}",
+                bound.len()
+            ));
 
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;

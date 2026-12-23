@@ -877,9 +877,9 @@ impl ContentService {
         records.retain(|record| {
             let data = &record.record.data;
             legacy_filter.is_none_or(|fields| {
-                fields
-                    .iter()
-                    .all(|(field, expected)| data.get(field) == Some(expected))
+                fields.iter().all(|(field, expected)| {
+                    crate::query::json_field_matches(data.get(field), expected)
+                })
             }) && query
                 .predicates
                 .iter()

@@ -980,6 +980,12 @@ mod slug_claims_tests {
     }
 
     #[tokio::test]
+    async fn search_tiebreaker_and_safe_numeric_sort_work_deterministically() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::parity_tests::verify_search_tiebreaker_and_safe_numeric_sort(&repo).await;
+    }
+
+    #[tokio::test]
     async fn migration_lock_and_single_revision_bump_with_claims() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::parity_tests::verify_migration_lock_and_single_bump(&repo).await;

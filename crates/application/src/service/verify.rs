@@ -132,18 +132,31 @@ struct LoadedSnapshot {
 }
 
 impl ContentService {
-    /// Verifies the entire store against the active schema without writing anything.
+    /// Verifies the entire store against the active schema without writing anything,
+    /// reading from a single consistent read-only database snapshot transaction.
     pub async fn verify_store(&self) -> Result<VerificationReport, ApplicationError> {
         let mut summary = VerificationSummary::default();
         let mut issues = Vec::new();
 
-        // 1. Check for live records whose type no longer exists in the schema.
-        let stored_types = self
+        let store = self
             .repository
-            .list_record_types()
+            .verify_store_snapshot()
             .await
             .map_err(ApplicationError::Storage)?;
-        for record_type in stored_types {
+
+        // 0. Report backend-level structural integrity violations (SQLite quick_check / FK check).
+        for err in store.storage_integrity_errors {
+            issues.push(VerificationIssue {
+                category: VerificationCategory::Schema,
+                record_type: String::new(),
+                record_id: None,
+                path: None,
+                message: err,
+            });
+        }
+
+        // 1. Check for live records whose type no longer exists in the schema.
+        for record_type in store.record_types {
             if self.registry.get_type(&record_type).is_none() {
                 issues.push(VerificationIssue {
                     category: VerificationCategory::Schema,
@@ -175,106 +188,116 @@ impl ContentService {
             }
         }
 
-        // 3. Load every live draft, published snapshot and translation once.
+        // 3. Organise live drafts, published snapshots, and translations from the single snapshot.
         let mut live_by_id: HashMap<String, Record> = HashMap::new();
         let mut snapshots: Vec<LoadedSnapshot> = Vec::new();
         let mut expected_claims: BTreeSet<StoredSlugClaim> = BTreeSet::new();
         let mut expected_search: BTreeMap<SearchKey, SearchValue> = BTreeMap::new();
-
-        let type_keys: Vec<String> = self
-            .registry
-            .all_types()
-            .map(|(key, _)| key.to_string())
+        let mut published_by_id: HashMap<String, Record> = store
+            .published_records
+            .into_iter()
+            .map(|record| (record.id.clone(), record))
+            .collect();
+        let mut translations_by_id = store.translations;
+        let missing_pub_set: BTreeSet<String> = store
+            .published_missing_revision_ids
+            .iter()
+            .map(|(id, _)| id.clone())
             .collect();
 
-        for record_type in &type_keys {
-            let drafts = self.all_records(record_type, false).await?;
-            if self.registry.singletons.contains_key(record_type) && drafts.len() > 1 {
+        let mut counts_by_type: HashMap<String, usize> = HashMap::new();
+        for draft in store.live_records {
+            if self.registry.get_type(&draft.record_type).is_none() {
+                continue;
+            }
+            *counts_by_type.entry(draft.record_type.clone()).or_default() += 1;
+            summary.records_checked += 1;
+            live_by_id.insert(draft.id.clone(), draft.clone());
+
+            let published = published_by_id.remove(&draft.id);
+            if published.is_some() {
+                summary.published_checked += 1;
+            } else if missing_pub_set.contains(&draft.id) {
                 issues.push(VerificationIssue {
                     category: VerificationCategory::Schema,
-                    record_type: record_type.clone(),
-                    record_id: None,
+                    record_type: draft.record_type.clone(),
+                    record_id: Some(draft.id.clone()),
                     path: None,
-                    message: format!(
-                        "singleton has {} live records (expected at most 1)",
-                        drafts.len()
-                    ),
+                    message: "record is marked published but its published revision is missing from record_revisions".to_string(),
                 });
             }
 
-            let published_records = self.all_records(record_type, true).await?;
-            let mut published_by_id: HashMap<String, Record> = published_records
-                .into_iter()
-                .map(|record| (record.id.clone(), record))
-                .collect();
-            let draft_ids: Vec<String> = drafts.iter().map(|draft| draft.id.clone()).collect();
-            let publications = if draft_ids.is_empty() {
-                HashMap::new()
-            } else {
-                self.repository
-                    .publication(&draft_ids)
-                    .await
-                    .map_err(ApplicationError::Storage)?
-            };
+            let translations = translations_by_id.remove(&draft.id).unwrap_or_default();
+            summary.translations_checked += translations.len();
 
-            for draft in drafts {
-                summary.records_checked += 1;
-                live_by_id.insert(draft.id.clone(), draft.clone());
+            self.collect_expected_record_indices(
+                &draft,
+                published.as_ref(),
+                &translations,
+                &mut expected_claims,
+                &mut expected_search,
+            );
 
-                let published = published_by_id.remove(&draft.id);
-                if published.is_some() {
-                    summary.published_checked += 1;
-                } else if let Some(pub_meta) = publications.get(&draft.id) {
-                    if pub_meta.status != PublicationStatus::Draft {
-                        issues.push(VerificationIssue {
-                            category: VerificationCategory::Schema,
-                            record_type: draft.record_type.clone(),
-                            record_id: Some(draft.id.clone()),
-                            path: None,
-                            message: "record is marked published but its published revision is missing from record_revisions".to_string(),
-                        });
-                    }
-                }
-
-                let translations = self
-                    .repository
-                    .list_translations(&draft.id)
-                    .await
-                    .map_err(ApplicationError::Storage)?;
-                summary.translations_checked += translations.len();
-
-                self.collect_expected_record_indices(
-                    &draft,
-                    published.as_ref(),
-                    &translations,
-                    &mut expected_claims,
-                    &mut expected_search,
-                );
-
-                snapshots.push(LoadedSnapshot {
-                    draft,
-                    published,
-                    translations,
+            snapshots.push(LoadedSnapshot {
+                draft,
+                published,
+                translations,
+            });
+        }
+        for (record_type, count) in counts_by_type {
+            if self.registry.singletons.contains_key(&record_type) && count > 1 {
+                issues.push(VerificationIssue {
+                    category: VerificationCategory::Schema,
+                    record_type,
+                    record_id: None,
+                    path: None,
+                    message: format!("singleton has {count} live records (expected at most 1)"),
                 });
             }
         }
 
         // Trashed records retain draft translation slug claims until purged (ADR 0083/0089).
-        self.collect_trashed_translation_claims(&mut expected_claims)
-            .await?;
+        for item in &store.trashed_records {
+            if let Some(translations) = translations_by_id.get(&item.record.id) {
+                for translation in translations {
+                    for claim in self.slug_claims(
+                        &item.record.record_type,
+                        &translation.data,
+                        ClaimScope::Translation,
+                        ClaimSource::Draft,
+                        Some(&translation.locale),
+                    ) {
+                        expected_claims.insert(into_stored_claim(
+                            &item.record.record_type,
+                            &item.record.id,
+                            claim,
+                        ));
+                    }
+                }
+            }
+        }
 
         // 4. Validate schema, translations, relations and media references against loaded live set.
         for snapshot in &snapshots {
             self.verify_snapshot_schema_and_refs(snapshot, &live_by_id, &mut issues);
         }
 
-        // 5. Compare expected vs actual slug claims.
-        self.verify_slug_claims_table(&expected_claims, &mut summary, &mut issues)
-            .await?;
+        // 5. Compare expected vs actual slug claims and report `slug_claim_owners` anomalies.
+        self.verify_slug_claims_from_snapshot(
+            &expected_claims,
+            store.slug_claims,
+            store.slug_claim_owner_anomalies,
+            &mut summary,
+            &mut issues,
+        );
 
-        // 6. Compare expected vs actual full-text search index rows.
-        self.verify_search_index_table(&expected_search, &mut summary, &mut issues)
-            .await?;
+        // 6. Compare expected vs actual full-text search index rows from the same snapshot.
+        self.verify_search_index_from_snapshot(
+            &expected_search,
+            store.search_entries,
+            &mut summary,
+            &mut issues,
+        );
 
         summary.issues_found = issues.len();
         Ok(VerificationReport { summary, issues })
@@ -381,48 +404,6 @@ impl ContentService {
                 }
             }
         }
-    }
-
-    async fn collect_trashed_translation_claims(
-        &self,
-        expected_claims: &mut BTreeSet<StoredSlugClaim>,
-    ) -> Result<(), ApplicationError> {
-        const PAGE: usize = 200;
-        let mut offset = 0;
-        loop {
-            let trashed = self
-                .repository
-                .list_trashed(None, PAGE, offset)
-                .await
-                .map_err(ApplicationError::Storage)?;
-            for item in &trashed {
-                let translations = self
-                    .repository
-                    .list_translations(&item.record.id)
-                    .await
-                    .map_err(ApplicationError::Storage)?;
-                for translation in translations {
-                    for claim in self.slug_claims(
-                        &item.record.record_type,
-                        &translation.data,
-                        ClaimScope::Translation,
-                        ClaimSource::Draft,
-                        Some(&translation.locale),
-                    ) {
-                        expected_claims.insert(into_stored_claim(
-                            &item.record.record_type,
-                            &item.record.id,
-                            claim,
-                        ));
-                    }
-                }
-            }
-            if trashed.len() < PAGE {
-                break;
-            }
-            offset += trashed.len();
-        }
-        Ok(())
     }
 
     fn verify_snapshot_schema_and_refs(
@@ -753,17 +734,23 @@ impl ContentService {
         }
     }
 
-    async fn verify_slug_claims_table(
+    fn verify_slug_claims_from_snapshot(
         &self,
         expected_claims: &BTreeSet<StoredSlugClaim>,
+        actual_vec: Vec<StoredSlugClaim>,
+        owner_anomalies: Vec<String>,
         summary: &mut VerificationSummary,
         issues: &mut Vec<VerificationIssue>,
-    ) -> Result<(), ApplicationError> {
-        let actual_vec = self
-            .repository
-            .list_slug_claims()
-            .await
-            .map_err(ApplicationError::Storage)?;
+    ) {
+        for anomaly in owner_anomalies {
+            issues.push(VerificationIssue {
+                category: VerificationCategory::Slugs,
+                record_type: String::new(),
+                record_id: None,
+                path: None,
+                message: anomaly,
+            });
+        }
         summary.slug_claims_checked = actual_vec.len().max(expected_claims.len());
         let actual_claims: BTreeSet<StoredSlugClaim> = actual_vec.into_iter().collect();
 
@@ -831,21 +818,15 @@ impl ContentService {
                 ),
             });
         }
-
-        Ok(())
     }
 
-    async fn verify_search_index_table(
+    fn verify_search_index_from_snapshot(
         &self,
         expected_search: &BTreeMap<SearchKey, SearchValue>,
+        actual_vec: Vec<storage::StoredSearchEntry>,
         summary: &mut VerificationSummary,
         issues: &mut Vec<VerificationIssue>,
-    ) -> Result<(), ApplicationError> {
-        let actual_vec = self
-            .repository
-            .list_search_index_entries()
-            .await
-            .map_err(ApplicationError::Storage)?;
+    ) {
         summary.search_entries_checked = actual_vec.len().max(expected_search.len());
 
         let mut actual_search: BTreeMap<SearchKey, SearchValue> = BTreeMap::new();
@@ -914,8 +895,6 @@ impl ContentService {
                 });
             }
         }
-
-        Ok(())
     }
 }
 
