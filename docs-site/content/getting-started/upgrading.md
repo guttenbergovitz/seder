@@ -107,6 +107,33 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.52.0
+
+Minor release delivering the Content Engineering guarantees contract (ADR 0093),
+API contract and idempotency alignment (ADR 0094), JSON Schema Draft 2020-12 /
+GraphQL SDL / SSG build manifest (ADR 0095), and PostgreSQL TLS. Check these
+before you upgrade:
+
+- **Offline verification:** run `seder verify [--json]` before and after upgrades
+  to check schema, `slug_claims`, relations, media rules, and full-text search
+  consistency strictly read-only from one consistent snapshot (exit `0` clean,
+  `1` drift, `2` operational error).
+- **Strict CLI options and `ACCEPT_SCHEMA_CHANGE=1`:** `seder schema-plan`,
+  `reindex-search`, `reset-totp`, and `reset-admin` now refuse unknown flags, and
+  `seder migrate` honours `ACCEPT_SCHEMA_CHANGE=1` from the environment instead of
+  accepting dropped fields silently.
+- **Strict REST query parameters:** unknown query parameters on REST content
+  endpoints now return `400 Bad Request` (`application/problem+json`).
+- **New tables created automatically on startup:** `idempotency_keys` (for fenced
+  REST `Idempotency-Key` support, purged hourly after `IDEMPOTENCY_RETENTION_SECS`,
+  default 24h) and `slug_claim_owners` (literal `UNIQUE` / `PRIMARY KEY` slug
+  enforcement without table-wide PostgreSQL locks). Legacy duplicate `slug_claims`
+  are deduplicated on first start, preserving live `published` claims.
+- **New optional environment variables:** `SEDER_POSTGRES_CA_CERT` (custom CA PEM
+  for PostgreSQL `sslmode=prefer|require`), `GRAPHQL_TIMEOUT_SECS` (default `15`),
+  `MAX_CONCURRENT_WRITES` (default `128`), and `IDEMPOTENCY_RETENTION_SECS`
+  (default `86400`).
+
 ## Upgrading to 0.51.0
 
 Minor release. No new environment variable. Check these before you upgrade:

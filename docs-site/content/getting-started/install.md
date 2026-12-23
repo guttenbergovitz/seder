@@ -24,7 +24,7 @@ latest tag from [GitHub Releases](https://github.com/guttenbergovitz/seder/relea
 and check it before you extract it:
 
 ```sh
-VERSION=v0.51.0
+VERSION=v0.52.0
 TARGET=aarch64-apple-darwin
 curl -LO "https://github.com/guttenbergovitz/seder/releases/download/${VERSION}/seder-${VERSION}-${TARGET}.tar.gz"
 curl -LO "https://github.com/guttenbergovitz/seder/releases/download/${VERSION}/SHA256SUMS"
@@ -32,11 +32,6 @@ grep "seder-${VERSION}-${TARGET}.tar.gz" SHA256SUMS | shasum -a 256 -c -
 tar -xzf "seder-${VERSION}-${TARGET}.tar.gz"
 ./seder --version
 ```
-
-{% notice() %}
-Commands introduced after `v0.51.0` (such as `seder verify` and `seder codegen json-schema`)
-are available on `main` when building from source below, and ship in the next tagged release.
-{% end %}
 
 On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. The check must print `OK`.
 Do not run the binary if it does not.

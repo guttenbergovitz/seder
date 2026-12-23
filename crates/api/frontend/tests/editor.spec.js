@@ -887,11 +887,16 @@ for (const colorScheme of ['light', 'dark']) {
 
 test('shows shared field feedback in the standalone catalogue', async ({ browser }) => {
   const page = await browser.newPage({ viewport: { width: 390, height: 900 }, permissions: ['clipboard-read', 'clipboard-write'] });
+  const baseURL = test.info().project.use.baseURL;
+  await page.goto(`${baseURL}/admin/login`);
+  await page.getByLabel('Username').fill('editor');
+  await page.getByLabel('Password').fill('local-browser-test');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page).toHaveURL(/\/admin\/dashboard$/);
   const writes = [];
   page.on('request', request => {
     if (request.method() !== 'GET') writes.push(request.method());
   });
-  const baseURL = test.info().project.use.baseURL;
   await page.goto(`${baseURL}/design-system#field`);
   const story = page.locator('#field');
   const displayName = story.getByRole('textbox', { name: 'Display name' });
