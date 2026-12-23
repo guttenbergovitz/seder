@@ -18,5 +18,5 @@ include_content = true
 truncate_content_length = 240
 
 [extra]
-version = "0.55.0"
+version = "0.56.0"
 repo_url = "https://github.com/guttenbergovitz/seder"

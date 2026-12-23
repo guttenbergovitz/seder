@@ -180,7 +180,7 @@ pub(super) async fn get_manifest(
     if if_none_match_matches(&headers, &etag) {
         return not_modified_response(cache_control, &etag);
     }
-    let response = (
+    let mut response = (
         StatusCode::OK,
         [(
             header::CONTENT_TYPE,
@@ -189,6 +189,12 @@ pub(super) async fn get_manifest(
         body,
     )
         .into_response();
+    response.headers_mut().insert(
+        header::LINK,
+        HeaderValue::from_static(
+            "</api/v1/schema.json>; rel=\"describedby\"; type=\"application/schema+json\"",
+        ),
+    );
     with_cache_headers(response, cache_control, &etag)
 }
 

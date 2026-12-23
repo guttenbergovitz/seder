@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-23
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.55.0
+**Release:** 0.56.0
 
 ## Verified implementation
 
@@ -131,15 +131,16 @@ component catalogue (`/design-system`).
   zero `openssl-sys`/`aws-lc-sys`), and graceful `SIGINT`/`SIGTERM` telemetry
   flushing.
 
-## Verification baseline (`v0.55.0`)
+## Verification baseline (`v0.56.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (607 passing tests across the workspace, 52 ignored
+  `cargo test --workspace --locked` (609 passing tests across the workspace, 52 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 36 pages,
   0 orphans). Verified locally on macOS with live PostgreSQL (47 `storage` + 1 `application`
-  pushdown + 1 `api` `seder verify --json` = 49 passing PostgreSQL tests) and Chromium
-  Playwright (40 passing browser tests).
+  pushdown + 1 `api` `seder verify --json` = 49 passing PostgreSQL tests), Chromium
+  Playwright (40 passing browser tests), and `tsc --strict --exactOptionalPropertyTypes`
+  verification of `seder codegen ts` output.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
   `#[allow]` remains. `task lint:ratchet` reports `missing_docs` and pedantic debt (beads

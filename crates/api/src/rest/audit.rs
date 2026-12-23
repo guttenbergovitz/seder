@@ -10,6 +10,7 @@ pub(super) struct AuditQuery {
 
 pub(super) async fn list_audit_events(
     Extension(state): Extension<AppState>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
     Query(query): Query<AuditQuery>,
 ) -> Response {
@@ -33,7 +34,7 @@ pub(super) async fn list_audit_events(
             let has_next = events.len() > limit;
             events.truncate(limit);
             let count = events.len();
-            (
+            let mut response = (
                 StatusCode::OK,
                 Json(json!({
                     "items": events,
@@ -45,7 +46,13 @@ pub(super) async fn list_audit_events(
                     }
                 })),
             )
-                .into_response()
+                .into_response();
+            if let Some(link) =
+                pagination_link_header(uri.path(), uri.query(), limit, offset, has_next)
+            {
+                response.headers_mut().insert(header::LINK, link);
+            }
+            response
         }
         Err(error) => map_app_error(error),
     }

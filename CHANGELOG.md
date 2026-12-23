@@ -6,6 +6,13 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-12-23
+
+### Added
+
+- RFC 8288 (`Link` HTTP header) compliance across REST pagination (`rel="first"`, `rel="prev"`, `rel="next"` preserving non-pagination query parameters on `GET /api/v1/content/{type}`, `GET /api/v1/search`, and `GET /api/v1/audit`) and schema discovery (`rel="describedby"` pointing to `/api/v1/schema.json` on `GET /api/v1/manifest`, `seder-77m`).
+- Full OpenAPI 3.1.0 `jsonSchemaDialect` (`https://json-schema.org/draft/2020-12/schema`), typed `SederSearchResponse` and `SederAuditListResponse` schemas, RFC 8288 `Link` header declarations, structural OpenAPI 3.1 + dangling-`$ref` + Draft 2020-12 meta-schema validation, GraphQL SDL parser verification, live REST response validation against generated OpenAPI schemas via `jsonschema`, and CI strict TypeScript compilation (`tsc --strict --noEmit --exactOptionalPropertyTypes --noUncheckedIndexedAccess`) of `seder codegen ts` output (`seder-77m`).
+
 ## [0.55.0] - 2026-12-23
 
 ### Added

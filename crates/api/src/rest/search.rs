@@ -44,6 +44,7 @@ impl From<application::SearchResult> for RestSearchHit {
 
 pub(super) async fn search_published(
     Extension(state): Extension<AppState>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Query(query): Query<SearchQuery>,
 ) -> Response {
     let limit = query.limit.unwrap_or(20);
@@ -104,6 +105,11 @@ pub(super) async fn search_published(
                 header::CACHE_CONTROL,
                 public_cache_control(&state, record_type),
             );
+            if let Some(link) =
+                pagination_link_header(uri.path(), uri.query(), limit, offset, page.has_next)
+            {
+                response.headers_mut().insert(header::LINK, link);
+            }
             response
         }
         Err(error) => map_app_error(error),
