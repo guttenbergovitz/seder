@@ -518,7 +518,7 @@ pub(super) fn trashed_from_row(
             updated_at: row.get(4),
             locale: row.get(5),
             base_id: row.get(6),
-            revision: i64::from(row.get::<_, i32>(7)),
+            revision: row.get(7),
             created_by: row.get(8),
         },
         deleted_at: row.get(9),
@@ -607,7 +607,8 @@ pub(super) async fn check_inbound_references(
 }
 
 /// Advisory lock key serialising schema initialisation ("seder" in ASCII).
-const INIT_LOCK: i64 = 0x0073_6564_6572;
+/// Namespace key for per-schema startup bootstrap advisory locks (`pg_advisory_lock(int4, int4)`).
+const INIT_LOCK_NS: i32 = 0x7365_6465;
 
 impl PostgresRepository {
     pub async fn connect(connection_string: &str) -> crate::StorageResult<Self> {
@@ -630,7 +631,10 @@ impl PostgresRepository {
         // EXISTS` is not atomic), so one connection initialises at a time.
         // The session lock is released below, or with the connection on error.
         client
-            .execute("SELECT pg_advisory_lock($1)", &[&INIT_LOCK])
+            .execute(
+                "SELECT pg_advisory_lock($1, hashtext(current_schema()))",
+                &[&INIT_LOCK_NS],
+            )
             .await?;
 
         client
@@ -703,13 +707,13 @@ impl PostgresRepository {
 
         client
             .execute(
-                "ALTER TABLE records ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE records ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 1",
                 &[],
             )
             .await?;
         client
             .execute(
-                "ALTER TABLE records ADD COLUMN IF NOT EXISTS published_revision INTEGER",
+                "ALTER TABLE records ADD COLUMN IF NOT EXISTS published_revision BIGINT",
                 &[],
             )
             .await?;
@@ -717,7 +721,7 @@ impl PostgresRepository {
             .execute(
                 "CREATE TABLE IF NOT EXISTS record_revisions (
                     record_id TEXT NOT NULL,
-                    revision INTEGER NOT NULL,
+                    revision BIGINT NOT NULL,
                     data TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (record_id, revision)
@@ -730,7 +734,7 @@ impl PostgresRepository {
             .execute(
                 "CREATE TABLE IF NOT EXISTS record_reviews (
                     record_id TEXT PRIMARY KEY,
-                    revision INTEGER NOT NULL,
+                    revision BIGINT NOT NULL,
                     status TEXT NOT NULL,
                     requested_by TEXT,
                     decided_by TEXT,
@@ -744,7 +748,7 @@ impl PostgresRepository {
             .execute(
                 "CREATE TABLE IF NOT EXISTS record_revision_references (
                     record_id TEXT NOT NULL,
-                    revision INTEGER NOT NULL,
+                    revision BIGINT NOT NULL,
                     path TEXT NOT NULL,
                     target_type TEXT NOT NULL,
                     target_id TEXT NOT NULL
@@ -1247,6 +1251,37 @@ impl PostgresRepository {
                 )
                 .await?;
         }
+        // Upgrade legacy 32-bit INTEGER revision columns to BIGINT idempotently (`seder-l58.11`).
+        for (table, column) in [
+            ("records", "revision"),
+            ("records", "published_revision"),
+            ("records", "scheduled_revision"),
+            ("record_revisions", "revision"),
+            ("record_reviews", "revision"),
+            ("record_revision_references", "revision"),
+        ] {
+            let is_integer: bool = client
+                .query_one(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = current_schema()
+                          AND table_name = $1
+                          AND column_name = $2
+                          AND data_type = 'integer'
+                    )",
+                    &[&table, &column],
+                )
+                .await?
+                .get(0);
+            if is_integer {
+                client
+                    .execute(
+                        &format!("ALTER TABLE {table} ALTER COLUMN {column} TYPE BIGINT"),
+                        &[],
+                    )
+                    .await?;
+            }
+        }
         client.batch_execute(schedule::INDEXES).await?;
         // Records published before these columns existed take the time their
         // published revision was saved; the exact publication time is unknown.
@@ -1346,7 +1381,10 @@ impl PostgresRepository {
             )
             .await?;
         client
-            .execute("SELECT pg_advisory_unlock($1)", &[&INIT_LOCK])
+            .execute(
+                "SELECT pg_advisory_unlock($1, hashtext(current_schema()))",
+                &[&INIT_LOCK_NS],
+            )
             .await?;
 
         let mut clients = vec![Mutex::new(PooledClient::new(client))];
@@ -1414,7 +1452,7 @@ impl PostgresRepository {
 pub(super) async fn write_revision_references(
     transaction: &Transaction<'_>,
     record_id: &str,
-    revision: i32,
+    revision: i64,
     references: &[RelationReference],
 ) -> crate::StorageResult<()> {
     for reference in references {
@@ -1445,13 +1483,13 @@ pub(super) async fn rewrite_record_in(
             &[&id],
         )
         .await?;
-    let revision: i32 = row.get(0);
-    let published_revision: Option<i32> = row.get(1);
-    if i64::from(revision) != expected_revision {
+    let revision: i64 = row.get(0);
+    let published_revision: Option<i64> = row.get(1);
+    if revision != expected_revision {
         // A newer edit landed after the migration read the record; leave it alone.
         return Ok(false);
     }
-    if expected_published.is_some_and(|expected| published_revision.map(i64::from) != expected) {
+    if expected_published.is_some_and(|expected| published_revision != expected) {
         // Published or withdrawn since the migration read it.
         return Ok(false);
     }
@@ -1650,7 +1688,7 @@ pub(super) fn revision_from_pg_row(
     let data: Value = serde_json::from_str(&data_str)?;
     Ok(RecordRevision {
         record_id: row.get(0),
-        revision: i64::from(row.get::<_, i32>(1)),
+        revision: row.get(1),
         data,
         created_at: row.get(3),
     })

@@ -469,19 +469,21 @@ impl crate::IdentityRepository for SqliteRepository {
     async fn confirm_totp(
         &self,
         user_id: &str,
+        expected_secret: &str,
         step: i64,
         recovery_hashes: &[String],
     ) -> StorageResult<bool> {
         let conn = Arc::clone(&self.conn);
         let user_id = user_id.to_string();
+        let expected_secret = expected_secret.to_string();
         let recovery_hashes = recovery_hashes.to_vec();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changed = tx.execute(
                 "UPDATE user_totp SET confirmed = 1, last_step = ?2
-                 WHERE user_id = ?1 AND confirmed = 0",
-                params![user_id, step],
+                 WHERE user_id = ?1 AND confirmed = 0 AND secret = ?3",
+                params![user_id, step, expected_secret],
             )?;
             if changed == 0 {
                 return Ok::<_, Box<dyn Error + Send + Sync>>(false);
@@ -879,6 +881,38 @@ impl crate::IdentityRepository for SqliteRepository {
                 params![revoked_at, id],
             )?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)
+        })
+        .await?
+        .map_err(Into::into)
+    }
+
+    async fn purge_expired_sessions(&self, expires_before: i64) -> StorageResult<usize> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let deleted = conn.execute(
+                "DELETE FROM sessions WHERE expires_at <= ?1",
+                params![expires_before],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted)
+        })
+        .await?
+        .map_err(Into::into)
+    }
+
+    async fn purge_revoked_api_tokens(&self, revoked_before: i64) -> StorageResult<usize> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| e.to_string())?;
+            let deleted = conn.execute(
+                "DELETE FROM api_tokens
+                 WHERE revoked_at IS NOT NULL
+                   AND revoked_at != ''
+                   AND revoked_at NOT GLOB '*[^0-9]*'
+                   AND CAST(revoked_at AS INTEGER) < ?1",
+                params![revoked_before],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(deleted)
         })
         .await?
         .map_err(Into::into)

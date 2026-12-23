@@ -554,11 +554,12 @@ impl IdentityRepository for FaultyRepository {
     async fn confirm_totp(
         &self,
         user_id: &str,
+        expected_secret: &str,
         step: i64,
         recovery_hashes: &[String],
     ) -> StorageResult<bool> {
         self.inner
-            .confirm_totp(user_id, step, recovery_hashes)
+            .confirm_totp(user_id, expected_secret, step, recovery_hashes)
             .await
     }
 
@@ -632,6 +633,14 @@ impl IdentityRepository for FaultyRepository {
 
     async fn revoke_api_token(&self, id: &str, revoked_at: &str) -> StorageResult<bool> {
         self.inner.revoke_api_token(id, revoked_at).await
+    }
+
+    async fn purge_expired_sessions(&self, expires_before: i64) -> StorageResult<usize> {
+        self.inner.purge_expired_sessions(expires_before).await
+    }
+
+    async fn purge_revoked_api_tokens(&self, revoked_before: i64) -> StorageResult<usize> {
+        self.inner.purge_revoked_api_tokens(revoked_before).await
     }
 }
 
@@ -764,6 +773,10 @@ impl WebhookAndFormRepository for FaultyRepository {
         offset: usize,
     ) -> StorageResult<Vec<AuditEvent>> {
         self.inner.list_audit_events(limit, offset).await
+    }
+
+    async fn purge_audit_events(&self, before_unix: i64) -> StorageResult<usize> {
+        self.inner.purge_audit_events(before_unix).await
     }
 
     async fn enqueue_webhook_delivery(&self, delivery: &WebhookDelivery) -> StorageResult<i64> {

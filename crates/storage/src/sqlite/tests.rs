@@ -1679,4 +1679,36 @@ mod restore_tests {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::parity_tests::verify_epic7_scale_and_batch_storage(&repo).await;
     }
+
+    #[tokio::test]
+    async fn epic5_storage_retention_and_malformed_deleted_at_parity() {
+        use crate::sqlite::SqliteRepository;
+        use crate::{ContentRepository, CreateRecord};
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::parity_tests::verify_epic5_storage_and_retention(&repo).await;
+
+        // `5.3e`: malformed `deleted_at` must not break `list_trashed` or `purge_trashed`.
+        let rec = repo
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: serde_json::json!({ "title": "Bad Trash Time" }),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        {
+            let conn = repo.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE records SET deleted_at = 'not-a-timestamp' WHERE id = ?1",
+                [&rec.id],
+            )
+            .unwrap();
+        }
+        let trashed = repo.list_trashed(Some("articles"), 10, 0).await.unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].record.id, rec.id);
+        assert!(repo.purge_trashed(&rec.id).await.unwrap());
+    }
 }

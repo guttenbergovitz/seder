@@ -92,6 +92,36 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// Purges expired browser sessions (`expires_at <= expires_before`).
+    pub async fn purge_expired_sessions(
+        &self,
+        expires_before: i64,
+    ) -> Result<usize, ApplicationError> {
+        self.repository
+            .purge_expired_sessions(expires_before)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// Purges revoked API tokens older than `revoked_before` (active tokens are untouched).
+    pub async fn purge_revoked_api_tokens(
+        &self,
+        revoked_before: i64,
+    ) -> Result<usize, ApplicationError> {
+        self.repository
+            .purge_revoked_api_tokens(revoked_before)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
+    /// Purges audit events older than `before_unix`.
+    pub async fn purge_audit_events(&self, before_unix: i64) -> Result<usize, ApplicationError> {
+        self.repository
+            .purge_audit_events(before_unix)
+            .await
+            .map_err(ApplicationError::Storage)
+    }
+
     /// Fetches a single translation row for `(record_id, locale)`.
     pub async fn get_translation(
         &self,

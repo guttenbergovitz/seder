@@ -539,11 +539,12 @@ pub trait IdentityRepository: Send + Sync {
         secret: &str,
         now: i64,
     ) -> StorageResult<bool>;
-    /// Confirms the pending secret at `step` and stores recovery code digests.
-    /// Returns false if there is no pending secret.
+    /// Confirms the pending secret at `step` only if the stored pending secret still matches
+    /// `expected_secret`, and stores recovery code digests (`seder-l58.20`).
     async fn confirm_totp(
         &self,
         user_id: &str,
+        expected_secret: &str,
         step: i64,
         recovery_hashes: &[String],
     ) -> StorageResult<bool>;
@@ -587,6 +588,12 @@ pub trait IdentityRepository: Send + Sync {
     async fn list_api_tokens(&self, user_id: &str) -> StorageResult<Vec<ApiToken>>;
     async fn get_user_by_api_token(&self, token_hash: &str) -> StorageResult<Option<User>>;
     async fn revoke_api_token(&self, id: &str, revoked_at: &str) -> StorageResult<bool>;
+    /// Deletes browser sessions expired at or before `expires_before`. Active sessions are
+    /// never removed (`seder-l58.18`).
+    async fn purge_expired_sessions(&self, expires_before: i64) -> StorageResult<usize>;
+    /// Deletes revoked API tokens whose `revoked_at` timestamp precedes `revoked_before`.
+    /// Active (unrevoked) tokens are never removed (`seder-l58.18`).
+    async fn purge_revoked_api_tokens(&self, revoked_before: i64) -> StorageResult<usize>;
 }
 
 /// Custom role definitions, per-type permissions, and atomic role bundle export/import.
@@ -671,6 +678,8 @@ pub trait WebhookAndFormRepository: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> StorageResult<Vec<AuditEvent>>;
+    /// Deletes audit events older than `before_unix` (Unix epoch seconds, `seder-l58.18`).
+    async fn purge_audit_events(&self, before_unix: i64) -> StorageResult<usize>;
     /// Stores a delivery before its first attempt and returns its id.
     async fn enqueue_webhook_delivery(&self, delivery: &WebhookDelivery) -> StorageResult<i64>;
     /// Pending deliveries whose next attempt time has passed, oldest first.

@@ -199,6 +199,19 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
         Ok(events)
     }
 
+    async fn purge_audit_events(&self, before_unix: i64) -> StorageResult<usize> {
+        let client = self.pool.get().await?;
+        let deleted = client
+            .execute(
+                "DELETE FROM audit_events
+                 WHERE timestamp ~ '^[0-9]+$'
+                   AND timestamp::BIGINT < $1",
+                &[&before_unix],
+            )
+            .await?;
+        Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
+    }
+
     async fn create_form_submission(
         &self,
         submission: &crate::FormSubmission,
