@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-23
+
 ### Added
 
 - Indexed slug lookup via `slug_claims` (`idx_slug_claims_lookup` + `find_record_ids_by_slug_claim`) with exact value verification replacing linear scans in `public_record_by_slug` (`seder-4os.4`).
