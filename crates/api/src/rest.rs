@@ -211,70 +211,108 @@ pub(super) fn idempotency_hash(bytes: &[u8]) -> String {
     )
 }
 
-/// Checks whether `(scope_key, request_hash)` already has a stored response.
-/// Returns `Ok(Some(replayed))` on exact replay, `Err(409)` when the key was reused with
-/// a different request payload, or `Ok(None)` when the request is fresh.
-pub(super) async fn check_idempotency(
+/// Outcome of atomically claiming an `Idempotency-Key` slot before a REST mutation.
+pub(super) enum IdempotencyGate {
+    /// Caller owns the slot and must complete it in the mutation transaction or release it.
+    Acquired,
+    /// A committed outcome was already stored; return this response immediately.
+    Replay(Response),
+    /// A `create` transaction committed and recorded its sentinel record ID before crashing;
+    /// the caller should reconstruct and cache the response for this existing record ID.
+    RecoverCreated(String),
+}
+
+/// Atomically claims `(scope_key, request_hash)` before a mutation runs.
+///
+/// Prevents both concurrent duplicate execution (`409 idempotency_in_progress`) and key reuse
+/// with a different payload (`409 idempotency_conflict`).
+pub(super) async fn claim_idempotency(
     state: &AppState,
     scope_key: &str,
     request_hash: &str,
-) -> Result<Option<Response>, Box<Response>> {
-    let existing = state
+) -> Result<IdempotencyGate, Box<Response>> {
+    let now_unix = application::publication_clock().unwrap_or(0);
+    let claim = state
         .service
         .repository()
-        .get_idempotency_key(scope_key)
+        .claim_idempotency_key(scope_key, request_hash, now_unix)
         .await
         .map_err(|error| Box::new(map_app_error(ApplicationError::Storage(error))))?;
-    let Some(record) = existing else {
-        return Ok(None);
-    };
-    if record.request_hash != request_hash {
-        return Err(Box::new(problem(
+    match claim {
+        storage::IdempotencyClaim::Acquired => Ok(IdempotencyGate::Acquired),
+        storage::IdempotencyClaim::Conflict => Err(Box::new(problem(
             StatusCode::CONFLICT,
             "Idempotency conflict",
             "Idempotency-Key was already used with a different request payload.",
             None,
-        )));
+        ))),
+        storage::IdempotencyClaim::InProgress => Err(Box::new(problem(
+            StatusCode::CONFLICT,
+            "Idempotency in progress",
+            "A request with this Idempotency-Key is currently being processed; retry shortly.",
+            None,
+        ))),
+        storage::IdempotencyClaim::Replay(record) => {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&record.response_body) {
+                if let Some(created_id) = map
+                    .get(storage::IDEMPOTENCY_CREATED_ID_SENTINEL)
+                    .and_then(Value::as_str)
+                {
+                    return Ok(IdempotencyGate::RecoverCreated(created_id.to_owned()));
+                }
+            }
+            let status = StatusCode::from_u16(record.status_code).unwrap_or(StatusCode::OK);
+            Ok(IdempotencyGate::Replay(replayed_json_response(
+                status,
+                record.response_body,
+            )))
+        }
     }
-    let status = StatusCode::from_u16(record.status_code).unwrap_or(StatusCode::OK);
+}
+
+pub(super) fn replayed_json_response(status: StatusCode, body: String) -> Response {
     let mut response = (
         status,
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         )],
-        record.response_body,
+        body,
     )
         .into_response();
     response.headers_mut().insert(
         header::HeaderName::from_static("idempotency-replayed"),
         HeaderValue::from_static("true"),
     );
-    Ok(Some(response))
+    response
 }
 
-pub(super) async fn save_idempotency(
-    state: &AppState,
-    scope_key: String,
-    request_hash: String,
-    status: StatusCode,
-    response_body: String,
-) {
-    let now = application::publication_clock().unwrap_or(0).to_string();
-    let record = storage::IdempotencyRecord {
-        scope_key,
-        request_hash,
-        status_code: status.as_u16(),
-        response_body,
-        created_at: now,
-    };
+/// Releases an uncommitted in-progress idempotency claim when a mutation fails before commit.
+pub(super) async fn release_idempotency(state: &AppState, scope_key: &str) {
     if let Err(error) = state
         .service
         .repository()
-        .store_idempotency_key(&record)
+        .release_idempotency_key(scope_key)
         .await
     {
-        eprintln!("Warning: failed to persist idempotency key: {error}");
+        eprintln!("Warning: failed to release idempotency key: {error}");
+    }
+}
+
+/// Upgrades a committed idempotency key with the full rendered HTTP response envelope.
+pub(super) async fn complete_idempotency(
+    state: &AppState,
+    scope_key: &str,
+    status: StatusCode,
+    response_body: &str,
+) {
+    if let Err(error) = state
+        .service
+        .repository()
+        .complete_idempotency_key(scope_key, status.as_u16(), response_body)
+        .await
+    {
+        eprintln!("Warning: failed to update cached idempotency response: {error}");
     }
 }
 

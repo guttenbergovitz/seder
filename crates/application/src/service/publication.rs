@@ -4,7 +4,7 @@ use crate::*;
 
 impl ContentService {
     pub async fn publish(&self, id: &str) -> Result<bool, ApplicationError> {
-        self.publish_inner(id, None, None).await
+        self.publish_inner(id, None, None, None).await
     }
 
     /// Publishes the record and persists `audit` in the same storage transaction.
@@ -13,7 +13,18 @@ impl ContentService {
         id: &str,
         audit: &AuditEvent,
     ) -> Result<bool, ApplicationError> {
-        self.publish_inner(id, None, Some(audit)).await
+        self.publish_inner(id, None, Some(audit), None).await
+    }
+
+    /// Publishes the record and persists `audit` and optional `idempotency` completion
+    /// in the same storage transaction.
+    pub async fn publish_audited_idempotent(
+        &self,
+        id: &str,
+        audit: &AuditEvent,
+        idempotency: Option<&storage::IdempotencyComplete>,
+    ) -> Result<bool, ApplicationError> {
+        self.publish_inner(id, None, Some(audit), idempotency).await
     }
 
     /// Publishes the draft only if it is still at `expected_revision`. A client that
@@ -23,7 +34,8 @@ impl ContentService {
         id: &str,
         expected_revision: i64,
     ) -> Result<bool, ApplicationError> {
-        self.publish_inner(id, Some(expected_revision), None).await
+        self.publish_inner(id, Some(expected_revision), None, None)
+            .await
     }
 
     /// Same as [`ContentService::publish_expected`], persisting `audit` in the same
@@ -34,7 +46,20 @@ impl ContentService {
         expected_revision: i64,
         audit: &AuditEvent,
     ) -> Result<bool, ApplicationError> {
-        self.publish_inner(id, Some(expected_revision), Some(audit))
+        self.publish_inner(id, Some(expected_revision), Some(audit), None)
+            .await
+    }
+
+    /// Same as [`ContentService::publish_expected_audited`], also completing `idempotency`
+    /// in the same storage transaction.
+    pub async fn publish_expected_audited_idempotent(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        audit: &AuditEvent,
+        idempotency: Option<&storage::IdempotencyComplete>,
+    ) -> Result<bool, ApplicationError> {
+        self.publish_inner(id, Some(expected_revision), Some(audit), idempotency)
             .await
     }
 
@@ -43,6 +68,7 @@ impl ContentService {
         id: &str,
         expected_revision: Option<i64>,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&storage::IdempotencyComplete>,
     ) -> Result<bool, ApplicationError> {
         let Some(record) = self
             .repository
@@ -57,12 +83,13 @@ impl ContentService {
                 return Err(ApplicationError::PublicationConflict);
             }
         }
-        self.publish_snapshot_inner(&record, audit).await?;
+        self.publish_snapshot_inner(&record, audit, idempotency)
+            .await?;
         Ok(true)
     }
 
     pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
-        self.publish_snapshot_inner(record, None).await
+        self.publish_snapshot_inner(record, None, None).await
     }
 
     /// Publishes `record` and persists `audit` in the same storage transaction.
@@ -71,13 +98,14 @@ impl ContentService {
         record: &Record,
         audit: &AuditEvent,
     ) -> Result<(), ApplicationError> {
-        self.publish_snapshot_inner(record, Some(audit)).await
+        self.publish_snapshot_inner(record, Some(audit), None).await
     }
 
     async fn publish_snapshot_inner(
         &self,
         record: &Record,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&storage::IdempotencyComplete>,
     ) -> Result<(), ApplicationError> {
         self.ensure_publishable(record).await?;
         let references = self.validate_shape(&record.record_type, &record.data)?;
@@ -106,6 +134,7 @@ impl ContentService {
                 outbox,
                 require_approval,
                 audit,
+                idempotency,
             )
             .await
             .map_err(record_write_error)?
@@ -128,7 +157,7 @@ impl ContentService {
     // ponytail: published hosts that embed an unpublished component omit it;
     // a guard like ADR 0040's deletion check is the upgrade if that matters.
     pub async fn unpublish(&self, id: &str) -> Result<bool, ApplicationError> {
-        self.unpublish_inner(id, None).await
+        self.unpublish_inner(id, None, None).await
     }
 
     /// Same as [`ContentService::unpublish`], persisting `audit` in the same storage
@@ -138,13 +167,25 @@ impl ContentService {
         id: &str,
         audit: &AuditEvent,
     ) -> Result<bool, ApplicationError> {
-        self.unpublish_inner(id, Some(audit)).await
+        self.unpublish_inner(id, Some(audit), None).await
+    }
+
+    /// Same as [`ContentService::unpublish_audited`], also completing `idempotency` in the
+    /// same storage transaction.
+    pub async fn unpublish_audited_idempotent(
+        &self,
+        id: &str,
+        audit: &AuditEvent,
+        idempotency: Option<&storage::IdempotencyComplete>,
+    ) -> Result<bool, ApplicationError> {
+        self.unpublish_inner(id, Some(audit), idempotency).await
     }
 
     async fn unpublish_inner(
         &self,
         id: &str,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&storage::IdempotencyComplete>,
     ) -> Result<bool, ApplicationError> {
         // The event carries the revision being withdrawn. A failed read fails the withdrawal.
         let record_snapshot = self
@@ -158,7 +199,7 @@ impl ContentService {
         };
         let unpublished = self
             .repository
-            .unpublish_with_outbox_audited(id, outbox, audit)
+            .unpublish_with_outbox_audited(id, outbox, audit, idempotency)
             .await
             .map_err(ApplicationError::Storage)?;
         if unpublished {

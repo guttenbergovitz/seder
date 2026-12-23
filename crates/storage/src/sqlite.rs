@@ -7,7 +7,9 @@ use crate::{
     TrashedRecord, UpdateRecord, User,
 };
 use crate::{
-    ClaimScope, ClaimSource, MigrationRewrite, SlugClaim, SlugConflict, TotpRecord, WebhookDelivery,
+    ClaimScope, ClaimSource, IdempotencyClaim, IdempotencyComplete, MigrationRewrite,
+    PublishedManifestRow, PublishedManifestSnapshot, SlugClaim, SlugConflict, TotpRecord,
+    WebhookDelivery, IDEMPOTENCY_CREATED_ID_SENTINEL, IDEMPOTENCY_IN_PROGRESS_TTL_SECS,
 };
 use crate::{PublishedSelect, RevisionRow};
 use async_trait::async_trait;
@@ -1068,6 +1070,31 @@ impl SqliteRepository {
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
 
+    /// Opens an existing SQLite database file in strict read-only mode without
+    /// altering journal mode, creating tables, or executing startup backfills.
+    pub async fn connect_readonly(path: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let file_path = path.strip_prefix("sqlite://").unwrap_or(&path);
+            if file_path == ":memory:" {
+                return Err("cannot open an in-memory SQLite database in read-only mode".into());
+            }
+            if !std::path::Path::new(file_path).is_file() {
+                return Err(format!("database file '{file_path}' does not exist").into());
+            }
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = Connection::open_with_flags(file_path, flags)?;
+            conn.pragma_update(None, "query_only", true)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(Self {
+                conn: Arc::new(Mutex::new(conn)),
+            })
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
     fn generate_id() -> Result<String, getrandom::Error> {
         let mut bytes = [0_u8; 16];
         getrandom::fill(&mut bytes)?;
@@ -1316,6 +1343,7 @@ impl Repository for SqliteRepository {
         claims: Option<Vec<SlugClaim>>,
         fixed_id: Option<String>,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&IdempotencyComplete>,
     ) -> Result<Record, Box<dyn Error + Send + Sync>> {
         let id = match fixed_id {
             Some(id) => id,
@@ -1326,6 +1354,7 @@ impl Repository for SqliteRepository {
         let record_type = record.record_type.clone();
         let data = record.data.clone();
         let audit = audit.cloned();
+        let idempotency = idempotency.cloned();
 
         let conn = Arc::clone(&self.conn);
         let id_clone = id.clone();
@@ -1367,6 +1396,9 @@ impl Repository for SqliteRepository {
             }
             if let Some(event) = &audit {
                 insert_audit_event(&transaction, event, Some(&id_clone), Some(1))?;
+            }
+            if let Some(idem) = &idempotency {
+                complete_idempotency_in(&transaction, idem, Some(&id_clone))?;
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
@@ -1937,9 +1969,11 @@ impl Repository for SqliteRepository {
         outbox: Vec<WebhookDelivery>,
         require_approval: bool,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&IdempotencyComplete>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let audit = audit.cloned();
+        let idempotency = idempotency.cloned();
         let now = Self::now()?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
@@ -1957,6 +1991,10 @@ impl Repository for SqliteRepository {
                 .optional()?;
             if let Some((current_rev, Some(pub_rev))) = current_state {
                 if pub_rev == current_rev && expected.is_none_or(|exp| exp == current_rev) {
+                    if let Some(idem) = &idempotency {
+                        complete_idempotency_in(&transaction, idem, None)?;
+                        transaction.commit()?;
+                    }
                     return Ok::<_, Box<dyn Error + Send + Sync>>(true);
                 }
             }
@@ -1992,6 +2030,9 @@ impl Repository for SqliteRepository {
                 }
                 if let Some(event) = &audit {
                     insert_audit_event(&transaction, event, Some(&id), expected)?;
+                }
+                if let Some(idem) = &idempotency {
+                    complete_idempotency_in(&transaction, idem, None)?;
                 }
             }
             transaction.commit()?;
@@ -2108,9 +2149,11 @@ impl Repository for SqliteRepository {
         id: &str,
         outbox: Vec<WebhookDelivery>,
         audit: Option<&AuditEvent>,
+        idempotency: Option<&IdempotencyComplete>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let id = id.to_string();
         let audit = audit.cloned();
+        let idempotency = idempotency.cloned();
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -2134,6 +2177,9 @@ impl Repository for SqliteRepository {
                 }
                 if let Some(event) = &audit {
                     insert_audit_event(&transaction, event, Some(&id), None)?;
+                }
+                if let Some(idem) = &idempotency {
+                    complete_idempotency_in(&transaction, idem, None)?;
                 }
             }
             transaction.commit()?;
@@ -5082,6 +5128,27 @@ impl Repository for SqliteRepository {
                         }
                         ok
                     }
+                    MigrationRewrite::ReplaceSearch { record_id, entries } => {
+                        transaction.execute(
+                            "DELETE FROM records_fts WHERE record_id = ?1",
+                            params![record_id],
+                        )?;
+                        for entry in entries {
+                            transaction.execute(
+                                "INSERT INTO records_fts (record_id, record_type, scope, locale, title, body)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![
+                                    &entry.record_id,
+                                    &entry.record_type,
+                                    entry.scope.as_str(),
+                                    &entry.locale,
+                                    &entry.title,
+                                    &entry.body,
+                                ],
+                            )?;
+                        }
+                        true
+                    }
                 };
                 if !written {
                     // Dropping the transaction rolls back the rewrites already made.
@@ -5649,6 +5716,262 @@ impl Repository for SqliteRepository {
         .await
         .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
     }
+
+    async fn claim_idempotency_key(
+        &self,
+        scope_key: &str,
+        request_hash: &str,
+        now_unix: i64,
+    ) -> Result<IdempotencyClaim, Box<dyn Error + Send + Sync>> {
+        let scope_key = scope_key.to_string();
+        let request_hash = request_hash.to_string();
+        let now_str = now_unix.to_string();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let inserted = tx.execute(
+                "INSERT INTO idempotency_keys (scope_key, request_hash, status_code, response_body, created_at)
+                 VALUES (?1, ?2, 0, '', ?3)
+                 ON CONFLICT(scope_key) DO NOTHING",
+                params![&scope_key, &request_hash, &now_str],
+            )?;
+            if inserted == 1 {
+                tx.commit()?;
+                return Ok::<_, Box<dyn Error + Send + Sync>>(IdempotencyClaim::Acquired);
+            }
+            let existing: crate::IdempotencyRecord = tx.query_row(
+                "SELECT scope_key, request_hash, status_code, response_body, created_at
+                 FROM idempotency_keys WHERE scope_key = ?1",
+                params![&scope_key],
+                |row| {
+                    let status: i64 = row.get(2)?;
+                    Ok(crate::IdempotencyRecord {
+                        scope_key: row.get(0)?,
+                        request_hash: row.get(1)?,
+                        status_code: u16::try_from(status).unwrap_or(0),
+                        response_body: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )?;
+            if existing.request_hash != request_hash {
+                return Ok(IdempotencyClaim::Conflict);
+            }
+            if existing.status_code == 0 {
+                let stale = existing
+                    .created_at
+                    .parse::<i64>()
+                    .is_ok_and(|ts| now_unix.saturating_sub(ts) > IDEMPOTENCY_IN_PROGRESS_TTL_SECS);
+                if stale {
+                    tx.execute(
+                        "UPDATE idempotency_keys SET created_at = ?2 WHERE scope_key = ?1 AND status_code = 0",
+                        params![&scope_key, &now_str],
+                    )?;
+                    tx.commit()?;
+                    return Ok(IdempotencyClaim::Acquired);
+                }
+                return Ok(IdempotencyClaim::InProgress);
+            }
+            Ok(IdempotencyClaim::Replay(existing))
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn release_idempotency_key(
+        &self,
+        scope_key: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let scope_key = scope_key.to_string();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "DELETE FROM idempotency_keys WHERE scope_key = ?1 AND status_code = 0",
+                params![&scope_key],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn complete_idempotency_key(
+        &self,
+        scope_key: &str,
+        status_code: u16,
+        response_body: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let scope_key = scope_key.to_string();
+        let response_body = response_body.to_string();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            conn.execute(
+                "UPDATE idempotency_keys SET status_code = ?2, response_body = ?3 WHERE scope_key = ?1",
+                params![&scope_key, i64::from(status_code), &response_body],
+            )?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(())
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+
+    async fn published_manifest_snapshot(
+        &self,
+        record_types: &[String],
+    ) -> Result<PublishedManifestSnapshot, Box<dyn Error + Send + Sync>> {
+        if record_types.is_empty() {
+            return Ok(PublishedManifestSnapshot {
+                records: Vec::new(),
+                translations: HashMap::new(),
+            });
+        }
+        let record_types = record_types.to_vec();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let placeholders: Vec<String> = (1..=record_types.len())
+                .map(|idx| format!("?{idx}"))
+                .collect();
+            let in_clause = placeholders.join(", ");
+            let sql_params: Vec<&dyn rusqlite::ToSql> = record_types
+                .iter()
+                .map(|t| t as &dyn rusqlite::ToSql)
+                .collect();
+
+            let record_sql = format!(
+                "SELECT r.id, r.type, r.data, r.created_at, r.updated_at, r.locale, r.base_id,
+                        r.revision, r.created_by,
+                        r.published_revision, r.first_published_at, r.last_published_at,
+                        r.schedule_version, r.publish_at, r.unpublish_at, r.scheduled_revision,
+                        r.schedule_error,
+                        v.data, v.created_at
+                 FROM records r
+                 LEFT JOIN record_revisions v
+                   ON v.record_id = r.id AND v.revision = r.published_revision
+                 WHERE r.deleted_at IS NULL
+                   AND r.type IN ({in_clause})
+                   AND (
+                       r.published_revision IS NOT NULL
+                       OR EXISTS (
+                           SELECT 1 FROM record_translations t
+                           WHERE t.record_id = r.id AND t.published_data IS NOT NULL
+                       )
+                   )
+                 ORDER BY r.type, r.id"
+            );
+            let mut records = Vec::new();
+            {
+                let mut stmt = tx.prepare(&record_sql)?;
+                let mut rows = stmt.query(sql_params.as_slice())?;
+                while let Some(row) = rows.next()? {
+                    let draft = record_from_row(row)?;
+                    let published_revision: Option<i64> = row.get(9)?;
+                    let first_published_at: Option<String> = row.get(10)?;
+                    let last_published_at: Option<String> = row.get(11)?;
+                    let publication = Publication::new(
+                        draft.revision,
+                        published_revision,
+                        first_published_at,
+                        last_published_at,
+                        Schedule {
+                            version: row.get(12)?,
+                            publish_at: row.get(13)?,
+                            unpublish_at: row.get(14)?,
+                            revision: row.get(15)?,
+                            error: row.get(16)?,
+                        },
+                    );
+                    let pub_data_str: Option<String> = row.get(17)?;
+                    let pub_created_at: Option<String> = row.get(18)?;
+                    let published = match (published_revision, pub_data_str, pub_created_at) {
+                        (Some(pub_rev), Some(data_str), Some(updated_at)) => {
+                            let data: Value = serde_json::from_str(&data_str)?;
+                            Some(Record {
+                                id: draft.id.clone(),
+                                record_type: draft.record_type.clone(),
+                                data,
+                                created_at: draft.created_at.clone(),
+                                updated_at,
+                                locale: draft.locale.clone(),
+                                base_id: draft.base_id.clone(),
+                                revision: pub_rev,
+                                created_by: draft.created_by.clone(),
+                            })
+                        }
+                        _ => None,
+                    };
+                    records.push(PublishedManifestRow {
+                        draft,
+                        published,
+                        publication,
+                    });
+                }
+            }
+
+            let trans_sql = format!(
+                "SELECT t.record_id, t.locale, t.data, t.revision, t.published_revision,
+                        t.published_data, t.updated_at
+                 FROM record_translations t
+                 JOIN records r ON r.id = t.record_id
+                 WHERE r.deleted_at IS NULL AND r.type IN ({in_clause})
+                 ORDER BY t.record_id, t.locale"
+            );
+            let mut translations: HashMap<String, Vec<RecordTranslation>> = HashMap::new();
+            {
+                let mut stmt = tx.prepare(&trans_sql)?;
+                let mut rows = stmt.query(sql_params.as_slice())?;
+                while let Some(row) = rows.next()? {
+                    let translation = translation_from_row(row)?;
+                    translations
+                        .entry(translation.record_id.clone())
+                        .or_default()
+                        .push(translation);
+                }
+            }
+
+            Ok::<_, Box<dyn Error + Send + Sync>>(PublishedManifestSnapshot {
+                records,
+                translations,
+            })
+        })
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?
+    }
+}
+
+/// Completes a claimed idempotency key inside the caller's open SQLite transaction so
+/// record creation/publication and replay persistence commit or roll back together.
+fn complete_idempotency_in(
+    tx: &rusqlite::Transaction<'_>,
+    idem: &IdempotencyComplete,
+    created_id: Option<&str>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let body = if idem.response_body.is_empty() {
+        if let Some(id) = created_id {
+            serde_json::json!({ IDEMPOTENCY_CREATED_ID_SENTINEL: id }).to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        idem.response_body.clone()
+    };
+    tx.execute(
+        "UPDATE idempotency_keys SET status_code = ?2, response_body = ?3 WHERE scope_key = ?1",
+        params![&idem.scope_key, i64::from(idem.status_code), &body],
+    )?;
+    Ok(())
 }
 
 fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecordRevision> {
@@ -6715,6 +7038,92 @@ mod slug_claims_tests {
     async fn idempotency_keys_and_publish_are_idempotent() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::verify_idempotency_keys_and_publish_idempotency(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn atomic_idempotency_and_concurrency() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_atomic_idempotency_and_concurrency(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn published_manifest_snapshot_is_consistent() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_published_manifest_snapshot(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn migration_replaces_search_atomically() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::verify_migration_replaces_search_atomically(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn readonly_open_does_not_mutate_file_and_rejects_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "seder-readonly-test-{}",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        let path_str = path.to_str().unwrap().to_string();
+
+        // Populate a real database and drop the writer so WAL is cleanly checkpointed.
+        {
+            let writer = SqliteRepository::connect(&path_str).await.unwrap();
+            let rec = writer
+                .create(&CreateRecord {
+                    record_type: "articles".into(),
+                    data: serde_json::json!({"title": "Immutable"}),
+                    locale: None,
+                    base_id: None,
+                    created_by: None,
+                })
+                .await
+                .unwrap();
+            writer.publish(&rec.id).await.unwrap();
+        }
+
+        // Remove permissions so any accidental write to the database file fails at OS level too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let before_bytes = std::fs::read(&path).unwrap();
+
+        let reader = SqliteRepository::connect_readonly(&path_str).await.unwrap();
+        let listed = reader.list("articles", 10, 0).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].data["title"], "Immutable");
+
+        let write_attempt = reader
+            .create(&CreateRecord {
+                record_type: "articles".into(),
+                data: serde_json::json!({"title": "Must Fail"}),
+                locale: None,
+                base_id: None,
+                created_by: None,
+            })
+            .await;
+        assert!(
+            write_attempt.is_err(),
+            "read-only SQLite repository must reject writes"
+        );
+        drop(reader);
+
+        let after_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            before_bytes, after_bytes,
+            "connect_readonly must not modify database file bytes"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

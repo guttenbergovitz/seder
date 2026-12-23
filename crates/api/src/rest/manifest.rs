@@ -91,88 +91,66 @@ pub(super) async fn get_manifest(
     let schema_json = serde_json::to_vec(state.content_registry.as_ref()).unwrap_or_default();
     let schema_version = sha256_prefixed(&schema_json);
 
-    let mut items: Vec<ManifestItem> = Vec::new();
-    for type_key in &type_keys {
-        let mut offset = 0usize;
-        const PAGE: usize = 100;
-        loop {
-            let page = match state
-                .service
-                .query_published(
-                    type_key,
-                    PublishedQuery {
-                        legacy_filter: None,
-                        predicates: &[],
-                        locale: query.locale.as_deref(),
-                        references_id: None,
-                        sort: None,
-                        limit: PAGE,
-                        offset,
-                    },
-                )
-                .await
-            {
-                Ok(rows) => rows,
-                Err(error) => return map_app_error(error),
-            };
-            let count = page.len();
-            for resolved in page {
-                let public = state.service.public_resolved_view(resolved);
-                let record = &public.record;
-                let slug = state
-                    .content_registry
-                    .get_type(&record.record_type)
-                    .and_then(application::localisation::primary_slug_field)
-                    .and_then(|field| record.data.get(field))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+    let snapshot_records = match state
+        .service
+        .published_manifest_snapshot(&type_keys, query.locale.as_deref())
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return map_app_error(error),
+    };
 
-                // Deduplicated, sorted outbound public references (relations + media).
-                let mut ref_set: BTreeSet<(String, String)> = BTreeSet::new();
-                for reference in application::record_references(
-                    &state.content_registry,
-                    &record.record_type,
-                    &record.data,
-                ) {
-                    ref_set.insert((reference.target_type, reference.target_id));
-                }
-                let references = ref_set
-                    .into_iter()
-                    .map(|(record_type, id)| ManifestReference { record_type, id })
-                    .collect();
+    let mut items: Vec<ManifestItem> = Vec::with_capacity(snapshot_records.len());
+    for public in snapshot_records {
+        let record = &public.record;
+        let slug = state
+            .content_registry
+            .get_type(&record.record_type)
+            .and_then(application::localisation::primary_slug_field)
+            .and_then(|field| record.data.get(field))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
-                let canonical = serde_json::to_vec(&json!({
-                    "id": record.id,
-                    "type": record.record_type,
-                    "revision": record.revision,
-                    "locale": record.locale,
-                    "resolved_locale": public.resolved_locale,
-                    "data": record.data,
-                    "derived_fields": public.derived_fields,
-                    "seo_overridden_fields": public.seo_overridden_fields,
-                    "constants": public.constants,
-                }))
-                .unwrap_or_default();
-                let content_hash = sha256_prefixed(&canonical);
-
-                items.push(ManifestItem {
-                    id: record.id.clone(),
-                    record_type: record.record_type.clone(),
-                    slug,
-                    locale: record.locale.clone(),
-                    resolved_locale: public.resolved_locale,
-                    revision: record.revision,
-                    updated_at: record.updated_at.clone(),
-                    content_hash,
-                    references,
-                });
-            }
-            if count < PAGE {
-                break;
-            }
-            offset += PAGE;
+        // Deduplicated, sorted outbound public references (relations + media).
+        let mut ref_set: BTreeSet<(String, String)> = BTreeSet::new();
+        for reference in application::record_references(
+            &state.content_registry,
+            &record.record_type,
+            &record.data,
+        ) {
+            ref_set.insert((reference.target_type, reference.target_id));
         }
+        let references = ref_set
+            .into_iter()
+            .map(|(record_type, id)| ManifestReference { record_type, id })
+            .collect();
+
+        let canonical = serde_json::to_vec(&json!({
+            "id": record.id,
+            "type": record.record_type,
+            "revision": record.revision,
+            "locale": record.locale,
+            "resolved_locale": public.resolved_locale,
+            "data": record.data,
+            "derived_fields": public.derived_fields,
+            "seo_overridden_fields": public.seo_overridden_fields,
+            "constants": public.constants,
+        }))
+        .unwrap_or_default();
+        let content_hash = sha256_prefixed(&canonical);
+
+        items.push(ManifestItem {
+            id: record.id.clone(),
+            record_type: record.record_type.clone(),
+            slug,
+            locale: record.locale.clone(),
+            resolved_locale: public.resolved_locale,
+            revision: record.revision,
+            updated_at: record.updated_at.clone(),
+            content_hash,
+            references,
+        });
     }
 
     items.sort_by(|a, b| {
