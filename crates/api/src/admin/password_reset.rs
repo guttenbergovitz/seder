@@ -79,7 +79,7 @@ pub(super) async fn forgot(
 
     if !identifier.is_empty() && enabled(&state) {
         if let Err(error) = send_reset_link(&state, &identifier).await {
-            eprintln!("password reset: {error}");
+            tracing::error!(error = %error, "Password reset link dispatch failed");
         }
     }
     Html(forgot_html(&state, None, Some(FORGOT_ANSWER))).into_response()
@@ -149,7 +149,7 @@ pub(super) async fn reset(
     let password_hash = match auth::hash_password(form.new_password).await {
         Ok(hash) => hash,
         Err(error) => {
-            eprintln!("password reset: could not hash password: {error}");
+            tracing::error!(error = %error, "Password reset hashing failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
@@ -168,7 +168,7 @@ pub(super) async fn reset(
         Ok(Some(_)) => Html(done_html()).into_response(),
         Ok(None) => Html(invalid_html()).into_response(),
         Err(error) => {
-            eprintln!("password reset: {error}");
+            tracing::error!(error = %error, "Password reset consumption failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

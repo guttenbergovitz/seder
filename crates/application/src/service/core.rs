@@ -52,7 +52,7 @@ impl ContentService {
             loop {
                 let cutoff = crate::webhooks::unix_now() - crate::webhooks::DELIVERY_RETENTION_SECS;
                 if let Err(error) = purge_repository.purge_webhook_deliveries(cutoff).await {
-                    eprintln!("webhook delivery purge failed: {error}");
+                    tracing::error!(error = %error, "Webhook delivery retention purge failed");
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }

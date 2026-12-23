@@ -612,15 +612,45 @@ pub async fn process_due(
             Ok(()) => {
                 delivery.status = "delivered".to_string();
                 delivery.last_error = None;
+                crate::observability::record_webhook_delivery(
+                    crate::observability::WebhookDeliveryOutcome::Delivered,
+                );
+                tracing::info!(
+                    delivery_id = delivery.id,
+                    event = %delivery.event,
+                    attempts = delivery.attempts,
+                    "Webhook delivery succeeded"
+                );
             }
             Err(error) => {
-                delivery.last_error = Some(error);
                 if delivery.attempts >= MAX_ATTEMPTS {
                     delivery.status = "failed".to_string();
+                    crate::observability::record_webhook_delivery(
+                        crate::observability::WebhookDeliveryOutcome::Failed,
+                    );
+                    tracing::error!(
+                        delivery_id = delivery.id,
+                        event = %delivery.event,
+                        attempts = delivery.attempts,
+                        error = %error,
+                        "Webhook delivery exhausted retries and failed"
+                    );
                 } else {
                     let wait = BACKOFF_SECS[(delivery.attempts - 1) as usize];
                     delivery.next_attempt_at = finished_at + wait;
+                    crate::observability::record_webhook_delivery(
+                        crate::observability::WebhookDeliveryOutcome::Retrying,
+                    );
+                    tracing::warn!(
+                        delivery_id = delivery.id,
+                        event = %delivery.event,
+                        attempts = delivery.attempts,
+                        retry_in_secs = wait,
+                        error = %error,
+                        "Webhook delivery attempt failed; scheduled retry"
+                    );
                 }
+                delivery.last_error = Some(error);
             }
         }
         // CAS against our acquired lease so a slow worker whose lease expired cannot

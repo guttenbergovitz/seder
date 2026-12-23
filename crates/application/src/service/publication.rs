@@ -476,6 +476,17 @@ impl ContentService {
                                 self.index_record(&draft, SearchScope::Draft).await;
                             }
                             let verb = if action.expires { "expire" } else { "publish" };
+                            crate::observability::record_scheduled_publication(if action.expires {
+                                crate::observability::ScheduledPublicationOutcome::Expired
+                            } else {
+                                crate::observability::ScheduledPublicationOutcome::Published
+                            });
+                            tracing::info!(
+                                record_type = %draft.record_type,
+                                record_id = %draft.id,
+                                action = verb,
+                                "Applied due scheduled publication action"
+                            );
                             self.notify_change(format!(
                                 "content({}): scheduled {verb} {}",
                                 draft.record_type, draft.id
@@ -496,9 +507,14 @@ impl ContentService {
                     // Isolate transient/unexpected per-item errors so healthy due records in the
                     // same batch still publish instead of being starved behind one failing item.
                     Err(error) => {
-                        eprintln!(
-                            "Scheduled publication failed transiently for {} '{}': {error}",
-                            action.record_type, action.id
+                        crate::observability::record_scheduled_publication(
+                            crate::observability::ScheduledPublicationOutcome::Error,
+                        );
+                        tracing::error!(
+                            record_type = %action.record_type,
+                            record_id = %action.id,
+                            error = %error,
+                            "Scheduled publication failed transiently"
                         );
                         if first_transient_error.is_none() {
                             first_transient_error = Some(error);
@@ -511,9 +527,14 @@ impl ContentService {
                     .fail_due_publication(&action, &message)
                     .await
                 {
-                    eprintln!(
-                        "Failed to record schedule rejection for {} '{}': {error}",
-                        action.record_type, action.id
+                    crate::observability::record_scheduled_publication(
+                        crate::observability::ScheduledPublicationOutcome::Error,
+                    );
+                    tracing::error!(
+                        record_type = %action.record_type,
+                        record_id = %action.id,
+                        error = %error,
+                        "Failed to record schedule rejection"
                     );
                     if first_transient_error.is_none() {
                         first_transient_error = Some(ApplicationError::Storage(error));
@@ -521,9 +542,14 @@ impl ContentService {
                     continue;
                 }
                 progressed += 1;
-                eprintln!(
-                    "Scheduled publication rejected for {} '{}': {message}",
-                    action.record_type, action.id
+                crate::observability::record_scheduled_publication(
+                    crate::observability::ScheduledPublicationOutcome::Rejected,
+                );
+                tracing::warn!(
+                    record_type = %action.record_type,
+                    record_id = %action.id,
+                    reason = %message,
+                    "Scheduled publication rejected"
                 );
                 if let Ok(event) = self.build_audit_event(
                     None,
@@ -537,9 +563,11 @@ impl ContentService {
                     }),
                 ) {
                     if let Err(error) = self.repository.append_audit_event(&event).await {
-                        eprintln!(
-                            "Failed to audit schedule rejection for {} '{}': {error}",
-                            action.record_type, action.id
+                        tracing::error!(
+                            record_type = %action.record_type,
+                            record_id = %action.id,
+                            error = %error,
+                            "Failed to audit schedule rejection"
                         );
                     }
                 }

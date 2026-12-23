@@ -4,6 +4,7 @@ pub mod geocode;
 pub mod localisation;
 pub mod mailer;
 pub mod media;
+pub mod observability;
 pub mod policy;
 pub mod query;
 pub mod s3;

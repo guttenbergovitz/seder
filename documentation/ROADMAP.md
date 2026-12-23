@@ -330,6 +330,22 @@ are implemented.
   (`seder-l58.20`); added configurable retention sweeps for expired sessions,
   revoked API tokens, and audit events (`seder-l58.18`); and documented the
   explicit SQLite single-writer WAL model (`seder-l58.15`).
+- **Implemented (Surfaces & Hygiene — Epic 8, `seder-k9s`, `v0.54.0`):**
+  single-flight crop generation and bounded crop-cache eviction
+  (`MEDIA_CROP_CACHE_MAX_BYTES`), streaming media original delivery with
+  strong SHA-256 `ETag`/`304` and `Range` (`206`/`416`), Office OLE/ActiveX
+  and external `.rels` rejection, `url::Url` S3 endpoint validation, redacted
+  `Debug` for webhook/form/TOTP secrets, strict duplicate-key JSON parsing,
+  pure-Rust `serde-saphyr` migration, non-root Docker image + CI smoke test,
+  verified release gate with CycloneDX 1.5 SBOM and build provenance
+  attestations, `LICENSE` + `THIRD-PARTY-NOTICES.md`, and handbook hygiene.
+- **Implemented (Production Observability & OpenTelemetry — [ADR 0096](adr/0096-production-observability-and-opentelemetry.md), `seder-avl`):**
+  structured `tracing` logs (`LOG_FORMAT=text|json`, `RUST_LOG`), W3C
+  `traceparent` + `X-Request-Id` HTTP middleware with low-cardinality route
+  normalisation, opt-in Prometheus/OpenMetrics `/metrics` (`METRICS_ENABLED`,
+  `METRICS_BEARER_TOKEN`, `METRICS_BIND`), worker instrumentation (webhooks,
+  scheduler, search, idempotency replays), opt-in OTLP/HTTP OpenTelemetry
+  trace and metric export over `rustls` + `ring`, and graceful shutdown flushing.
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 

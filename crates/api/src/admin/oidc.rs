@@ -27,7 +27,7 @@ pub(super) async fn start(Extension(state): Extension<AppState>) -> Response {
         Ok(url) => Redirect::to(&url).into_response(),
         Err(error) => {
             // Local sign-in keeps working while the provider is down (break-glass, ADR 0084).
-            eprintln!("oidc: cannot start sign-in: {error}");
+            tracing::error!(error = %error, "OIDC sign-in start failed");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Html(render_login(
@@ -78,7 +78,7 @@ pub(super) async fn callback(
         Ok(identity) => identity,
         Err(error) => {
             // Provider-side detail stays in the log; the browser gets a generic message.
-            eprintln!("oidc: sign-in failed: {error}");
+            tracing::warn!(error = %error, "OIDC sign-in callback rejected");
             return sso_failure(
                 &state,
                 &ip_key,

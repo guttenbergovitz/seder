@@ -795,7 +795,7 @@ impl MediaStore {
             loop {
                 interval.tick().await;
                 if let Err(error) = store.sweep_crop_cache().await {
-                    eprintln!("crop cache eviction sweep failed: {error}");
+                    tracing::error!(error = %error, "Crop cache eviction sweep failed");
                 }
             }
         }))
@@ -875,7 +875,7 @@ impl MediaStore {
         // the same type under the same key is refused here, before anything is cached.
         if let Some(expected) = expected_sha256 {
             if crate::s3::sha256_hex(&bytes) != expected {
-                eprintln!("media original {id} in S3 does not match its recorded checksum");
+                tracing::error!(media_id = %id, "Media original in S3 does not match its recorded checksum");
                 return false;
             }
         }

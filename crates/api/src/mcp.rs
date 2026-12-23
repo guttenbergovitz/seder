@@ -322,7 +322,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User, Box
                 .into_response(),
         )),
         Err(error) => {
-            eprintln!("MCP auth error: {error}");
+            tracing::error!(error = %error, "MCP bearer authentication lookup failed");
             Err(Box::new(
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,

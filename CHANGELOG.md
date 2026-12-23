@@ -6,6 +6,17 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-23
+
+### Added
+
+- Production observability and OpenTelemetry support (ADR 0096, `seder-avl`):
+  - Structured `tracing` logging (`LOG_FORMAT=text|json`, `RUST_LOG`) replacing unstructured server and background-worker `eprintln!` calls without logging secrets.
+  - HTTP observability middleware propagating W3C `traceparent`/`tracestate` and `X-Request-Id` with bounded low-cardinality route labels.
+  - Opt-in Prometheus / OpenMetrics endpoint (`GET /metrics`, disabled by default; enabled via `METRICS_ENABLED=1` with optional constant-time `METRICS_BEARER_TOKEN`, or isolated on a dedicated listener via `METRICS_BIND`) exposing HTTP, uptime, idempotency replay, webhook delivery, scheduled publication, and search query metrics.
+  - Opt-in OpenTelemetry OTLP/HTTP protobuf export for traces and metrics (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_TRACES_SAMPLER_ARG`) over pure-Rust TLS (`rustls` + `ring`, zero `openssl-sys` or `aws-lc-sys`), with graceful `SIGINT`/`SIGTERM` shutdown flushing.
+  - Developer handbook page (`docs-site/content/developer-guide/observability.md`) and configuration reference.
+
 ## [0.54.0] - 2026-12-23
 
 ### Added

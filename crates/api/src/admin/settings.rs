@@ -378,7 +378,7 @@ async fn save(
     .await;
     if result.is_err() {
         if let Err(error) = fs::remove_file(&staged) {
-            eprintln!("Could not remove the staged schema file: {error}");
+            tracing::warn!(error = %error, "Could not remove staged schema file");
         }
     }
     result

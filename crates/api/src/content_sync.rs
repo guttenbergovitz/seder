@@ -1639,7 +1639,7 @@ impl GitMirror {
                 )
                 .await
                 {
-                    eprintln!("Git mirror export failed: {error}");
+                    tracing::error!(error = %error, "Git mirror export failed");
                     continue;
                 }
                 if config.auto_commit {
@@ -1695,7 +1695,7 @@ fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&st
         GIT_COMMAND_TIMEOUT,
     );
     if !matches!(add, Some(s) if s.success()) {
-        eprintln!("Git mirror: `git add -A` failed in {}", dir.display());
+        tracing::error!(dir = %dir.display(), "Git mirror `git add -A` failed");
         return;
     }
     let has_diff = run_git_with_timeout(
@@ -1717,7 +1717,7 @@ fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&st
         GIT_COMMAND_TIMEOUT,
     );
     if !matches!(commit, Some(s) if s.success()) {
-        eprintln!("Git mirror: `git commit` failed in {}", dir.display());
+        tracing::error!(dir = %dir.display(), "Git mirror `git commit` failed");
         return;
     }
     if auto_push {
@@ -1738,9 +1738,10 @@ fn run_git_commit(dir: &Path, message: &str, auto_push: bool, branch: Option<&st
                 break;
             }
             if attempt == attempts {
-                eprintln!(
-                    "Git mirror: `git push` failed in {} after {attempts} attempts",
-                    dir.display()
+                tracing::error!(
+                    dir = %dir.display(),
+                    attempts,
+                    "Git mirror `git push` failed after all retries"
                 );
                 break;
             }
