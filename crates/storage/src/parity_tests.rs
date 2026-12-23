@@ -1383,6 +1383,19 @@ pub(crate) async fn verify_webhook_retention_and_submission_deletes(repo: &dyn R
     )
     .await
     .unwrap();
+    // Deleting with the wrong form_key must return false AND keep both the submission
+    // and its queued webhook deliveries untouched.
+    assert!(!repo
+        .delete_form_submission("other-form", "sub-retention")
+        .await
+        .unwrap());
+    let still_present = repo.recent_webhook_deliveries(50).await.unwrap();
+    assert!(
+        still_present
+            .iter()
+            .any(|d| d.subject.as_deref() == Some("sub-retention")),
+        "wrong form_key must not delete another form's webhook deliveries"
+    );
     assert!(repo
         .delete_form_submission("contact", "sub-retention")
         .await
@@ -2413,6 +2426,7 @@ pub(crate) async fn verify_content_bundle_atomicity(repo: &dyn Repository) {
             }],
             translations: Vec::new(),
             singleton: false,
+            hierarchy_field: None,
         },
         ImportBundleRecord {
             id: "rec-bad".into(),
@@ -2432,6 +2446,7 @@ pub(crate) async fn verify_content_bundle_atomicity(repo: &dyn Repository) {
             published_claims: Vec::new(),
             translations: Vec::new(),
             singleton: false,
+            hierarchy_field: None,
         },
     ];
     let err = repo.apply_content_bundle(&bad_bundle, &[]).await;
@@ -2503,6 +2518,7 @@ pub(crate) async fn verify_content_bundle_atomicity(repo: &dyn Repository) {
                 }],
             }],
             singleton: false,
+            hierarchy_field: None,
         },
         ImportBundleRecord {
             id: "author-1".into(),
@@ -2517,6 +2533,7 @@ pub(crate) async fn verify_content_bundle_atomicity(repo: &dyn Repository) {
             published_claims: Vec::new(),
             translations: Vec::new(),
             singleton: false,
+            hierarchy_field: None,
         },
     ];
     let outcome = repo.apply_content_bundle(&good_bundle, &[]).await.unwrap();
@@ -2535,6 +2552,115 @@ pub(crate) async fn verify_content_bundle_atomicity(repo: &dyn Repository) {
         .unwrap();
     assert_eq!(tr.data["title"], "Szkic");
     assert!(tr.published_data.is_some());
+
+    // 3. Updating a scheduled record via apply_content_bundle clears pending schedules so
+    //    an old scheduled revision or unpublish_at cannot revert promoted content later.
+    let pub_state = repo
+        .publication(&["article-1".into()])
+        .await
+        .unwrap()
+        .remove("article-1")
+        .unwrap();
+    assert!(repo
+        .change_schedule(
+            "article-1",
+            ScheduleChange {
+                version: pub_state.schedule.version,
+                revision: pub_state.draft_revision,
+                publish_at: Some(100),
+                unpublish_at: Some(200),
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap());
+    assert!(!repo.due_publications(150, 10).await.unwrap().is_empty());
+    repo.apply_content_bundle(
+        &[ImportBundleRecord {
+            id: "article-1".into(),
+            record_type: "articles".into(),
+            locale: None,
+            draft_data: json!({"title": "Promoted v2", "slug": "draft-slug", "author": "author-1"}),
+            draft_references: vec![RelationReference {
+                path: "author".into(),
+                target_type: "authors".into(),
+                target_id: "author-1".into(),
+                filter: serde_json::Map::new(),
+            }],
+            draft_claims: vec![SlugClaim {
+                scope: ClaimScope::Record,
+                field: "slug".into(),
+                locale: String::new(),
+                value: "draft-slug".into(),
+                source: ClaimSource::Draft,
+            }],
+            published: true,
+            published_data: None,
+            published_references: Vec::new(),
+            published_claims: vec![SlugClaim {
+                scope: ClaimScope::Record,
+                field: "slug".into(),
+                locale: String::new(),
+                value: "draft-slug".into(),
+                source: ClaimSource::Published,
+            }],
+            translations: Vec::new(),
+            singleton: false,
+            hierarchy_field: None,
+        }],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.due_publications(300, 10).await.unwrap().is_empty(),
+        "apply_content_bundle must clear stale schedules on updated records"
+    );
+
+    // 4. Importing a hierarchical taxonomy cycle fails with HierarchyCycle and rolls back.
+    let cycle_err = repo
+        .apply_content_bundle(
+            &[
+                ImportBundleRecord {
+                    id: "cat-a".into(),
+                    record_type: "categories".into(),
+                    locale: None,
+                    draft_data: json!({"title": "A", "parent": "cat-b"}),
+                    draft_references: Vec::new(),
+                    draft_claims: Vec::new(),
+                    published: true,
+                    published_data: None,
+                    published_references: Vec::new(),
+                    published_claims: Vec::new(),
+                    translations: Vec::new(),
+                    singleton: false,
+                    hierarchy_field: Some("parent".into()),
+                },
+                ImportBundleRecord {
+                    id: "cat-b".into(),
+                    record_type: "categories".into(),
+                    locale: None,
+                    draft_data: json!({"title": "B", "parent": "cat-a"}),
+                    draft_references: Vec::new(),
+                    draft_claims: Vec::new(),
+                    published: true,
+                    published_data: None,
+                    published_references: Vec::new(),
+                    published_claims: Vec::new(),
+                    translations: Vec::new(),
+                    singleton: false,
+                    hierarchy_field: Some("parent".into()),
+                },
+            ],
+            &[],
+        )
+        .await;
+    assert!(
+        matches!(cycle_err, Err(crate::StorageError::HierarchyCycle(_))),
+        "hierarchical taxonomy cycle in bundle must fail with HierarchyCycle, got {cycle_err:?}"
+    );
+    assert!(repo.read("cat-a").await.unwrap().is_none());
+    assert!(repo.read("cat-b").await.unwrap().is_none());
 }
 
 pub(crate) async fn verify_audit_commits_with_mutation(repo: &dyn Repository) {

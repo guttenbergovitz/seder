@@ -583,6 +583,23 @@ impl crate::IdentityRepository for PostgresRepository {
     ) -> StorageResult<Option<String>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        // Lock `users` before `password_resets` — the exact same lock order as
+        // `create_password_reset` — so concurrent create + consume never deadlocks.
+        let Some(owner_row) = tx
+            .query_opt(
+                "SELECT user_id FROM password_resets WHERE token_hash = $1",
+                &[&token_hash],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let owner_user_id: String = owner_row.get(0);
+        tx.query_opt(
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            &[&owner_user_id],
+        )
+        .await?;
         let Some(row) = tx
             .query_opt(
                 "SELECT user_id, expires_at, used_at FROM password_resets

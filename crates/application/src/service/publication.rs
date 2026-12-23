@@ -391,11 +391,26 @@ impl ContentService {
                     } else {
                         schema::WebhookEvent::RecordPublished
                     };
-                    // An expiry withdraws the published revision; a publish sends the draft it publishes.
+                    // An expiry withdraws the published revision; a scheduled publish sends the
+                    // exact scheduled revision (`action.revision` / `action.data`), never a newer
+                    // unpublished draft saved after the schedule was created.
                     let snapshot = if action.expires {
                         self.repository.read_published(&action.id).await
                     } else {
-                        self.repository.read(&action.id).await
+                        match self.repository.read(&action.id).await {
+                            Ok(Some(mut record)) => {
+                                if let (Some(rev), Some(data)) =
+                                    (action.revision, action.data.as_ref())
+                                {
+                                    record.revision = rev;
+                                    record.data = data.clone();
+                                    Ok(Some(record))
+                                } else {
+                                    Ok(None)
+                                }
+                            }
+                            other => other,
+                        }
                     };
                     match snapshot.map_err(ApplicationError::Storage) {
                         Ok(Some(before)) => self.outbox(event, &before),
@@ -433,26 +448,31 @@ impl ContentService {
                     Ok(false) => continue,
                     Ok(true) => {
                         // Search and the mirror follow scheduled changes like any other: the
-                        // published index must match what is live, and the mirror must notice.
-                        if let Ok(Some(record)) = self.repository.read(&action.id).await {
+                        // published index must reflect the exact published snapshot (never a
+                        // newer draft saved after scheduling), and the mirror must notice.
+                        if let Ok(Some(draft)) = self.repository.read(&action.id).await {
                             if action.expires {
                                 // All published rows of the record: the base and its translations.
                                 let _ = self
                                     .repository
                                     .delete_search_document(
-                                        &record.id,
+                                        &draft.id,
                                         Some(SearchScope::Published),
                                         None,
                                     )
                                     .await;
                             } else {
-                                self.index_record(&record, SearchScope::Published).await;
-                                self.index_record(&record, SearchScope::Draft).await;
+                                if let Ok(Some(published)) =
+                                    self.repository.read_published(&action.id).await
+                                {
+                                    self.index_record(&published, SearchScope::Published).await;
+                                }
+                                self.index_record(&draft, SearchScope::Draft).await;
                             }
                             let verb = if action.expires { "expire" } else { "publish" };
                             self.notify_change(format!(
                                 "content({}): scheduled {verb} {}",
-                                record.record_type, record.id
+                                draft.record_type, draft.id
                             ));
                         }
                         continue;

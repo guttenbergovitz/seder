@@ -674,6 +674,9 @@ pub struct ImportBundleRecord {
     pub published_claims: Vec<SlugClaim>,
     pub translations: Vec<ImportBundleTranslation>,
     pub singleton: bool,
+    /// Parent field name when `record_type` is a hierarchical taxonomy; `apply_content_bundle`
+    /// verifies that the resulting vocabulary graph is acyclic inside the same transaction.
+    pub hierarchy_field: Option<String>,
 }
 
 /// Counts returned by [`MigrationAndMetaRepository::apply_content_bundle`].

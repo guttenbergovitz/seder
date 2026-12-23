@@ -237,6 +237,19 @@ are implemented.
   `&dyn RoleRepository` API modules, transactional audit on Admin create/drawer
   writes, and static architecture guardrails banning unaudited API mutations
   (`seder-hf5.5`).
+- **Implemented (Phase 0 Regressions & Promotion Integrity — Wave 4, `seder-dm3`):**
+  eliminated the scheduled-publish draft leak to webhook outbox and published
+  search (`seder-dm3.1`); fixed cross-form webhook deletion in
+  `delete_form_submission` (SQLite + PG) and eliminated the PostgreSQL
+  `create_password_reset` vs `consume_password_reset` lock-order deadlock
+  (`seder-dm3.2`); enabled customised `editor`/`viewer` permission round-trips
+  and faithful `--dry-run --prune` in-use role checks (`seder-dm3.3`); cleared
+  stale schedules/reviews and enforced transactional taxonomy cycle checks in
+  `apply_content_bundle` (`seder-dm3.4`); and hardened `content_sync` dry-run
+  parity (intra-bundle slug clashes, duplicate singletons, filtered forward
+  relations, translation `--prune` checks, hierarchy cycles), propagated
+  `reindex_search` errors, preserved unrelated operator files during stale
+  cleanup, and enforced `0600` file permissions on full exports (`seder-dm3.5`).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 

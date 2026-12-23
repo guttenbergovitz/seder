@@ -346,24 +346,27 @@ impl crate::WebhookAndFormRepository for SqliteRepository {
         let form_key = form_key.to_string();
         let id = id.to_string();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> StorageResult<bool> {
             let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
             let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute(
-                "DELETE FROM webhook_deliveries WHERE subject = ?1",
-                params![&id],
-            )?;
             let deleted = transaction.execute(
                 "DELETE FROM form_submissions WHERE id = ?1 AND form_key = ?2",
                 params![&id, &form_key],
             )?;
-            transaction.commit()?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(deleted > 0)
+            if deleted > 0 {
+                transaction.execute(
+                    "DELETE FROM webhook_deliveries WHERE subject = ?1",
+                    params![&id],
+                )?;
+                transaction.commit()?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         })
         .await?
-        .map_err(Into::into)
     }
 
     async fn purge_webhook_deliveries(&self, updated_before: i64) -> StorageResult<usize> {

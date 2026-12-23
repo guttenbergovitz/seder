@@ -287,17 +287,21 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        transaction
-            .execute("DELETE FROM webhook_deliveries WHERE subject = $1", &[&id])
-            .await?;
         let deleted = transaction
             .execute(
                 "DELETE FROM form_submissions WHERE id = $1 AND form_key = $2",
                 &[&id, &form_key],
             )
             .await?;
-        transaction.commit().await?;
-        Ok(deleted > 0)
+        if deleted > 0 {
+            transaction
+                .execute("DELETE FROM webhook_deliveries WHERE subject = $1", &[&id])
+                .await?;
+            transaction.commit().await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn purge_webhook_deliveries(&self, updated_before: i64) -> StorageResult<usize> {
