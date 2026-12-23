@@ -21,7 +21,7 @@ impl ContentService {
         }
         let payload_record = self.public_record_view(record.clone());
         crate::webhooks::deliveries(&self.registry.webhooks, event, &payload_record)
-            .map_err(ApplicationError::Storage)
+            .map_err(|error| ApplicationError::Storage(StorageError::from(error)))
     }
 
     /// The deliveries for a translation event: the record's identity with the locale, and the

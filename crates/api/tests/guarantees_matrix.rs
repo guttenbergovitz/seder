@@ -5,7 +5,7 @@
 //! compiled `seder` CLI binary or the shared `application` + `storage` layer.
 //! PostgreSQL parity for storage-level invariants (migrations, atomic bundles,
 //! slug claims, transactional audit, outbox, lock timeout, and pool recovery)
-//! lives in `crates/storage/src/postgres.rs` and runs in CI against live
+//! lives in `crates/storage/src/postgres/` and runs in CI against live
 //! PostgreSQL 16.
 
 use std::collections::BTreeMap;
@@ -18,8 +18,8 @@ use std::sync::Arc;
 use application::{AccessScope, Action, ApplicationError, ContentService, FieldAccess, TypePolicy};
 use schema::Registry;
 use serde_json::json;
+use storage::prelude::*;
 use storage::sqlite::SqliteRepository;
-use storage::Repository;
 
 type Res<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 

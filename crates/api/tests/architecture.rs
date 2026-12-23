@@ -181,42 +181,59 @@ fn application_uses_only_axum_http_types() -> Res<()> {
     }
     assert_sources_omit("application", &["async_graphql"])
 }
-/// Function names declared inside `impl Repository for <ty>`, which ends at the
-/// first line that starts with `}`.
-fn repository_methods(file: &str, ty: &str) -> Res<BTreeSet<String>> {
-    let path = root().join("crates/storage/src").join(file);
-    let text = fs::read_to_string(&path)?;
-    let header = format!("impl Repository for {ty} {{");
-    let body = text
-        .lines()
-        .skip_while(|l| *l != header)
-        .skip(1)
-        .take_while(|l| !l.starts_with('}'));
-    let methods: BTreeSet<String> = body
-        .filter_map(|l| {
-            let l = l.strip_prefix("    ")?;
-            let l = l.strip_prefix("async ").unwrap_or(l);
-            let rest = l.strip_prefix("fn ")?;
-            Some(rest.split(['(', '<']).next()?.to_owned())
-        })
-        .collect();
+/// `(TraitName, method_name)` pairs declared inside `impl <Trait> for <ty>` across every
+/// `.rs` file in `crates/storage/src/<dir>`. Each `impl` block ends at the first line
+/// that starts with `}`.
+fn repository_methods(dir: &str, ty: &str) -> Res<BTreeSet<String>> {
+    let base = root().join("crates/storage/src").join(dir);
+    let mut methods = BTreeSet::new();
+    let suffix = format!(" for {ty} {{");
+    for entry in fs::read_dir(&base)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let mut idx = 0;
+        while idx < lines.len() {
+            if let Some(prefix) = lines[idx].strip_prefix("impl ") {
+                if let Some(trait_path) = prefix.strip_suffix(&suffix) {
+                    let trait_name = trait_path.rsplit("::").next().unwrap_or(trait_path);
+                    idx += 1;
+                    while idx < lines.len() && !lines[idx].starts_with('}') {
+                        if let Some(rest) = lines[idx].strip_prefix("    ") {
+                            let rest = rest.strip_prefix("async ").unwrap_or(rest);
+                            if let Some(fn_rest) = rest.strip_prefix("fn ") {
+                                if let Some(name) = fn_rest.split(['(', '<']).next() {
+                                    methods.insert(format!("{trait_name}::{name}"));
+                                }
+                            }
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
     assert!(
         !methods.is_empty(),
-        "no `{header}` methods found in {}",
-        path.display()
+        "no trait impl methods for `{ty}` found in {}",
+        base.display()
     );
     Ok(methods)
 }
 
 #[test]
 fn storage_backends_implement_the_same_repository_methods() -> Res<()> {
-    let sqlite = repository_methods("sqlite.rs", "SqliteRepository")?;
-    let postgres = repository_methods("postgres.rs", "PostgresRepository")?;
+    let sqlite = repository_methods("sqlite", "SqliteRepository")?;
+    let postgres = repository_methods("postgres", "PostgresRepository")?;
     let only_sqlite: Vec<_> = sqlite.difference(&postgres).collect();
     let only_postgres: Vec<_> = postgres.difference(&sqlite).collect();
     assert!(
         only_sqlite.is_empty() && only_postgres.is_empty(),
-        "Repository parity broken: only in sqlite.rs {only_sqlite:?}; only in postgres.rs {only_postgres:?}"
+        "Repository parity broken: only in sqlite/ {only_sqlite:?}; only in postgres/ {only_postgres:?}"
     );
     Ok(())
 }

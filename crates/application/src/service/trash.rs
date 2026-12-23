@@ -134,7 +134,7 @@ impl ContentService {
             store
                 .remove(id, kind)
                 .await
-                .map_err(|error| ApplicationError::Storage(Box::new(error)))?;
+                .map_err(|error| ApplicationError::Storage(StorageError::from(error)))?;
         }
         let purged = self
             .repository

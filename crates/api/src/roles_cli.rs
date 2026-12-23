@@ -569,6 +569,7 @@ fn unix_now_string() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use storage::prelude::*;
     use storage::sqlite::SqliteRepository;
 
     fn sample_registry() -> Registry {

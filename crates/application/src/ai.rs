@@ -188,6 +188,7 @@ pub async fn save_settings(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     repo.set_metadata(AI_SETTINGS_METADATA_KEY, &settings.to_json_string())
         .await
+        .map_err(Into::into)
 }
 
 /// Builds a concise, schema-aware system prompt describing the editable fields

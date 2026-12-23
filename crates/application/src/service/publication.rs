@@ -120,11 +120,11 @@ impl ContentService {
         let require_approval = self.requires_review(&record.record_type);
         if self
             .repository
-            .publish_checked_audited(
-                &record.id,
-                Some(record.revision),
+            .publish_record(PublishRecordCommand {
+                id: &record.id,
+                expected_revision: Some(record.revision),
                 references,
-                Some(self.slug_claims(
+                claims: Some(self.slug_claims(
                     &record.record_type,
                     &record.data,
                     storage::ClaimScope::Record,
@@ -135,7 +135,7 @@ impl ContentService {
                 require_approval,
                 audit,
                 idempotency,
-            )
+            })
             .await
             .map_err(record_write_error)?
         {

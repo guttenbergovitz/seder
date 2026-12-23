@@ -44,7 +44,10 @@ pub(super) async fn get_json_schema(
 ) -> Response {
     let schema_doc = crate::codegen::generate_json_schema(&state.content_registry);
     let cache_control = public_cache_control(&state, None);
-    let body = serde_json::to_vec(&schema_doc).unwrap_or_default();
+    let body = match serialize_json_vec(&schema_doc) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     let etag = body_etag(&body);
     if if_none_match_matches(&headers, &etag) {
         return not_modified_response(cache_control, &etag);
@@ -88,7 +91,10 @@ pub(super) async fn get_manifest(
     };
     type_keys.sort();
 
-    let schema_json = serde_json::to_vec(state.content_registry.as_ref()).unwrap_or_default();
+    let schema_json = match serialize_json_vec(state.content_registry.as_ref()) {
+        Ok(bytes) => bytes,
+        Err(response) => return *response,
+    };
     let schema_version = sha256_prefixed(&schema_json);
 
     let snapshot_records = match state
@@ -126,7 +132,7 @@ pub(super) async fn get_manifest(
             .map(|(record_type, id)| ManifestReference { record_type, id })
             .collect();
 
-        let canonical = serde_json::to_vec(&json!({
+        let canonical = match serialize_json_vec(&json!({
             "id": record.id,
             "type": record.record_type,
             "revision": record.revision,
@@ -136,8 +142,10 @@ pub(super) async fn get_manifest(
             "derived_fields": public.derived_fields,
             "seo_overridden_fields": public.seo_overridden_fields,
             "constants": public.constants,
-        }))
-        .unwrap_or_default();
+        })) {
+            Ok(bytes) => bytes,
+            Err(response) => return *response,
+        };
         let content_hash = sha256_prefixed(&canonical);
 
         items.push(ManifestItem {
@@ -161,11 +169,13 @@ pub(super) async fn get_manifest(
     });
 
     let cache_control = public_cache_control(&state, query.record_type.as_deref());
-    let body = serde_json::to_vec(&json!({
+    let body = match serialize_json_vec(&json!({
         "schema_version": schema_version,
         "items": items,
-    }))
-    .unwrap_or_default();
+    })) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     let etag = body_etag(&body);
     if if_none_match_matches(&headers, &etag) {
         return not_modified_response(cache_control, &etag);

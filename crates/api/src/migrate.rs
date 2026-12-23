@@ -236,7 +236,7 @@ pub async fn run_migrations(
     match (result, release_result) {
         (Ok(summary), Ok(())) => Ok(summary),
         (Err(error), _) => Err(error),
-        (Ok(_), Err(release_error)) => Err(release_error),
+        (Ok(_), Err(release_error)) => Err(Box::new(release_error)),
     }
 }
 

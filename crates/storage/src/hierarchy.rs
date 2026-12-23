@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 
 /// A parent edge whose active revisions must remain acyclic.
+#[derive(Debug, Clone)]
 pub struct HierarchyParent {
     pub vocabulary: String,
     pub field: &'static str,

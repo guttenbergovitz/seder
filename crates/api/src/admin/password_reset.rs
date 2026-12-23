@@ -265,7 +265,7 @@ mod tests {
 #[cfg(test)]
 mod flow_tests {
     use super::*;
-    use storage::Repository as _;
+    use storage::prelude::*;
 
     async fn repository_with_admin() -> (storage::sqlite::SqliteRepository, String) {
         let repository = storage::sqlite::SqliteRepository::connect(":memory:")

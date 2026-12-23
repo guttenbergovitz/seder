@@ -1,5 +1,9 @@
 use super::*;
 use serde_json::json;
+use storage::{
+    ContentRepository, MigrationAndMetaRepository, RoleRepository, SearchRepository,
+    WebhookAndFormRepository,
+};
 
 #[tokio::test]
 async fn filtered_choices_are_rechecked_on_scheduled_release_and_restoration() {
@@ -4063,7 +4067,7 @@ collections:
     // Seeded through the repository: the service's per-write work is not what this measures.
     let started = Instant::now();
     for index in 0..100_000i64 {
-        let created = storage::Repository::create(
+        let created = storage::ContentRepository::create(
             &*repository,
             &storage::CreateRecord {
                 record_type: "items".to_string(),
@@ -4075,9 +4079,11 @@ collections:
         )
         .await
         .unwrap();
-        assert!(storage::Repository::publish(&*repository, &created.id)
-            .await
-            .unwrap());
+        assert!(
+            storage::ContentRepository::publish(&*repository, &created.id)
+                .await
+                .unwrap()
+        );
         if index % 10_000 == 9_999 {
             println!("{} records in {:?}", index + 1, started.elapsed());
         }

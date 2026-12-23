@@ -96,7 +96,7 @@ pub async fn bootstrap_initial_admin(
         created_at: now.clone(),
         updated_at: now,
     };
-    repository.bootstrap_admin(&user).await
+    repository.bootstrap_admin(&user).await.map_err(Into::into)
 }
 
 /// Explicit operator recovery path when all administrator credentials are lost
@@ -121,6 +121,7 @@ pub async fn recover_admin(
     repository
         .recover_admin(&id, username, &password_hash, &now)
         .await
+        .map_err(Into::into)
 }
 
 /// Creates a persisted browser session and returns `(raw_cookie_token, csrf_token)`.
@@ -167,5 +168,8 @@ pub async fn authenticate_bearer_token(
     raw_token: &str,
 ) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
     let token_hash = hash_token(raw_token);
-    repository.get_user_by_api_token(&token_hash).await
+    repository
+        .get_user_by_api_token(&token_hash)
+        .await
+        .map_err(Into::into)
 }

@@ -115,7 +115,7 @@ impl ContentService {
         if let Err(error) = store.write(&record.id, kind, bytes).await {
             // Without its original the record is useless; remove it again.
             let _ = self.repository.delete(&record.id).await;
-            return Err(ApplicationError::Storage(Box::new(error)));
+            return Err(ApplicationError::Storage(StorageError::from(error)));
         }
         self.repository
             .publish(&record.id)
@@ -198,7 +198,7 @@ impl ContentService {
                     .to_string(),
             })),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(ApplicationError::Storage(Box::new(error))),
+            Err(error) => Err(ApplicationError::Storage(StorageError::from(error))),
         }
     }
 }
