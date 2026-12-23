@@ -119,7 +119,7 @@ async fn g01_schema_drift_refuses_incompatible_stored_data() -> Res {
         None,
         "v1-checkpoint",
         &serde_json::to_string(registry_v1.as_ref())?,
-        "[]",
+        &serde_json::to_string(&registry_v1.forms)?,
     )
     .await?;
     let service = ContentService::new(registry_v1, repo);
@@ -225,6 +225,31 @@ async fn g02_offline_verify_passes_clean_and_detects_drift_read_only() -> Res {
         "drifted store must report at least one issue"
     );
 
+    // Runtime / CLI error (missing SQLite database) must exit 2 and still emit valid JSON with --json.
+    let missing_db = dir.join("does-not-exist.db");
+    let missing_db_str = missing_db.to_str().ok_or("non-utf8 missing db path")?;
+    let runtime_err = run_seder(
+        &["verify", "--json"],
+        &[
+            ("DATABASE_URL", missing_db_str),
+            ("SCHEMA_PATH", schema_str),
+        ],
+    )?;
+    assert_eq!(
+        runtime_err.status.code(),
+        Some(2),
+        "runtime verify error must exit 2; stderr={}",
+        String::from_utf8_lossy(&runtime_err.stderr)
+    );
+    let err_json: serde_json::Value = serde_json::from_slice(&runtime_err.stdout)?;
+    assert_eq!(err_json["ok"], false);
+    assert!(
+        err_json["error"]
+            .as_str()
+            .is_some_and(|msg| !msg.is_empty()),
+        "verify --json error output must include non-empty error string: {err_json}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -254,8 +279,9 @@ async fn g03_multi_instance_schema_checkpoint_compare_and_set() -> Res {
     Ok(())
 }
 
-/// G04 — Data migrations: dry-run classification, `--backup`, atomic apply,
-/// canonical checksum tamper detection, and clean `seder verify` afterwards.
+/// G04 — Data migrations: real field-rename transform with dry-run classification, `--backup`,
+/// atomic apply across draft and published snapshots, canonical checksum tamper detection,
+/// and clean `seder verify` afterwards.
 #[tokio::test]
 async fn g04_data_migrations_dry_run_backup_apply_tamper_and_verify() -> Res {
     let dir = scratch_dir("g04")?;
@@ -263,37 +289,49 @@ async fn g04_data_migrations_dry_run_backup_apply_tamper_and_verify() -> Res {
     let db_str = db.to_str().ok_or("non-utf8 db path")?;
     let backup = dir.join("pre-migration.db");
     let backup_str = backup.to_str().ok_or("non-utf8 backup path")?;
-    let schema_file = dir.join("schema.yaml");
+    let schema_v2 = dir.join("schema-v2.yaml");
     let mig_dir = dir.join("migrations");
     fs::create_dir_all(&mig_dir)?;
-    fs::write(&schema_file, base_schema_yaml())?;
-    let schema_str = schema_file.to_str().ok_or("non-utf8 schema path")?;
-    let mig_dir_str = mig_dir.to_str().ok_or("non-utf8 migrations path")?;
 
-    let registry = registry_from_yaml(base_schema_yaml())?;
+    let registry_v1 = registry_from_yaml(base_schema_yaml())?;
     let repo = Arc::new(SqliteRepository::connect(db_str).await?);
-    let service = ContentService::new(registry, repo);
+    repo.set_schema_checkpoint_if(
+        None,
+        "v1-checkpoint",
+        &serde_json::to_string(registry_v1.as_ref())?,
+        &serde_json::to_string(&registry_v1.forms)?,
+    )
+    .await?;
+    let service = ContentService::new(registry_v1, Arc::clone(&repo) as Arc<dyn Repository>);
     let a = service
         .create_draft("authors", json!({ "name": "Ada", "slug": "ada" }))
         .await?;
     service.publish(&a.id).await?;
+    drop(service);
+    drop(repo);
 
-    let mig_file = mig_dir.join("0001_convert_name.yaml");
+    // Evolve schema: rename `authors.name` -> `authors.full_name`.
+    let v2_yaml = base_schema_yaml().replace("      name:\n", "      full_name:\n");
+    fs::write(&schema_v2, &v2_yaml)?;
+    let schema_v2_str = schema_v2.to_str().ok_or("non-utf8 schema path")?;
+    let mig_dir_str = mig_dir.to_str().ok_or("non-utf8 migrations path")?;
+
+    let mig_file = mig_dir.join("0001_rename_name_to_full_name.yaml");
     fs::write(
         &mig_file,
         r#"
-description: "Normalise author name as text"
+description: "Rename author name to full_name"
 operations:
-  - op: convert_field
+  - op: rename_field
     record_type: authors
-    field: name
-    to: text
+    from: name
+    to: full_name
 "#,
     )?;
 
     let dry = run_seder(
         &["migrate", "--dir", mig_dir_str, "--dry-run"],
-        &[("DATABASE_URL", db_str), ("SCHEMA_PATH", schema_str)],
+        &[("DATABASE_URL", db_str), ("SCHEMA_PATH", schema_v2_str)],
     )?;
     assert!(
         dry.status.success(),
@@ -304,7 +342,7 @@ operations:
 
     let apply = run_seder(
         &["migrate", "--dir", mig_dir_str, "--backup", backup_str],
-        &[("DATABASE_URL", db_str), ("SCHEMA_PATH", schema_str)],
+        &[("DATABASE_URL", db_str), ("SCHEMA_PATH", schema_v2_str)],
     )?;
     assert!(
         apply.status.success(),
@@ -316,9 +354,25 @@ operations:
         "--backup must write a verified SQLite backup"
     );
 
+    // Confirm both draft and published snapshots were genuinely transformed in storage.
+    let migrated_repo = SqliteRepository::connect(db_str).await?;
+    let migrated_draft = migrated_repo
+        .read(&a.id)
+        .await?
+        .ok_or("migrated draft missing")?;
+    let migrated_pub = migrated_repo
+        .read_published(&a.id)
+        .await?
+        .ok_or("migrated published missing")?;
+    assert_eq!(migrated_draft.data["full_name"], "Ada");
+    assert!(migrated_draft.data.get("name").is_none());
+    assert_eq!(migrated_pub.data["full_name"], "Ada");
+    assert!(migrated_pub.data.get("name").is_none());
+    drop(migrated_repo);
+
     let verify = run_seder(
         &["verify"],
-        &[("DATABASE_URL", db_str), ("SCHEMA_PATH", schema_str)],
+        &[("DATABASE_URL", db_str), ("SCHEMA_PATH", schema_v2_str)],
     )?;
     assert!(
         verify.status.success(),
@@ -340,7 +394,7 @@ operations:
     )?;
     let tampered = run_seder(
         &["migrate", "--dir", mig_dir_str],
-        &[("DATABASE_URL", db_str), ("SCHEMA_PATH", schema_str)],
+        &[("DATABASE_URL", db_str), ("SCHEMA_PATH", schema_v2_str)],
     )?;
     assert!(
         !tampered.status.success(),
@@ -468,10 +522,11 @@ async fn g06_draft_isolation_preserves_live_published_snapshot() -> Res {
     Ok(())
 }
 
-/// G07 — Concurrency: stale updates and stale revision-pinned publishes are rejected.
+/// G07 — Concurrency: stale updates, stale revision-pinned publishes, and fenced
+/// `Idempotency-Key` retries are handled safely.
 #[tokio::test]
 async fn g07_concurrency_rejects_stale_updates_and_stale_publishes() -> Res {
-    let (_repo, service) = memory_service(base_schema_yaml()).await?;
+    let (repo, service) = memory_service(base_schema_yaml()).await?;
     let created = service
         .create_draft("authors", json!({ "name": "Ada v1", "slug": "ada" }))
         .await?;
@@ -507,6 +562,58 @@ async fn g07_concurrency_rejects_stale_updates_and_stale_publishes() -> Res {
         matches!(stale_publish, Err(ApplicationError::PublicationConflict)),
         "stale publish_expected must fail with PublicationConflict, got {stale_publish:?}"
     );
+
+    // Fenced idempotency claim prevents duplicate writes and caches replay after commit.
+    let scope_key = "actor:POST:/api/v1/content/authors:idem-g07";
+    let now = 1_700_000_000;
+    let first_token = match repo
+        .claim_idempotency_key(scope_key, "sha256:g07", now)
+        .await?
+    {
+        storage::IdempotencyClaim::Acquired { claim_token } => claim_token,
+        other => return Err(format!("expected Acquired, got {other:?}").into()),
+    };
+    assert!(matches!(
+        repo.claim_idempotency_key(scope_key, "sha256:g07", now + 1)
+            .await?,
+        storage::IdempotencyClaim::InProgress
+    ));
+    let audit = service.build_audit_event(
+        Some("u1"),
+        "editor",
+        "create",
+        "authors",
+        "",
+        json!({ "revision": 1 }),
+    )?;
+    let idem_done = storage::IdempotencyComplete {
+        scope_key: scope_key.into(),
+        claim_token: first_token,
+        status_code: 201,
+        response_body: r#"{"ok":true}"#.into(),
+        pending_publish: false,
+    };
+    service
+        .create_draft_audited_idempotent(
+            "authors",
+            json!({ "name": "Grace", "slug": "grace" }),
+            None,
+            None,
+            Some("u1".into()),
+            &audit,
+            Some(&idem_done),
+        )
+        .await?;
+    assert!(matches!(
+        repo.claim_idempotency_key(scope_key, "sha256:g07", now + 2)
+            .await?,
+        storage::IdempotencyClaim::Replay(_)
+    ));
+    assert!(matches!(
+        repo.claim_idempotency_key(scope_key, "sha256:different-body", now + 2)
+            .await?,
+        storage::IdempotencyClaim::Conflict
+    ));
     Ok(())
 }
 
@@ -839,33 +946,66 @@ async fn g02b_verify_store_runs_on_strict_readonly_sqlite_file_without_mutation(
     Ok(())
 }
 
-/// G14 — Contract documentation check: `docs-site/content/developer-guide/guarantees.md`
-/// documents every guarantee area verified by this matrix.
+/// G14 — Contract documentation check: every row in the `## Guarantee summary` table of
+/// `docs-site/content/developer-guide/guarantees.md` maps 1:1 to a verified guarantee area
+/// in this suite (no unverified doc rows and no undocumented matrix areas).
 #[test]
 fn g14_guarantees_doc_covers_all_matrix_areas() -> Res {
+    use std::collections::BTreeSet;
+
     let doc_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../docs-site/content/developer-guide/guarantees.md");
     let text = fs::read_to_string(&doc_path)?;
-    for required in [
-        "| Schema drift |",
-        "| Offline verification |",
-        "| Multi-instance schema |",
-        "| Data migrations |",
-        "| Atomic bundle imports |",
-        "| Draft isolation |",
-        "| Concurrency |",
-        "| Slug uniqueness |",
-        "| Referential integrity |",
-        "| Visibility & access |",
-        "| Transactional audit trail |",
-        "| Outbox durability |",
-        "| SQLite backup & restore |",
-        "| Storage parity |",
-    ] {
-        assert!(
-            text.contains(required),
-            "guarantees.md is missing contract row '{required}'"
-        );
+
+    let mut in_summary = false;
+    let mut doc_areas = BTreeSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "## Guarantee summary" {
+            in_summary = true;
+            continue;
+        }
+        if in_summary && trimmed.starts_with("## ") {
+            break;
+        }
+        if !in_summary || !trimmed.starts_with('|') {
+            continue;
+        }
+        let Some(first_cell) = trimmed.split('|').nth(1).map(str::trim) else {
+            continue;
+        };
+        if first_cell.is_empty()
+            || first_cell == "Area"
+            || first_cell.chars().all(|c| c == '-' || c == ':' || c == ' ')
+        {
+            continue;
+        }
+        doc_areas.insert(first_cell.to_string());
     }
+
+    let expected_areas: BTreeSet<String> = [
+        "Schema drift",
+        "Offline verification",
+        "Multi-instance schema",
+        "Data migrations",
+        "Atomic bundle imports",
+        "Draft isolation",
+        "Concurrency",
+        "Slug uniqueness",
+        "Referential integrity",
+        "Visibility & access",
+        "Transactional audit trail",
+        "Outbox durability",
+        "SQLite backup & restore",
+        "Storage parity",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    assert_eq!(
+        doc_areas, expected_areas,
+        "Guarantee summary table in guarantees.md must match the 1:1 matrix areas"
+    );
     Ok(())
 }

@@ -1161,10 +1161,14 @@ impl crate::ContentRepository for PostgresRepository {
             Some(sort) => {
                 let key = bind(&mut args, sort.field.clone());
                 let text = format!("(v.data::jsonb ->> {key}::text)");
-                // Numbers compare as numbers; text compares in byte order, not the database's
-                // locale collation, to match the in-memory order.
+                // Numbers compare as numbers; non-numeric values (such as legacy or malformed
+                // text in a numeric field) yield NULL instead of raising a 22P02 cast error.
+                // Text compares in byte order, not the database's locale collation, to match
+                // the in-memory order.
                 let value = if sort.numeric {
-                    format!("({text})::numeric")
+                    format!(
+                        "CASE WHEN jsonb_typeof(v.data::jsonb -> {key}::text) = 'number' THEN ({text})::numeric END"
+                    )
                 } else {
                     format!("({text}) COLLATE \"C\"")
                 };

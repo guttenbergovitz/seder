@@ -517,6 +517,9 @@ fn compare_json_values(
     integer: bool,
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
+    // Treat explicit JSON `null` identically to a missing field, matching SQLite and PostgreSQL.
+    let left = left.filter(|value| !value.is_null());
+    let right = right.filter(|value| !value.is_null());
     match (left, right) {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Less,

@@ -259,6 +259,12 @@ pub struct SearchHit {
 /// Most terms one search may use. A longer query is refused, not cut short.
 pub const MAX_SEARCH_TOKENS: usize = 12;
 
+/// Maximum number of search index rows returned in a single `search_documents` call.
+///
+/// Sized above `MAX_SEARCH_OFFSET` plus a full page so offset pagination and post-filtering
+/// of stale search rows never silently truncate at a small storage clamp.
+pub const MAX_SEARCH_FETCH: usize = 2000;
+
 /// Extracts safe Unicode alphanumeric tokens from a raw user search string. Every token is
 /// returned; callers that accept user input check the count against `MAX_SEARCH_TOKENS`.
 pub fn search_tokens(raw: &str) -> Vec<String> {
@@ -757,6 +763,25 @@ pub struct PublishedManifestRow {
 pub struct PublishedManifestSnapshot {
     pub records: Vec<PublishedManifestRow>,
     pub translations: HashMap<String, Vec<RecordTranslation>>,
+}
+
+/// Complete point-in-time read-only snapshot of store state used by `seder verify` so checks
+/// never observe torn writes across concurrent requests or pooled connections.
+#[derive(Debug, Clone)]
+pub struct StoreVerificationSnapshot {
+    pub record_types: Vec<String>,
+    pub live_records: Vec<Record>,
+    pub published_records: Vec<Record>,
+    /// `(record_id, record_type)` pairs whose `published_revision` is set but missing from `record_revisions`.
+    pub published_missing_revision_ids: Vec<(String, String)>,
+    pub trashed_records: Vec<TrashedRecord>,
+    pub translations: HashMap<String, Vec<RecordTranslation>>,
+    pub slug_claims: Vec<StoredSlugClaim>,
+    /// Orphaned or mismatched rows between `slug_claim_owners` and `slug_claims`.
+    pub slug_claim_owner_anomalies: Vec<String>,
+    pub search_entries: Vec<StoredSearchEntry>,
+    /// Backend-level structural integrity errors (e.g. SQLite `quick_check` / `foreign_key_check`).
+    pub storage_integrity_errors: Vec<String>,
 }
 
 pub async fn create_repository(database_url: &str) -> StorageResult<Box<dyn Repository>> {

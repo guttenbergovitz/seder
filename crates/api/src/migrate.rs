@@ -250,14 +250,27 @@ pub fn format_dry_run_plan(summary: &MigrationSummary) -> String {
 
 /// Runs pending migrations from `dir` against `repository`, renewing the exclusive migrator
 /// lease on a background heartbeat for long-running migrations.
+///
+/// When `backup` is `Some((database_url, path))` and `dry_run` is `false`, a verified SQLite
+/// backup is taken *after* acquiring the exclusive migrator lock and confirming there is at
+/// least one pending migration. `acknowledge` controls whether the post-migration schema check
+/// accepts removed fields/types (`ACCEPT_SCHEMA_CHANGE=1`).
 pub async fn run_migrations_with_heartbeat(
     repository: std::sync::Arc<dyn Repository>,
     migrations: &[LoadedMigration],
     registry: &Registry,
     schema_yaml: &str,
     dry_run: bool,
+    acknowledge: bool,
+    backup: Option<(&str, &std::path::Path)>,
 ) -> Result<MigrationSummary, Box<dyn Error + Send + Sync>> {
     if dry_run {
+        if let Some((_, backup_path)) = backup {
+            println!(
+                "Dry run: would write verified SQLite backup to '{}' before applying.",
+                backup_path.display()
+            );
+        }
         return run_migrations_inner(
             repository.as_ref(),
             migrations,
@@ -265,6 +278,8 @@ pub async fn run_migrations_with_heartbeat(
             schema_yaml,
             None,
             true,
+            acknowledge,
+            None,
         )
         .await;
     }
@@ -288,6 +303,8 @@ pub async fn run_migrations_with_heartbeat(
         schema_yaml,
         Some(&owner),
         false,
+        acknowledge,
+        backup,
     )
     .await;
     drop(_heartbeat);
@@ -299,11 +316,8 @@ pub async fn run_migrations_with_heartbeat(
     }
 }
 
-/// Runs pending migrations from `dir` against `repository`.
-/// When `dry_run` is true, simulates every transformation cumulatively without mutating storage.
-/// When `dry_run` is false, acquires an exclusive migrator lock, applies migrations with
-/// transactional owner fencing, updates slug claims and search index entries, records them in
-/// `schema_migrations`, and verifies that the resulting data passes `schema_change::check`.
+/// Runs pending migrations from `dir` against `repository` (test helper; defaults
+/// `acknowledge = true` for existing unit tests).
 #[cfg(test)]
 pub async fn run_migrations(
     repository: &dyn Repository,
@@ -312,9 +326,31 @@ pub async fn run_migrations(
     schema_yaml: &str,
     dry_run: bool,
 ) -> Result<MigrationSummary, Box<dyn Error + Send + Sync>> {
+    run_migrations_checked(repository, migrations, registry, schema_yaml, dry_run, true).await
+}
+
+/// Same as [`run_migrations`] with explicit `acknowledge` control (`ACCEPT_SCHEMA_CHANGE=1`).
+#[cfg(test)]
+pub async fn run_migrations_checked(
+    repository: &dyn Repository,
+    migrations: &[LoadedMigration],
+    registry: &Registry,
+    schema_yaml: &str,
+    dry_run: bool,
+    acknowledge: bool,
+) -> Result<MigrationSummary, Box<dyn Error + Send + Sync>> {
     if dry_run {
-        return run_migrations_inner(repository, migrations, registry, schema_yaml, None, true)
-            .await;
+        return run_migrations_inner(
+            repository,
+            migrations,
+            registry,
+            schema_yaml,
+            None,
+            true,
+            acknowledge,
+            None,
+        )
+        .await;
     }
 
     let owner = generate_lock_owner()?;
@@ -335,6 +371,8 @@ pub async fn run_migrations(
         schema_yaml,
         Some(&owner),
         false,
+        acknowledge,
+        None,
     )
     .await;
     let release_result = repository.release_migration_lock(&owner).await;
@@ -345,6 +383,10 @@ pub async fn run_migrations(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal migration runner carries dry-run, lock-owner, acknowledge, and optional pre-apply backup"
+)]
 async fn run_migrations_inner(
     repository: &dyn Repository,
     migrations: &[LoadedMigration],
@@ -352,6 +394,8 @@ async fn run_migrations_inner(
     schema_yaml: &str,
     lock_owner: Option<&str>,
     dry_run: bool,
+    acknowledge: bool,
+    backup: Option<(&str, &std::path::Path)>,
 ) -> Result<MigrationSummary, Box<dyn Error + Send + Sync>> {
     let applied = repository.list_applied_migrations().await?;
     let applied_map: HashMap<&str, &AppliedMigration> =
@@ -411,6 +455,13 @@ async fn run_migrations_inner(
     // Check every pending operation against the schema before writing anything, so a
     // refused operation does not leave earlier migrations half applied.
     for migration in &pending {
+        if migration.spec.operations.is_empty() {
+            return Err(format!(
+                "migration '{}' declares no operations; add at least one operation or remove the empty file",
+                migration.id
+            )
+            .into());
+        }
         for op in &migration.spec.operations {
             check_operation_in(registry, op, &migration.spec.operations)?;
             let (safety, rollback_note) = op.rollback_classification();
@@ -423,38 +474,82 @@ async fn run_migrations_inner(
         }
     }
 
+    // Load the stored previous schema (if recorded) so `rename_field` typos on `from` can
+    // be detected and refused instead of silently applying as a no-op.
+    let previous_registry: Option<Registry> = repository
+        .get_metadata("schema_definition")
+        .await?
+        .and_then(|raw| serde_json::from_str::<Registry>(&raw).ok());
+    let mut produced_fields: BTreeSet<(String, String)> = BTreeSet::new();
+
+    if !dry_run {
+        if let Some((database_url, backup_path)) = backup {
+            if pending.is_empty() {
+                println!("No pending migrations; skipped pre-migration backup.");
+            } else {
+                let bytes = storage::sqlite::backup_database(database_url, backup_path, false)?;
+                println!(
+                    "Created pre-migration SQLite backup at '{}' ({bytes} bytes).",
+                    backup_path.display()
+                );
+            }
+        }
+    }
+
     if dry_run {
-        // Dry-run accumulates simulated mutations across every pending migration file so later
-        // files observe earlier renames/conversions and catch cross-file conflicts accurately.
+        // Dry-run accumulates simulated mutations across every pending migration file AND
+        // validates each migration file in order (matching `apply` 1:1, including slug claim
+        // collision checks).
         let all_types: BTreeSet<&str> = pending
             .iter()
             .flat_map(|migration| migration.spec.operations.iter())
             .map(MigrationOp::record_type)
             .collect();
         let mut staged = Staged::load(repository, &all_types).await?;
-        for migration in pending {
+        for migration in &pending {
             for op in &migration.spec.operations {
                 let (rec_count, trans_count) = apply_operation(&mut staged, op)?;
+                check_rename_typo(
+                    &migration.id,
+                    op,
+                    rec_count,
+                    trans_count,
+                    &staged,
+                    previous_registry.as_ref(),
+                    &mut produced_fields,
+                )?;
                 summary.records_updated += rec_count;
                 summary.translations_updated += trans_count;
             }
-            summary.applied_ids.push(migration.id.clone());
-        }
-        if !summary.applied_ids.is_empty() {
-            let last_id = summary
-                .applied_ids
-                .last()
-                .map(String::as_str)
-                .unwrap_or("dry-run");
             validate_staged(registry, &staged).map_err(|errors| {
                 format!(
-                    "migration '{last_id}' would leave invalid data, nothing was written: {}",
+                    "migration '{}' would leave invalid data, nothing was written: {}",
+                    migration.id,
                     errors.join("; ")
                 )
             })?;
+            summary.applied_ids.push(migration.id.clone());
+        }
+        // When no migrations are pending, check schema drift in dry-run too so dry-run agrees
+        // with `apply` on unacknowledged removals or refused changes.
+        if pending.is_empty() {
+            let evaluation = schema_change::evaluate(repository, registry, schema_yaml).await?;
+            match evaluation.decision {
+                schema_change::Decision::NeedsAcknowledgement(plan) if !acknowledge => {
+                    return Err(format!(
+                        "{}Set ACCEPT_SCHEMA_CHANGE=1 to acknowledge this schema change.",
+                        schema_change::report(&plan)
+                    )
+                    .into());
+                }
+                schema_change::Decision::Refuse(plan) => {
+                    return Err(schema_change::report(&plan).into());
+                }
+                _ => {}
+            }
         }
     } else {
-        for migration in pending {
+        for migration in &pending {
             // Every operation of one migration works on the same staged state, and the whole
             // migration is committed at once: it is applied in full or not at all.
             let types: BTreeSet<&str> = migration
@@ -466,6 +561,15 @@ async fn run_migrations_inner(
             let mut staged = Staged::load(repository, &types).await?;
             for op in &migration.spec.operations {
                 let (rec_count, trans_count) = apply_operation(&mut staged, op)?;
+                check_rename_typo(
+                    &migration.id,
+                    op,
+                    rec_count,
+                    trans_count,
+                    &staged,
+                    previous_registry.as_ref(),
+                    &mut produced_fields,
+                )?;
                 summary.records_updated += rec_count;
                 summary.translations_updated += trans_count;
             }
@@ -494,11 +598,49 @@ async fn run_migrations_inner(
     }
 
     if !dry_run {
-        // Confirm the migrated store now passes ADR 0055's startup check and update checkpoint.
-        schema_change::check(repository, registry, schema_yaml, true).await?;
+        // Confirm the migrated store now passes ADR 0055's startup check and update checkpoint,
+        // respecting `ACCEPT_SCHEMA_CHANGE=1` instead of acknowledging unconditionally.
+        schema_change::check(repository, registry, schema_yaml, acknowledge).await?;
     }
 
     Ok(summary)
+}
+
+/// Refuses a `rename_field` whose `from` key matches zero stored records AND does not exist in
+/// the previously recorded schema or earlier operations (preventing silent typo no-ops).
+fn check_rename_typo(
+    migration_id: &str,
+    op: &MigrationOp,
+    records_updated: usize,
+    translations_updated: usize,
+    staged: &Staged,
+    previous_registry: Option<&Registry>,
+    produced_fields: &mut BTreeSet<(String, String)>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if let MigrationOp::RenameField {
+        record_type,
+        from,
+        to,
+    } = op
+    {
+        let matched_any = records_updated > 0 || translations_updated > 0;
+        let has_records = !staged.record_indices(record_type).is_empty();
+        if !matched_any && has_records {
+            let known_in_prev = previous_registry
+                .and_then(|reg| reg.get_type(record_type))
+                .is_some_and(|def| def.fields.contains_key(from));
+            let known_from_prior_op =
+                produced_fields.contains(&(record_type.clone(), from.clone()));
+            if previous_registry.is_some() && !known_in_prev && !known_from_prior_op {
+                return Err(format!(
+                    "migration '{migration_id}' rename_field from '{from}' on '{record_type}' matched 0 records and '{from}' is not defined in the previous schema (check for a typo)"
+                )
+                .into());
+            }
+        }
+        produced_fields.insert((record_type.clone(), to.clone()));
+    }
+    Ok(())
 }
 
 /// Checks every changed record and translation as the write path would see it: a translation
@@ -557,6 +699,97 @@ fn validate_staged(registry: &Registry, staged: &Staged) -> Result<(), Vec<Strin
                     record.id, translation.locale, e.path, e.message
                 )
             }));
+        }
+    }
+    // Simulate slug claim uniqueness across every live staged record and translation so
+    // dry-run catches slug clashes identically to `apply_migration`.
+    let mut slug_owners: HashMap<(String, storage::ClaimScope, String, String, String), String> =
+        HashMap::new();
+    for record in staged.records.iter().filter(|r| !r.trashed) {
+        let mut claims = application::extract_slug_claims(
+            registry,
+            &record.record_type,
+            &record.draft,
+            storage::ClaimScope::Record,
+            storage::ClaimSource::Draft,
+            record.locale.as_deref(),
+        );
+        if let Some(published) = &record.published {
+            claims.extend(application::extract_slug_claims(
+                registry,
+                &record.record_type,
+                published,
+                storage::ClaimScope::Record,
+                storage::ClaimSource::Published,
+                record.locale.as_deref(),
+            ));
+        }
+        for claim in claims {
+            let key = (
+                record.record_type.clone(),
+                claim.scope,
+                claim.locale,
+                claim.field.clone(),
+                claim.value.clone(),
+            );
+            if let Some(prev) = slug_owners.get(&key) {
+                if prev != &record.id {
+                    errors.push(format!(
+                        "{} {}: slug '{}' clashes with record '{}'",
+                        record.id, claim.field, claim.value, prev
+                    ));
+                }
+            } else {
+                slug_owners.insert(key, record.id.clone());
+            }
+        }
+    }
+    let live_types: HashMap<&str, &str> = staged
+        .records
+        .iter()
+        .filter(|r| !r.trashed)
+        .map(|r| (r.id.as_str(), r.record_type.as_str()))
+        .collect();
+    for tr in &staged.translations {
+        let Some(&record_type) = live_types.get(tr.record_id.as_str()) else {
+            continue;
+        };
+        let mut claims = application::extract_slug_claims(
+            registry,
+            record_type,
+            &tr.data,
+            storage::ClaimScope::Translation,
+            storage::ClaimSource::Draft,
+            Some(&tr.locale),
+        );
+        if let Some(published) = &tr.published_data {
+            claims.extend(application::extract_slug_claims(
+                registry,
+                record_type,
+                published,
+                storage::ClaimScope::Translation,
+                storage::ClaimSource::Published,
+                Some(&tr.locale),
+            ));
+        }
+        for claim in claims {
+            let key = (
+                record_type.to_owned(),
+                claim.scope,
+                claim.locale,
+                claim.field.clone(),
+                claim.value.clone(),
+            );
+            if let Some(prev) = slug_owners.get(&key) {
+                if prev != &tr.record_id {
+                    errors.push(format!(
+                        "{} {} {}: slug '{}' clashes with record '{}'",
+                        tr.record_id, tr.locale, claim.field, claim.value, prev
+                    ));
+                }
+            } else {
+                slug_owners.insert(key, tr.record_id.clone());
+            }
         }
     }
     if errors.is_empty() {
@@ -2043,7 +2276,13 @@ collections:
     singular_name: Article
     fields:
       title: {type: text, required: true}
-      raw_count: {type: text}
+      raw_label: {type: text}
+  pages:
+    name: Pages
+    singular_name: Page
+    fields:
+      title: {type: text, required: true}
+      old_heading: {type: text}
 "#;
         let v2_yaml = r#"
 collections:
@@ -2052,14 +2291,28 @@ collections:
     singular_name: Article
     fields:
       title: {type: text, required: true}
-      count: {type: integer}
+      subtitle: {type: text}
+  pages:
+    name: Pages
+    singular_name: Page
+    fields:
+      title: {type: text, required: true}
+      heading: {type: text}
 "#;
         let repo: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
         let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
+            .await
+            .unwrap();
         let reg_v2 = Registry::from_yaml(v2_yaml).unwrap();
         let svc = ContentService::new(reg_v1, Arc::clone(&repo));
-        svc.create_draft("articles", json!({"title": "Item", "raw_count": "42"}))
+        let art = svc
+            .create_draft("articles", json!({"title": "Item", "raw_label": "Lead"}))
+            .await
+            .unwrap();
+        let page = svc
+            .create_draft("pages", json!({"title": "Home", "old_heading": "Welcome"}))
             .await
             .unwrap();
 
@@ -2071,43 +2324,166 @@ collections:
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        // File 1 renames raw_count -> count (still text "42").
         fs::write(
-            dir.join("0001_rename_count.yaml"),
-            "description: Rename raw_count to count\noperations:\n  - op: rename_field\n    record_type: articles\n    from: raw_count\n    to: count\n",
+            dir.join("0001_rename_article.yaml"),
+            "description: Rename raw_label to subtitle\noperations:\n  - op: rename_field\n    record_type: articles\n    from: raw_label\n    to: subtitle\n",
         )
         .unwrap();
-        // File 2 converts count -> integer (only sees "42" if dry-run chains file 1's state!).
         fs::write(
-            dir.join("0002_cast_count.yaml"),
-            "description: Convert count to integer\noperations:\n  - op: convert_field\n    record_type: articles\n    field: count\n    to: integer\n",
+            dir.join("0002_rename_page.yaml"),
+            "description: Rename old_heading to heading\noperations:\n  - op: rename_field\n    record_type: pages\n    from: old_heading\n    to: heading\n",
         )
         .unwrap();
         let migrations = load_migrations(&dir).unwrap();
-        let summary = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, true)
+        let dry = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, true)
             .await
             .unwrap();
-        assert!(summary.dry_run);
-        assert_eq!(summary.applied_ids.len(), 2);
-        assert_eq!(
-            summary.records_updated, 2,
-            "file 2 must observe and convert the field renamed by file 1 during dry-run"
-        );
+        assert!(dry.dry_run);
+        assert_eq!(dry.applied_ids.len(), 2);
+        assert_eq!(dry.records_updated, 2);
 
-        // Now add a third file that conflicts with the output of file 1/2 (renaming count -> title):
-        // cumulative dry-run must catch the cross-file conflict immediately.
+        // Dry-run and apply must agree when an intermediate file leaves an unknown field or
+        // produces a slug collision.
+        let bad_dir = dir.join("bad-intermediate");
+        fs::create_dir_all(&bad_dir).unwrap();
         fs::write(
-            dir.join("0003_conflict.yaml"),
-            "description: Conflicting rename onto title\noperations:\n  - op: rename_field\n    record_type: articles\n    from: count\n    to: title\n",
+            bad_dir.join("0001_bad.yaml"),
+            "description: Rename onto title conflict\noperations:\n  - op: rename_field\n    record_type: articles\n    from: raw_label\n    to: title\n",
         )
         .unwrap();
-        let migrations_conflict = load_migrations(&dir).unwrap();
+        let bad_migs = load_migrations(&bad_dir).unwrap();
         assert!(
-            run_migrations(repo.as_ref(), &migrations_conflict, &reg_v2, v2_yaml, true)
+            run_migrations(repo.as_ref(), &bad_migs, &reg_v2, v2_yaml, true)
                 .await
                 .is_err(),
-            "cumulative dry-run must detect a cross-file rename conflict"
+            "dry-run must reject the bad migration"
         );
+        assert!(
+            run_migrations(repo.as_ref(), &bad_migs, &reg_v2, v2_yaml, false)
+                .await
+                .is_err(),
+            "apply must reject the exact same bad migration"
+        );
+
+        // Real apply of the valid 2-file chain agrees with dry-run and succeeds cleanly!
+        let applied = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        assert_eq!(applied.applied_ids.len(), 2);
+        assert_eq!(applied.records_updated, 2);
+        assert_eq!(
+            repo.read(&art.id).await.unwrap().unwrap().data["subtitle"],
+            "Lead"
+        );
+        assert_eq!(
+            repo.read(&page.id).await.unwrap().unwrap().data["heading"],
+            "Welcome"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migrate_respects_acknowledge_refuses_empty_ops_and_catches_rename_typos() {
+        let v1_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      legacy_note: {type: text}
+  notes:
+    name: Notes
+    singular_name: Note
+    fields:
+      title: {type: text, required: true}
+      obsolete: {type: text}
+"#;
+        let v2_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      note: {type: text}
+  notes:
+    name: Notes
+    singular_name: Note
+    fields:
+      title: {type: text, required: true}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
+            .await
+            .unwrap();
+        let reg_v2 = Registry::from_yaml(v2_yaml).unwrap();
+        let svc = ContentService::new(reg_v1, Arc::clone(&repo));
+        svc.create_draft("articles", json!({"title": "Post", "legacy_note": "hi"}))
+            .await
+            .unwrap();
+        svc.create_draft(
+            "notes",
+            json!({"title": "Memo", "obsolete": "orphaned value"}),
+        )
+        .await
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "seder-mig-guards-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Empty `operations: []` is refused.
+        fs::write(
+            dir.join("0001_empty.yaml"),
+            "description: Empty\noperations: []\n",
+        )
+        .unwrap();
+        let loaded = load_migrations(&dir).unwrap();
+        let err = run_migrations_checked(repo.as_ref(), &loaded, &reg_v2, v2_yaml, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no operations"), "{err}");
+
+        // 2. Typo in `rename_field.from` (`legacy_not` instead of `legacy_note`) is refused.
+        fs::write(
+            dir.join("0001_empty.yaml"),
+            "description: Typo\noperations:\n  - op: rename_field\n    record_type: articles\n    from: legacy_not\n    to: note\n",
+        )
+        .unwrap();
+        let loaded = load_migrations(&dir).unwrap();
+        let err = run_migrations_checked(repo.as_ref(), &loaded, &reg_v2, v2_yaml, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("typo"), "{err}");
+
+        // 3. With valid rename on `articles` and an unacknowledged removed field `notes.obsolete`,
+        //    `acknowledge = false` refuses the final schema checkpoint unless ACCEPT_SCHEMA_CHANGE=1.
+        let _ = fs::remove_file(dir.join("0001_empty.yaml"));
+        fs::write(
+            dir.join("0001_rename_note.yaml"),
+            "description: Rename note\noperations:\n  - op: rename_field\n    record_type: articles\n    from: legacy_note\n    to: note\n",
+        )
+        .unwrap();
+        let loaded = load_migrations(&dir).unwrap();
+        let err = run_migrations_checked(repo.as_ref(), &loaded, &reg_v2, v2_yaml, false, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("ACCEPT_SCHEMA_CHANGE"),
+            "migrate without acknowledge=true must require ACCEPT_SCHEMA_CHANGE=1: {err}"
+        );
+        // Re-running with acknowledge = true completes checkpoint update cleanly.
+        run_migrations_checked(repo.as_ref(), &loaded, &reg_v2, v2_yaml, false, true)
+            .await
+            .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -2578,7 +2954,13 @@ collections:
     singular_name: Article
     fields:
       title: {type: text, required: true}
-      raw_count: {type: text}
+      raw_label: {type: text}
+  pages:
+    name: Pages
+    singular_name: Page
+    fields:
+      title: {type: text, required: true}
+      old_heading: {type: text}
 "#;
         let v2_yaml = r#"
 collections:
@@ -2587,14 +2969,28 @@ collections:
     singular_name: Article
     fields:
       title: {type: text, required: true}
-      count: {type: integer}
+      subtitle: {type: text}
+  pages:
+    name: Pages
+    singular_name: Page
+    fields:
+      title: {type: text, required: true}
+      heading: {type: text}
 "#;
         let repo: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
         let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
+            .await
+            .unwrap();
         let reg_v2 = Registry::from_yaml(v2_yaml).unwrap();
         let svc = ContentService::new(reg_v1, Arc::clone(&repo));
-        svc.create_draft("articles", json!({"title": "Item", "raw_count": "42"}))
+        let art = svc
+            .create_draft("articles", json!({"title": "Item", "raw_label": "Lead"}))
+            .await
+            .unwrap();
+        let page = svc
+            .create_draft("pages", json!({"title": "Home", "old_heading": "Welcome"}))
             .await
             .unwrap();
 
@@ -2606,43 +3002,166 @@ collections:
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        // File 1 renames raw_count -> count (still text "42").
         fs::write(
-            dir.join("0001_rename_count.yaml"),
-            "description: Rename raw_count to count\noperations:\n  - op: rename_field\n    record_type: articles\n    from: raw_count\n    to: count\n",
+            dir.join("0001_rename_article.yaml"),
+            "description: Rename raw_label to subtitle\noperations:\n  - op: rename_field\n    record_type: articles\n    from: raw_label\n    to: subtitle\n",
         )
         .unwrap();
-        // File 2 converts count -> integer (only sees "42" if dry-run chains file 1's state!).
         fs::write(
-            dir.join("0002_cast_count.yaml"),
-            "description: Convert count to integer\noperations:\n  - op: convert_field\n    record_type: articles\n    field: count\n    to: integer\n",
+            dir.join("0002_rename_page.yaml"),
+            "description: Rename old_heading to heading\noperations:\n  - op: rename_field\n    record_type: pages\n    from: old_heading\n    to: heading\n",
         )
         .unwrap();
         let migrations = load_migrations(&dir).unwrap();
-        let summary = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, true)
+        let dry = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, true)
             .await
             .unwrap();
-        assert!(summary.dry_run);
-        assert_eq!(summary.applied_ids.len(), 2);
-        assert_eq!(
-            summary.records_updated, 2,
-            "file 2 must observe and convert the field renamed by file 1 during dry-run"
-        );
+        assert!(dry.dry_run);
+        assert_eq!(dry.applied_ids.len(), 2);
+        assert_eq!(dry.records_updated, 2);
 
-        // Now add a third file that conflicts with the output of file 1/2 (renaming count -> title):
-        // cumulative dry-run must catch the cross-file conflict immediately.
+        // Dry-run and apply must agree when an intermediate file leaves an unknown field or
+        // produces a slug collision.
+        let bad_dir = dir.join("bad-intermediate");
+        fs::create_dir_all(&bad_dir).unwrap();
         fs::write(
-            dir.join("0003_conflict.yaml"),
-            "description: Conflicting rename onto title\noperations:\n  - op: rename_field\n    record_type: articles\n    from: count\n    to: title\n",
+            bad_dir.join("0001_bad.yaml"),
+            "description: Rename onto title conflict\noperations:\n  - op: rename_field\n    record_type: articles\n    from: raw_label\n    to: title\n",
         )
         .unwrap();
-        let migrations_conflict = load_migrations(&dir).unwrap();
+        let bad_migs = load_migrations(&bad_dir).unwrap();
         assert!(
-            run_migrations(repo.as_ref(), &migrations_conflict, &reg_v2, v2_yaml, true)
+            run_migrations(repo.as_ref(), &bad_migs, &reg_v2, v2_yaml, true)
                 .await
                 .is_err(),
-            "cumulative dry-run must detect a cross-file rename conflict"
+            "dry-run must reject the bad migration"
         );
+        assert!(
+            run_migrations(repo.as_ref(), &bad_migs, &reg_v2, v2_yaml, false)
+                .await
+                .is_err(),
+            "apply must reject the exact same bad migration"
+        );
+
+        // Real apply of the valid 2-file chain agrees with dry-run and succeeds cleanly!
+        let applied = run_migrations(repo.as_ref(), &migrations, &reg_v2, v2_yaml, false)
+            .await
+            .unwrap();
+        assert_eq!(applied.applied_ids.len(), 2);
+        assert_eq!(applied.records_updated, 2);
+        assert_eq!(
+            repo.read(&art.id).await.unwrap().unwrap().data["subtitle"],
+            "Lead"
+        );
+        assert_eq!(
+            repo.read(&page.id).await.unwrap().unwrap().data["heading"],
+            "Welcome"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migrate_respects_acknowledge_refuses_empty_ops_and_catches_rename_typos() {
+        let v1_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      legacy_note: {type: text}
+  notes:
+    name: Notes
+    singular_name: Note
+    fields:
+      title: {type: text, required: true}
+      obsolete: {type: text}
+"#;
+        let v2_yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      note: {type: text}
+  notes:
+    name: Notes
+    singular_name: Note
+    fields:
+      title: {type: text, required: true}
+"#;
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let reg_v1 = Arc::new(Registry::from_yaml(v1_yaml).unwrap());
+        schema_change::check(repo.as_ref(), &reg_v1, v1_yaml, false)
+            .await
+            .unwrap();
+        let reg_v2 = Registry::from_yaml(v2_yaml).unwrap();
+        let svc = ContentService::new(reg_v1, Arc::clone(&repo));
+        svc.create_draft("articles", json!({"title": "Post", "legacy_note": "hi"}))
+            .await
+            .unwrap();
+        svc.create_draft(
+            "notes",
+            json!({"title": "Memo", "obsolete": "orphaned value"}),
+        )
+        .await
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "seder-mig-guards-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Empty `operations: []` is refused.
+        fs::write(
+            dir.join("0001_empty.yaml"),
+            "description: Empty\noperations: []\n",
+        )
+        .unwrap();
+        let loaded = load_migrations(&dir).unwrap();
+        let err = run_migrations_checked(repo.as_ref(), &loaded, &reg_v2, v2_yaml, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no operations"), "{err}");
+
+        // 2. Typo in `rename_field.from` (`legacy_not` instead of `legacy_note`) is refused.
+        fs::write(
+            dir.join("0001_empty.yaml"),
+            "description: Typo\noperations:\n  - op: rename_field\n    record_type: articles\n    from: legacy_not\n    to: note\n",
+        )
+        .unwrap();
+        let loaded = load_migrations(&dir).unwrap();
+        let err = run_migrations_checked(repo.as_ref(), &loaded, &reg_v2, v2_yaml, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("typo"), "{err}");
+
+        // 3. With valid rename on `articles` and an unacknowledged removed field `notes.obsolete`,
+        //    `acknowledge = false` refuses the final schema checkpoint unless ACCEPT_SCHEMA_CHANGE=1.
+        let _ = fs::remove_file(dir.join("0001_empty.yaml"));
+        fs::write(
+            dir.join("0001_rename_note.yaml"),
+            "description: Rename note\noperations:\n  - op: rename_field\n    record_type: articles\n    from: legacy_note\n    to: note\n",
+        )
+        .unwrap();
+        let loaded = load_migrations(&dir).unwrap();
+        let err = run_migrations_checked(repo.as_ref(), &loaded, &reg_v2, v2_yaml, false, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("ACCEPT_SCHEMA_CHANGE"),
+            "migrate without acknowledge=true must require ACCEPT_SCHEMA_CHANGE=1: {err}"
+        );
+        // Re-running with acknowledge = true completes checkpoint update cleanly.
+        run_migrations_checked(repo.as_ref(), &loaded, &reg_v2, v2_yaml, false, true)
+            .await
+            .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

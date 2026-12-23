@@ -139,6 +139,13 @@ mod core_tests {
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn search_tiebreaker_and_safe_numeric_sort_work_deterministically() {
+        let repo = test_repo().await;
+        crate::parity_tests::verify_search_tiebreaker_and_safe_numeric_sort(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn migration_lock_and_single_revision_bump_with_claims() {
         let repo = test_repo().await;
         crate::parity_tests::verify_migration_lock_and_single_bump(&repo).await;

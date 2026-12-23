@@ -7,9 +7,9 @@ use crate::{
     MigrationRewrite, PasswordReset, Publication, PublishRecordCommand, PublishedManifestSnapshot,
     PublishedSelect, Record, RecordRevision, RecordTranslation, ReferenceInspector,
     RelationReference, ReviewState, RevisionRow, Role, RoleDefinition, RolePermission,
-    ScheduleChange, SearchHit, SearchScope, Session, SlugClaim, StorageResult, StoredSearchEntry,
-    StoredSlugClaim, TotpRecord, TrashedRecord, UpdateRecord, UpdateRecordCommand, User,
-    WebhookDelivery,
+    ScheduleChange, SearchHit, SearchScope, Session, SlugClaim, StorageResult,
+    StoreVerificationSnapshot, StoredSearchEntry, StoredSlugClaim, TotpRecord, TrashedRecord,
+    UpdateRecord, UpdateRecordCommand, User, WebhookDelivery,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -795,6 +795,10 @@ pub trait MigrationAndMetaRepository: Send + Sync {
     async fn list_record_types(&self) -> StorageResult<Vec<String>>;
     /// Every persisted row in `slug_claims`, sorted deterministically for offline verification.
     async fn list_slug_claims(&self) -> StorageResult<Vec<StoredSlugClaim>>;
+    /// Reads the entire store state needed for `seder verify` inside one consistent read-only
+    /// database snapshot transaction (SQLite `DEFERRED`, PostgreSQL `REPEATABLE READ READ ONLY`),
+    /// including `slug_claim_owners` consistency and SQLite `quick_check`/`foreign_key_check`.
+    async fn verify_store_snapshot(&self) -> StorageResult<StoreVerificationSnapshot>;
 }
 
 /// Composite storage repository combining every domain contract.

@@ -221,6 +221,43 @@ fn parse_migrate_args(args: &[String], default_dir: PathBuf) -> Result<MigrateAr
     })
 }
 
+fn parse_no_args(command: &str, args: &[String]) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if let Some(unexpected) = args.first() {
+        return Err(format!(
+            "unknown option or argument '{unexpected}' for `seder {command}` (usage: seder {command})"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn parse_single_username_arg(
+    command: &str,
+    usage: &str,
+    args: &[String],
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    match args {
+        [username] if !username.is_empty() && !username.starts_with('-') => Ok(username.clone()),
+        [flag] if flag.starts_with('-') => {
+            Err(format!("unknown option '{flag}' for `seder {command}` (usage: {usage})").into())
+        }
+        [] => Err(format!("usage: {usage}").into()),
+        [_, extra, ..] => Err(format!(
+            "unexpected argument '{extra}' for `seder {command}` (usage: {usage})"
+        )
+        .into()),
+        _ => Err(format!("usage: {usage}").into()),
+    }
+}
+
+fn format_verify_error_json(error: &dyn std::fmt::Display) -> String {
+    serde_json::json!({
+        "ok": false,
+        "error": error.to_string(),
+    })
+    .to_string()
+}
+
 /// `seder verify [--json]`. An unknown option or positional argument is an error.
 /// Returns `true` for CLI invocations that must inspect storage without altering
 /// schema tables, WAL mode, slug claims, or checkpoints (`seder verify`, `schema-plan`,
@@ -399,6 +436,52 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         None
     };
     let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| "./data/seder.db".to_string());
+    if args.get(1).map(String::as_str) == Some("verify") {
+        // Offline / pre-cutover read-only integrity verifier (ADR 0093).
+        // Exit codes: 0 = clean, 1 = integrity drift found, 2 = CLI/runtime error.
+        let json = match parse_verify_args(&args[2..]) {
+            Ok(json) => json,
+            Err(error) => {
+                if args[2..].iter().any(|arg| arg == "--json") {
+                    println!("{}", format_verify_error_json(&error));
+                } else {
+                    eprintln!("{error}");
+                }
+                std::process::exit(2);
+            }
+        };
+        let schema_path =
+            env::var("SCHEMA_PATH").unwrap_or_else(|_| "./contenttypes.yaml".to_string());
+        let run_verify = async {
+            let registry =
+                Arc::new(schema_files::load(std::path::Path::new(&schema_path), None)?.registry);
+            let repository: Arc<dyn Repository> =
+                Arc::from(storage::create_readonly_repository(&database_url).await?);
+            let service = ContentService::new(registry, repository);
+            service
+                .verify_store()
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
+        };
+        match run_verify.await {
+            Ok(report) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+                } else {
+                    print!("{}", format_verify_report(&report));
+                }
+                std::process::exit(if report.is_ok() { 0 } else { 1 });
+            }
+            Err(error) => {
+                if json {
+                    println!("{}", format_verify_error_json(&error));
+                } else {
+                    eprintln!("Store verification failed: {error}");
+                }
+                std::process::exit(2);
+            }
+        }
+    }
     let readonly_cli = is_readonly_cli(&args);
     if !readonly_cli {
         if let Some(parent) = std::path::Path::new(&database_url).parent() {
@@ -419,11 +502,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         roles_cli::run_cli(repository.as_ref(), None, &args).await?;
         return Ok(());
     }
-    if env::args().nth(1).as_deref() == Some("reset-totp") {
+    if args.get(1).map(String::as_str) == Some("reset-totp") {
         // Operator recovery for a lost authenticator (ADR 0087): removes TOTP and recovery codes.
-        let username = env::args()
-            .nth(2)
-            .ok_or("usage: seder reset-totp <username>")?;
+        let username =
+            parse_single_username_arg("reset-totp", "seder reset-totp <username>", &args[2..])?;
         let user = repository
             .get_user_by_username(&username)
             .await?
@@ -432,11 +514,13 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         println!("Two-factor sign-in is off for '{}'.", user.username);
         return Ok(());
     }
-    if env::args().nth(1).as_deref() == Some("reset-admin") {
+    if args.get(1).map(String::as_str) == Some("reset-admin") {
         // Explicit operator recovery path (ADR 0066).
-        let username = env::args()
-            .nth(2)
-            .ok_or("usage: api reset-admin <username> (set RECOVERY_PASSWORD in environment)")?;
+        let username = parse_single_username_arg(
+            "reset-admin",
+            "seder reset-admin <username> (set RECOVERY_PASSWORD in environment)",
+            &args[2..],
+        )?;
         let password = env::var("RECOVERY_PASSWORD")
             .ok()
             .filter(|value| !value.is_empty())
@@ -468,33 +552,28 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             .into());
         }
         let migrations = migrate::load_migrations(&opts.dir)?;
-        if let Some(backup_path) = &opts.backup {
-            if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://")
-            {
-                return Err(
-                    "--backup is supported for SQLite only; back up PostgreSQL with pg_dump or your database snapshot tool before running `seder migrate`"
-                        .into(),
-                );
-            }
-            if opts.dry_run {
-                println!(
-                    "Dry run: would write verified SQLite backup to '{}' before applying.",
-                    backup_path.display()
-                );
-            } else {
-                let bytes = storage::sqlite::backup_database(&database_url, backup_path, false)?;
-                println!(
-                    "Created pre-migration SQLite backup at '{}' ({bytes} bytes).",
-                    backup_path.display()
-                );
-            }
+        if opts.backup.is_some()
+            && (database_url.starts_with("postgres://")
+                || database_url.starts_with("postgresql://"))
+        {
+            return Err(
+                "--backup is supported for SQLite only; back up PostgreSQL with pg_dump or your database snapshot tool before running `seder migrate`"
+                    .into(),
+            );
         }
+        let acknowledge = env::var("ACCEPT_SCHEMA_CHANGE").as_deref() == Ok("1");
+        let backup = opts
+            .backup
+            .as_deref()
+            .map(|path| (database_url.as_str(), path));
         let summary = migrate::run_migrations_with_heartbeat(
             Arc::clone(&repository),
             &migrations,
             &registry,
             &schema_yaml,
             opts.dry_run,
+            acknowledge,
+            backup,
         )
         .await?;
         if summary.dry_run {
@@ -514,7 +593,8 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         );
         return Ok(());
     }
-    if env::args().nth(1).as_deref() == Some("schema-plan") {
+    if args.get(1).map(String::as_str) == Some("schema-plan") {
+        parse_no_args("schema-plan", &args[2..])?;
         // Dry run: report what starting with this schema would do (ADR 0055).
         let evaluation =
             schema_change::evaluate(repository.as_ref(), &registry, &schema_yaml).await?;
@@ -548,18 +628,6 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         };
         println!("{summary}");
         std::process::exit(code);
-    }
-    if args.get(1).map(String::as_str) == Some("verify") {
-        // Offline / pre-cutover read-only integrity verifier (ADR 0093).
-        let json = parse_verify_args(&args[2..])?;
-        let service = ContentService::new(Arc::clone(&registry), Arc::clone(&repository));
-        let report = service.verify_store().await?;
-        if json {
-            println!("{}", serde_json::to_string_pretty(&report.to_json())?);
-        } else {
-            print!("{}", format_verify_report(&report));
-        }
-        std::process::exit(if report.is_ok() { 0 } else { 1 });
     }
     if readonly_cli && args.get(1).map(String::as_str) == Some("content") {
         // Read-only content commands (`export` and `import --dry-run`) run before
@@ -622,6 +690,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             .with_media_store(media_store),
     );
     if args.get(1).map(String::as_str) == Some("reindex-search") {
+        parse_no_args("reindex-search", &args[2..])?;
         // Rebuilds the search index from stored data. Nothing is republished, and no
         // webhook fires. Use it after a failed index write, reported at startup or in logs.
         let count = service.reindex_search().await?;
@@ -994,6 +1063,30 @@ mod cli_arg_tests {
         let typo = parse_verify_args(&args(&["--jsn"])).unwrap_err();
         assert!(typo.contains("unknown option '--jsn'"), "{typo}");
         assert!(parse_verify_args(&args(&["extra"])).is_err());
+        assert!(parse_no_args("schema-plan", &args(&[])).is_ok());
+        assert!(parse_no_args("schema-plan", &args(&["--bogus"])).is_err());
+        assert!(parse_no_args("reindex-search", &args(&["--bogus"])).is_err());
+        assert_eq!(
+            parse_single_username_arg("reset-totp", "seder reset-totp <username>", &args(&["ada"]))
+                .unwrap(),
+            "ada"
+        );
+        assert!(parse_single_username_arg(
+            "reset-totp",
+            "seder reset-totp <username>",
+            &args(&["ada", "--bogus"])
+        )
+        .is_err());
+        assert!(parse_single_username_arg(
+            "reset-admin",
+            "seder reset-admin <username>",
+            &args(&["--bogus"])
+        )
+        .is_err());
+        let err_json: serde_json::Value =
+            serde_json::from_str(&format_verify_error_json(&"db unreachable")).unwrap();
+        assert_eq!(err_json["ok"], false);
+        assert_eq!(err_json["error"], "db unreachable");
     }
 
     #[test]

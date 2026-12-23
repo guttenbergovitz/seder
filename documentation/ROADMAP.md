@@ -250,6 +250,23 @@ are implemented.
   relations, translation `--prune` checks, hierarchy cycles), propagated
   `reindex_search` errors, preserved unrelated operator files during stale
   cleanup, and enforced `0600` file permissions on full exports (`seder-dm3.5`).
+- **Implemented (Migrate, Verify, CLI & Search Pushdown Hardening — Wave 5, `seder-0ky`):**
+  made `seder migrate` honour `ACCEPT_SCHEMA_CHANGE=1`, validate each pending
+  file sequentially in `--dry-run` identically to apply (including slug-claim
+  collisions), refuse empty `operations: []` and `rename_field.from` typos, and
+  take SQLite `--backup` after acquiring the lock when pending migrations exist
+  (`seder-0ky.1`); moved `seder verify` onto a single consistent read-only
+  snapshot (`verify_store_snapshot` with `slug_claim_owners` parity, SQLite
+  `PRAGMA quick_check`/`foreign_key_check`, PostgreSQL `REPEATABLE READ READ ONLY`),
+  added exit code `2` + JSON error reporting on operational errors, and made
+  `seder reindex-search` purge orphaned search rows (`seder-0ky.2`); rejected
+  unknown CLI flags on `schema-plan`, `reindex-search`, `reset-totp`, and
+  `reset-admin` (`seder-0ky.3`); fixed search tie-breaking, post-filter
+  `has_next` + `MAX_SEARCH_FETCH`, `null`-as-missing parity, numeric `1 == 1.0`
+  in-memory matching, and safe PostgreSQL `jsonb_typeof` numeric sorting
+  (`seder-0ky.4`); and exercised `fail_apply_migration` (`fi06`), upgraded
+  `guarantees_matrix.rs` (`g02`, `g04`, `g07`, `g14`), and tightened scope
+  boundaries in `guarantees.md` (`seder-0ky.5`).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 

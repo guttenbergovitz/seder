@@ -892,4 +892,245 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
         }
         Ok(claims)
     }
+
+    async fn verify_store_snapshot(&self) -> StorageResult<crate::StoreVerificationSnapshot> {
+        let mut client = self.pool.get().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+
+        let record_types: Vec<String> = tx
+            .query(
+                "SELECT DISTINCT type FROM records WHERE deleted_at IS NULL ORDER BY type",
+                &[],
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+
+        let mut live_records = Vec::new();
+        for row in tx
+            .query(
+                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by
+                 FROM records WHERE deleted_at IS NULL ORDER BY type, id",
+                &[],
+            )
+            .await?
+        {
+            let data_str: String = row.get(2);
+            live_records.push(Record {
+                id: row.get(0),
+                record_type: row.get(1),
+                data: serde_json::from_str(&data_str)?,
+                created_at: row.get(3),
+                updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
+                created_by: row.get(8),
+            });
+        }
+
+        let mut published_records = Vec::new();
+        for row in tx
+            .query(
+                "SELECT r.id, r.type, v.data, r.created_at, r.updated_at, r.locale, r.base_id, v.revision, r.created_by
+                 FROM records r
+                 JOIN record_revisions v ON v.record_id = r.id AND v.revision = r.published_revision
+                 WHERE r.deleted_at IS NULL AND r.published_revision IS NOT NULL
+                 ORDER BY r.type, r.id",
+                &[],
+            )
+            .await?
+        {
+            let data_str: String = row.get(2);
+            published_records.push(Record {
+                id: row.get(0),
+                record_type: row.get(1),
+                data: serde_json::from_str(&data_str)?,
+                created_at: row.get(3),
+                updated_at: row.get(4),
+                locale: row.get(5),
+                base_id: row.get(6),
+                revision: i64::from(row.get::<_, i32>(7)),
+                created_by: row.get(8),
+            });
+        }
+
+        let published_missing_revision_ids: Vec<(String, String)> = tx
+            .query(
+                "SELECT r.id, r.type FROM records r
+                 WHERE r.deleted_at IS NULL AND r.published_revision IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM record_revisions v
+                       WHERE v.record_id = r.id AND v.revision = r.published_revision
+                   )
+                 ORDER BY r.type, r.id",
+                &[],
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+
+        let mut trashed_records = Vec::new();
+        for row in tx
+            .query(
+                "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by, deleted_at, deleted_by
+                 FROM records WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id",
+                &[],
+            )
+            .await?
+        {
+            trashed_records.push(trashed_from_row(&row)?);
+        }
+
+        let mut translations: HashMap<String, Vec<RecordTranslation>> = HashMap::new();
+        for row in tx
+            .query(
+                "SELECT record_id, locale, data, revision, published_revision, published_data, updated_at
+                 FROM record_translations ORDER BY record_id, locale",
+                &[],
+            )
+            .await?
+        {
+            let record_id: String = row.get(0);
+            let data_str: String = row.get(2);
+            let pub_data_str: Option<String> = row.get(5);
+            let tr = RecordTranslation {
+                record_id: record_id.clone(),
+                locale: row.get(1),
+                data: serde_json::from_str(&data_str)?,
+                revision: row.get(3),
+                published_revision: row.get(4),
+                published_data: pub_data_str
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
+                updated_at: row.get(6),
+            };
+            translations.entry(record_id).or_default().push(tr);
+        }
+
+        let mut slug_claims = Vec::new();
+        for row in tx
+            .query(
+                "SELECT record_type, scope, locale, field, value, source, record_id
+                 FROM slug_claims
+                 ORDER BY record_type, scope, locale, field, value, source, record_id",
+                &[],
+            )
+            .await?
+        {
+            let scope_str: String = row.get(1);
+            let source_str: String = row.get(5);
+            let scope = crate::ClaimScope::parse(&scope_str)
+                .ok_or_else(|| format!("unknown slug claim scope '{scope_str}'"))?;
+            let source = crate::ClaimSource::parse(&source_str)
+                .ok_or_else(|| format!("unknown slug claim source '{source_str}'"))?;
+            slug_claims.push(crate::StoredSlugClaim {
+                record_type: row.get(0),
+                scope,
+                locale: row.get(2),
+                field: row.get(3),
+                value: row.get(4),
+                source,
+                record_id: row.get(6),
+            });
+        }
+
+        let mut slug_claim_owner_anomalies = Vec::new();
+        for row in tx
+            .query(
+                "SELECT o.record_type, o.scope, o.locale, o.field, o.value, o.record_id
+                 FROM slug_claim_owners o
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM slug_claims c
+                     WHERE c.record_type = o.record_type AND c.scope = o.scope
+                       AND c.locale = o.locale AND c.field = o.field
+                       AND c.value = o.value AND c.record_id = o.record_id
+                 )",
+                &[],
+            )
+            .await?
+        {
+            let rt: String = row.get(0);
+            let scope: String = row.get(1);
+            let locale: String = row.get(2);
+            let field: String = row.get(3);
+            let value: String = row.get(4);
+            let rid: String = row.get(5);
+            slug_claim_owner_anomalies.push(format!(
+                "orphaned slug_claim_owners row for {rt} ({scope}, locale='{locale}', {field}='{value}', record='{rid}')"
+            ));
+        }
+        for row in tx
+            .query(
+                "SELECT c.record_type, c.scope, c.locale, c.field, c.value, c.record_id
+                 FROM slug_claims c
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM slug_claim_owners o
+                     WHERE o.record_type = c.record_type AND o.scope = c.scope
+                       AND o.locale = c.locale AND o.field = c.field
+                       AND o.value = c.value AND o.record_id = c.record_id
+                 )",
+                &[],
+            )
+            .await?
+        {
+            let rt: String = row.get(0);
+            let scope: String = row.get(1);
+            let locale: String = row.get(2);
+            let field: String = row.get(3);
+            let value: String = row.get(4);
+            let rid: String = row.get(5);
+            slug_claim_owner_anomalies.push(format!(
+                "missing or mismatched slug_claim_owners entry for {rt} ({scope}, locale='{locale}', {field}='{value}', record='{rid}')"
+            ));
+        }
+
+        let mut search_entries = Vec::new();
+        for row in tx
+            .query(
+                "SELECT record_id, record_type, scope, locale, title, body
+                 FROM records_search
+                 ORDER BY record_id, scope, locale",
+                &[],
+            )
+            .await?
+        {
+            let scope_str: String = row.get(2);
+            let scope = match scope_str.as_str() {
+                "draft" => crate::SearchScope::Draft,
+                "published" => crate::SearchScope::Published,
+                other => return Err(format!("unknown search scope '{other}'").into()),
+            };
+            search_entries.push(crate::StoredSearchEntry {
+                record_id: row.get(0),
+                record_type: row.get(1),
+                scope,
+                locale: row.get(3),
+                title: row.get(4),
+                body: row.get(5),
+            });
+        }
+
+        tx.commit().await?;
+        Ok(crate::StoreVerificationSnapshot {
+            record_types,
+            live_records,
+            published_records,
+            published_missing_revision_ids,
+            trashed_records,
+            translations,
+            slug_claims,
+            slug_claim_owner_anomalies,
+            search_entries,
+            storage_integrity_errors: Vec::new(),
+        })
+    }
 }

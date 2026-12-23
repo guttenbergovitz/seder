@@ -109,10 +109,76 @@ impl Predicate {
     pub(crate) fn matches(&self, data: &Value) -> bool {
         let actual = data.get(&self.field);
         match self.operator {
-            Operator::Equal => actual == Some(&self.value),
+            Operator::Equal => json_field_matches(actual, &self.value),
             Operator::Contains => actual
                 .and_then(Value::as_array)
-                .is_some_and(|values| values.contains(&self.value)),
+                .is_some_and(|values| values.iter().any(|item| json_scalar_eq(item, &self.value))),
         }
     }
+}
+
+/// Compares an optional JSON field value against an expected filter scalar.
+///
+/// Treats explicit JSON `null` identically to a missing field, and compares JSON numbers
+/// numerically (`1 == 1.0`) to match SQLite and PostgreSQL pushdown semantics.
+pub(crate) fn json_field_matches(actual: Option<&Value>, expected: &Value) -> bool {
+    if expected.is_null() {
+        return actual.is_none_or(Value::is_null);
+    }
+    actual
+        .filter(|value| !value.is_null())
+        .is_some_and(|value| json_scalar_eq(value, expected))
+}
+
+/// Scalar equality where JSON numbers compare numerically (`1 == 1.0`).
+pub(crate) fn json_scalar_eq(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Number(left), Value::Number(right)) => json_numbers_equal(left, right),
+        _ => actual == expected,
+    }
+}
+
+fn json_numbers_equal(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.as_u64(), right.as_u64()) {
+        return a == b;
+    }
+    if let (Some(int), Some(float)) = (left.as_i64(), right.as_f64()) {
+        return i64_equals_f64(int, float);
+    }
+    if let (Some(float), Some(int)) = (left.as_f64(), right.as_i64()) {
+        return i64_equals_f64(int, float);
+    }
+    if let (Some(uint), Some(float)) = (left.as_u64(), right.as_f64()) {
+        return u64_equals_f64(uint, float);
+    }
+    if let (Some(float), Some(uint)) = (left.as_f64(), right.as_u64()) {
+        return u64_equals_f64(uint, float);
+    }
+    left.as_f64()
+        .zip(right.as_f64())
+        .is_some_and(|(a, b)| a == b)
+}
+
+fn i64_equals_f64(int: i64, float: f64) -> bool {
+    if !float.is_finite() || float.fract() != 0.0 {
+        return false;
+    }
+    if float < (i64::MIN as f64) || float >= -(i64::MIN as f64) {
+        return false;
+    }
+    (float as i64) == int
+}
+
+fn u64_equals_f64(uint: u64, float: f64) -> bool {
+    if !float.is_finite()
+        || float.fract() != 0.0
+        || float < 0.0
+        || float >= 18_446_744_073_709_551_616.0
+    {
+        return false;
+    }
+    (float as u64) == uint
 }

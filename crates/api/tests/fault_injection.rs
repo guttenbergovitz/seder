@@ -954,6 +954,10 @@ impl MigrationAndMetaRepository for FaultyRepository {
     async fn list_slug_claims(&self) -> StorageResult<Vec<StoredSlugClaim>> {
         self.inner.list_slug_claims().await
     }
+
+    async fn verify_store_snapshot(&self) -> StorageResult<storage::StoreVerificationSnapshot> {
+        self.inner.verify_store_snapshot().await
+    }
 }
 
 fn test_schema_yaml() -> &'static str {
@@ -1563,6 +1567,114 @@ async fn fi05_concurrent_manifest_snapshots_stay_consistent_under_parallel_publi
     assert!(
         report.is_ok(),
         "store must verify clean after concurrency test: {:?}",
+        report.issues
+    );
+    Ok(())
+}
+
+/// FI-06: An injected storage failure during `apply_migration` (`fail_apply_migration`)
+/// leaves records, slug claims, full-text search, and `schema_migrations` completely
+/// untouched, and a subsequent retry after recovery commits cleanly and passes `verify_store()`.
+#[tokio::test]
+async fn fi06_injected_migration_storage_fault_preserves_store_consistency_and_allows_retry() -> Res
+{
+    let registry = Arc::new(Registry::from_yaml(test_schema_yaml())?);
+    let inner: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await?);
+    let (faulty, switches) = FaultyRepository::new(Arc::clone(&inner));
+    let service = ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&faulty) as Arc<dyn Repository>,
+    );
+
+    let rec = service
+        .create_draft(
+            "articles",
+            json!({ "title": "Before Fault", "slug": "before-fault", "body": "beforetoken" }),
+        )
+        .await?;
+    assert!(service.publish(&rec.id).await?);
+
+    let migration = AppliedMigration {
+        id: "0001_fault_retry".into(),
+        checksum: "sha256:faultretry".into(),
+        applied_at: "1700000400".into(),
+    };
+    let migrated_data =
+        json!({ "title": "After Retry", "slug": "after-retry", "body": "aftertoken" });
+    let mut migrated_record = rec.clone();
+    migrated_record.data = migrated_data.clone();
+    let migrated_search = application::expected_search_entries_for_record(
+        &registry,
+        &migrated_record,
+        Some(&migrated_record),
+        &[],
+    );
+    let rewrites = vec![
+        MigrationRewrite::Record {
+            id: rec.id.clone(),
+            expected_revision: rec.revision,
+            expected_published: Some(rec.revision),
+            draft: migrated_data.clone(),
+            published: Some(migrated_data.clone()),
+            draft_references: Vec::new(),
+            published_references: Vec::new(),
+            draft_claims: application::extract_slug_claims(
+                &registry,
+                "articles",
+                &migrated_data,
+                ClaimScope::Record,
+                ClaimSource::Draft,
+                rec.locale.as_deref(),
+            ),
+            published_claims: application::extract_slug_claims(
+                &registry,
+                "articles",
+                &migrated_data,
+                ClaimScope::Record,
+                ClaimSource::Published,
+                rec.locale.as_deref(),
+            ),
+        },
+        MigrationRewrite::ReplaceSearch {
+            record_id: rec.id.clone(),
+            entries: migrated_search,
+        },
+    ];
+
+    assert!(faulty.acquire_migration_lock("runner-fi", 600, 100).await?);
+    switches.fail_apply_migration.store(true, Ordering::SeqCst);
+    let err = faulty
+        .apply_migration(&migration, &rewrites, Some("runner-fi"))
+        .await;
+    assert!(
+        matches!(err, Err(StorageError::Backend(_))),
+        "expected injected Backend fault, got {err:?}"
+    );
+    assert!(inner.list_applied_migrations().await?.is_empty());
+    assert_eq!(
+        inner.read(&rec.id).await?.ok_or("missing record")?.data["slug"],
+        "before-fault"
+    );
+    assert!(service.verify_store().await?.is_ok());
+
+    // Clear the fault and retry: the migration must commit cleanly and pass verification.
+    switches.fail_apply_migration.store(false, Ordering::SeqCst);
+    assert!(
+        faulty
+            .apply_migration(&migration, &rewrites, Some("runner-fi"))
+            .await?
+    );
+    faulty.release_migration_lock("runner-fi").await?;
+
+    assert_eq!(inner.list_applied_migrations().await?.len(), 1);
+    assert_eq!(
+        inner.read(&rec.id).await?.ok_or("missing record")?.data["slug"],
+        "after-retry"
+    );
+    let report = service.verify_store().await?;
+    assert!(
+        report.is_ok(),
+        "store must verify clean after recovered migration: {:?}",
         report.issues
     );
     Ok(())

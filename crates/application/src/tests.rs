@@ -1685,7 +1685,7 @@ async fn a_decision_is_refused_when_the_review_already_moved_on() {
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, Arc::clone(&repository));
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
     let draft = service
         .create_draft("articles", json!({"title": "Hello"}))
         .await
@@ -1766,7 +1766,7 @@ async fn queued_webhook_is_signed_and_marked_delivered_once_the_receiver_answers
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, Arc::clone(&repository));
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
     let draft = service
         .create_draft("articles", json!({"title": "Hello"}))
         .await
@@ -1980,7 +1980,7 @@ async fn webhook_payloads_leave_out_fields_hidden_from_the_public() {
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, Arc::clone(&repository));
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
     let draft = service
         .create_draft(
             "articles",
@@ -2018,7 +2018,7 @@ async fn an_unreachable_receiver_is_retried_with_backoff_and_survives_restart() 
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, Arc::clone(&repository));
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
     let draft = service
         .create_draft("articles", json!({"title": "Hello"}))
         .await
@@ -3496,7 +3496,7 @@ collections:
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, Arc::clone(&repository));
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
     // Ids sort by value, and the record list is ordered by id: this one sorts last.
     let taken = service
         .create_draft_with_id(
@@ -3562,7 +3562,7 @@ async fn refused_publish_stores_no_webhook_delivery() {
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, Arc::clone(&repository));
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
     let draft = service
         .create_draft("articles", json!({"title": "First"}))
         .await
@@ -3622,7 +3622,7 @@ async fn picker_options_reach_records_beyond_ten_thousand() {
             .await
             .unwrap(),
     );
-    let service = ContentService::new(registry, Arc::clone(&repository));
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
     for n in 0..10_005 {
         repository
             .create(&storage::CreateRecord {
@@ -4796,5 +4796,346 @@ collections:
                 && i.message.contains("missing")),
         "expected missing search issue, got {:?}",
         report.issues
+    );
+}
+
+#[tokio::test]
+async fn reindex_search_purges_orphaned_search_rows_so_verify_passes() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+      slug:
+        type: slug
+        required: true
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
+
+    let article = service
+        .create_draft("articles", json!({ "title": "Live", "slug": "live" }))
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+
+    // Inject an orphaned search row for a nonexistent record.
+    repository
+        .upsert_search_document(
+            "ghost-orphan",
+            "articles",
+            SearchScope::Draft,
+            "",
+            "Ghost",
+            "Ghost",
+        )
+        .await
+        .unwrap();
+
+    let before = service.verify_store().await.unwrap();
+    assert!(!before.is_ok());
+    assert!(before
+        .issues_in(VerificationCategory::Search)
+        .iter()
+        .any(|i| i.record_id.as_deref() == Some("ghost-orphan") && i.message.contains("orphaned")));
+
+    service.reindex_search().await.unwrap();
+
+    let after = service.verify_store().await.unwrap();
+    assert!(
+        after.is_ok(),
+        "verify_store must pass after reindex_search purges orphaned rows: {:?}",
+        after.issues
+    );
+}
+
+#[tokio::test]
+async fn search_page_preserves_deterministic_tiebreak_and_accurate_has_next_after_filtering() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title:
+        type: text
+        required: true
+      body:
+        type: text
+        searchable: true
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
+
+    // Create 60 identical-rank published articles (beyond the old 50-row search clamp).
+    let mut ids = Vec::new();
+    for _ in 0..60 {
+        let rec = service
+            .create_draft(
+                "articles",
+                json!({ "title": "Identical Rank", "body": "uniformsearchtoken" }),
+            )
+            .await
+            .unwrap();
+        assert!(service.publish(&rec.id).await.unwrap());
+        ids.push(rec.id);
+    }
+    ids.sort();
+
+    // Inject 3 orphaned search entries that sort before real UUIDs and must be filtered out
+    // without causing short pages or a false `has_next: false`.
+    for ghost in ["000-ghost-1", "000-ghost-2", "000-ghost-3"] {
+        repository
+            .upsert_search_document(
+                ghost,
+                "articles",
+                SearchScope::Published,
+                "",
+                "Identical Rank",
+                "uniformsearchtoken",
+            )
+            .await
+            .unwrap();
+    }
+
+    let p0 = service
+        .search_page(
+            "uniformsearchtoken",
+            Some("articles"),
+            None,
+            SearchScope::Published,
+            false,
+            2,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p0.results.len(), 2);
+    assert!(p0.has_next, "has_next must stay true after skipping ghosts");
+    assert_eq!(
+        p0.results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec![ids[0].as_str(), ids[1].as_str()]
+    );
+
+    let p_deep = service
+        .search_page(
+            "uniformsearchtoken",
+            Some("articles"),
+            None,
+            SearchScope::Published,
+            false,
+            5,
+            52,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_deep.results.len(), 5, "offset > 50 must not be truncated");
+    assert!(p_deep.has_next, "3 items remain after offset 52 + limit 5");
+    assert_eq!(
+        p_deep
+            .results
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        ids[52..57].iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    let p_last = service
+        .search_page(
+            "uniformsearchtoken",
+            Some("articles"),
+            None,
+            SearchScope::Published,
+            false,
+            5,
+            57,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_last.results.len(), 3);
+    assert!(!p_last.has_next);
+}
+
+#[tokio::test]
+async fn pushdown_and_in_memory_match_on_null_fields_and_numeric_equality() {
+    use crate::query::{Direction, Operator, Predicate, PublishedQuery, Sort};
+
+    let yaml = r#"
+collections:
+  items:
+    name: Items
+    singular_name: Item
+    fields:
+      title: { type: text, required: true }
+      score: { type: number }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, Arc::clone(&repository) as Arc<dyn Repository>);
+
+    let int_one = service
+        .create_draft("items", json!({ "title": "Int One", "score": 1 }))
+        .await
+        .unwrap();
+    let float_one = service
+        .create_draft("items", json!({ "title": "Float One", "score": 1.0 }))
+        .await
+        .unwrap();
+    let explicit_null = service
+        .create_draft("items", json!({ "title": "Null Score", "score": null }))
+        .await
+        .unwrap();
+    let missing = service
+        .create_draft("items", json!({ "title": "Missing Score" }))
+        .await
+        .unwrap();
+    for id in [&int_one.id, &float_one.id, &explicit_null.id, &missing.id] {
+        assert!(service.publish(id).await.unwrap());
+    }
+
+    // 1. Numeric equality: `1 == 1.0` on both pushed-down and in-memory paths.
+    for target in [json!(1), json!(1.0)] {
+        let predicate = [Predicate {
+            field: "score".into(),
+            operator: Operator::Equal,
+            value: target,
+        }];
+        let pushed: Vec<String> = service
+            .query_published_with(
+                "items",
+                PublishedQuery {
+                    legacy_filter: None,
+                    predicates: &predicate,
+                    locale: None,
+                    references_id: None,
+                    sort: None,
+                    limit: 10,
+                    offset: 0,
+                },
+                true,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record.id)
+            .collect();
+        let mem: Vec<String> = service
+            .query_published_with(
+                "items",
+                PublishedQuery {
+                    legacy_filter: None,
+                    predicates: &predicate,
+                    locale: None,
+                    references_id: None,
+                    sort: None,
+                    limit: 10,
+                    offset: 0,
+                },
+                false,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record.id)
+            .collect();
+        assert_eq!(pushed.len(), 2, "both 1 and 1.0 must match");
+        assert_eq!(pushed, mem, "pushdown and in-memory must agree on 1 == 1.0");
+    }
+
+    // 2. Sorting with explicit `null` vs missing field must agree between pushdown and in-memory.
+    for direction in [Direction::Ascending, Direction::Descending] {
+        let pushed: Vec<String> = service
+            .query_published_with(
+                "items",
+                PublishedQuery {
+                    legacy_filter: None,
+                    predicates: &[],
+                    locale: None,
+                    references_id: None,
+                    sort: Some(Sort {
+                        field: "score",
+                        direction,
+                    }),
+                    limit: 10,
+                    offset: 0,
+                },
+                true,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record.id)
+            .collect();
+        let mem: Vec<String> = service
+            .query_published_with(
+                "items",
+                PublishedQuery {
+                    legacy_filter: None,
+                    predicates: &[],
+                    locale: None,
+                    references_id: None,
+                    sort: Some(Sort {
+                        field: "score",
+                        direction,
+                    }),
+                    limit: 10,
+                    offset: 0,
+                },
+                false,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record.id)
+            .collect();
+        assert_eq!(
+            pushed, mem,
+            "pushdown and in-memory must sort null identically to missing"
+        );
+    }
+
+    // 3. Filtering on `{"score": null}` treats missing fields identically to explicit `null`.
+    let null_filter = json!({ "score": null });
+    let null_rows: Vec<String> = service
+        .query_published_with(
+            "items",
+            PublishedQuery {
+                legacy_filter: Some(&null_filter),
+                predicates: &[],
+                locale: None,
+                references_id: None,
+                sort: None,
+                limit: 10,
+                offset: 0,
+            },
+            false,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.record.id)
+        .collect();
+    assert_eq!(
+        null_rows.len(),
+        2,
+        "null filter must match both explicit null and missing field"
     );
 }

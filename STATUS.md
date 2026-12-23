@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-23
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, Guarantee Drift Remediation Wave 1, Structural Hygiene Wave 2, Fencing / Fault-Injection Wave 3, and Phase 0 & Promotion Integrity Wave 4)
+**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, Guarantee Drift Remediation Wave 1, Structural Hygiene Wave 2, Fencing / Fault-Injection Wave 3, Phase 0 & Promotion Integrity Wave 4, and Migrate / Verify / CLI / Search Pushdown Hardening Wave 5)
 
 ## Verified implementation
 
@@ -122,9 +122,9 @@ component catalogue (`/design-system`).
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (568 passing tests across the workspace, 48 ignored
+  `cargo test --workspace --locked` (575 passing tests across the workspace, 49 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
-  0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 44 passing
+  0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 45 passing
   tests). The Playwright suite was not run for this backend/API-only wave.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
@@ -144,7 +144,7 @@ component catalogue (`/design-system`).
   media & inline drawers, localisation, navigation & icon rail, root welcome
   page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
   `/design-system` catalogue across light and dark themes.
-- **PostgreSQL integration tests:** 44 PostgreSQL tests in `crates/storage`
+- **PostgreSQL integration tests:** 45 PostgreSQL tests in `crates/storage`
   (`TEST_POSTGRES=1 cargo test -p storage --locked -- --ignored --test-threads=1`) run
   automatically against a live `postgres:16-alpine` service container in GitHub
   Actions (`.github/workflows/ci.yml`), while remaining `#[ignore]` for offline
