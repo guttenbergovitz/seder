@@ -20,6 +20,7 @@ mod metrics;
 mod migrate;
 mod oidc;
 mod preview_token;
+mod pull;
 mod rest;
 mod roles_cli;
 mod schema_change;
@@ -40,6 +41,7 @@ const SUBCOMMANDS: &[&str] = &[
     "schema-plan",
     "verify",
     "content",
+    "pull",
     "codegen",
     "backup",
     "restore",
@@ -361,7 +363,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run] [--backup <path>]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder verify [--json]             Verify stored records, slugs, relations, media and search index\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder codegen ts|openapi|json-schema|config-schema|graphql  Generate types, OpenAPI 3.1, JSON Schema 2020-12, or GraphQL SDL\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder restore <backup.db> [--force] Restore a verified backup over DATABASE_URL (stop the server first)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run] [--backup <path>]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder verify [--json]             Verify stored records, slugs, relations, media and search index\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder pull --url <url> --target zola|hugo --out <dir>  Incrementally sync published content to Zola or Hugo Markdown files\n  seder codegen ts|openapi|json-schema|config-schema|graphql  Generate types, OpenAPI 3.1, JSON Schema 2020-12, or GraphQL SDL\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder restore <backup.db> [--force] Restore a verified backup over DATABASE_URL (stop the server first)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -378,6 +380,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         }
         Some("codegen") => {
             codegen::run_cli(&args)?;
+            return Ok(());
+        }
+        Some("pull") => {
+            pull::run_cli(&args).await?;
             return Ok(());
         }
         Some("restore") => {

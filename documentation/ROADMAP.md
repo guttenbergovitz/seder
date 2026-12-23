@@ -346,6 +346,16 @@ are implemented.
   `METRICS_BEARER_TOKEN`, `METRICS_BIND`), worker instrumentation (webhooks,
   scheduler, search, idempotency replays), opt-in OTLP/HTTP OpenTelemetry
   trace and metric export over `rustls` + `ring`, and graceful shutdown flushing.
+- **Implemented (API Standards Hardening — `seder-77m`, `v0.56.0`):**
+  RFC 8288 `Link` headers (`rel="first"`, `rel="prev"`, `rel="next"`, and
+  `rel="describedby"` on `/api/v1/manifest`), OpenAPI 3.1.0 `jsonSchemaDialect`,
+  structural OpenAPI + live REST `jsonschema` validation, GraphQL SDL parser
+  verification, and CI `tsc --strict` verification of `seder codegen ts`.
+- **Implemented (Native SSG Integrations — [ADR 0097](adr/0097-native-ssg-integrations-and-incremental-pull.md), `seder-dof`):**
+  HTTP-only incremental `seder pull --target zola|hugo` (`304` ETag,
+  `content_hash` diffs, `references` invalidation, atomic writes, tracked-only
+  cleanup) and zero-dependency strict TypeScript Astro 5+ Content Layer loader
+  (`integrations/astro/`) with CI type-checking and tests.
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 

@@ -141,6 +141,34 @@ A record or translation marked `published: false` in the bundle is withdrawn fro
 keeps the ID it had in the export; a repeated or non-portable ID is refused. A file larger than
 16 MiB is refused. See [Environment promotion](@/developer-guide/promotion.md).
 
+## `seder pull`
+
+```sh
+seder pull --url https://cms.example.org --target zola --out ./content
+seder pull --url https://cms.example.org --target hugo --type articles --expand author --out ./content
+seder pull --url http://127.0.0.1:3000 --target zola --out ./content --dry-run --json
+```
+
+Incrementally pulls published records from a running Seder instance over HTTP (no
+database access required) using `GET /api/v1/manifest`, `If-None-Match` (`304 Not
+Modified`), per-record `content_hash` diffs, and outbound `references` invalidation
+(ADR 0097).
+
+| Flag | Purpose |
+| --- | --- |
+| `--url <url>` | **Required.** Base URL (`https://`, or `http://` for loopback hosts only). |
+| `--target zola\|hugo` | **Required.** Frontmatter and directory format (`+++` TOML for Zola; `---` YAML for Hugo). |
+| `--out <dir>` | **Required.** Destination content directory. |
+| `--state <file>` | Sync state file (default `<out>/.seder-sync.json`). |
+| `--type <key>` | Sync only one content type (manifest still tracks cross-type `references`). |
+| `--locale <code>` | Pull a specific locale. |
+| `--expand <fields>` | Comma-separated relation fields to expand (requires `--type`). |
+| `--token <bearer>` | Optional API bearer token (or set `SEDER_TOKEN`). |
+| `--dry-run` | Compute fetches and removals without writing files or state. |
+| `--json` | Emit a machine-readable JSON summary to `stdout`. |
+
+See [Static site generators](@/developer-guide/ssg-integrations.md).
+
 ## `seder codegen`
 
 ```sh

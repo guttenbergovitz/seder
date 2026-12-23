@@ -1,0 +1,20 @@
+{
+  "name": "@seder-cms/astro-loader",
+  "version": "0.1.0",
+  "description": "Incremental Astro 5+ Content Layer loader for Seder CMS using /api/v1/manifest, ETag 304, content_hash diffs, and reference-graph invalidation.",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "../../crates/api/frontend/node_modules/.bin/tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/loader.test.ts"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}
