@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-12-23
+
 ### Added
 
 - RFC 8288 (`Link` HTTP header) compliance across REST pagination (`rel="first"`, `rel="prev"`, `rel="next"` preserving non-pagination query parameters on `GET /api/v1/content/{type}`, `GET /api/v1/search`, and `GET /api/v1/audit`) and schema discovery (`rel="describedby"` pointing to `/api/v1/schema.json` on `GET /api/v1/manifest`, `seder-77m`).

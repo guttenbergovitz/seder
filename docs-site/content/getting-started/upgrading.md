@@ -107,6 +107,19 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.56.0
+
+Minor release strengthening HTTP and API specification compliance without breaking
+existing clients:
+
+- **RFC 8288 `Link` headers:** paginated REST responses (`GET /api/v1/content/{type}`,
+  `GET /api/v1/search`, `GET /api/v1/audit`) now emit additive `Link` headers
+  (`rel="first"`, `rel="prev"`, `rel="next"`) when multiple pages exist, and
+  `GET /api/v1/manifest` emits `Link: </api/v1/schema.json>; rel="describedby"; type="application/schema+json"`.
+- **OpenAPI 3.1.0 & codegen verification:** `GET /api/v1/openapi.json` now declares
+  `jsonSchemaDialect` (Draft 2020-12) and typed `SederSearchResponse`/`SederAuditListResponse`
+  schemas, verified in CI against live REST responses and strict TypeScript (`tsc --strict --exactOptionalPropertyTypes`).
+
 ## Upgrading to 0.55.0
 
 Minor release adding production observability and OpenTelemetry support (ADR 0096).

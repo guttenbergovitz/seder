@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-23
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.55.0
+**Release:** 0.56.0
 
 ## Verified implementation
 
@@ -131,7 +131,7 @@ component catalogue (`/design-system`).
   zero `openssl-sys`/`aws-lc-sys`), and graceful `SIGINT`/`SIGTERM` telemetry
   flushing.
 
-## Verification baseline (`v0.55.0` + API Standards)
+## Verification baseline (`v0.56.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
