@@ -130,17 +130,23 @@ component catalogue (`/design-system`).
   OpenTelemetry trace and metric export over pure-Rust TLS (`rustls` + `ring`,
   zero `openssl-sys`/`aws-lc-sys`), and graceful `SIGINT`/`SIGTERM` telemetry
   flushing.
+- **Native SSG integrations (ADR 0097):** HTTP-only incremental `seder pull`
+  for Zola (`+++` TOML) and Hugo (`---` YAML) using `/api/v1/manifest`,
+  `304 Not Modified`, `content_hash` diffs, and `references` cascade
+  invalidation, plus the zero-dependency strict TypeScript Astro 5+ Content
+  Layer loader (`integrations/astro/`).
 
-## Verification baseline (`v0.56.0`)
+## Verification baseline (`v0.56.0` + ADR 0097)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (609 passing tests across the workspace, 52 ignored
-  live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 36 pages,
+  `cargo test --workspace --locked` (611 passing tests across the workspace, 52 ignored
+  live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 37 pages,
   0 orphans). Verified locally on macOS with live PostgreSQL (47 `storage` + 1 `application`
   pushdown + 1 `api` `seder verify --json` = 49 passing PostgreSQL tests), Chromium
-  Playwright (40 passing browser tests), and `tsc --strict --exactOptionalPropertyTypes`
-  verification of `seder codegen ts` output.
+  Playwright (40 passing browser tests), `tsc --strict --exactOptionalPropertyTypes`
+  verification of `seder codegen ts` output, and `@seder-cms/astro-loader` strict
+  TypeScript + `node --test` checks.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
   `#[allow]` remains. `task lint:ratchet` reports `missing_docs` and pedantic debt (beads
