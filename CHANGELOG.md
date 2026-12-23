@@ -19,6 +19,8 @@ to the product contract.
 - REST `Idempotency-Key` support (persisted in `idempotency_keys` on SQLite and PostgreSQL, ADR 0094) for `POST /api/v1/content/{type}`, `POST .../publish`, and `POST .../unpublish` with `Idempotency-Replayed: true` on exact replay and `409 Conflict` (`idempotency_conflict`) on mismatched payload; publishing an already-live revision is also idempotent without duplicating webhooks or audit entries.
 - Paginated GraphQL queries `listDocumentsPage` (`DocumentPage { items, hasNext }`) and `searchDocumentsPage` (`SearchDocumentPage { items, hasNext }`), plus stable `extensions.code` values (`BAD_USER_INPUT`, `UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `INTERNAL_SERVER_ERROR`) on every GraphQL error (ADR 0094).
 - Authorised `GET /api/v1/content/{type}?draft=true` draft listing with `TypePolicy` enforcement, `expand` support on draft reads, and `400 Bad Request` rejection of unknown query parameters or `expand` with Markdown responses.
+- Standalone **JSON Schema Draft 2020-12** generation (`seder codegen json-schema` and live `GET /api/v1/schema.json` with `application/schema+json` and `304` ETag), `contenttypes.yaml` editor schema (`seder codegen config-schema`), and offline deterministic **GraphQL SDL** export (`seder codegen graphql`) (ADR 0095).
+- Incremental SSG build manifest endpoint (`GET /api/v1/manifest`, optional `?type=` and `?locale=`) returning `schema_version`, per-record public `content_hash`, `revision`, and outbound `references` with strong body-hash `ETag` and `304 Not Modified` for Hugo, Zola, Astro, and custom consumers (ADR 0095).
 
 ### Changed
 

@@ -1055,7 +1055,7 @@ impl ContentService {
     }
 }
 
-pub(crate) fn primary_slug_field(definition: &RecordType) -> Option<&str> {
+pub fn primary_slug_field(definition: &RecordType) -> Option<&str> {
     definition
         .fields
         .get("slug")

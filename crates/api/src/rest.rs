@@ -20,6 +20,7 @@ mod cache;
 mod expand;
 mod forms;
 mod lifecycle;
+mod manifest;
 mod preview;
 mod records;
 mod review;
@@ -32,6 +33,7 @@ use cache::*;
 use expand::*;
 use forms::*;
 use lifecycle::*;
+use manifest::*;
 use preview::*;
 use records::*;
 use review::*;
@@ -100,6 +102,8 @@ pub fn router() -> Router {
         .route("/search", get(search_published))
         .route("/search/suggest", get(suggest_published))
         .route("/openapi.json", get(get_openapi_spec))
+        .route("/schema.json", get(get_json_schema))
+        .route("/manifest", get(get_manifest))
         .route("/forms/{form_key}", get(get_form_definition))
         .route("/forms/{form_key}/submissions", post(submit_form))
         .route("/audit", get(list_audit_events))

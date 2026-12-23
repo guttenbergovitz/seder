@@ -190,13 +190,13 @@ are implemented.
   (`seder-gri.14`–`.17`); and GraphQL `extensions.code` error codes,
   `listDocumentsPage` / `searchDocumentsPage` (`hasNext`), and batched
   `assets`/`publication` preloading (`seder-gri.7`, `.19`, `.20`).
-- **Planned (API standards & SSG primitives — Wave 2):**
-  - Standalone **JSON Schema Draft 2020-12** generation (`seder codegen json-schema`
-    for records/forms and `contenttypes.yaml` editor validation schema).
-  - Deterministic **GraphQL SDL** export (`seder codegen graphql`) for CI
-    breaking-change diffs and client codegen.
-  - Backend **incremental change/hash manifest primitives** for static site
-    generators (Hugo, Zola, Astro) without maintaining generator-specific plugins.
+- **Implemented (API standards & SSG primitives — Wave 2, [ADR 0095](adr/0095-json-schema-graphql-sdl-and-incremental-manifest.md), `seder-zn7`):**
+  standalone **JSON Schema Draft 2020-12** generation (`seder codegen json-schema`
+  and live `GET /api/v1/schema.json`), `contenttypes.yaml` editor schema
+  (`seder codegen config-schema`), deterministic offline **GraphQL SDL** export
+  (`seder codegen graphql`), and incremental build manifest endpoint
+  (`GET /api/v1/manifest` with `schema_version`, public `content_hash`,
+  outbound `references`, and `304` ETags for Hugo, Zola, and Astro).
 
 Future tasks and priorities are tracked in [Beads](guides/beads.md) (`bd ready`).
 
