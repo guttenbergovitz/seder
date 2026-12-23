@@ -129,6 +129,13 @@ DATABASE_URL=postgres://... seder roles import roles.yaml
 
 Content types in `contenttypes.yaml` may also declare static role lists under `permissions:` (see [Content modelling](@/developer-guide/content-modelling.md#permissions)). When a database-managed role policy exists in **Settings → Roles & permissions**, it governs record scopes (`all` / `own` / `none`) and field rules (`editable` / `readonly` / `hidden`) across all surfaces.
 
+### Role field rule `hidden` vs YAML `hidden_from_public`
+
+| Setting | Where it lives | Who it affects |
+| --- | --- | --- |
+| Field access **`Hidden`** | **Settings → Roles & permissions** (database) | Hides the field from **signed-in users holding that role** across Admin, REST, GraphQL, and MCP. Does not change anonymous public responses on its own. |
+| `permissions.hidden_from_public` | `contenttypes.yaml` (schema) | Strips the field from **anonymous public surfaces** (public REST/GraphQL, published search, `/llms.txt`, webhooks, and published-only exports), while signed-in editors can still view and edit it according to their role. |
+
 {% notice() %}
 The built-in `admin` role always retains unrestricted access across all content types and fields and cannot be deleted or locked out. Custom roles start with deny-by-default permissions until you grant access.
 {% end %}

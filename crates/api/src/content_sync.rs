@@ -304,7 +304,7 @@ fn is_seder_export_file(path: &Path, record_type: &str) -> bool {
         return false;
     };
     match ext.to_ascii_lowercase().as_str() {
-        "yaml" | "yml" => serde_yaml::from_str::<CanonicalRecordFile>(&text)
+        "yaml" | "yml" => schema::parse_yaml::<CanonicalRecordFile>(&text)
             .is_ok_and(|parsed| parsed.record_type == record_type),
         "json" => serde_json::from_str::<CanonicalRecordFile>(&text)
             .is_ok_and(|parsed| parsed.record_type == record_type),
@@ -527,7 +527,7 @@ pub async fn export_dir(
             let dest = type_dir.join(format!("{stem}.{ext}"));
             ensure_no_escaping_symlink(&root_canon, &dest)?;
             let rendered = match format {
-                ExportFormat::Yaml => serde_yaml::to_string(&item.file)?,
+                ExportFormat::Yaml => serde_saphyr::to_string(&item.file)?,
                 ExportFormat::Json => {
                     let mut out = serde_json::to_string_pretty(&item.file)?;
                     out.push('\n');
@@ -702,7 +702,7 @@ pub async fn import_dir_with(
                 .and_then(|e| e.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
             let item: CanonicalRecordFile = if is_json {
-                serde_json::from_str(&raw)
+                schema::parse_json_strict(&raw)
                     .map_err(|error| format!("{}: {error}", path.display()))?
             } else {
                 schema::parse_yaml(&raw).map_err(|error| format!("{}: {error}", path.display()))?

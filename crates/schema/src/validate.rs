@@ -1633,7 +1633,7 @@ collections:
         assert!(super::validate_registry(&registry).is_ok());
         let mut project = registry.clone();
         project.collections.shift_remove(crate::MEDIA_TYPE);
-        let serialized = serde_yaml::to_string(&project).unwrap();
+        let serialized = serde_saphyr::to_string(&project).unwrap();
         assert!(
             super::validate_registry(&crate::Registry::from_yaml(&serialized).unwrap()).is_ok()
         );

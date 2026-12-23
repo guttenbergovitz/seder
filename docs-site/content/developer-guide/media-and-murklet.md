@@ -30,21 +30,24 @@ ignored.
 | TXT | UTF-8 text without control characters other than tab, newline and carriage return | `text/plain` |
 
 Refused: empty files, markup that starts with `<` (apart from SVG), legacy `DOC`, `XLS` and
-`PPT`, and Office packages that contain a macro project (`vbaProject.bin`, in any letter case) or a macro-enabled content type (in any letter case), or that list the same entry name twice.
+`PPT`, and Office packages that contain a macro project (`vbaProject.bin`, in any letter case),
+a macro-enabled content type (in any letter case), embedded OLE or ActiveX objects (`embeddings/`, `activeX/`), external `.rels` targets other than plain web hyperlinks (`attachedTemplate`, `externalLink`, `oleObject`, external images), or duplicate entry names.
 
-Office packages are checked from their index only. Seder reads the list of entries and
-`[Content_Types].xml`, and never extracts the package. Limits on what a package may
-declare:
+Office packages are checked from their ZIP central directory, `[Content_Types].xml`, and `.rels`
+parts only — Seder never extracts the package. Limits on what a package may declare:
 
 - at most 10 000 entries;
 - at most 200 MiB of declared uncompressed data;
 - a compression ratio of at most 100:1 for each entry;
-- no encrypted entries.
+- no encrypted entries;
+- no XML DTD or entity declarations in `[Content_Types].xml` or `.rels`.
 
 These limits are fixed. They are a best estimate, not a measured threshold.
 
 ## Delivery
 
+- **Streaming & caching:** original files are streamed directly from disk in 64 KiB chunks rather than buffered in memory. Responses include strong `ETag` (SHA-256 content hash), `Accept-Ranges: bytes`, `304 Not Modified` on matching `If-None-Match` (without opening the file), and single-range `206 Partial Content` / `416 Range Not Satisfiable` support.
+- **Single-flight crops & cache cap:** concurrent derivative requests sharing a master crop decode the source image once behind a per-key single-flight lock, and a periodic background sweep bounds `originals/_crops/` to `MEDIA_CROP_CACHE_MAX_BYTES` (default 256 MiB).
 - **Images** (including SVG) are served inline. SVG also carries a `sandbox` policy.
 - **Everything else** is served as an attachment, with `sandbox` and `nosniff`, so that
   a browser downloads it and never renders it inside Seder's origin.

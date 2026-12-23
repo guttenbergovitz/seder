@@ -538,6 +538,7 @@ async fn render_role_detail(
                     </div>\
                     <div class='ui-stack u-gap-small'>\
                       <h3>Field-level access</h3>\
+                      <p class='field-note'><strong>Hidden</strong> hides a field from signed-in users with this role across Admin, REST, GraphQL, and MCP. To strip a field from anonymous public APIs, webhooks, and public search instead, list it under <code>permissions.hidden_from_public</code> in <code>contenttypes.yaml</code>.</p>\
                       {fields_table}\
                     </div>\
                     <div class='ui-cluster u-gap-small'>\

@@ -129,6 +129,17 @@ pub struct MediaOriginal {
     pub filename: String,
 }
 
+/// Metadata and local path for streaming a media original without reading the
+/// whole file into memory.
+#[derive(Debug, Clone)]
+pub struct MediaOriginalHandle {
+    pub path: std::path::PathBuf,
+    pub size: u64,
+    pub etag: String,
+    pub kind: MediaKind,
+    pub filename: String,
+}
+
 /// A stored snapshot with effective scalar values and their provenance.
 #[derive(Debug, Clone)]
 pub struct ResolvedRecord {

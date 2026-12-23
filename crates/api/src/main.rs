@@ -679,6 +679,19 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     };
     let mut media_store = application::media::MediaStore::new(media_path, media_max_bytes)
         .with_derivatives(&presets)?;
+    if let Ok(value) = env::var("MEDIA_CROP_CACHE_MAX_BYTES") {
+        let limit = value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| {
+                format!(
+                    "MEDIA_CROP_CACHE_MAX_BYTES must be a positive integer byte limit, got {value:?}"
+                )
+            })?;
+        media_store = media_store.with_crop_cache_max_bytes(limit);
+    }
     if let Some(s3) = application::s3::S3Config::from_env()? {
         media_store = media_store.with_s3(s3);
     }

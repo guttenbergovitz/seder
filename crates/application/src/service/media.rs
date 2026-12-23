@@ -211,4 +211,48 @@ impl ContentService {
             Err(error) => Err(ApplicationError::Storage(StorageError::from(error))),
         }
     }
+
+    /// Metadata and local path for streaming a media original with `ETag` and
+    /// `Range` support without loading the file into memory.
+    pub async fn media_original_handle(
+        &self,
+        id: &str,
+        published_only: bool,
+    ) -> Result<Option<MediaOriginalHandle>, ApplicationError> {
+        let Some(store) = &self.media else {
+            return Ok(None);
+        };
+        let record = if published_only {
+            self.public_record(id).await?
+        } else {
+            self.preview(id).await?
+        };
+        let Some(record) = record.filter(|record| record.record_type == MEDIA_TYPE) else {
+            return Ok(None);
+        };
+        let Some(kind) = record.data["mime"].as_str().and_then(MediaKind::from_mime) else {
+            return Ok(None);
+        };
+        let sha256 = record.data["sha256"].as_str();
+        match store.locate(&record.id, kind, sha256).await {
+            Ok((path, size)) => {
+                let etag = match sha256.filter(|s| !s.is_empty()) {
+                    Some(sha) => format!("\"{sha}\""),
+                    None => format!("\"{}-{}-{size}\"", record.id, record.revision),
+                };
+                Ok(Some(MediaOriginalHandle {
+                    path,
+                    size,
+                    etag,
+                    kind,
+                    filename: record.data["filename"]
+                        .as_str()
+                        .unwrap_or("upload")
+                        .to_string(),
+                }))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ApplicationError::Storage(StorageError::from(error))),
+        }
+    }
 }

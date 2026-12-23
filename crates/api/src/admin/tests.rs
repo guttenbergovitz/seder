@@ -2276,7 +2276,7 @@ fn login_rate_limiter_blocks_after_threshold_and_clears_user_on_success() {
 
 #[tokio::test]
 async fn ready_probe_reports_database_ok() {
-    let registry: Registry = serde_yaml::from_str(
+    let registry: Registry = serde_saphyr::from_str(
             "collections:\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: { type: text, required: true }\n",
         )
         .unwrap();

@@ -95,7 +95,7 @@ impl WebhookTypes {
 }
 
 /// A YAML-configured outbound content lifecycle webhook (ADR 0018).
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookDefinition {
     pub name: String,
@@ -105,6 +105,18 @@ pub struct WebhookDefinition {
     pub types: WebhookTypes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
+}
+
+impl std::fmt::Debug for WebhookDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookDefinition")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("types", &self.types)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Email notification settings for a YAML-defined form (ADR 0010).
@@ -120,7 +132,7 @@ pub struct FormNotify {
 }
 
 /// A YAML-defined public form reusing `schema` field definitions and validation (ADR 0010).
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormDefinition {
     pub name: String,
@@ -147,6 +159,96 @@ pub struct FormDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_roles: Option<Vec<String>>,
     pub fields: FieldMap,
+}
+
+impl std::fmt::Debug for FormDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FormDefinition")
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("submit_label", &self.submit_label)
+            .field("confirmation", &self.confirmation)
+            .field("honeypot", &self.honeypot)
+            .field("notify", &self.notify)
+            .field("webhook_url", &self.webhook_url)
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("retention_days", &self.retention_days)
+            .field("inbox_roles", &self.inbox_roles)
+            .field("fields", &self.fields)
+            .finish()
+    }
+}
+
+/// Deserialises JSON while rejecting duplicate object keys at any nesting depth,
+/// matching Seder's strict YAML parsing semantics (`seder-k9s.15`).
+pub fn parse_json_strict<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
+    struct UniqueJson;
+
+    impl<'de> serde::de::Deserialize<'de> for UniqueJson {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::de::Deserializer<'de>,
+        {
+            struct UniqueVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+                type Value = UniqueJson;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    while seq.next_element::<UniqueJson>()?.is_some() {}
+                    Ok(UniqueJson)
+                }
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key '{key}'"
+                            )));
+                        }
+                        let _ = map.next_value::<UniqueJson>()?;
+                    }
+                    Ok(UniqueJson)
+                }
+            }
+
+            deserializer.deserialize_any(UniqueVisitor)
+        }
+    }
+
+    serde_json::from_str::<UniqueJson>(text).map_err(|error| error.to_string())?;
+    serde_json::from_str::<T>(text).map_err(|error| error.to_string())
 }
 
 /// Key of the built-in media record type (ADR 0049).
@@ -188,10 +290,22 @@ pub fn read_document(path: &std::path::Path) -> std::io::Result<String> {
 /// Parses YAML into `T`, refusing a mapping that repeats a key at any depth. Typed maps
 /// such as collections and fields would otherwise keep only the last of two entries with
 /// the same name, silently.
-pub fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde_yaml::Error> {
+pub fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde_saphyr::Error> {
     check_expansion(text)?;
-    let value: serde_yaml::Value = serde_yaml::from_str(text)?;
-    serde_yaml::from_value(value)
+    serde_saphyr::from_str_with_options(text, yaml_options())
+}
+
+fn yaml_options() -> serde_saphyr::Options {
+    let mut budget = serde_saphyr::Budget::default();
+    budget.max_nodes = MAX_YAML_NODES;
+    budget.max_events = MAX_YAML_NODES.saturating_mul(2);
+    budget.max_total_scalar_bytes = MAX_YAML_EXPANDED_BYTES;
+    budget.max_recorded_anchor_events = MAX_YAML_NODES;
+    budget.max_recorded_anchor_bytes = MAX_YAML_EXPANDED_BYTES;
+    let mut options = serde_saphyr::Options::default();
+    options.budget = Some(budget);
+    options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
+    options
 }
 
 /// Most nodes a document may expand to once its aliases are copied in. A fan-out, such as one
@@ -200,25 +314,24 @@ pub const MAX_YAML_NODES: usize = 2_000_000;
 
 /// Most expanded bytes a YAML document may materialise once aliases are replayed.
 /// Stops small-node-count amplification (a large scalar anchor referenced thousands of times)
-/// before `serde_yaml::from_str` allocates megabytes of cloned strings.
+/// before deserialisation allocates megabytes of cloned strings.
 pub const MAX_YAML_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
-/// Walks the document as serde_yaml replays it, counting both nodes and expanded bytes,
+/// Walks the document as `serde_saphyr` replays it, counting both nodes and expanded bytes,
 /// aliases included. Stops at [`MAX_YAML_NODES`] or [`MAX_YAML_EXPANDED_BYTES`] before
 /// copies are allocated.
-fn check_expansion(text: &str) -> Result<(), serde_yaml::Error> {
+fn check_expansion(text: &str) -> Result<(), serde_saphyr::Error> {
     let seen = std::cell::Cell::new(0usize);
     let bytes = std::cell::Cell::new(0usize);
-    if let Some(document) = serde_yaml::Deserializer::from_str(text).next() {
+    serde_saphyr::with_deserializer_from_str_with_options(text, yaml_options(), |document| {
         serde::de::DeserializeSeed::deserialize(
             NodeBudget {
                 seen: &seen,
                 bytes: &bytes,
             },
             document,
-        )?;
-    }
-    Ok(())
+        )
+    })
 }
 
 struct NodeBudget<'a> {
@@ -405,10 +518,10 @@ pub fn is_valid_folder(folder: &str) -> bool {
 impl Registry {
     /// Parses project YAML and adds the built-in media type, whose key is
     /// reserved.
-    pub fn from_yaml(yaml: &str) -> Result<Self, serde_yaml::Error> {
+    pub fn from_yaml(yaml: &str) -> Result<Self, serde_saphyr::Error> {
         let mut registry: Self = parse_yaml(yaml)?;
         if registry.get_type(MEDIA_TYPE).is_some() {
-            return Err(<serde_yaml::Error as serde::de::Error>::custom(format!(
+            return Err(<serde_saphyr::Error as serde::de::Error>::custom(format!(
                 "record type key '{MEDIA_TYPE}' is reserved for the built-in media library"
             )));
         }
@@ -420,7 +533,7 @@ impl Registry {
                         c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'
                     });
                 if !well_formed {
-                    return Err(<serde_yaml::Error as serde::de::Error>::custom(format!(
+                    return Err(<serde_saphyr::Error as serde::de::Error>::custom(format!(
                         "form '{key}' lists inbox role '{slug}', which is not a valid role slug"
                     )));
                 }
@@ -476,7 +589,7 @@ impl Registry {
         }
         registry.collections.insert(
             MEDIA_TYPE.to_string(),
-            serde_yaml::from_str(MEDIA_DEFINITION)?,
+            serde_saphyr::from_str(MEDIA_DEFINITION)?,
         );
         Ok(registry)
     }
@@ -1388,10 +1501,13 @@ mod yaml_budget_tests {
 
     #[test]
     fn fan_out_is_refused_by_its_expanded_size() {
-        let error = parse_yaml::<serde_yaml::Value>(&fan_out())
+        let error = parse_yaml::<serde_json::Value>(&fan_out())
             .expect_err("a fan-out past the node budget must be refused");
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("nodes"),
+            message.contains("nodes")
+                || message.contains("budget")
+                || message.contains("limit exceeded"),
             "unexpected error: {error}"
         );
     }
@@ -1404,7 +1520,7 @@ mod yaml_budget_tests {
             let copies = vec![format!("*l{}", level - 1); 9].join(", ");
             text.push_str(&format!("l{level}: &l{level} [{copies}]\n"));
         }
-        assert!(parse_yaml::<serde_yaml::Value>(&text).is_err());
+        assert!(parse_yaml::<serde_json::Value>(&text).is_err());
     }
 
     #[test]
@@ -1414,10 +1530,10 @@ mod yaml_budget_tests {
         let big = "a".repeat(16 * 1024);
         let copies = vec!["*big"; 2_500].join(", ");
         let text = format!("big: &big \"{big}\"\nrefs: [{copies}]\n");
-        let error = parse_yaml::<serde_yaml::Value>(&text)
+        let error = parse_yaml::<serde_json::Value>(&text)
             .expect_err("large-scalar alias fan-out must be refused by byte budget");
         assert!(
-            error.to_string().contains("bytes"),
+            error.to_string().contains("bytes") || error.to_string().contains("budget"),
             "expected byte-budget error, got: {error}"
         );
     }
@@ -1425,8 +1541,46 @@ mod yaml_budget_tests {
     #[test]
     fn legal_aliases_and_tags_still_parse() {
         let text = "base: &b [1, 2]\nfirst: *b\nsecond: *b\nnote: !label hello\n";
-        let value: serde_yaml::Value = parse_yaml(text).expect("ordinary aliases parse");
+        let value: serde_json::Value = parse_yaml(text).expect("ordinary aliases parse");
         assert_eq!(value["second"], value["first"]);
-        assert!(parse_yaml::<serde_yaml::Value>(text).is_ok());
+        assert!(parse_yaml::<serde_json::Value>(text).is_ok());
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_debug_and_duplicate_json_keys_are_refused() {
+        let hook = WebhookDefinition {
+            name: "deploy".into(),
+            url: "https://hooks.example.test".into(),
+            events: vec![WebhookEvent::RecordPublished],
+            types: WebhookTypes::default(),
+            secret: Some("super-secret-webhook-key".into()),
+        };
+        let dbg_hook = format!("{hook:?}");
+        assert!(!dbg_hook.contains("super-secret-webhook-key"), "{dbg_hook}");
+        assert!(dbg_hook.contains("[REDACTED]"), "{dbg_hook}");
+
+        let form = FormDefinition {
+            name: "Contact".into(),
+            description: None,
+            submit_label: None,
+            confirmation: None,
+            honeypot: None,
+            notify: None,
+            webhook_url: Some("https://hooks.example.test/form".into()),
+            webhook_secret: Some("super-secret-form-key".into()),
+            retention_days: None,
+            inbox_roles: None,
+            fields: FieldMap::new(),
+        };
+        let dbg_form = format!("{form:?}");
+        assert!(!dbg_form.contains("super-secret-form-key"), "{dbg_form}");
+        assert!(dbg_form.contains("[REDACTED]"), "{dbg_form}");
+
+        // Duplicate JSON keys at top level and nested level are rejected (`seder-k9s.15`).
+        assert!(parse_json_strict::<serde_json::Value>(r#"{"a": 1, "a": 2}"#).is_err());
+        assert!(parse_json_strict::<serde_json::Value>(r#"{"outer": {"x": 1, "x": 2}}"#).is_err());
+        let ok: serde_json::Value =
+            parse_json_strict(r#"{"a": 1, "nested": {"b": [1, {"c": 2}]}}"#).unwrap();
+        assert_eq!(ok["a"], 1);
     }
 }
