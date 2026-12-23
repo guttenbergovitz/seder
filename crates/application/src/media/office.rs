@@ -65,8 +65,15 @@ pub(super) fn inspect_with(bytes: &[u8], limits: Limits) -> Option<&'static str>
     }
 
     let content_types = read_content_types(&mut archive)?;
+    // Refuse DTD/entity declarations in `[Content_Types].xml` and decode XML character
+    // references before checking content types so `macro&#69;nabled` cannot slip past.
+    let raw_lower = content_types.to_ascii_lowercase();
+    if raw_lower.contains("<!doctype") || raw_lower.contains("<!entity") {
+        return None;
+    }
+    let decoded_types = decode_xml_entities(&content_types);
     // Macro-enabled main parts declare their own content types.
-    if content_types.to_ascii_lowercase().contains("macroenabled") {
+    if decoded_types.to_ascii_lowercase().contains("macroenabled") {
         return None;
     }
     let candidates = [
@@ -89,23 +96,106 @@ pub(super) fn inspect_with(bytes: &[u8], limits: Limits) -> Option<&'static str>
     candidates
         .into_iter()
         .find(|(part, content_type, _)| {
-            names.contains(*part) && content_types.contains(content_type)
+            names.contains(*part) && decoded_types.contains(content_type)
         })
         .map(|(_, _, mime)| mime)
 }
 
-/// The entry count the end-of-central-directory record declares. `None` when the record
-/// is missing or uses ZIP64, which Office packages in this size range do not need.
+/// Decodes XML numeric character references (`&#69;`, `&#x45;`) and standard built-in
+/// entities so obfuscated content-type attributes are normalised before inspection.
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_semi) = input[i + 1..].find(';') {
+                if rel_semi <= 16 {
+                    let entity = &input[i + 1..i + 1 + rel_semi];
+                    let decoded = match entity {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                            u32::from_str_radix(&entity[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        }
+                        _ if entity.starts_with('#') => {
+                            entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                        }
+                        _ => None,
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        i += 2 + rel_semi;
+                        continue;
+                    }
+                }
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// The entry count the end-of-central-directory record (or ZIP64 EOCD) declares.
+///
+/// Validates the EOCD comment length against the exact trailing byte count so a forged
+/// `PK\x05\x06` signature placed inside a ZIP comment cannot spoof the entry count.
 fn declared_entries(bytes: &[u8]) -> Option<usize> {
-    const SIGNATURE: &[u8] = b"PK\x05\x06";
-    // The record sits in the last 22 bytes plus a comment of at most 65535 bytes.
+    const EOCD_SIG: &[u8] = b"PK\x05\x06";
+    const ZIP64_LOCATOR_SIG: &[u8] = b"PK\x06\x07";
+    const ZIP64_EOCD_SIG: &[u8] = b"PK\x06\x06";
+
+    // The EOCD sits in the last 22 bytes plus a comment of at most 65,535 bytes.
     let window_start = bytes.len().saturating_sub(22 + 65_535);
     let window = &bytes[window_start..];
-    let at = window
-        .windows(SIGNATURE.len())
-        .rposition(|w| w == SIGNATURE)?;
-    let count = u16::from_le_bytes([*window.get(at + 10)?, *window.get(at + 11)?]);
-    (count != u16::MAX).then_some(usize::from(count))
+    let mut pos = window.len().checked_sub(22)?;
+    loop {
+        if &window[pos..pos + 4] == EOCD_SIG {
+            let comment_len = usize::from(u16::from_le_bytes([window[pos + 20], window[pos + 21]]));
+            if pos + 22 + comment_len == window.len() {
+                let count = u16::from_le_bytes([window[pos + 10], window[pos + 11]]);
+                if count != u16::MAX {
+                    return Some(usize::from(count));
+                }
+                // ZIP64: read the 20-byte ZIP64 EOCD locator immediately preceding EOCD.
+                let eocd_abs = window_start + pos;
+                let locator_start = eocd_abs.checked_sub(20)?;
+                if bytes.get(locator_start..locator_start + 4)? != ZIP64_LOCATOR_SIG {
+                    return None;
+                }
+                let zip64_offset = u64::from_le_bytes(
+                    bytes
+                        .get(locator_start + 8..locator_start + 16)?
+                        .try_into()
+                        .ok()?,
+                );
+                let zip64_start = usize::try_from(zip64_offset).ok()?;
+                if bytes.get(zip64_start..zip64_start + 4)? != ZIP64_EOCD_SIG {
+                    return None;
+                }
+                let total_entries = u64::from_le_bytes(
+                    bytes
+                        .get(zip64_start + 32..zip64_start + 40)?
+                        .try_into()
+                        .ok()?,
+                );
+                return usize::try_from(total_entries).ok();
+            }
+        }
+        if pos == 0 {
+            return None;
+        }
+        pos -= 1;
+    }
 }
 
 fn read_content_types<R: std::io::Read + std::io::Seek>(
@@ -327,5 +417,102 @@ mod tests {
             false,
         );
         assert!(inspect(&stored).is_some());
+    }
+
+    #[test]
+    fn macro_enabled_xml_entities_and_doctype_are_refused() {
+        let dec_entity = package(
+            &[
+                (
+                    "[Content_Types].xml",
+                    b"<Types><Override ContentType=\"application/vnd.ms-word.document.macro&#69;nabled.main+xml\"/><Override ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
+                ),
+                ("word/document.xml", b"<w:document/>"),
+            ],
+            true,
+        );
+        assert_eq!(inspect(&dec_entity), None);
+
+        let hex_entity = package(
+            &[
+                (
+                    "[Content_Types].xml",
+                    b"<Types><Override ContentType=\"application/vnd.ms-word.document.macro&#x45;nabled.main+xml\"/><Override ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
+                ),
+                ("word/document.xml", b"<w:document/>"),
+            ],
+            true,
+        );
+        assert_eq!(inspect(&hex_entity), None);
+
+        let doctype = package(
+            &[
+                (
+                    "[Content_Types].xml",
+                    b"<!DOCTYPE Types [<!ENTITY e \"macroEnabled\">]><Types><Override ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
+                ),
+                ("word/document.xml", b"<w:document/>"),
+            ],
+            true,
+        );
+        assert_eq!(inspect(&doctype), None);
+    }
+
+    #[test]
+    fn zip_comment_with_fake_eocd_cannot_hide_duplicate_entries() {
+        // Build a valid 3-entry archive, duplicate an entry name so zip sees 2 entries,
+        // and append a ZIP archive comment containing a forged PK\x05\x06 claiming 2 entries.
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, body) in [
+            ("[Content_Types].xml", DOCX_TYPES.as_bytes()),
+            ("word/document.xml", b"<w:document/>".as_slice()),
+            (
+                "word/documenX.xml",
+                b"<w:document>evil</w:document>".as_slice(),
+            ),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(body).unwrap();
+        }
+        // Forged EOCD claiming 2 total entries (matching deduplicated archive.len()).
+        let mut fake_eocd = [0u8; 22];
+        fake_eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        fake_eocd[8..10].copy_from_slice(&2u16.to_le_bytes());
+        fake_eocd[10..12].copy_from_slice(&2u16.to_le_bytes());
+        writer
+            .set_raw_comment(fake_eocd.to_vec().into_boxed_slice())
+            .unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+
+        let needle = b"word/documenX.xml";
+        let mut at = 0;
+        while let Some(found) = bytes[at..].windows(needle.len()).position(|w| w == needle) {
+            let start = at + found;
+            bytes[start..start + needle.len()].copy_from_slice(b"word/document.xml");
+            at = start + needle.len();
+        }
+        assert_eq!(
+            inspect(&bytes),
+            None,
+            "forged EOCD inside ZIP comment must not bypass duplicate entry detection"
+        );
+    }
+
+    #[test]
+    fn zip64_office_package_is_accepted() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .large_file(true);
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        writer.write_all(DOCX_TYPES.as_bytes()).unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        writer.write_all(b"<w:document/>").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert_eq!(
+            inspect(&bytes),
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        );
     }
 }

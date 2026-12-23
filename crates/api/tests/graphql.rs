@@ -3279,9 +3279,9 @@ async fn list_and_search_cost_follows_their_limit() {
     let response = schema.execute(wide).await;
     assert!(complex(&response.errors), "{:?}", response.errors);
 
-    // One 100-row page is within budget, and so is a page with a nested asset list.
+    // One 100-row page is within budget, including all scalar/publication/asset fields.
     let one = schema
-        .execute(r#"{ listDocuments(type: "articles", options: {limit: 100}) { id } }"#)
+        .execute(r#"{ listDocuments(type: "articles", options: {limit: 100}) { id recordType data revision createdAt updatedAt locale baseId requestedLocale resolvedLocale fieldLocales constants status firstPublishedAt lastPublishedAt assets alternates { locale slug isDefault } } }"#)
         .await;
     assert!(!complex(&one.errors), "{:?}", one.errors);
     let nested = schema

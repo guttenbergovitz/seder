@@ -25,10 +25,11 @@ switched on. Everything else has a sensible default.
 | `HOST` | `0.0.0.0` | Address to bind. Use `127.0.0.1` to accept local connections only. |
 | `PORT` | `3000` | Listen port. |
 | `DATABASE_URL` | `./data/seder.db` | A `postgres://` or `postgresql://` URL selects PostgreSQL. Any other value is a SQLite file path. `:memory:` gives an ephemeral database. |
-| `SEDER_POSTGRES_POOL_SIZE` | `4` | Connections the PostgreSQL pool keeps open (`1`–`128`). Invalid or out-of-range values stop startup. Closed connections are replaced automatically on checkout. |
-| `SEDER_POSTGRES_CONNECT_TIMEOUT_MS` | `10000` | TCP/TLS connect timeout per PostgreSQL connection in milliseconds (`100`–`120000`). |
+| `SEDER_POSTGRES_POOL_SIZE` | `4` | Connections the PostgreSQL pool keeps open (`1`–`128`). Invalid or out-of-range values stop startup. TCP keepalives are enabled, and closed or stale idle connections are replaced automatically on checkout. |
+| `SEDER_POSTGRES_CONNECT_TIMEOUT_MS` | `10000` | TCP/TLS connect timeout per PostgreSQL connection in milliseconds (`100`–`120000`). Supports `sslmode=disable`, `prefer`, and `require` in `DATABASE_URL` via pure-Rust `rustls`. |
+| `SEDER_POSTGRES_CA_CERT` | unset | Optional path to a PEM CA certificate bundle trusted in addition to WebPKI roots when connecting to PostgreSQL over TLS (`sslmode=prefer` or `require`). |
 | `SEDER_POSTGRES_LOCK_TIMEOUT_MS` | `10000` | Session `lock_timeout` applied to each PostgreSQL connection in milliseconds (`50`–`600000`). |
-| `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS` | `30000` | Session `statement_timeout` applied to each PostgreSQL connection in milliseconds (`100`–`600000`). |
+| `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS` | `30000` | Session `statement_timeout` applied to HTTP server PostgreSQL connections in milliseconds (`0`–`3600000`; `0` disables). Offline CLI commands (`migrate`, `verify`, `content`, `roles`, `reindex-search`) default to `0` unless this variable is set explicitly. |
 | `SCHEMA_PATH` | `./contenttypes.yaml` | Root schema file. It may `imports:` other files. |
 | `COOKIE_SECURE` | `1` | Adds `Secure` to the session cookie. Set `0` only for plain HTTP on a local machine. `0`, `false`, `no` and `off` turn it off; any other value stops startup. |
 | `CORS_ALLOWED_ORIGINS` | unset | Comma-separated origins allowed to call `/api/v1`, `/graphql`, `/llms*.txt` and `/media` from a browser. `*` allows any origin. CORS never applies to `/admin`. |
@@ -41,7 +42,10 @@ switched on. Everything else has a sensible default.
 | `WEBHOOK_ALLOW_PRIVATE_HOSTS` | `0` | Set `1` to let webhooks reach loopback and private addresses, such as a receiver on the same machine. Off by default, so a webhook URL cannot reach internal services. |
 | `TRASH_RETENTION_DAYS` | unset | Whole number of days, at least 1. An hourly sweep purges trashed records older than this. Unset keeps them until someone purges them by hand. |
 | `REQUEST_TIMEOUT_SECS` | `30` | Time budget for one request. A request that runs longer gets `503` with `Retry-After`. Covers media uploads too, so raise it when large files arrive over slow links. |
-| `MAX_CONCURRENT_READS` | `256` | Reads (`GET`, `HEAD`) in flight at once. Reads beyond this get `429` with `Retry-After`. Writes are not counted. |
+| `GRAPHQL_TIMEOUT_SECS` | `15` | Execution time budget for one GraphQL request. Exceeding it returns a GraphQL error with `extensions.code = "REQUEST_TIMEOUT"`. |
+| `MAX_CONCURRENT_READS` | `256` | Reads (`GET`, `HEAD`) in flight at once. Reads beyond this get `429` with `Retry-After`. Writes are counted separately. |
+| `MAX_CONCURRENT_WRITES` | `128` | Non-`GET`/`HEAD` requests (`POST` including `/graphql` and `/mcp`, `PUT`, `PATCH`, `DELETE`) in flight at once. Requests beyond this get `429` with `Retry-After` without blocking reads. |
+| `IDEMPOTENCY_RETENTION_SECS` | `86400` | Retention window in seconds for persisted `idempotency_keys` rows (default 24 hours). An hourly sweep purges older rows; set `0` to disable automatic purging. |
 
 ## Accounts and sign-in
 

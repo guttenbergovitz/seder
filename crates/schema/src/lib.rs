@@ -195,27 +195,48 @@ pub fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde
 /// large anchor referenced a thousand times, is refused before any copy is built.
 pub const MAX_YAML_NODES: usize = 2_000_000;
 
-/// Walks the document as serde_yaml replays it, counting every node, aliases included.
-/// Stops at [`MAX_YAML_NODES`], so an expansion is refused before its copies exist.
+/// Most expanded bytes a YAML document may materialise once aliases are replayed.
+/// Stops small-node-count amplification (a large scalar anchor referenced thousands of times)
+/// before `serde_yaml::from_str` allocates megabytes of cloned strings.
+pub const MAX_YAML_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Walks the document as serde_yaml replays it, counting both nodes and expanded bytes,
+/// aliases included. Stops at [`MAX_YAML_NODES`] or [`MAX_YAML_EXPANDED_BYTES`] before
+/// copies are allocated.
 fn check_expansion(text: &str) -> Result<(), serde_yaml::Error> {
     let seen = std::cell::Cell::new(0usize);
+    let bytes = std::cell::Cell::new(0usize);
     if let Some(document) = serde_yaml::Deserializer::from_str(text).next() {
-        serde::de::DeserializeSeed::deserialize(NodeBudget { seen: &seen }, document)?;
+        serde::de::DeserializeSeed::deserialize(
+            NodeBudget {
+                seen: &seen,
+                bytes: &bytes,
+            },
+            document,
+        )?;
     }
     Ok(())
 }
 
 struct NodeBudget<'a> {
     seen: &'a std::cell::Cell<usize>,
+    bytes: &'a std::cell::Cell<usize>,
 }
 
 impl NodeBudget<'_> {
-    fn count<E: serde::de::Error>(&self) -> Result<(), E> {
+    fn count<E: serde::de::Error>(&self, extra_bytes: usize) -> Result<(), E> {
         let next = self.seen.get() + 1;
         self.seen.set(next);
         if next > MAX_YAML_NODES {
             return Err(E::custom(format!(
                 "the document expands to more than {MAX_YAML_NODES} nodes"
+            )));
+        }
+        let total_bytes = self.bytes.get().saturating_add(extra_bytes);
+        self.bytes.set(total_bytes);
+        if total_bytes > MAX_YAML_EXPANDED_BYTES {
+            return Err(E::custom(format!(
+                "the document expands to more than {MAX_YAML_EXPANDED_BYTES} bytes"
             )));
         }
         Ok(())
@@ -238,35 +259,35 @@ impl<'de> serde::de::Visitor<'de> for NodeBudget<'_> {
     }
 
     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
-        self.count()
+        self.count(16)
     }
 
     fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
-        self.count()
+        self.count(16)
     }
 
     fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
-        self.count()
+        self.count(16)
     }
 
     fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
-        self.count()
+        self.count(16)
     }
 
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
-        self.count()
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
+        self.count(16usize.saturating_add(value.len()))
     }
 
-    fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<(), E> {
-        self.count()
+    fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<(), E> {
+        self.count(16usize.saturating_add(value.len()))
     }
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-        self.count()
+        self.count(16)
     }
 
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
-        self.count()
+        self.count(16)
     }
 
     fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -274,18 +295,30 @@ impl<'de> serde::de::Visitor<'de> for NodeBudget<'_> {
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        self.count()?;
+        self.count(16)?;
         while seq
-            .next_element_seed(NodeBudget { seen: self.seen })?
+            .next_element_seed(NodeBudget {
+                seen: self.seen,
+                bytes: self.bytes,
+            })?
             .is_some()
         {}
         Ok(())
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        self.count()?;
-        while map.next_key_seed(NodeBudget { seen: self.seen })?.is_some() {
-            map.next_value_seed(NodeBudget { seen: self.seen })?;
+        self.count(16)?;
+        while map
+            .next_key_seed(NodeBudget {
+                seen: self.seen,
+                bytes: self.bytes,
+            })?
+            .is_some()
+        {
+            map.next_value_seed(NodeBudget {
+                seen: self.seen,
+                bytes: self.bytes,
+            })?;
         }
         Ok(())
     }
@@ -293,7 +326,13 @@ impl<'de> serde::de::Visitor<'de> for NodeBudget<'_> {
     fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<(), A::Error> {
         // A tagged value: the tag itself is not a node, its payload is.
         let (_, variant) = data.variant::<serde::de::IgnoredAny>()?;
-        serde::de::VariantAccess::newtype_variant_seed(variant, NodeBudget { seen: self.seen })
+        serde::de::VariantAccess::newtype_variant_seed(
+            variant,
+            NodeBudget {
+                seen: self.seen,
+                bytes: self.bytes,
+            },
+        )
     }
 }
 
@@ -1363,6 +1402,21 @@ mod yaml_budget_tests {
             text.push_str(&format!("l{level}: &l{level} [{copies}]\n"));
         }
         assert!(parse_yaml::<serde_yaml::Value>(&text).is_err());
+    }
+
+    #[test]
+    fn large_scalar_alias_fan_out_is_refused_by_expanded_byte_budget() {
+        // Only ~2,500 nodes (far below MAX_YAML_NODES), but a 16 KiB string anchor
+        // referenced 2,500 times expands to ~40 MiB and must be refused.
+        let big = "a".repeat(16 * 1024);
+        let copies = vec!["*big"; 2_500].join(", ");
+        let text = format!("big: &big \"{big}\"\nrefs: [{copies}]\n");
+        let error = parse_yaml::<serde_yaml::Value>(&text)
+            .expect_err("large-scalar alias fan-out must be refused by byte budget");
+        assert!(
+            error.to_string().contains("bytes"),
+            "expected byte-budget error, got: {error}"
+        );
     }
 
     #[test]

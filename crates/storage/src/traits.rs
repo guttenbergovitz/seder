@@ -708,6 +708,13 @@ pub trait WebhookAndFormRepository: Send + Sync {
         status_code: u16,
         response_body: &str,
     ) -> StorageResult<()>;
+
+    /// Deletes persisted `idempotency_keys` rows whose `created_at` Unix timestamp is
+    /// strictly older than `created_before_unix`, bounding table growth over time.
+    async fn purge_expired_idempotency_keys(
+        &self,
+        created_before_unix: i64,
+    ) -> StorageResult<usize>;
 }
 
 /// Schema checkpoints, data migrations, migrator lock, content bundles, and store inspection.

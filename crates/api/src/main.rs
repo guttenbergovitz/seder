@@ -456,7 +456,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             let registry =
                 Arc::new(schema_files::load(std::path::Path::new(&schema_path), None)?.registry);
             let repository: Arc<dyn Repository> =
-                Arc::from(storage::create_readonly_repository(&database_url).await?);
+                Arc::from(storage::create_maintenance_repository(&database_url, true).await?);
             let service = ContentService::new(registry, repository);
             service
                 .verify_store()
@@ -491,8 +491,9 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         }
     }
 
-    let repository: Arc<dyn Repository> = if readonly_cli {
-        Arc::from(storage::create_readonly_repository(&database_url).await?)
+    let is_cli = args.len() > 1;
+    let repository: Arc<dyn Repository> = if is_cli {
+        Arc::from(storage::create_maintenance_repository(&database_url, readonly_cli).await?)
     } else {
         Arc::from(storage::create_repository(&database_url).await?)
     };
@@ -866,6 +867,27 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         });
     }
 
+    // IDEMPOTENCY_RETENTION_SECS bounds growth of completed `idempotency_keys` rows
+    // (default 86,400 = 24 hours; 0 disables automatic purging).
+    let idempotency_retention_secs: u64 = env::var("IDEMPOTENCY_RETENTION_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(86_400);
+    if idempotency_retention_secs > 0 {
+        let repo = Arc::clone(app_state.service.repository());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                if let Ok(now) = publication_clock() {
+                    let cutoff = now.saturating_sub(idempotency_retention_secs as i64);
+                    if let Err(error) = repo.purge_expired_idempotency_keys(cutoff).await {
+                        eprintln!("Idempotency key retention: {error}");
+                    }
+                }
+            }
+        });
+    }
+
     let listener = match early_listener {
         Some(listener) => listener,
         None => tokio::net::TcpListener::bind(format!("{host}:{port}")).await?,
@@ -892,6 +914,34 @@ fn build_schema(registry: Arc<Registry>, service: Arc<ContentService>) -> AppSch
         .finish()
 }
 
+fn graphql_timeout() -> std::time::Duration {
+    let secs = env::var("GRAPHQL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(15);
+    std::time::Duration::from_secs(secs)
+}
+
+async fn execute_graphql_with_timeout(
+    schema: &AppSchema,
+    request: async_graphql::Request,
+) -> async_graphql::Response {
+    match tokio::time::timeout(graphql_timeout(), schema.execute(request)).await {
+        Ok(response) => response,
+        Err(_) => {
+            let mut err = async_graphql::ServerError::new(
+                "GraphQL query exceeded the server time budget.",
+                None,
+            );
+            let mut ext = async_graphql::ErrorExtensionValues::default();
+            ext.set("code", "REQUEST_TIMEOUT");
+            err.extensions = Some(ext);
+            async_graphql::Response::from_errors(vec![err])
+        }
+    }
+}
+
 async fn graphql_handler(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,
@@ -911,7 +961,9 @@ async fn graphql_handler(
             inner = inner
                 .data(AuthenticatedRole::for_user(user.id, user.role).with_username(user.username))
                 .data(MutationAccess(can_create));
-            return state.graphql_schema.execute(inner).await.into();
+            return execute_graphql_with_timeout(&state.graphql_schema, inner)
+                .await
+                .into();
         }
     }
     let authorized = state
@@ -920,7 +972,9 @@ async fn graphql_handler(
         .zip(bearer)
         .is_some_and(|(expected, supplied)| constant_time_equal(supplied, expected));
     let inner = inner.data(MutationAccess(authorized));
-    state.graphql_schema.execute(inner).await.into()
+    execute_graphql_with_timeout(&state.graphql_schema, inner)
+        .await
+        .into()
 }
 
 async fn graphql_playground() -> Html<String> {

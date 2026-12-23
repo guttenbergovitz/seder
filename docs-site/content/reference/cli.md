@@ -43,13 +43,8 @@ seder init ./my-site
 ```
 
 Writes `contenttypes.yaml`, `.env.example` and `README.md` into the directory. It does
-not overwrite existing files unless you pass `--force`.
-
-{% notice() %}
-**Known issue.** The scaffolded `contenttypes.yaml` uses a top-level `locales:` section,
-which the schema loader currently rejects. A freshly scaffolded project does not start
-until that section is removed. See [Quick start](@/getting-started/quick-start.md).
-{% end %}
+not overwrite existing files unless you pass `--force`. See
+[Quick start](@/getting-started/quick-start.md).
 
 ## `seder migrate`
 

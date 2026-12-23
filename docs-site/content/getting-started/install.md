@@ -19,7 +19,9 @@ Each release on [GitHub](https://github.com/guttenbergovitz/seder/releases) has 
 platform, a `.sha256` file for it, and a `SHA256SUMS` file for all of them. The targets are
 `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` and `x86_64-apple-darwin`.
 
-Download the archive and its checksum for your platform, and check it before you extract it:
+Download the archive and its checksum for your platform (replace `VERSION` with the
+latest tag from [GitHub Releases](https://github.com/guttenbergovitz/seder/releases)),
+and check it before you extract it:
 
 ```sh
 VERSION=v0.51.0
@@ -30,6 +32,11 @@ grep "seder-${VERSION}-${TARGET}.tar.gz" SHA256SUMS | shasum -a 256 -c -
 tar -xzf "seder-${VERSION}-${TARGET}.tar.gz"
 ./seder --version
 ```
+
+{% notice() %}
+Commands introduced after `v0.51.0` (such as `seder verify` and `seder codegen json-schema`)
+are available on `main` when building from source below, and ship in the next tagged release.
+{% end %}
 
 On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. The check must print `OK`.
 Do not run the binary if it does not.

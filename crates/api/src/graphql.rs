@@ -1387,6 +1387,7 @@ impl Document {
     }
 
     /// When the record was first published, in RFC 3339 UTC (ADR 0043).
+    #[graphql(complexity = "2 + child_complexity")]
     async fn first_published_at(&self, ctx: &Context<'_>) -> Result<Option<String>> {
         Ok(self
             .resolved_publication(ctx)
@@ -1396,6 +1397,7 @@ impl Document {
     }
 
     /// When the record was last published, in RFC 3339 UTC.
+    #[graphql(complexity = "2 + child_complexity")]
     async fn last_published_at(&self, ctx: &Context<'_>) -> Result<Option<String>> {
         Ok(self
             .resolved_publication(ctx)
@@ -1406,6 +1408,7 @@ impl Document {
 
     /// `draft`, `published` or `changed`. Only callers who can read the draft get it: `changed`
     /// reveals unpublished work, so everyone else gets `null`.
+    #[graphql(complexity = "3 + child_complexity")]
     async fn status(&self, ctx: &Context<'_>) -> Result<Option<&'static str>> {
         let service = ctx.data::<Arc<ContentService>>()?;
         if record_policy(ctx, service, &self.id, Action::Read)
@@ -1557,7 +1560,7 @@ async fn publish_after_save(
 /// fields too, so repeating an expensive list query under many aliases is refused
 /// before it runs.
 pub const MAX_QUERY_DEPTH: usize = 12;
-pub const MAX_QUERY_COMPLEXITY: usize = 2_000;
+pub const MAX_QUERY_COMPLEXITY: usize = 4_000;
 
 pub fn limited_schema_builder(
 ) -> async_graphql::SchemaBuilder<QueryRoot, MutationRoot, async_graphql::EmptySubscription> {

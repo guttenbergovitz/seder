@@ -104,11 +104,15 @@ classification table and YAML migration syntax.
   `dbg_macro` and `clone_on_ref_ptr` in production code. CI gates every pull
   request and branch push on `cargo-deny` (`deny.toml`) covering advisories,
   licences, bans and sources.
-- **PostgreSQL pool bounds and recovery:** the PostgreSQL pool validates its
-  size (`SEDER_POSTGRES_POOL_SIZE`, 1..=128) and per-session timeouts
-  (`SEDER_POSTGRES_CONNECT_TIMEOUT_MS`, `SEDER_POSTGRES_LOCK_TIMEOUT_MS`,
-  `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS`) at startup, and automatically replaces
-  closed connections on checkout without restarting the server.
+- **PostgreSQL TLS, keepalives, pool bounds and recovery:** PostgreSQL
+  connections support `sslmode=disable`, `prefer`, and `require` via pure-Rust
+  `rustls` (with optional custom CA bundle `SEDER_POSTGRES_CA_CERT`), enable TCP
+  keepalives, validate pool size (`SEDER_POSTGRES_POOL_SIZE`, 1..=128) and
+  per-session timeouts (`SEDER_POSTGRES_CONNECT_TIMEOUT_MS`,
+  `SEDER_POSTGRES_LOCK_TIMEOUT_MS`, `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS`) at
+  startup, probe stale idle connections before reuse, replace closed or dropped
+  connections automatically on checkout, and disable the 30-second HTTP
+  `statement_timeout` by default for offline maintenance CLI commands.
 
 ## Explicit boundaries and non-guarantees
 

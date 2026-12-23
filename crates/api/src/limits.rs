@@ -1,9 +1,10 @@
-//! Request time budget and a concurrency limit for reads (bead 6.4b).
+//! Request time budget and concurrency limits for reads and writes (bead 6.4b, `seder-rmc.2`).
 //!
 //! `REQUEST_TIMEOUT_SECS` (default 30) bounds how long a handler may run; past it the
 //! client gets `503`. `MAX_CONCURRENT_READS` (default 256) bounds in-flight `GET` and
-//! `HEAD` requests; past it the client gets `429`. Both answers carry `Retry-After`.
-//! Writes are not counted against the read limit, but they do share the time budget.
+//! `HEAD` requests, and `MAX_CONCURRENT_WRITES` (default 128) bounds in-flight `POST`
+//! (including `/graphql` and `/mcp`), `PUT`, `PATCH`, and `DELETE` requests; past either
+//! limit the client gets `429`. Both answers carry `Retry-After`.
 
 use std::{env, sync::Arc, time::Duration};
 
@@ -20,20 +21,28 @@ use tokio::sync::Semaphore;
 pub struct Limits {
     timeout: Duration,
     reads: Arc<Semaphore>,
+    writes: Arc<Semaphore>,
 }
 
 impl Limits {
     pub fn from_env() -> Self {
-        Self::new(
+        Self::with_writes(
             Duration::from_secs(env_number("REQUEST_TIMEOUT_SECS", 30) as u64),
             env_number("MAX_CONCURRENT_READS", 256),
+            env_number("MAX_CONCURRENT_WRITES", 128),
         )
     }
 
+    #[cfg(test)]
     pub fn new(timeout: Duration, max_reads: usize) -> Self {
+        Self::with_writes(timeout, max_reads, 128)
+    }
+
+    pub fn with_writes(timeout: Duration, max_reads: usize, max_writes: usize) -> Self {
         Self {
             timeout,
             reads: Arc::new(Semaphore::new(max_reads.max(1))),
+            writes: Arc::new(Semaphore::new(max_writes.max(1))),
         }
     }
 }
@@ -50,7 +59,7 @@ pub async fn enforce(State(limits): State<Limits>, request: Request, next: Next)
     let is_read = matches!(*request.method(), Method::GET | Method::HEAD);
     let _permit = if is_read {
         match Arc::clone(&limits.reads).try_acquire_owned() {
-            Ok(permit) => Some(permit),
+            Ok(permit) => permit,
             Err(_) => {
                 return refused(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -60,7 +69,16 @@ pub async fn enforce(State(limits): State<Limits>, request: Request, next: Next)
             }
         }
     } else {
-        None
+        match Arc::clone(&limits.writes).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return refused(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many concurrent requests",
+                    "The server is busy with other requests. Retry shortly.",
+                )
+            }
+        }
     };
     match tokio::time::timeout(limits.timeout, next.run(request)).await {
         Ok(response) => response,
@@ -153,5 +171,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn post_requests_beyond_write_limit_get_429_without_blocking_reads() {
+        let limits = Limits::with_writes(Duration::from_secs(5), 2, 1);
+        let held = Arc::clone(&limits.writes).try_acquire_owned().unwrap();
+        let app = Router::new()
+            .route(
+                "/graphql",
+                get(|| async { "ok" }).post(|| async { "queried" }),
+            )
+            .layer(axum::middleware::from_fn_with_state(limits, enforce));
+
+        let blocked_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/graphql")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_post.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(blocked_post.headers()[header::RETRY_AFTER], "1");
+
+        let allowed_read = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/graphql")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_read.status(), StatusCode::OK);
+
+        drop(held);
+        let allowed_post = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/graphql")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_post.status(), StatusCode::OK);
     }
 }
