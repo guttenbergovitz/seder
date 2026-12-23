@@ -1041,17 +1041,21 @@ impl SqliteRepository {
             }
 
             // Deduplicate any legacy cross-record slug_claims before enforcing the unique index.
+            // Prefer keeping a live `published` claim over a `draft` claim so an unpublished draft
+            // with a lexicographically smaller ID never evicts a published URL.
             let duplicates: Vec<(String, String, String, String, String, String)> = {
                 let mut stmt = conn.prepare(
                     "SELECT c.record_type, c.scope, c.locale, c.field, c.value, c.record_id
                      FROM slug_claims c
                      WHERE c.record_id <> (
-                         SELECT MIN(c2.record_id) FROM slug_claims c2
+                         SELECT c2.record_id FROM slug_claims c2
                          WHERE c2.record_type = c.record_type
                            AND c2.scope = c.scope
                            AND c2.locale = c.locale
                            AND c2.field = c.field
                            AND c2.value = c.value
+                         ORDER BY CASE WHEN c2.source = 'published' THEN 0 ELSE 1 END, c2.record_id ASC
+                         LIMIT 1
                      )",
                 )?;
                 let rows = stmt.query_map([], |row| {
@@ -1083,9 +1087,9 @@ impl SqliteRepository {
                  DELETE FROM slug_claim_owners WHERE record_id NOT IN (SELECT id FROM records);
                  INSERT OR IGNORE INTO slug_claim_owners
                     (record_type, scope, locale, field, value, record_id)
-                 SELECT record_type, scope, locale, field, value, MIN(record_id)
+                 SELECT record_type, scope, locale, field, value, record_id
                  FROM slug_claims
-                 GROUP BY record_type, scope, locale, field, value;",
+                 ORDER BY CASE WHEN source = 'published' THEN 0 ELSE 1 END, record_id ASC;",
             )?;
 
             conn.execute_batch("COMMIT")?;

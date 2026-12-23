@@ -976,8 +976,14 @@ impl crate::ContentRepository for SqliteRepository {
         outbox: Vec<WebhookDelivery>,
         require_approval: bool,
     ) -> StorageResult<bool> {
-        let (id, version, expires) = (due.id.clone(), due.version, due.expires);
+        let (id, record_type, version, expires) = (
+            due.id.clone(),
+            due.record_type.clone(),
+            due.version,
+            due.expires,
+        );
         let scheduled_revision = due.revision;
+        let audit_id = Self::generate_id()?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
@@ -1020,6 +1026,24 @@ impl crate::ContentRepository for SqliteRepository {
                 for delivery in &outbox {
                     insert_webhook_delivery(&transaction, delivery)?;
                 }
+                let event = AuditEvent {
+                    id: audit_id,
+                    timestamp: now.to_string(),
+                    actor_id: None,
+                    actor_username: "scheduler".to_string(),
+                    action: if expires {
+                        "scheduled.unpublish".to_string()
+                    } else {
+                        "scheduled.publish".to_string()
+                    },
+                    resource_type: record_type,
+                    resource_id: id,
+                    details: serde_json::json!({
+                        "revision": scheduled_revision,
+                        "scheduled": true,
+                    }),
+                };
+                insert_audit_event(&transaction, &event, None, None)?;
             }
             transaction.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(changed > 0)

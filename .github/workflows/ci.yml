@@ -83,4 +83,13 @@ jobs:
         run: cargo test -p storage --locked -- --ignored --test-threads=1
         env:
           TEST_POSTGRES: '1'
-          DATABASE_URL: host=localhost port=5432 user=postgres password=postgres dbname=seder_test
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/seder_test
+      - name: Run PostgreSQL query pushdown parity test
+        run: cargo test -p application --locked -- --ignored pushed_down_published_queries_match_the_in_memory_path_on_postgres
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/seder_test
+      - name: Run PostgreSQL offline verify integration test
+        run: cargo test -p api --locked --test guarantees_matrix -- --ignored --test-threads=1
+        env:
+          TEST_POSTGRES: '1'
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/seder_test

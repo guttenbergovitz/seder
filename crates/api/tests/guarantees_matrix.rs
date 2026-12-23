@@ -254,6 +254,87 @@ async fn g02_offline_verify_passes_clean_and_detects_drift_read_only() -> Res {
     Ok(())
 }
 
+/// G02c — Offline verification on PostgreSQL: `seder verify --json` runs strictly read-only
+/// inside a `REPEATABLE READ READ ONLY` snapshot against live PostgreSQL, exiting `0` when
+/// clean and `1` when drift is injected.
+#[tokio::test]
+#[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p api --test guarantees_matrix -- --ignored"]
+async fn g02c_postgres_verify_passes_clean_and_detects_drift_read_only() -> Res {
+    assert!(
+        std::env::var("TEST_POSTGRES").is_ok(),
+        "set TEST_POSTGRES=1 when running ignored PostgreSQL tests"
+    );
+    let base_url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost:5432/seder_test".to_string());
+    assert!(
+        base_url.starts_with("postgres://") || base_url.starts_with("postgresql://"),
+        "DATABASE_URL for CLI PostgreSQL test must be a postgres:// or postgresql:// URI, got '{base_url}'"
+    );
+
+    let dir = scratch_dir("g02-pg")?;
+    let schema_file = dir.join("schema.yaml");
+    fs::write(&schema_file, base_schema_yaml())?;
+    let schema_str = schema_file.to_str().ok_or("non-utf8 schema path")?;
+
+    let mut rand = [0_u8; 4];
+    getrandom::fill(&mut rand).map_err(|e| format!("random bytes: {e}"))?;
+    let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    let pg_schema = format!("seder_verify_{suffix}");
+    let scoped_url = storage::postgres::create_isolated_schema(&base_url, &pg_schema).await?;
+
+    let registry = registry_from_yaml(base_schema_yaml())?;
+    let repo = Arc::new(storage::postgres::PostgresRepository::connect(&scoped_url).await?);
+    let service = ContentService::new(registry, Arc::clone(&repo) as Arc<dyn Repository>);
+    let author = service
+        .create_draft("authors", json!({ "name": "Ada PG", "slug": "ada-pg" }))
+        .await?;
+    service.publish(&author.id).await?;
+
+    let clean = run_seder(
+        &["verify", "--json"],
+        &[("DATABASE_URL", &scoped_url), ("SCHEMA_PATH", schema_str)],
+    )?;
+    assert!(
+        clean.status.success(),
+        "clean PostgreSQL store must pass verify; stdout={} stderr={}",
+        String::from_utf8_lossy(&clean.stdout),
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean.stdout)?;
+    assert_eq!(clean_json["ok"], true);
+
+    // Inject slug_claims drift and confirm `seder verify --json` detects it read-only.
+    repo.replace_slug_claims(
+        &author.id,
+        storage::ClaimScope::Record,
+        None,
+        storage::ClaimSource::Draft,
+        Vec::new(),
+    )
+    .await?;
+    let drifted = run_seder(
+        &["verify", "--json"],
+        &[("DATABASE_URL", &scoped_url), ("SCHEMA_PATH", schema_str)],
+    )?;
+    assert_eq!(
+        drifted.status.code(),
+        Some(1),
+        "drifted PostgreSQL store must exit 1; stdout={}",
+        String::from_utf8_lossy(&drifted.stdout)
+    );
+    let drifted_json: serde_json::Value = serde_json::from_slice(&drifted.stdout)?;
+    assert_eq!(drifted_json["ok"], false);
+    assert!(
+        drifted_json["issues"]
+            .as_array()
+            .is_some_and(|issues| !issues.is_empty()),
+        "drifted PostgreSQL store must report at least one issue"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// G03 — Multi-instance schema checkpoint compare-and-swap prevents silent overwrites.
 #[tokio::test]
 async fn g03_multi_instance_schema_checkpoint_compare_and_set() -> Res {

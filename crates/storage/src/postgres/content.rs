@@ -1031,6 +1031,24 @@ impl crate::ContentRepository for PostgresRepository {
             for delivery in &outbox {
                 insert_webhook_delivery(&transaction, delivery).await?;
             }
+            let event = AuditEvent {
+                id: Self::generate_id()?,
+                timestamp: now.to_string(),
+                actor_id: None,
+                actor_username: "scheduler".to_string(),
+                action: if due.expires {
+                    "scheduled.unpublish".to_string()
+                } else {
+                    "scheduled.publish".to_string()
+                },
+                resource_type: due.record_type.clone(),
+                resource_id: due.id.clone(),
+                details: serde_json::json!({
+                    "revision": due.revision,
+                    "scheduled": true,
+                }),
+            };
+            insert_audit_event(&transaction, &event, None, None).await?;
         }
         transaction.commit().await?;
         Ok(changed > 0)

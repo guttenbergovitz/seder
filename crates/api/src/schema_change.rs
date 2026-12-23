@@ -279,12 +279,19 @@ pub async fn check(
     let evaluation = evaluate(repository, registry, schema_yaml).await?;
     let report = match &evaluation.decision {
         Decision::Unchanged => {
-            if repository.get_metadata(DEFINITION_KEY).await?.is_none() {
+            // Re-normalise missing or legacy stored metadata (for example checkpoints
+            // recorded before webhook secrets or preview URLs were stripped from
+            // `schema_definition` / `schema_forms`).
+            if repository.get_metadata(DEFINITION_KEY).await?.as_deref()
+                != Some(evaluation.definition.as_str())
+            {
                 repository
                     .set_metadata(DEFINITION_KEY, &evaluation.definition)
                     .await?;
             }
-            if repository.get_metadata(FORMS_KEY).await?.is_none() {
+            if repository.get_metadata(FORMS_KEY).await?.as_deref()
+                != Some(evaluation.forms.as_str())
+            {
                 repository.set_metadata(FORMS_KEY, &evaluation.forms).await?;
             }
             return Ok(None);
@@ -816,5 +823,36 @@ taxonomies:
         );
         let record = repository.read(&id).await.unwrap().unwrap();
         assert_eq!(record.data["legacy_note"], "Keep me");
+    }
+
+    #[tokio::test]
+    async fn unchanged_startup_purges_legacy_secrets_from_stored_checkpoint() {
+        let repository = SqliteRepository::connect(":memory:").await.unwrap();
+        let yaml = format!(
+            "{BASE}webhooks:\n  - name: deploy\n    url: https://secret.example/hook\n    secret: top-secret-signing-key\n    events: [record.published]\n"
+        );
+        // First startup records the clean normalised checkpoint.
+        assert!(start(&repository, &yaml, false).await.unwrap().is_none());
+
+        // Simulate a legacy checkpoint written before webhook secrets were stripped.
+        let raw_registry = Registry::from_yaml(&yaml).unwrap();
+        let raw_with_secret = serde_json::to_string(&raw_registry).unwrap();
+        assert!(raw_with_secret.contains("top-secret-signing-key"));
+        repository
+            .set_metadata(DEFINITION_KEY, &raw_with_secret)
+            .await
+            .unwrap();
+
+        // Next startup sees Decision::Unchanged and must re-normalise away the secret.
+        assert!(start(&repository, &yaml, false).await.unwrap().is_none());
+        let cleaned = repository
+            .get_metadata(DEFINITION_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !cleaned.contains("top-secret-signing-key"),
+            "legacy webhook secret must be purged from schema_definition: {cleaned}"
+        );
     }
 }

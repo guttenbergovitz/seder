@@ -42,7 +42,7 @@ For full command flags and exit codes, see [Command line](@/reference/cli.md) an
 | Slug uniqueness | Duplicate slugs cannot slip through under concurrent writes | Record and translation slugs are enforced by literal `UNIQUE` / `PRIMARY KEY` constraints (`slug_claims` + `slug_claim_owners`) inside the write transaction without table-wide locking. |
 | Referential integrity | Referenced records cannot be deleted silently | SQLite foreign keys are enabled; deletion protection checks relation references; `seder content import --prune` refuses to trash records still referenced by the bundle. |
 | Visibility & access | Hidden fields and role rules hold across every interface | `hidden_from_public` and custom `TypePolicy` rules (`all`/`own`/`none`, `editable`/`readonly`/`hidden`) live in `application` and apply to Admin, REST, GraphQL, MCP, webhooks and exports. |
-| Transactional audit trail | Core content mutations across Admin, REST, GraphQL and MCP never succeed without an audit row | Create, update, publish, unpublish, restore-revision and trash writes across Admin, REST, GraphQL and MCP persist their `audit_events` row inside the same database transaction; an audit insert failure rolls back the mutation. (Bulk CLI `content import`, translation writes, and background scheduled publishes are outside this per-mutation audit scope.) |
+| Transactional audit trail | Core content mutations, scheduled publications, and content bundle imports never succeed without an audit row | Create, update, publish, unpublish, restore-revision and trash writes across Admin, REST, GraphQL and MCP, background scheduled publishes/expiries (`scheduled.publish` / `scheduled.unpublish`), and `seder content import` bundles (`content.import`) persist their `audit_events` row inside the same database transaction; an audit insert failure rolls back the mutation. |
 | Outbox durability | Refused changes never queue webhooks or form e-mails | Webhook and form-notification deliveries are written in the same transaction as the triggering change; retries reuse `X-Seder-Delivery`. |
 | SQLite backup & restore | Backups and restores are integrity-checked before replacing files | `seder backup` uses `VACUUM INTO` to a temp file, verifies integrity, renames atomically and sets mode `0600`; `seder restore` checks integrity and clears old `-wal`/`-shm` files. |
 | Storage parity | SQLite and PostgreSQL expose matching repository semantics | Shared six-trait `Repository` contract guarded by `crates/api/tests/architecture.rs`, the 1:1 guarantees suite (`crates/api/tests/guarantees_matrix.rs`), the fault-injection and concurrency suite (`crates/api/tests/fault_injection.rs`), and live PostgreSQL integration tests in CI (including fencing, lock timeouts and dead-connection pool recovery). |
@@ -130,9 +130,10 @@ Knowing where a guarantee stops is as important as knowing what is guaranteed:
   (`pg_dump` or database snapshots) for PostgreSQL backups before migrating.
 - **Transactional audit scope:** per-mutation transactional `audit_events` cover
   Admin, REST, GraphQL and MCP core content mutations (`create`, `update`,
-  `publish`, `unpublish`, `restore-revision` and `trash`). Bulk CLI promotion
-  (`seder content import`), translation writes, and background scheduled
-  publishes do not currently write per-record `audit_events` rows.
+  `publish`, `unpublish`, `restore-revision` and `trash`), background scheduled
+  publications/expiries (`scheduled.publish`, `scheduled.unpublish`), and
+  bundle-level `seder content import` runs (`content.import`). Individual
+  translation edits do not currently write separate per-locale `audit_events` rows.
 - **Verification after acknowledged schema drops:** accepting removed fields or
   types with `ACCEPT_SCHEMA_CHANGE=1` lets the server start while keeping legacy
   values in storage, whereas `seder verify` checks every stored record strictly

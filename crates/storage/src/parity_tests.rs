@@ -459,6 +459,13 @@ pub(crate) async fn check_scheduled_publish_needs_approval_at_apply(repo: &dyn R
         repo.read_published(id).await.unwrap().unwrap().data,
         json!({"title": "Pending"})
     );
+    let events = repo.list_audit_events(20, 0).await.unwrap();
+    assert!(
+        events.iter().any(|e| e.action == "scheduled.publish"
+            && e.actor_username == "scheduler"
+            && e.resource_id == id),
+        "apply_due_publication must record a transactional scheduled.publish audit row: {events:?}"
+    );
 }
 
 /// A review-gated publish applies only while the review of the revision it names is approved,
@@ -2640,6 +2647,13 @@ pub(crate) async fn verify_content_bundle_atomicity(repo: &dyn Repository) {
     assert!(
         repo.due_publications(300, 10).await.unwrap().is_empty(),
         "apply_content_bundle must clear stale schedules on updated records"
+    );
+    let bundle_audits = repo.list_audit_events(20, 0).await.unwrap();
+    assert!(
+        bundle_audits
+            .iter()
+            .any(|e| e.action == "content.import" && e.actor_username == "cli"),
+        "apply_content_bundle must record a transactional content.import audit row: {bundle_audits:?}"
     );
 
     // 4. Importing a hierarchical taxonomy cycle fails with HierarchyCycle and rolls back.

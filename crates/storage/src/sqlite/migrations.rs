@@ -823,6 +823,25 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                 )?;
             }
 
+            if outcome.records_written > 0 || outcome.records_pruned > 0 {
+                let event = AuditEvent {
+                    id: Self::generate_id()?,
+                    timestamp: now.clone(),
+                    actor_id: None,
+                    actor_username: "cli".to_string(),
+                    action: "content.import".to_string(),
+                    resource_type: "*".to_string(),
+                    resource_id: "bundle".to_string(),
+                    details: serde_json::json!({
+                        "records_written": outcome.records_written,
+                        "records_published": outcome.records_published,
+                        "translations_written": outcome.translations_written,
+                        "records_pruned": outcome.records_pruned,
+                    }),
+                };
+                insert_audit_event(&tx, &event, None, None)?;
+            }
+
             tx.commit()?;
             Ok::<_, Box<dyn Error + Send + Sync>>(outcome)
         })
