@@ -4075,6 +4075,8 @@ fn every_rest_route_is_covered_by_a_matrix_or_excluded_on_purpose() {
         "/search",
         "/search/suggest",
         "/openapi.json",
+        "/schema.json",
+        "/manifest",
         "/forms/{form_key}",
         "/forms/{form_key}/submissions",
         "/audit",
@@ -5468,4 +5470,186 @@ async fn llms_endpoints_return_500_on_storage_error() {
             "{path} must return 500 rather than silently swallowing a type error"
         );
     }
+}
+
+/// Contract test (ADR 0095): `GET /api/v1/schema.json` and `GET /api/v1/manifest` return
+/// deterministic JSON Schema 2020-12 and incremental SSG manifest payloads with strong
+/// ETags, `304 Not Modified`, public-only `content_hash`, and outbound `references`.
+#[tokio::test]
+async fn schema_json_and_incremental_manifest_endpoints_contract() {
+    let yaml = r#"
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: { type: text, required: true }
+      slug: { type: slug, uses: name }
+  articles:
+    name: Articles
+    singular_name: Article
+    permissions:
+      hidden_from_public: [internal_note]
+    fields:
+      title: { type: text, required: true }
+      slug: { type: slug, uses: title }
+      internal_note: { type: text }
+      author: { type: relation, to: authors }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let (app, editor_tok) = app_with_editor(registry, repo, service).await;
+
+    // 1. `/api/v1/schema.json` returns JSON Schema 2020-12 with strong ETag and 304 support.
+    let (s, h, schema_doc) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/schema.json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h[header::CONTENT_TYPE], "application/schema+json");
+    assert_eq!(
+        schema_doc["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert!(schema_doc["$defs"]["ArticlesData"].is_object());
+    let schema_etag = h[header::ETAG].to_str().unwrap().to_string();
+    let s304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/schema.json")
+                .header(header::IF_NONE_MATCH, &schema_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s304.status(), StatusCode::NOT_MODIFIED);
+
+    // 2. Publish author + article referencing author, with a hidden_from_public field.
+    let (_, _, author) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/authors")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"data":{"name":"Ada","slug":"ada"},"publish":true}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    let author_id = author["id"].as_str().unwrap().to_string();
+
+    let (_, _, article) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {editor_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "data": {
+                        "title": "SSG Incremental",
+                        "slug": "ssg-incremental",
+                        "internal_note": "secret-v1",
+                        "author": author_id
+                    },
+                    "publish": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    let article_id = article["id"].as_str().unwrap().to_string();
+
+    // 3. `/api/v1/manifest` lists both published items with hashes, references, and 304 ETag.
+    let (sm, hm, manifest) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/manifest")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sm, StatusCode::OK);
+    assert!(manifest["schema_version"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    let items = manifest["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let art_entry = items
+        .iter()
+        .find(|i| i["id"] == article_id)
+        .expect("article in manifest");
+    assert_eq!(art_entry["slug"], "ssg-incremental");
+    assert!(art_entry["content_hash"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    assert_eq!(
+        art_entry["references"],
+        json!([{ "type": "authors", "id": author_id }])
+    );
+    let manifest_etag = hm[header::ETAG].to_str().unwrap().to_string();
+    let m304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/manifest")
+                .header(header::IF_NONE_MATCH, &manifest_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m304.status(), StatusCode::NOT_MODIFIED);
+
+    // 4. Filter by `?type=articles`, reject unknown type with 404, and unknown query param with 400.
+    let (sf, _, filtered) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/manifest?type=articles")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sf, StatusCode::OK);
+    assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
+
+    let (s404, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/manifest?type=nope")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s404, StatusCode::NOT_FOUND);
+
+    let (s400, _, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/manifest?unknown=1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s400, StatusCode::BAD_REQUEST);
 }

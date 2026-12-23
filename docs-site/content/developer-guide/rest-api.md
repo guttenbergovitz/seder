@@ -455,14 +455,28 @@ and status codes are described in [Errors](@/reference/errors.md).
 
 ```http
 GET /api/v1/openapi.json
+GET /api/v1/schema.json
+GET /api/v1/manifest
 ```
 
-Returns an OpenAPI 3.1 document generated from the loaded schema. It describes the
-list, create, read and slug endpoints for each type, the singletons, the media type,
-form submission and search. It does not yet describe publish, revisions, translations,
-previews, the audit log or the form definition endpoint. Those are documented on this
-page. Generate TypeScript types from the same schema with
-`seder codegen ts`. See the [CLI reference](@/reference/cli.md).
+`GET /api/v1/openapi.json` returns an OpenAPI 3.1.0 specification covering every
+`/api/v1` route, parameter default/bound, `Idempotency-Key` and `If-Match` header,
+`SederProblemDetails` (`code`), and `SederRecordEnvelope` (`revision`, `status`,
+localisation fields).
+
+`GET /api/v1/schema.json` returns a standalone **JSON Schema Draft 2020-12**
+(`application/schema+json`) document for every content type and form with strong
+`ETag` / `304 Not Modified` support.
+
+`GET /api/v1/manifest` (optional `?type=` and `?locale=`) returns a deterministic
+incremental build manifest (`schema_version` digest plus every published item's
+`id`, `type`, `slug`, `locale`, `revision`, `updated_at`, public `content_hash`,
+and outbound `references`) with a strong body-hash `ETag` (`304 Not Modified`),
+designed for Hugo, Zola, Astro, and custom incremental build scripts.
+
+Generate offline artefacts from the CLI with
+`seder codegen ts|openapi|json-schema|config-schema|graphql`. See the
+[CLI reference](@/reference/cli.md#seder-codegen).
 
 ## Endpoint summary
 
@@ -495,4 +509,6 @@ page. Generate TypeScript types from the same schema with
 | GET | `/forms/{key}` | public | Form definition. |
 | POST | `/forms/{key}/submissions` | public | Submit a form. |
 | GET | `/audit` | token | Audit log. |
-| GET | `/openapi.json` | public | OpenAPI document. |
+| GET | `/openapi.json` | public | OpenAPI 3.1 document. |
+| GET | `/schema.json` | public | Standalone JSON Schema Draft 2020-12 for content models and forms. |
+| GET | `/manifest` | public | Incremental build manifest with `content_hash`, `references`, and `304` ETag. |

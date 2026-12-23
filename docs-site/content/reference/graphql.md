@@ -191,8 +191,11 @@ an error.
 
 A request for an unknown field fails validation before any resolver runs.
 
-## Introspection
+## Introspection, pagination, error codes, and SDL export
 
-GraphQL introspection is available. Use it to generate typed clients, or run
-`seder codegen ts` for TypeScript types generated from your schema. See the
+GraphQL introspection is available, and `seder codegen graphql --out ./schema.graphql`
+exports the deterministic GraphQL SDL offline for `graphql-codegen` and CI diffing.
+Use `listDocumentsPage` and `searchDocumentsPage` to receive `{ items, hasNext }`, and
+branch on `error.extensions.code` (`BAD_USER_INPUT`, `UNAUTHENTICATED`, `FORBIDDEN`,
+`NOT_FOUND`, `CONFLICT`, `INTERNAL_SERVER_ERROR`). See the
 [CLI reference](@/reference/cli.md#seder-codegen).
