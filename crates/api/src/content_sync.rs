@@ -7,7 +7,7 @@ use schema::{localisation::LocalisationMode, Field, Registry, MEDIA_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     env,
     error::Error,
     fs,
@@ -142,6 +142,17 @@ pub async fn run_cli(
             }
             let summary =
                 export_dir(service, registry, &dir, format, published_only, with_markdown).await?;
+            if !published_only
+                && registry.all_types().any(|(_, def)| {
+                    def.permissions
+                        .as_ref()
+                        .is_some_and(|p| !p.hidden_from_public.is_empty())
+                })
+            {
+                eprintln!(
+                    "Note: full export includes unpublished drafts and hidden_from_public fields (written with mode 0600 on Unix); pass --published-only for public-only snapshots."
+                );
+            }
             println!(
                 "Exported {} canonical content file(s){} into '{}'.",
                 summary.files_written,
@@ -251,7 +262,11 @@ fn safe_stem(record_id: &str, data: &Value) -> String {
         .collect()
 }
 
-fn atomic_write(path: &Path, content: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+fn atomic_write(
+    path: &Path,
+    content: &str,
+    restrict_owner_only: bool,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     use std::io::Write as _;
     let parent = path
         .parent()
@@ -269,6 +284,13 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), Box<dyn Error + Send +
     let tmp = parent.join(format!(".content-sync-{}-{suffix}.tmp", std::process::id()));
     let res = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut file = fs::File::create(&tmp)?;
+        #[cfg(unix)]
+        if restrict_owner_only {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        let _ = restrict_owner_only;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
@@ -278,6 +300,38 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), Box<dyn Error + Send +
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+/// Returns `true` only when `path` is a canonical Seder export or rendered Markdown view for
+/// `record_type`, so stale cleanup never deletes unrelated operator files (such as `README.md`).
+fn is_seder_export_file(path: &Path, record_type: &str) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "yaml" | "yml" => serde_yaml::from_str::<CanonicalRecordFile>(&text)
+            .is_ok_and(|parsed| parsed.record_type == record_type),
+        "json" => serde_json::from_str::<CanonicalRecordFile>(&text)
+            .is_ok_and(|parsed| parsed.record_type == record_type),
+        "md" => {
+            let Some(rest) = text.strip_prefix("---\n") else {
+                return false;
+            };
+            let Some((frontmatter, _)) = rest.split_once("\n---\n") else {
+                return false;
+            };
+            frontmatter
+                .lines()
+                .any(|line| line.trim() == format!("type: {record_type}"))
+                && frontmatter
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("id:"))
+        }
+        _ => false,
+    }
 }
 
 /// Refuses any symlink that resolves outside `root_canon` (ADR 0093 / `seder-9nx.9`).
@@ -489,7 +543,7 @@ pub async fn export_dir(
                     out
                 }
             };
-            atomic_write(&dest, &rendered)?;
+            atomic_write(&dest, &rendered, !published_only)?;
             written_paths.insert(dest);
             files_written += 1;
 
@@ -498,28 +552,23 @@ pub async fn export_dir(
                     let (md, _) = crate::llms::render_record_markdown(registry, view);
                     let md_dest = type_dir.join(format!("{stem}.md"));
                     ensure_no_escaping_symlink(&root_canon, &md_dest)?;
-                    atomic_write(&md_dest, &md)?;
+                    atomic_write(&md_dest, &md, false)?;
                     written_paths.insert(md_dest);
                     markdown_written += 1;
                 }
             }
         }
 
-        // Remove stale exported files (e.g. unpublished or deleted records) from this type dir.
+        // Remove stale Seder-exported files (e.g. unpublished or deleted records) from this type
+        // directory while preserving unrelated operator files (such as `README.md`).
         if type_dir.is_dir() {
             for entry in fs::read_dir(&type_dir)? {
                 let path = entry?.path();
                 ensure_no_escaping_symlink(&root_canon, &path)?;
-                let is_export_ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| {
-                        matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "yaml" | "yml" | "json" | "md"
-                        )
-                    });
-                if path.is_file() && is_export_ext && !written_paths.contains(&path) {
+                if path.is_file()
+                    && !written_paths.contains(&path)
+                    && is_seder_export_file(&path, record_type)
+                {
                     fs::remove_file(&path)?;
                 }
             }
@@ -814,27 +863,252 @@ pub async fn import_dir_with(
     } else {
         Vec::new()
     };
-    if prune {
-        // A pruned record that a bundle record still points at would leave that relation dangling.
-        for entry in &validated_items {
-            let item = &entry.item;
-            for record in [Some(&item.data), item.published_data.as_ref()]
-                .into_iter()
-                .flatten()
+    let doomed_map: HashMap<&str, &str> = doomed
+        .iter()
+        .map(|(id, record_type)| (id.as_str(), record_type.as_str()))
+        .collect();
+
+    // Verify bundle-wide invariants identically in both `--dry-run` and real `apply`:
+    // 1. At most one record per singleton type in the bundle.
+    // 2. Zero intra-bundle slug collisions across records and translations.
+    // 3. Every relation target (base draft, base published, and translations) exists, is not
+    //    pruned, has the expected type, and satisfies any target filter (including forward refs).
+    // 4. Touched hierarchical taxonomies remain acyclic after overlaying bundle changes.
+    let mut seen_singletons: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut bundle_targets: HashMap<&str, (&str, &Value)> =
+        HashMap::with_capacity(validated_items.len());
+    let mut bundle_slugs: HashMap<(String, storage::ClaimScope, String, String, String), String> =
+        HashMap::new();
+    let mut touched_hierarchies: std::collections::BTreeSet<&str> =
+        std::collections::BTreeSet::new();
+
+    for entry in &validated_items {
+        let item = &entry.item;
+        let owner_id = entry.target.as_deref().unwrap_or(item.id.as_str());
+        if registry.singletons.contains_key(&item.record_type)
+            && !seen_singletons.insert(item.record_type.as_str())
+        {
+            return Err(format!(
+                "bundle contains multiple records for singleton type '{}'",
+                item.record_type
+            )
+            .into());
+        }
+        if registry
+            .taxonomies
+            .get(&item.record_type)
+            .is_some_and(|def| def.hierarchical)
+        {
+            touched_hierarchies.insert(item.record_type.as_str());
+        }
+        bundle_targets.insert(owner_id, (item.record_type.as_str(), &entry.prepared_draft));
+
+        let effective_pub = entry
+            .prepared_published
+            .as_ref()
+            .unwrap_or(&entry.prepared_draft);
+        let mut claims_to_check = application::extract_slug_claims(
+            registry,
+            &item.record_type,
+            &entry.prepared_draft,
+            storage::ClaimScope::Record,
+            storage::ClaimSource::Draft,
+            item.locale.as_deref(),
+        );
+        if item.published {
+            claims_to_check.extend(application::extract_slug_claims(
+                registry,
+                &item.record_type,
+                effective_pub,
+                storage::ClaimScope::Record,
+                storage::ClaimSource::Published,
+                item.locale.as_deref(),
+            ));
+        }
+        for (locale, tr) in &item.translations {
+            claims_to_check.extend(application::extract_slug_claims(
+                registry,
+                &item.record_type,
+                &tr.data,
+                storage::ClaimScope::Translation,
+                storage::ClaimSource::Draft,
+                Some(locale),
+            ));
+            if tr.published {
+                let tr_pub = tr.published_data.as_ref().unwrap_or(&tr.data);
+                claims_to_check.extend(application::extract_slug_claims(
+                    registry,
+                    &item.record_type,
+                    tr_pub,
+                    storage::ClaimScope::Translation,
+                    storage::ClaimSource::Published,
+                    Some(locale),
+                ));
+            }
+        }
+        for claim in claims_to_check {
+            let key = (
+                item.record_type.clone(),
+                claim.scope,
+                claim.locale,
+                claim.field.clone(),
+                claim.value.clone(),
+            );
+            if let Some(prev_owner) = bundle_slugs.get(&key) {
+                if prev_owner != owner_id {
+                    return Err(format!(
+                        "duplicate slug '{}' for field '{}' in bundle between '{}' and '{}'",
+                        claim.value, claim.field, prev_owner, owner_id
+                    )
+                    .into());
+                }
+            } else {
+                bundle_slugs.insert(key, owner_id.to_owned());
+            }
+        }
+    }
+
+    for entry in &validated_items {
+        let item = &entry.item;
+        let mut refs_to_check =
+            application::record_references(registry, &item.record_type, &entry.prepared_draft);
+        if item.published {
+            let effective_pub = entry
+                .prepared_published
+                .as_ref()
+                .unwrap_or(&entry.prepared_draft);
+            refs_to_check.extend(application::record_references(
+                registry,
+                &item.record_type,
+                effective_pub,
+            ));
+        }
+        for tr in item.translations.values() {
+            refs_to_check.extend(application::record_references(
+                registry,
+                &item.record_type,
+                &tr.data,
+            ));
+            if tr.published {
+                let tr_pub = tr.published_data.as_ref().unwrap_or(&tr.data);
+                refs_to_check.extend(application::record_references(
+                    registry,
+                    &item.record_type,
+                    tr_pub,
+                ));
+            }
+        }
+        for reference in refs_to_check {
+            if let Some(doomed_type) = doomed_map.get(reference.target_id.as_str()) {
+                return Err(format!(
+                    "--prune would remove '{}' ('{doomed_type}'), which record '{}' still points at",
+                    reference.target_id, item.id
+                )
+                .into());
+            }
+            if let Some((target_type, target_data)) =
+                bundle_targets.get(reference.target_id.as_str())
             {
-                for reference in application::record_references(registry, &item.record_type, record)
+                if *target_type != reference.target_type
+                    || (!reference.filter.is_empty() && !reference.matches_filter(target_data))
                 {
-                    if let Some((_, doomed_type)) =
-                        doomed.iter().find(|(id, _)| *id == reference.target_id)
-                    {
-                        return Err(format!(
-                            "--prune would remove '{}' ('{doomed_type}'), which record '{}' still points at",
-                            reference.target_id, item.id
-                        )
-                        .into());
-                    }
+                    return Err(format!(
+                        "record '{}' {}",
+                        item.id,
+                        storage::InvalidReference(reference)
+                    )
+                    .into());
+                }
+            } else {
+                let existing = repo.read(&reference.target_id).await?;
+                let Some(existing) =
+                    existing.filter(|rec| rec.record_type == reference.target_type)
+                else {
+                    return Err(format!(
+                        "record '{}' {}",
+                        item.id,
+                        storage::InvalidReference(reference)
+                    )
+                    .into());
+                };
+                if !reference.filter.is_empty() && !reference.matches_filter(&existing.data) {
+                    return Err(format!(
+                        "record '{}' {}",
+                        item.id,
+                        storage::InvalidReference(reference)
+                    )
+                    .into());
                 }
             }
+        }
+    }
+
+    for vocab in touched_hierarchies {
+        let mut graph: HashMap<String, Vec<String>> = HashMap::new();
+        let mut offset = 0usize;
+        loop {
+            let page = repo.list(vocab, 500, offset).await?;
+            let count = page.len();
+            offset += count;
+            for existing in page {
+                if doomed_map.contains_key(existing.id.as_str())
+                    || bundle_targets.contains_key(existing.id.as_str())
+                {
+                    continue;
+                }
+                let mut parents = Vec::new();
+                if let Some(p) = existing
+                    .data
+                    .get(schema::TAXONOMY_PARENT)
+                    .and_then(Value::as_str)
+                {
+                    parents.push(p.to_owned());
+                }
+                if let Some(pub_rec) = repo.read_published(&existing.id).await? {
+                    if let Some(p) = pub_rec
+                        .data
+                        .get(schema::TAXONOMY_PARENT)
+                        .and_then(Value::as_str)
+                    {
+                        parents.push(p.to_owned());
+                    }
+                }
+                graph.insert(existing.id, parents);
+            }
+            if count < 500 {
+                break;
+            }
+        }
+        for entry in validated_items
+            .iter()
+            .filter(|e| e.item.record_type == vocab)
+        {
+            let id = entry
+                .target
+                .clone()
+                .unwrap_or_else(|| entry.item.id.clone());
+            let mut parents = Vec::new();
+            for snap in [
+                Some(&entry.prepared_draft),
+                entry
+                    .prepared_published
+                    .as_ref()
+                    .filter(|_| entry.item.published),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(p) = snap.get(schema::TAXONOMY_PARENT).and_then(Value::as_str) {
+                    parents.push(p.to_owned());
+                }
+            }
+            graph.insert(id, parents);
+        }
+        if has_hierarchy_cycle(&graph) {
+            return Err(format!(
+                "bundle would introduce a parent cycle in hierarchical taxonomy '{vocab}'"
+            )
+            .into());
         }
     }
 
@@ -937,6 +1211,11 @@ pub async fn import_dir_with(
         }
 
         let singleton = registry.singletons.contains_key(&item.record_type);
+        let hierarchy_field = registry
+            .taxonomies
+            .get(&item.record_type)
+            .filter(|def| def.hierarchical)
+            .map(|_| schema::TAXONOMY_PARENT.to_string());
         bundle_records.push(storage::ImportBundleRecord {
             id: target_id,
             record_type: item.record_type,
@@ -950,6 +1229,7 @@ pub async fn import_dir_with(
             published_claims,
             translations,
             singleton,
+            hierarchy_field,
         });
     }
 
@@ -963,15 +1243,45 @@ pub async fn import_dir_with(
     let records_pruned = outcome.records_pruned;
 
     for pruned_id in &prune_ids {
-        let _ = repo.delete_search_document(pruned_id, None, None).await;
+        repo.delete_search_document(pruned_id, None, None).await?;
     }
-    let _ = service.reindex_search().await;
+    service.reindex_search().await?;
     Ok(ImportSummary {
         records_imported,
         records_published,
         translations_imported,
         records_pruned,
     })
+}
+
+/// Returns `true` if `graph` (`node -> [parents]`) contains any directed cycle.
+fn has_hierarchy_cycle(graph: &HashMap<String, Vec<String>>) -> bool {
+    let mut incoming: HashMap<&str, usize> = HashMap::new();
+    for (term, parents) in graph {
+        incoming.entry(term.as_str()).or_default();
+        for parent in parents {
+            *incoming.entry(parent.as_str()).or_default() += 1;
+        }
+    }
+    let mut pending: Vec<&str> = incoming
+        .iter()
+        .filter_map(|(&term, &count)| (count == 0).then_some(term))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(term) = pending.pop() {
+        visited += 1;
+        if let Some(parents) = graph.get(term) {
+            for parent in parents {
+                if let Some(count) = incoming.get_mut(parent.as_str()) {
+                    *count -= 1;
+                    if *count == 0 {
+                        pending.push(parent.as_str());
+                    }
+                }
+            }
+        }
+    }
+    visited != incoming.len()
 }
 
 /// Re-inserts top-level relation keys that were temporarily stripped for dry-run validation
@@ -3116,5 +3426,192 @@ collections:
         assert_eq!(report.summary.translations_checked, 1);
 
         let _ = fs::remove_dir_all(&bundle_dir);
+    }
+
+    #[tokio::test]
+    async fn dry_run_catches_bundle_slug_clashes_singleton_dups_filtered_refs_cycles_and_export_preserves_readme(
+    ) {
+        let yaml = r#"
+locales:
+  default: en
+  supported: [en, pl]
+taxonomies:
+  categories:
+    name: Categories
+    singular_name: Category
+    hierarchical: true
+    fields:
+      title: { type: text, required: true }
+singletons:
+  site:
+    name: Site
+    singular_name: Site
+    fields:
+      title: { type: text, required: true }
+collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: { type: text, required: true }
+      active: { type: boolean }
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation: { mode: fields }
+    permissions:
+      hidden_from_public: [secret_note]
+    fields:
+      title: { type: text, required: true, localized: true }
+      slug: { type: slug, required: true, localized: true }
+      secret_note: { type: text }
+      author:
+        type: relation
+        to: authors
+        filter:
+          active: true
+      related_author:
+        type: relation
+        to: authors
+        localized: true
+"#;
+        let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let svc = ContentService::new(Arc::clone(&registry), Arc::clone(&repo));
+
+        let dir = std::env::temp_dir().join(format!(
+            "seder-sync-faithful-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // 1. Export preserves unrelated operator files (README.md) and sets mode 0600 on full exports.
+        let author = svc
+            .create_draft("authors", json!({ "name": "Ada", "active": true }))
+            .await
+            .unwrap();
+        svc.publish(&author.id).await.unwrap();
+        let art = svc
+            .create_draft(
+                "articles",
+                json!({ "title": "Draft", "slug": "draft-1", "secret_note": "private", "author": author.id }),
+            )
+            .await
+            .unwrap();
+        let articles_dir = dir.join("articles");
+        fs::create_dir_all(&articles_dir).unwrap();
+        let readme = articles_dir.join("README.md");
+        fs::write(&readme, "# Operator notes\nKeep me.\n").unwrap();
+        export_dir(&svc, &registry, &dir, ExportFormat::Yaml, false, false)
+            .await
+            .unwrap();
+        assert!(
+            readme.is_file(),
+            "stale export cleanup must never delete unrelated operator README.md"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let exported_yaml = articles_dir.join("draft-1.yaml");
+            let mode = fs::metadata(&exported_yaml).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "full export containing drafts/hidden fields must use mode 0600 on Unix"
+            );
+        }
+
+        // 2. Dry-run catches duplicate slugs inside the same bundle.
+        let dup_slug_dir = dir.join("dup-slug");
+        fs::create_dir_all(dup_slug_dir.join("articles")).unwrap();
+        fs::write(
+            dup_slug_dir.join("articles/a.yaml"),
+            "version: 1\nid: a1\ntype: articles\npublished: true\ndata:\n  title: A\n  slug: same-slug\n",
+        )
+        .unwrap();
+        fs::write(
+            dup_slug_dir.join("articles/b.yaml"),
+            "version: 1\nid: a2\ntype: articles\npublished: true\ndata:\n  title: B\n  slug: same-slug\n",
+        )
+        .unwrap();
+        let err = import_dir_with(&svc, &registry, &dup_slug_dir, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate slug"), "{err}");
+
+        // 3. Dry-run catches duplicate singleton records in one bundle.
+        let dup_sing_dir = dir.join("dup-singleton");
+        fs::create_dir_all(dup_sing_dir.join("site")).unwrap();
+        fs::write(
+            dup_sing_dir.join("site/s1.yaml"),
+            "version: 1\nid: s1\ntype: site\npublished: true\ndata:\n  title: One\n",
+        )
+        .unwrap();
+        fs::write(
+            dup_sing_dir.join("site/s2.yaml"),
+            "version: 1\nid: s2\ntype: site\npublished: true\ndata:\n  title: Two\n",
+        )
+        .unwrap();
+        let err = import_dir_with(&svc, &registry, &dup_sing_dir, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("singleton"), "{err}");
+
+        // 4. Dry-run catches filtered relation target mismatch on a forward reference inside bundle.
+        let bad_filter_dir = dir.join("bad-filter");
+        fs::create_dir_all(bad_filter_dir.join("authors")).unwrap();
+        fs::create_dir_all(bad_filter_dir.join("articles")).unwrap();
+        fs::write(
+            bad_filter_dir.join("authors/inactive.yaml"),
+            "version: 1\nid: auth-inactive\ntype: authors\npublished: true\ndata:\n  name: Inactive\n  active: false\n",
+        )
+        .unwrap();
+        fs::write(
+            bad_filter_dir.join("articles/post.yaml"),
+            "version: 1\nid: art-filter\ntype: articles\npublished: true\ndata:\n  title: Post\n  slug: post-filter\n  author: auth-inactive\n",
+        )
+        .unwrap();
+        let err = import_dir_with(&svc, &registry, &bad_filter_dir, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("target filter"), "{err}");
+
+        // 5. Dry-run catches hierarchical taxonomy cycle.
+        let cycle_dir = dir.join("cycle");
+        fs::create_dir_all(cycle_dir.join("categories")).unwrap();
+        fs::write(
+            cycle_dir.join("categories/c1.yaml"),
+            "version: 1\nid: c1\ntype: categories\npublished: true\ndata:\n  title: C1\n  parent: c2\n",
+        )
+        .unwrap();
+        fs::write(
+            cycle_dir.join("categories/c2.yaml"),
+            "version: 1\nid: c2\ntype: categories\npublished: true\ndata:\n  title: C2\n  parent: c1\n",
+        )
+        .unwrap();
+        let err = import_dir_with(&svc, &registry, &cycle_dir, true, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cycle"), "{err}");
+
+        // 6. Dry-run catches --prune dangling relation inside a translation overlay.
+        let prune_tr_dir = dir.join("prune-tr");
+        fs::create_dir_all(prune_tr_dir.join("articles")).unwrap();
+        fs::write(
+            prune_tr_dir.join("articles/post.yaml"),
+            format!(
+                "version: 1\nid: {}\ntype: articles\npublished: false\ndata:\n  title: Post\n  slug: draft-1\ntranslations:\n  pl:\n    published: false\n    data:\n      title: Wpis\n      slug: wpis-1\n      related_author: {}\n",
+                art.id, author.id
+            ),
+        )
+        .unwrap();
+        let err = import_dir_with(&svc, &registry, &prune_tr_dir, true, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--prune would remove"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

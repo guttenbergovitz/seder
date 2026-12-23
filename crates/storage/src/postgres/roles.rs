@@ -297,6 +297,16 @@ impl crate::RoleRepository for PostgresRepository {
             .collect())
     }
 
+    async fn count_users_with_role(&self, role_slug: &str) -> StorageResult<i64> {
+        let client = self.pool.get().await?;
+        let slug = role_slug.trim().to_ascii_lowercase();
+        let count: i64 = client
+            .query_one("SELECT COUNT(*) FROM users WHERE role = $1", &[&slug])
+            .await?
+            .get(0);
+        Ok(count)
+    }
+
     async fn apply_roles_bundle(
         &self,
         roles: &[RoleDefinition],
@@ -337,7 +347,7 @@ impl crate::RoleRepository for PostgresRepository {
             let role_slug = perm.role_slug.trim().to_ascii_lowercase();
             let Some(row) = tx
                 .query_opt(
-                    "SELECT is_system FROM roles WHERE slug = $1 FOR UPDATE",
+                    "SELECT is_admin FROM roles WHERE slug = $1 FOR UPDATE",
                     &[&role_slug],
                 )
                 .await?
@@ -391,7 +401,7 @@ impl crate::RoleRepository for PostgresRepository {
             let role_slug = role_slug.trim().to_ascii_lowercase();
             let existing = tx
                 .query_opt(
-                    "SELECT is_system FROM roles WHERE slug = $1 FOR UPDATE",
+                    "SELECT is_admin FROM roles WHERE slug = $1 FOR UPDATE",
                     &[&role_slug],
                 )
                 .await?;

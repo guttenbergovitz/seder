@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-23
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, Guarantee Drift Remediation Wave 1, Structural Hygiene Wave 2, and Fencing / Fault-Injection / Contract Hardening Wave 3)
+**Release:** 0.51.0 (unreleased Content Engineering hardening Waves 1–3, API Waves 1–2, Guarantee Drift Remediation Wave 1, Structural Hygiene Wave 2, Fencing / Fault-Injection Wave 3, and Phase 0 & Promotion Integrity Wave 4)
 
 ## Verified implementation
 
@@ -122,7 +122,7 @@ component catalogue (`/design-system`).
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (565 passing tests across the workspace, 48 ignored
+  `cargo test --workspace --locked` (568 passing tests across the workspace, 48 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 35 pages,
   0 orphans). Verified locally on macOS with live PostgreSQL (`TEST_POSTGRES=1`, 44 passing
   tests). The Playwright suite was not run for this backend/API-only wave.

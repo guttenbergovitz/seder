@@ -646,12 +646,16 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                     )?;
                 } else {
                     tx.execute(
-                        "UPDATE records
-                         SET data = ?1, updated_at = ?2, locale = COALESCE(?3, locale),
-                             revision = ?4, published_revision = ?5,
-                             first_published_at = COALESCE(?6, first_published_at),
-                             last_published_at = CASE WHEN ?7 IS NOT NULL THEN ?7 ELSE last_published_at END
-                         WHERE id = ?8",
+                        &format!(
+                            "UPDATE records
+                             SET data = ?1, updated_at = ?2, locale = COALESCE(?3, locale),
+                                 revision = ?4, published_revision = ?5,
+                                 first_published_at = COALESCE(?6, first_published_at),
+                                 last_published_at = CASE WHEN ?7 IS NOT NULL THEN ?7 ELSE last_published_at END,
+                                 {}
+                             WHERE id = ?8",
+                            schedule::CLEAR
+                        ),
                         params![
                             &draft_json,
                             &now,
@@ -662,6 +666,10 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                             &last_pub,
                             &record_id,
                         ],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM record_reviews WHERE record_id = ?1",
+                        params![&record_id],
                     )?;
                 }
 
@@ -788,6 +796,19 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
 
             // Check every relation target after all records exist and pruned records are trashed.
             check_relation_targets(&tx, all_references)?;
+
+            // Verify every touched hierarchical taxonomy remains acyclic after all writes & prunes.
+            let mut vocabularies: std::collections::BTreeSet<(&str, &str)> =
+                std::collections::BTreeSet::new();
+            for item in &records {
+                if let Some(field) = item.hierarchy_field.as_deref() {
+                    vocabularies.insert((item.record_type.as_str(), field));
+                }
+            }
+            for (vocab, field) in vocabularies {
+                let graph = parent_graph(&tx, vocab, field)?;
+                hierarchy::check_vocabulary(&graph).map_err(crate::StorageError::from)?;
+            }
 
             // Write every slug claim atomically; any conflict rolls back the whole bundle.
             for (record_id, scope, locale, draft_claims, published_claims) in &pending_claims {

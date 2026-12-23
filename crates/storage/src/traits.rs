@@ -575,9 +575,13 @@ pub trait RoleRepository: Send + Sync {
     async fn export_roles_snapshot(
         &self,
     ) -> StorageResult<Vec<(RoleDefinition, Vec<RolePermission>)>>;
+    /// Counts how many users are currently assigned `role_slug` (used to validate `--prune`
+    /// identically in dry-run and apply).
+    async fn count_users_with_role(&self, role_slug: &str) -> StorageResult<i64>;
     /// Applies a roles bundle (upserts + optional permission/role prunes) in one transaction.
-    /// Refuses modifying or pruning system roles and pruning roles still assigned to users;
-    /// any failure rolls back the entire bundle.
+    /// Refuses modifying or pruning system role definitions, touching admin permissions, or
+    /// pruning roles still assigned to users; permits upserting/pruning permissions on
+    /// non-admin system roles (`editor`, `viewer`). Any failure rolls back the entire bundle.
     async fn apply_roles_bundle(
         &self,
         roles: &[RoleDefinition],

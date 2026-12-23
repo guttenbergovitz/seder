@@ -444,27 +444,39 @@ pub async fn import_roles(
             skipped_admin = true;
             continue;
         }
-        if existing.is_some_and(|(role, _)| role.is_system)
-            || matches!(item.slug.as_str(), "editor" | "viewer")
-        {
-            return Err(format!(
-                "cannot modify built-in system role '{}' via `seder roles import`; remove it from the bundle",
-                item.slug
-            )
-            .into());
+        let is_system = existing.is_some_and(|(role, _)| role.is_system)
+            || matches!(item.slug.as_str(), "editor" | "viewer");
+        if is_system {
+            // Built-in non-admin system roles (`editor`, `viewer`) keep immutable role
+            // metadata (name/description), while their per-type `permissions` round-trip
+            // cleanly between environments.
+            if let Some((stored, _)) = existing {
+                let name_changed = !item.name.trim().is_empty() && item.name.trim() != stored.name;
+                let desc_changed =
+                    !item.description.is_empty() && item.description != stored.description;
+                if name_changed || desc_changed {
+                    return Err(format!(
+                        "cannot modify built-in system role '{}' metadata via `seder roles import`; keep its built-in name/description or remove it from the bundle",
+                        item.slug
+                    )
+                    .into());
+                }
+            }
+            bundle_role_slugs.insert(item.slug.clone());
+        } else {
+            bundle_role_slugs.insert(item.slug.clone());
+            let created_at =
+                existing.map_or_else(|| now.clone(), |(role, _)| role.created_at.clone());
+            roles_to_upsert.push(RoleDefinition {
+                slug: item.slug.clone(),
+                name: item.name.trim().to_string(),
+                description: item.description.clone(),
+                is_system: false,
+                is_admin: false,
+                created_at,
+                updated_at: now.clone(),
+            });
         }
-
-        bundle_role_slugs.insert(item.slug.clone());
-        let created_at = existing.map_or_else(|| now.clone(), |(role, _)| role.created_at.clone());
-        roles_to_upsert.push(RoleDefinition {
-            slug: item.slug.clone(),
-            name: item.name.trim().to_string(),
-            description: item.description.clone(),
-            is_system: false,
-            is_admin: false,
-            created_at,
-            updated_at: now.clone(),
-        });
 
         for perm in &item.permissions {
             let approve_scope = match perm.approve_scope {
@@ -504,10 +516,22 @@ pub async fn import_roles(
     }
 
     // Identify custom roles and permissions currently in storage that are absent from the bundle.
+    // Built-in non-admin system roles are never pruned as roles, but if the bundle explicitly
+    // declares them, stale custom permissions on them are tracked/pruned just like custom roles.
     let mut extra_roles: Vec<String> = Vec::new();
     let mut extra_permissions: Vec<(String, String)> = Vec::new();
     for (slug, (role, perms)) in &existing_map {
-        if role.is_system || role.is_admin {
+        if role.is_admin {
+            continue;
+        }
+        if role.is_system {
+            if bundle_role_slugs.contains(slug) {
+                for perm in perms {
+                    if !bundle_perm_keys.contains(&(slug.clone(), perm.record_type.clone())) {
+                        extra_permissions.push((slug.clone(), perm.record_type.clone()));
+                    }
+                }
+            }
             continue;
         }
         if !bundle_role_slugs.contains(slug) {
@@ -524,6 +548,12 @@ pub async fn import_roles(
     extra_permissions.sort();
 
     let (prune_roles, prune_permissions, leftover_roles, leftover_permissions) = if options.prune {
+        // Validate in-use role refusal identically in `--dry-run` and real `apply`.
+        for slug in &extra_roles {
+            if repo.count_users_with_role(slug).await? > 0 {
+                return Err(Box::new(storage::AuthError::RoleInUse(slug.clone())));
+            }
+        }
         (extra_roles, extra_permissions, Vec::new(), Vec::new())
     } else {
         (Vec::new(), Vec::new(), extra_roles, extra_permissions)
@@ -912,5 +942,119 @@ roles:
         let entries: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
         assert_eq!(entries.len(), 1, "no temporary files should remain");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn customised_system_role_permissions_round_trip_and_dry_run_refuses_in_use_prune() {
+        use storage::{IdentityRepository, Role, User};
+
+        let registry = sample_registry();
+        let src = SqliteRepository::connect(":memory:").await.unwrap();
+        let dst = SqliteRepository::connect(":memory:").await.unwrap();
+
+        // Customise `editor` permissions on source and export both with and without --include-system.
+        src.upsert_role_permission(RolePermission {
+            role_slug: "editor".into(),
+            record_type: "articles".into(),
+            create_scope: AccessScope::All,
+            read_scope: AccessScope::All,
+            update_scope: AccessScope::Own,
+            delete_scope: AccessScope::None,
+            publish_scope: AccessScope::Own,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::Own,
+            field_rules: BTreeMap::from([("featured".into(), FieldAccess::ReadOnly)]),
+        })
+        .await
+        .unwrap();
+
+        let default_bundle = export_roles(&src, false).await.unwrap();
+        assert!(default_bundle.roles.iter().any(|r| r.slug == "editor"));
+        let full_bundle = export_roles(&src, true).await.unwrap();
+        assert!(full_bundle.roles.iter().any(|r| r.slug == "editor"));
+        assert!(full_bundle.roles.iter().any(|r| r.slug == "viewer"));
+
+        // Pre-seed a stale `pages` permission on dst's `editor` and verify --prune cleans it up.
+        dst.upsert_role_permission(RolePermission {
+            role_slug: "editor".into(),
+            record_type: "pages".into(),
+            create_scope: AccessScope::All,
+            read_scope: AccessScope::All,
+            update_scope: AccessScope::All,
+            delete_scope: AccessScope::None,
+            publish_scope: AccessScope::None,
+            approve_scope: AccessScope::None,
+            request_review_scope: AccessScope::None,
+            field_rules: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+        let summary = import_roles(
+            &dst,
+            &registry,
+            &full_bundle,
+            ImportOptions {
+                dry_run: false,
+                prune: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(summary.skipped_admin);
+        assert_eq!(summary.permissions_upserted, 1);
+        assert_eq!(summary.permissions_pruned, 1);
+        let dst_perms = dst.list_role_permissions("editor").await.unwrap();
+        assert_eq!(dst_perms.len(), 1);
+        assert_eq!(dst_perms[0].record_type, "articles");
+        assert_eq!(dst_perms[0].update_scope, AccessScope::Own);
+        assert_eq!(
+            dst_perms[0].field_rules.get("featured"),
+            Some(&FieldAccess::ReadOnly)
+        );
+        // Default export bundle also round-trips cleanly.
+        import_roles(&dst, &registry, &default_bundle, ImportOptions::default())
+            .await
+            .unwrap();
+
+        // Dry-run with --prune MUST refuse pruning a custom role still assigned to a user.
+        dst.upsert_role(RoleDefinition {
+            slug: "in_use_role".into(),
+            name: "In Use".into(),
+            description: String::new(),
+            is_system: false,
+            is_admin: false,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        dst.create_user(&User {
+            id: "u-assigned".into(),
+            username: "assigned".into(),
+            email: None,
+            password_hash: "x".into(),
+            role: Role::Custom("in_use_role".into()),
+            active: true,
+            created_at: "1".into(),
+            updated_at: "1".into(),
+        })
+        .await
+        .unwrap();
+        let err = import_roles(
+            &dst,
+            &registry,
+            &default_bundle,
+            ImportOptions {
+                dry_run: true,
+                prune: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("in_use_role"),
+            "dry-run --prune must refuse pruning a role assigned to users: {err}"
+        );
     }
 }

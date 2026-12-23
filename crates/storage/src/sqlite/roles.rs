@@ -345,6 +345,23 @@ impl crate::RoleRepository for SqliteRepository {
         ?.map_err(Into::into)
     }
 
+    async fn count_users_with_role(&self, role_slug: &str) -> StorageResult<i64> {
+        let conn = Arc::clone(&self.conn);
+        let slug = role_slug.trim().to_ascii_lowercase();
+        tokio::task::spawn_blocking(move || -> StorageResult<i64> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM users WHERE role = ?1",
+                [&slug],
+                |row| row.get(0),
+            )?;
+            Ok(count)
+        })
+        .await?
+    }
+
     async fn apply_roles_bundle(
         &self,
         roles: &[RoleDefinition],
@@ -389,7 +406,7 @@ impl crate::RoleRepository for SqliteRepository {
                 let role_slug = perm.role_slug.trim().to_ascii_lowercase();
                 let role_row: Option<i64> = tx
                     .query_row(
-                        "SELECT is_system FROM roles WHERE slug = ?1",
+                        "SELECT is_admin FROM roles WHERE slug = ?1",
                         [&role_slug],
                         |row| row.get(0),
                     )
@@ -436,14 +453,14 @@ impl crate::RoleRepository for SqliteRepository {
             }
             for (role_slug, record_type) in &prune_permissions {
                 let role_slug = role_slug.trim().to_ascii_lowercase();
-                let is_system: Option<i64> = tx
+                let is_admin: Option<i64> = tx
                     .query_row(
-                        "SELECT is_system FROM roles WHERE slug = ?1",
+                        "SELECT is_admin FROM roles WHERE slug = ?1",
                         [&role_slug],
                         |row| row.get(0),
                     )
                     .optional()?;
-                if is_system.is_some_and(|v| v != 0) {
+                if is_admin.is_some_and(|v| v != 0) {
                     return Err(Box::new(AuthError::SystemRoleImmutable(role_slug)));
                 }
                 tx.execute(

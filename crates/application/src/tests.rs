@@ -3307,6 +3307,146 @@ async fn scheduled_publish_is_refused_when_its_approval_no_longer_stands() {
     assert!(service.public_record(&draft.id).await.unwrap().is_none());
 }
 
+/// Scheduled publication of revision A when a newer unpublished draft B exists must send
+/// revision A (never draft B) to both the webhook outbox and the published search index.
+#[tokio::test]
+async fn scheduled_publish_of_revision_a_never_leaks_newer_draft_b_to_webhook_or_published_search()
+{
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true, searchable: true }
+      body: { type: textarea, searchable: true }
+webhooks:
+  - name: notify
+    url: https://example.invalid/hook
+    events: [record.published]
+    types: [articles]
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(registry, Arc::clone(&repo));
+
+    let rev_a = service
+        .create_draft(
+            "articles",
+            json!({ "title": "Public Alpha", "body": "publictokenclean" }),
+        )
+        .await
+        .unwrap();
+    let state = service
+        .publication(std::slice::from_ref(&rev_a.id))
+        .await
+        .unwrap()
+        .remove(&rev_a.id)
+        .unwrap();
+    service
+        .change_schedule(
+            &rev_a.id,
+            ScheduleChange {
+                version: state.schedule.version,
+                revision: rev_a.revision,
+                publish_at: Some(100),
+                unpublish_at: None,
+            },
+            50,
+        )
+        .await
+        .unwrap();
+
+    // Save a newer unpublished draft B before the scheduled publish fires.
+    service
+        .update_draft(
+            &rev_a.id,
+            json!({ "title": "Secret Draft Beta", "body": "secretdraftleak" }),
+        )
+        .await
+        .unwrap();
+
+    service.apply_due_schedules(150).await.unwrap();
+
+    // 1. Live record must be revision A.
+    let published = service
+        .public_record(&rev_a.id)
+        .await
+        .unwrap()
+        .expect("revision A must be published");
+    assert_eq!(published.revision, rev_a.revision);
+    assert_eq!(published.data["title"], "Public Alpha");
+
+    // 2. Webhook outbox payload must carry revision A, never draft B.
+    let deliveries = repo.recent_webhook_deliveries(10).await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert!(
+        deliveries[0].body.contains("Public Alpha")
+            && deliveries[0].body.contains("publictokenclean"),
+        "webhook must carry scheduled revision A: {}",
+        deliveries[0].body
+    );
+    assert!(
+        !deliveries[0].body.contains("Secret Draft Beta")
+            && !deliveries[0].body.contains("secretdraftleak"),
+        "webhook leaked unpublished draft B: {}",
+        deliveries[0].body
+    );
+
+    // 3. Published search index must contain revision A and NEVER draft B.
+    let pub_hits_a = service
+        .search(
+            "publictokenclean",
+            Some("articles"),
+            None,
+            SearchScope::Published,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_hits_a.len(), 1);
+    let pub_hits_b = service
+        .search(
+            "secretdraftleak",
+            Some("articles"),
+            None,
+            SearchScope::Published,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(
+        pub_hits_b.is_empty(),
+        "published search index leaked unpublished draft B: {pub_hits_b:?}"
+    );
+
+    // 4. Draft search index still sees draft B, and verify_store passes cleanly.
+    let draft_hits_b = service
+        .search(
+            "secretdraftleak",
+            Some("articles"),
+            None,
+            SearchScope::Draft,
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(draft_hits_b.len(), 1);
+    let report = service.verify_store().await.unwrap();
+    assert!(
+        report.is_ok(),
+        "store must verify clean after scheduled publish with newer draft: {:?}",
+        report.issues
+    );
+}
+
 #[tokio::test]
 async fn audit_event_ids_are_unique_within_one_second() {
     let registry =

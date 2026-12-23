@@ -472,6 +472,41 @@ mod core_tests {
             .unwrap()
             .get(0);
         assert_eq!(unused, 1, "concurrent resets must leave one usable token");
+
+        // Racing create_password_reset against consume_password_reset on the same user must
+        // never deadlock (both lock `users` before `password_resets`).
+        for round in 0..12 {
+            let token = format!("deadlock-round-{round}");
+            first
+                .create_password_reset(&PasswordReset {
+                    token_hash: token.clone(),
+                    user_id: "u-race".into(),
+                    expires_at: 4_000_000_000,
+                    created_at: 1,
+                })
+                .await
+                .unwrap();
+            let r1 = std::sync::Arc::clone(&first);
+            let r2 = std::sync::Arc::clone(&second);
+            let next_token = format!("deadlock-next-{round}");
+            let (create_res, consume_res) = tokio::join!(
+                async move {
+                    r1.create_password_reset(&PasswordReset {
+                        token_hash: next_token,
+                        user_id: "u-race".into(),
+                        expires_at: 4_000_000_000,
+                        created_at: 2,
+                    })
+                    .await
+                },
+                async move {
+                    r2.consume_password_reset(&token, 10, "new-hash", "10")
+                        .await
+                }
+            );
+            create_res.expect("create_password_reset must not deadlock");
+            consume_res.expect("consume_password_reset must not deadlock");
+        }
     }
 
     #[tokio::test]

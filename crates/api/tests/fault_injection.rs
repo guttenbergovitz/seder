@@ -631,6 +631,10 @@ impl RoleRepository for FaultyRepository {
         self.inner.export_roles_snapshot().await
     }
 
+    async fn count_users_with_role(&self, role_slug: &str) -> StorageResult<i64> {
+        self.inner.count_users_with_role(role_slug).await
+    }
+
     async fn apply_roles_bundle(
         &self,
         roles: &[RoleDefinition],
@@ -1404,6 +1408,7 @@ async fn fi04_injected_storage_fault_during_publish_and_bundle_import_preserves_
                 published_claims: Vec::new(),
                 translations: Vec::new(),
                 singleton: false,
+                hierarchy_field: None,
             }],
             &[],
         )

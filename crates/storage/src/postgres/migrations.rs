@@ -641,12 +641,16 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                 .await?;
             } else {
                 tx.execute(
-                    "UPDATE records
-                     SET data = $1, updated_at = $2, locale = COALESCE($3, locale),
-                         revision = $4, published_revision = $5,
-                         first_published_at = COALESCE($6, first_published_at),
-                         last_published_at = CASE WHEN $7::TEXT IS NOT NULL THEN $7 ELSE last_published_at END
-                     WHERE id = $8",
+                    &format!(
+                        "UPDATE records
+                         SET data = $1, updated_at = $2, locale = COALESCE($3, locale),
+                             revision = $4, published_revision = $5,
+                             first_published_at = COALESCE($6, first_published_at),
+                             last_published_at = CASE WHEN $7::TEXT IS NOT NULL THEN $7 ELSE last_published_at END,
+                             {}
+                         WHERE id = $8",
+                        schedule::CLEAR
+                    ),
                     &[
                         &draft_json,
                         &now,
@@ -657,6 +661,11 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                         &last_pub,
                         &record_id,
                     ],
+                )
+                .await?;
+                tx.execute(
+                    "DELETE FROM record_reviews WHERE record_id = $1",
+                    &[&record_id],
                 )
                 .await?;
             }
@@ -796,6 +805,26 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
         }
 
         check_relation_targets(&tx, all_references).await?;
+
+        // Verify every touched hierarchical taxonomy remains acyclic after all writes & prunes.
+        let mut vocabularies: std::collections::BTreeSet<(&str, &str)> =
+            std::collections::BTreeSet::new();
+        for item in records {
+            if let Some(field) = item.hierarchy_field.as_deref() {
+                vocabularies.insert((item.record_type.as_str(), field));
+            }
+        }
+        if !vocabularies.is_empty() {
+            tx.execute("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE", &[])
+                .await?;
+            for (vocab, field) in vocabularies {
+                let rows = tx
+                    .query(&format!("{}$1", hierarchy::ACTIVE_EDGES), &[&vocab])
+                    .await?;
+                let graph = parent_graph(rows, field)?;
+                hierarchy::check_vocabulary(&graph).map_err(crate::StorageError::from)?;
+            }
+        }
 
         for (record_id, scope, locale, draft_claims, published_claims) in &pending_claims {
             write_slug_claims(
