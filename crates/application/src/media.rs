@@ -1,8 +1,14 @@
 //! Local storage and content checks for uploaded media originals (ADR 0049).
 
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime},
 };
 
 mod office;
@@ -363,12 +369,21 @@ const VARIANT_FORMATS: [(&str, &str); 4] = [
     ("png", "png"),
 ];
 
+/// Default maximum disk budget for cached cropped originals (`originals/_crops/`): 256 MiB.
+pub const DEFAULT_CROP_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How often the background sweep prunes `originals/_crops/` when over budget.
+const CROP_SWEEP_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
 /// Originals on the local filesystem under `root/originals/{id}.{ext}`,
 /// with derivatives from an embedded Murklet (ADR 0048, ADR 0052).
 #[derive(Clone)]
 pub struct MediaStore {
     root: PathBuf,
     max_bytes: usize,
+    crop_cache_max_bytes: u64,
+    crop_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    crop_decodes: Arc<AtomicUsize>,
     derivatives: Option<Derivatives>,
     s3: Option<crate::s3::S3Config>,
     scanner: Option<Scanner>,
@@ -415,11 +430,25 @@ impl MediaStore {
         Self {
             root: root.into(),
             max_bytes,
+            crop_cache_max_bytes: DEFAULT_CROP_CACHE_MAX_BYTES,
+            crop_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            crop_decodes: Arc::new(AtomicUsize::new(0)),
             derivatives: None,
             s3: None,
             scanner: None,
             public_base: None,
         }
+    }
+
+    /// Sets the maximum total size in bytes retained under `originals/_crops/`.
+    pub fn with_crop_cache_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.crop_cache_max_bytes = max_bytes;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn crop_decode_count(&self) -> usize {
+        self.crop_decodes.load(Ordering::SeqCst)
     }
 
     /// Scans every upload with a `clamd` daemon before it is stored (ADR 0086).
@@ -550,6 +579,8 @@ impl MediaStore {
 
     /// Crops the stored raster original once into a content-keyed PNG under
     /// `originals/_crops/` so Murklet can apply any preset on top (ADR 0080).
+    /// Concurrent requests for the same crop key coalesce behind a per-key
+    /// single-flight lock so the source image is decoded only once.
     async fn ensure_cropped_source(
         &self,
         id: &str,
@@ -562,8 +593,33 @@ impl MediaStore {
         if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
             return Some(rel);
         }
-        let src = self.path(id, kind)?;
+        let key_lock = {
+            let mut locks = self.crop_locks.lock().await;
+            Arc::clone(
+                locks
+                    .entry(rel.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _guard = key_lock.lock().await;
+        // Re-check after acquiring the per-key lock: an earlier flight may have
+        // written the cropped PNG while we waited.
+        if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
+            drop(_guard);
+            self.release_crop_lock(&rel, &key_lock).await;
+            return Some(rel);
+        }
+        let src = match self.path(id, kind) {
+            Some(src) => src,
+            None => {
+                drop(_guard);
+                self.release_crop_lock(&rel, &key_lock).await;
+                return None;
+            }
+        };
+        let decodes = Arc::clone(&self.crop_decodes);
         let cropped_ok = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            decodes.fetch_add(1, Ordering::SeqCst);
             let bytes = std::fs::read(&src).map_err(|error| error.to_string())?;
             // The same pixel budget as upload, checked on the header before any decode.
             match dimensions(kind, &bytes) {
@@ -608,9 +664,81 @@ impl MediaStore {
             Ok(())
         })
         .await
-        .ok()?
-        .is_ok();
+        .ok()
+        .is_some_and(|result| result.is_ok());
+        drop(_guard);
+        self.release_crop_lock(&rel, &key_lock).await;
         cropped_ok.then_some(rel)
+    }
+
+    async fn release_crop_lock(&self, key: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
+        let mut locks = self.crop_locks.lock().await;
+        if locks
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, lock) && Arc::strong_count(entry) == 2)
+        {
+            locks.remove(key);
+        }
+    }
+
+    /// Evicts oldest cropped source PNGs under `originals/_crops/` until the
+    /// directory fits within `self.crop_cache_max_bytes`. Returns the total
+    /// number of bytes reclaimed.
+    pub async fn sweep_crop_cache(&self) -> io::Result<u64> {
+        let dir = self.root.join("originals").join("_crops");
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let mut files: Vec<(PathBuf, String, u64, SystemTime)> = Vec::new();
+        let mut total_bytes = 0u64;
+        while let Some(entry) = entries.next_entry().await? {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !name.ends_with(".png") || name.ends_with(".partial.png") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(len);
+            files.push((entry.path(), name, len, modified));
+        }
+        if total_bytes <= self.crop_cache_max_bytes {
+            return Ok(0);
+        }
+        // Evict oldest files first (FIFO by modification time, deterministic tie-breaker).
+        files.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
+        let mut reclaimed = 0u64;
+        for (path, name, len, _) in files {
+            if total_bytes <= self.crop_cache_max_bytes {
+                break;
+            }
+            if let Some(derivatives) = &self.derivatives {
+                let _ = derivatives
+                    .murklet
+                    .purge(&format!("originals/_crops/{name}"))
+                    .await;
+            }
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {
+                    total_bytes = total_bytes.saturating_sub(len);
+                    reclaimed = reclaimed.saturating_add(len);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    total_bytes = total_bytes.saturating_sub(len);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(reclaimed)
     }
 
     /// Drops cached variants and cropped sources of an original.
@@ -651,11 +779,26 @@ impl MediaStore {
         }
     }
 
-    /// Starts Murklet's cache eviction sweep when it is configured.
+    /// Starts Murklet's cache eviction sweep (when configured) and a periodic
+    /// sweep of `originals/_crops/` to enforce `crop_cache_max_bytes`.
     pub fn spawn_eviction_sweep(&self) -> Option<tokio::task::JoinHandle<()>> {
-        self.derivatives
+        let murklet_sweep = self
+            .derivatives
             .as_ref()
-            .and_then(|derivatives| derivatives.murklet.spawn_eviction_sweep())
+            .and_then(|derivatives| derivatives.murklet.spawn_eviction_sweep());
+        let store = self.clone();
+        Some(tokio::spawn(async move {
+            let _murklet_sweep = murklet_sweep;
+            let mut interval = tokio::time::interval(CROP_SWEEP_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if let Err(error) = store.sweep_crop_cache().await {
+                    eprintln!("crop cache eviction sweep failed: {error}");
+                }
+            }
+        }))
     }
 
     pub fn max_bytes(&self) -> usize {
@@ -752,6 +895,29 @@ impl MediaStore {
         }
         let _ = tokio::fs::remove_file(&tmp).await;
         false
+    }
+
+    /// Resolves the local filesystem path and byte size of a stored original,
+    /// hydrating it from S3 if needed, without reading its contents into RAM.
+    pub async fn locate(
+        &self,
+        id: &str,
+        kind: MediaKind,
+        expected_sha256: Option<&str>,
+    ) -> io::Result<(PathBuf, u64)> {
+        let path = self.path(id, kind).ok_or_else(invalid_id)?;
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) => Ok((path, meta.len())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.s3.is_some() => {
+                if self.ensure_local_original(id, kind, expected_sha256).await {
+                    let meta = tokio::fs::metadata(&path).await?;
+                    Ok((path, meta.len()))
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn read(
@@ -980,6 +1146,83 @@ mod tests {
             .filter(|name| name.ends_with(".partial"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_crop_requests_decode_the_source_once() {
+        let root = std::env::temp_dir().join(format!("seder-crop-sf-{}", unique_suffix()));
+        let store = Arc::new(MediaStore::new(&root, 4 * 1024 * 1024));
+        let kind = MediaKind::from_mime("image/png").unwrap();
+
+        // Build a valid 32x32 PNG in memory.
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 40, 90, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let id = "abcdef1234";
+        store.write(id, kind, &png_bytes).await.unwrap();
+
+        let rect = CropBox {
+            x: 0.1,
+            y: 0.1,
+            w: 0.5,
+            h: 0.5,
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(20));
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                store.ensure_cropped_source(id, kind, rect).await
+            }));
+        }
+        for handle in handles {
+            let rel = handle.await.unwrap();
+            assert!(rel.is_some(), "all 20 callers must receive the crop path");
+        }
+        assert_eq!(
+            store.crop_decode_count(),
+            1,
+            "single-flight lock must ensure only one decode runs for 20 concurrent requests"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sweep_crop_cache_evicts_oldest_entries_above_budget() {
+        let root = std::env::temp_dir().join(format!("seder-crop-gc-{}", unique_suffix()));
+        let crops_dir = root.join("originals").join("_crops");
+        std::fs::create_dir_all(&crops_dir).unwrap();
+
+        // Write three cropped PNGs of 100 bytes each with distinct modification times.
+        let names = [
+            "aaa1-0-0-500-500.png",
+            "bbb2-0-0-500-500.png",
+            "ccc3-0-0-500-500.png",
+        ];
+        for name in names {
+            std::fs::write(crops_dir.join(name), vec![b'x'; 100]).unwrap();
+            // Sleep briefly so filesystem mtimes differ monotonically.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Budget allows at most 150 bytes (so only the newest 100-byte entry fits).
+        let store = MediaStore::new(&root, 1024 * 1024).with_crop_cache_max_bytes(150);
+        let reclaimed = store.sweep_crop_cache().await.unwrap();
+        assert_eq!(reclaimed, 200);
+        assert!(!crops_dir.join(names[0]).exists());
+        assert!(!crops_dir.join(names[1]).exists());
+        assert!(crops_dir.join(names[2]).exists());
+
+        // Second sweep is a no-op once within budget.
+        assert_eq!(store.sweep_crop_cache().await.unwrap(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

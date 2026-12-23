@@ -1,5 +1,6 @@
+use indexmap::IndexMap;
 use schema::Registry;
-use serde_yaml::{Mapping, Value};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -9,6 +10,24 @@ use std::{
 };
 
 type BoxError = Box<dyn Error + Send + Sync>;
+
+/// Order-preserving generic YAML node used solely when composing split schema
+/// files via `imports:`, so field order in Admin forms is preserved without
+/// pulling in a separate YAML AST crate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum YamlValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    String(String),
+    Sequence(Vec<YamlValue>),
+    Mapping(IndexMap<String, YamlValue>),
+}
+
+type Mapping = IndexMap<String, YamlValue>;
 
 pub struct SchemaFiles {
     pub registry: Registry,
@@ -49,7 +68,7 @@ pub fn load(entry: &Path, replacement: Option<(&Path, &str)>) -> Result<SchemaFi
         &mut merged,
         &mut origins,
     )?;
-    let yaml = serde_yaml::to_string(&merged)?;
+    let yaml = serde_saphyr::to_string(&merged)?;
     let registry = crate::schema_change::parse_registry(&yaml)?;
     Ok(SchemaFiles { registry, files })
 }
@@ -95,10 +114,25 @@ fn visit(
         .map_or(disk.as_str(), |(_, yaml)| yaml);
     let mut document: Mapping =
         schema::parse_yaml(text).map_err(|error| format!("{}: {error}", path.display()))?;
-    let imports = document.remove(Value::String("imports".to_owned()));
+    let imports = document.shift_remove("imports");
     let imports: Vec<String> = match imports {
-        Some(value) => serde_yaml::from_value(value)
-            .map_err(|error| format!("{}: invalid imports: {error}", path.display()))?,
+        Some(YamlValue::Sequence(items)) => items
+            .into_iter()
+            .map(|item| match item {
+                YamlValue::String(s) => Ok(s),
+                _ => Err(format!(
+                    "{}: invalid imports: every import entry must be a string",
+                    path.display()
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(format!(
+                "{}: invalid imports: expected a list of file paths",
+                path.display()
+            )
+            .into());
+        }
         None => Vec::new(),
     };
     files.push((path.to_owned(), disk));
@@ -122,26 +156,24 @@ fn visit(
     }
     stack.pop();
     for (section, values) in document {
-        let section_name = section
-            .as_str()
-            .ok_or_else(|| format!("{}: section must be a string", path.display()))?;
+        let section_name = section.as_str();
         if section_name == "webhooks" {
-            let Value::Sequence(items) = values else {
+            let YamlValue::Sequence(items) = values else {
                 return Err(
                     format!("{}: section 'webhooks' must be a list", path.display()).into(),
                 );
             };
             let target = merged
-                .entry(section.clone())
-                .or_insert_with(|| Value::Sequence(Vec::new()));
-            let Value::Sequence(target) = target else {
+                .entry(section)
+                .or_insert_with(|| YamlValue::Sequence(Vec::new()));
+            let YamlValue::Sequence(target) = target else {
                 return Err("Invalid combined schema".into());
             };
             target.extend(items);
             continue;
         }
         if section_name == "locales" {
-            if !values.is_mapping() {
+            if !matches!(values, YamlValue::Mapping(_)) {
                 return Err(
                     format!("{}: section 'locales' must be a mapping", path.display()).into(),
                 );
@@ -149,7 +181,7 @@ fn visit(
             if merged.contains_key(&section) {
                 return Err(format!("Duplicate locales in {}", path.display()).into());
             }
-            merged.insert(section.clone(), values);
+            merged.insert(section, values);
             continue;
         }
         if !matches!(
@@ -158,7 +190,7 @@ fn visit(
         ) {
             return Err(format!("{}: unknown section '{section_name}'", path.display()).into());
         }
-        let Value::Mapping(values) = values else {
+        let YamlValue::Mapping(values) = values else {
             return Err(format!(
                 "{}: section '{section_name}' must be a mapping",
                 path.display()
@@ -167,18 +199,15 @@ fn visit(
         };
         let target = merged
             .entry(section.clone())
-            .or_insert_with(|| Value::Mapping(Mapping::new()));
-        let Value::Mapping(target) = target else {
+            .or_insert_with(|| YamlValue::Mapping(Mapping::new()));
+        let YamlValue::Mapping(target) = target else {
             return Err("Invalid combined schema".into());
         };
         for (key, value) in values {
-            let name = key
-                .as_str()
-                .ok_or_else(|| format!("{}: type key must be a string", path.display()))?;
-            let origin_key = (section_name.to_owned(), name.to_owned());
+            let origin_key = (section_name.to_owned(), key.clone());
             if let Some(first) = origins.get(&origin_key) {
                 return Err(format!(
-                    "Duplicate {section_name}.{name} in {} and {}",
+                    "Duplicate {section_name}.{key} in {} and {}",
                     first.display(),
                     path.display()
                 )

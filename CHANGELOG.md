@@ -6,13 +6,27 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-23
+
 ### Added
 
+- Single-flight crop source generation (`MediaStore::ensure_cropped_source`) and periodic crop-cache size enforcement (`MEDIA_CROP_CACHE_MAX_BYTES`, default 256 MiB, `seder-k9s.3`).
+- Streaming media original delivery from disk (64 KiB chunks) with strong SHA-256 `ETag`, `If-None-Match` (`304 Not Modified` without opening the file), `Accept-Ranges: bytes`, and single-range `Range` (`206 Partial Content` / `416 Range Not Satisfiable`, `seder-k9s.4`).
+- Root `LICENSE` pointing to dual `MIT OR Apache-2.0`, generated `THIRD-PARTY-NOTICES.md` (covering Rust crates, TipTap frontend packages, and DM OFL 1.1 fonts), and deterministic CycloneDX 1.5 SBOM script (`scripts/generate-sbom.py`, `seder-k9s.21`, `seder-k9s.24`).
+- Release workflow (`release.yml`) now runs a `verify` gate (tag-to-`Cargo.toml` version check, `fmt`, `cargo-deny`, `clippy -D warnings`, workspace tests) before building, packages licence notices and OFL texts into every tarball, publishes a CycloneDX SBOM, and attaches GitHub build provenance attestations (`actions/attest-build-provenance`, `seder-k9s.20`).
+- CI (`ci.yml`) now builds `docker/Dockerfile` and runs a container smoke test asserting non-root execution, `seder --version`, and bundled licence notices (`seder-k9s.19`).
 - Configurable background retention sweeps for expired browser sessions (hourly automatic), revoked personal API tokens (`REVOKED_TOKEN_RETENTION_DAYS`, default `30`, `0` disables), and optional audit event retention (`AUDIT_RETENTION_DAYS`, default `0` = retain indefinitely); active sessions and unrevoked tokens are never removed (`seder-l58.18`).
 - Documented Seder's explicit SQLite single-writer WAL model vs PostgreSQL multi-instance guidance in `docs-site/content/developer-guide/deployment.md` (`seder-l58.15`).
 
 ### Changed
 
+- Migrated YAML parsing and serialisation off deprecated `serde_yaml` (`unsafe-libyaml`) to pure-Rust, `#![forbid(unsafe_code)]` `serde-saphyr 3.1` with duplicate-key refusal and alias/byte budgets (`seder-k9s.16`).
+- `docker/Dockerfile` now copies `themes/` for compile-time embedding, installs licence notices under `/usr/share/doc/seder/`, owns `/data` by a dedicated system user, and runs as non-root `USER seder` (`seder-k9s.19`).
+- Office upload inspection (`crates/application/src/media/office.rs`) now refuses embedded OLE/ActiveX parts and non-hyperlink external `.rels` targets (such as `attachedTemplate` or `externalLink`) while still permitting ordinary clickable web hyperlinks (`seder-k9s.6`).
+- `MEDIA_S3_ENDPOINT` is now parsed with `url::Url` (supporting IPv6 loopback `http://[::1]:9000` while strictly rejecting empty hosts, credentials, queries, and fragments) and `MEDIA_S3_FORCE_PATH_STYLE` uses strict boolean parsing (`seder-k9s.8`).
+- `WebhookDefinition`, `FormDefinition`, and `TotpRecord` now implement redacted `Debug` formatting so secrets never appear in debug logs (`seder-k9s.11`).
+- JSON imports (`seder content import` and `seder roles import`) now reject duplicate object keys at every nesting depth via `schema::parse_json_strict`, matching YAML strictness (`seder-k9s.15`).
+- Refreshed `STATUS.md`, removed stale `locales:` known-issue banners across `docs-site`, repaired the broken MCP resources table, clarified role `hidden` vs YAML `hidden_from_public` in both Admin UI and docs, and deduplicated `0.47.0` changelog entries (`seder-k9s.23`, `seder-k9s.24`).
 - PostgreSQL revision columns (`records.revision`, `published_revision`, `scheduled_revision`, `record_revisions.revision`, `record_reviews.revision`, `record_revision_references.revision`) are now `BIGINT` (with idempotent startup `ALTER COLUMN` upgrade from `INTEGER`), and PostgreSQL text/ID ordering uses `COLLATE "C"` so sorting (`Zebra`/`abc`/`ąbc`) matches SQLite identically (`seder-l58.11`).
 - Narrowed PostgreSQL singleton and taxonomy hierarchy write locks from table-wide `LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE` to per-type / per-vocabulary transaction-scoped advisory locks (`pg_advisory_xact_lock`) so unrelated collections never serialise (`seder-l58.14`).
 - `confirm_totp` now binds confirmation to the verified pending secret (`WHERE user_id = ? AND confirmed = FALSE AND secret = ?`), refusing confirmation if another session rotated the pending secret in between (`seder-l58.20`).
@@ -384,17 +398,6 @@ to the product contract.
 - The git mirror is notified after scheduled publications.
 
 ## [0.47.0] - 2026-12-19
-
-### Changed
-
-- A scheduled publish goes live only if its revision is still approved, where the type has an
-  approval workflow. Schedules whose approval has lapsed are refused.
-- SQLite enforces foreign keys. Writes that point at a missing user or role are refused.
-- Public webhook payloads leave out fields marked `hidden_from_public`.
-- MCP schema views no longer return constants, permissions, preview URL templates, webhook URLs
-  or form notification targets.
-- The stored schema copy no longer holds webhook signing secrets, webhook URLs, form notification
-  targets or preview URL templates.
 
 ### Fixed
 

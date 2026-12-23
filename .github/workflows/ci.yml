@@ -93,3 +93,20 @@ jobs:
         env:
           TEST_POSTGRES: '1'
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/seder_test
+
+  docker:
+    name: Container image build and non-root smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Build container image
+        run: docker build -f docker/Dockerfile -t seder:ci .
+      - name: Verify non-root user, binary smoke check, and licence notices
+        run: |
+          uid="$(docker run --rm --entrypoint id seder:ci -u)"
+          test "$uid" -ne 0
+          docker run --rm seder:ci --version
+          docker run --rm --entrypoint test seder:ci -f /usr/share/doc/seder/LICENSE
+          docker run --rm --entrypoint test seder:ci -f /usr/share/doc/seder/LICENSE-MIT
+          docker run --rm --entrypoint test seder:ci -f /usr/share/doc/seder/LICENSE-APACHE
+          docker run --rm --entrypoint test seder:ci -f /usr/share/doc/seder/THIRD-PARTY-NOTICES.md

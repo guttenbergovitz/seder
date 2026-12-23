@@ -24,7 +24,7 @@ latest tag from [GitHub Releases](https://github.com/guttenbergovitz/seder/relea
 and check it before you extract it:
 
 ```sh
-VERSION=v0.53.0
+VERSION=v0.54.0
 TARGET=aarch64-apple-darwin
 curl -LO "https://github.com/guttenbergovitz/seder/releases/download/${VERSION}/seder-${VERSION}-${TARGET}.tar.gz"
 curl -LO "https://github.com/guttenbergovitz/seder/releases/download/${VERSION}/SHA256SUMS"
@@ -36,7 +36,10 @@ tar -xzf "seder-${VERSION}-${TARGET}.tar.gz"
 On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. The check must print `OK`.
 Do not run the binary if it does not.
 
-The archive holds only the `seder` binary. Both the admin interface and the default
+The archive contains the `seder` binary alongside `LICENSE`, `LICENSE-MIT`,
+`LICENSE-APACHE`, `THIRD-PARTY-NOTICES.md`, and the embedded DM font OFL texts.
+Each GitHub Release also publishes `SHA256SUMS`, a CycloneDX 1.5 SBOM
+(`seder-${VERSION}.cdx.json`), and GitHub build provenance attestations. Both the admin interface and the default
 fallback template for the deprecated public HTML routes (`themes/default/templates/record.html`)
 are embedded inside the binary, so it runs standalone without a `themes/` directory on disk.
 You only need your content model:

@@ -2265,7 +2265,7 @@ collections:
       title: { type: text, required: true }
       author: { type: relation, to: authors }
 "#;
-    let registry: Registry = serde_yaml::from_str(yaml).unwrap();
+    let registry: Registry = serde_saphyr::from_str(yaml).unwrap();
     let repo: Arc<dyn Repository> =
         Arc::from(storage::create_repository(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(
@@ -2863,7 +2863,7 @@ collections:
       title: { type: text, required: true }
       author: { type: relation, to: authors }
 "#;
-    let registry: Registry = serde_yaml::from_str(yaml).unwrap();
+    let registry: Registry = serde_saphyr::from_str(yaml).unwrap();
     let repo: Arc<dyn Repository> =
         Arc::from(storage::create_repository(":memory:").await.unwrap());
     let service = Arc::new(application::ContentService::new(

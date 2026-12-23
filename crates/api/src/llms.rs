@@ -134,7 +134,7 @@ pub fn render_record_markdown(registry: &Registry, resolved: &ResolvedRecord) ->
         }
     }
 
-    let yaml = serde_yaml::to_string(&Value::Object(fm)).unwrap_or_default();
+    let yaml = serde_saphyr::to_string(&Value::Object(fm)).unwrap_or_default();
     let doc = format!("---\n{yaml}---\n\n{body}\n");
     (doc, hash)
 }

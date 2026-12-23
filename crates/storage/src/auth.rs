@@ -263,13 +263,25 @@ pub struct User {
     pub updated_at: String,
 }
 
-/// A TOTP record. `secret` is stored encrypted by the API layer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A TOTP record. `secret` is stored encrypted by the API layer and omitted from `Debug`
+/// output (`seder-k9s.11`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct TotpRecord {
     pub user_id: String,
     pub secret: String,
     pub confirmed: bool,
     pub last_step: i64,
+}
+
+impl std::fmt::Debug for TotpRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpRecord")
+            .field("user_id", &self.user_id)
+            .field("secret", &"[REDACTED]")
+            .field("confirmed", &self.confirmed)
+            .field("last_step", &self.last_step)
+            .finish()
+    }
 }
 
 /// A password reset token. Only the SHA-256 digest is stored (ADR 0087).
@@ -347,3 +359,21 @@ impl fmt::Display for AuthError {
 }
 
 impl Error for AuthError {}
+
+#[cfg(test)]
+mod tests {
+    use super::TotpRecord;
+
+    #[test]
+    fn totp_record_debug_redacts_secret() {
+        let rec = TotpRecord {
+            user_id: "u1".into(),
+            secret: "sealed-totp-secret-value".into(),
+            confirmed: true,
+            last_step: 42,
+        };
+        let dbg = format!("{rec:?}");
+        assert!(!dbg.contains("sealed-totp-secret-value"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    }
+}

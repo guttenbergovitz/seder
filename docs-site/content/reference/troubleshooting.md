@@ -28,12 +28,6 @@ with `ACCEPT_SCHEMA_CHANGE=1`. If not, restore the definition.
 Existing records break a new rule, for example a field became required and some records are
 empty. Either change the schema back, or fix the records first. The flag does not bypass this.
 
-### `unknown section 'locales'`, or a new project does not start
-
-The scaffolded `contenttypes.yaml` declares a `locales:` section, which the loader rejects. Remove
-the section and the localisation settings that depend on it. This is a known issue; see
-[Localisation](@/user-guide/localisation.md).
-
 ### `OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and OIDC_REDIRECT_URL must all be set together`
 
 Single sign-on is partly configured. Set all four variables, or none. See [Single sign-on](@/developer-guide/single-sign-on.md).

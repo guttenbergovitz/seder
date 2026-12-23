@@ -1789,7 +1789,7 @@ forms:
       email: { type: email, required: true }
       message: { type: textarea, required: true }
 "#;
-        serde_yaml::from_str(yaml).unwrap()
+        serde_saphyr::from_str(yaml).unwrap()
     }
 
     #[test]
@@ -2091,7 +2091,7 @@ webhooks:
         // Must pass Rust Registry parser + validator AND independent Draft 2020-12 config-schema.
         let reg = Registry::from_yaml(kitchen_sink_yaml).unwrap();
         schema::validate::validate_registry(&reg).unwrap();
-        let kitchen_json: Value = serde_yaml::from_str(kitchen_sink_yaml).unwrap();
+        let kitchen_json: Value = serde_saphyr::from_str(kitchen_sink_yaml).unwrap();
         assert!(
             validator.validate(&kitchen_json).is_ok(),
             "independent Draft 2020-12 config-schema must accept valid kitchen-sink YAML: {:?}",
@@ -2103,7 +2103,7 @@ webhooks:
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contenttypes.yaml");
         if root_yaml_path.is_file() {
             let text = std::fs::read_to_string(&root_yaml_path).unwrap();
-            let doc: Value = serde_yaml::from_str(&text).unwrap();
+            let doc: Value = serde_saphyr::from_str(&text).unwrap();
             assert!(
                 validator.validate(&doc).is_ok(),
                 "independent Draft 2020-12 config-schema must accept repository contenttypes.yaml: {:?}",
@@ -2144,7 +2144,7 @@ collections:
                 Registry::from_yaml(invalid_yaml).is_err(),
                 "Rust parser must reject invalid YAML:\n{invalid_yaml}"
             );
-            let doc: Value = serde_yaml::from_str(invalid_yaml).unwrap();
+            let doc: Value = serde_saphyr::from_str(invalid_yaml).unwrap();
             assert!(
                 !validator.is_valid(&doc),
                 "independent Draft 2020-12 config-schema must reject invalid YAML:\n{invalid_yaml}"

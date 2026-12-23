@@ -310,7 +310,7 @@ pub fn serialize_bundle(
     format: OutputFormat,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
     match format {
-        OutputFormat::Yaml => Ok(serde_yaml::to_string(bundle)?),
+        OutputFormat::Yaml => Ok(serde_saphyr::to_string(bundle)?),
         OutputFormat::Json => {
             let mut json = serde_json::to_string_pretty(bundle)?;
             json.push('\n');
@@ -325,7 +325,7 @@ pub fn parse_bundle(raw: &str, path: &Path) -> Result<RolesBundle, Box<dyn Error
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
     let bundle: RolesBundle = if is_json {
-        serde_json::from_str(raw)?
+        schema::parse_json_strict(raw)?
     } else {
         schema::parse_yaml(raw)?
     };

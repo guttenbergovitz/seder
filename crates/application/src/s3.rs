@@ -69,9 +69,10 @@ impl S3Config {
             .ok()
             .map(|v| v.trim().trim_matches('/').to_string())
             .unwrap_or_default();
-        let force_path_style = env::var("MEDIA_S3_FORCE_PATH_STYLE")
-            .map(|v| !matches!(v.trim(), "0" | "false" | "no"))
-            .unwrap_or(true);
+        let force_path_style = match env::var("MEDIA_S3_FORCE_PATH_STYLE") {
+            Ok(raw) => parse_strict_bool("MEDIA_S3_FORCE_PATH_STYLE", &raw)?,
+            Err(_) => true,
+        };
         Ok(Some(Self {
             endpoint,
             bucket,
@@ -90,14 +91,21 @@ impl S3Config {
             format!("{}/{}", self.prefix, key.trim_start_matches('/'))
         };
         let encoded_key = encode_s3_path(&full_key);
-        let (scheme, host_and_base) = self.endpoint.split_once("://").ok_or_else(|| {
+        let parsed = url::Url::parse(&self.endpoint).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid MEDIA_S3_ENDPOINT")
         })?;
-        let base_host = host_and_base.split('/').next().unwrap_or(host_and_base);
+        let scheme = parsed.scheme();
+        let host_str = parsed.host_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid MEDIA_S3_ENDPOINT")
+        })?;
+        let base_host = match parsed.port() {
+            Some(port) => format!("{host_str}:{port}"),
+            None => host_str.to_owned(),
+        };
         if self.force_path_style {
             let canonical_uri = format!("/{}/{}", encode_segment(&self.bucket), encoded_key);
             let url = format!("{scheme}://{base_host}{canonical_uri}");
-            Ok((url, base_host.to_string(), canonical_uri))
+            Ok((url, base_host, canonical_uri))
         } else {
             let host = format!("{}.{base_host}", self.bucket);
             let canonical_uri = format!("/{encoded_key}");
@@ -357,21 +365,44 @@ mod tests {
     }
 }
 
+fn parse_strict_bool(name: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "{name} must be a boolean (1/0, true/false, yes/no, on/off), got '{other}'"
+        )),
+    }
+}
+
 /// Accepts `https://host[:port][/path]`, or plain `http` only for a loopback host (a local
-/// MinIO). Credentials in the URL, a query or a fragment are refused: the endpoint is
-/// signed against, so it must be exactly what the operator meant.
+/// MinIO, including IPv6 `[::1]`). Parsed via `url::Url` so empty hosts, embedded
+/// credentials, queries, and fragments are strictly refused (`seder-k9s.8`).
 fn validate_endpoint(endpoint: &str) -> Result<(), String> {
-    let (scheme, rest) = endpoint
+    if endpoint
         .split_once("://")
-        .ok_or("MEDIA_S3_ENDPOINT must start with https:// (or http:// for localhost)")?;
-    let authority = rest.split('/').next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    if authority.contains('@') || rest.contains('?') || rest.contains('#') {
+        .is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with('/'))
+    {
+        return Err("MEDIA_S3_ENDPOINT must include a non-empty host".into());
+    }
+    let parsed = url::Url::parse(endpoint)
+        .map_err(|_| "MEDIA_S3_ENDPOINT must be a valid https:// (or loopback http://) URL")?;
+    let Some(host) = parsed.host() else {
+        return Err("MEDIA_S3_ENDPOINT must include a non-empty host".into());
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return Err("MEDIA_S3_ENDPOINT must not contain credentials, a query or a fragment".into());
     }
-    let host_only = host.split(':').next().unwrap_or_default();
-    let loopback = matches!(host_only, "localhost" | "127.0.0.1" | "[::1]" | "::1");
-    match scheme {
+    let loopback = match host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(addr) => addr.is_loopback(),
+        url::Host::Ipv6(addr) => addr.is_loopback(),
+    };
+    match parsed.scheme() {
         "https" => Ok(()),
         "http" if loopback => Ok(()),
         _ => Err("MEDIA_S3_ENDPOINT must use https (http is allowed for localhost only)".into()),
@@ -380,15 +411,24 @@ fn validate_endpoint(endpoint: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod endpoint_tests {
-    use super::validate_endpoint;
+    use super::{parse_strict_bool, validate_endpoint};
 
     #[test]
     fn endpoints_must_be_https_unless_local() {
         assert!(validate_endpoint("https://acct.r2.cloudflarestorage.com").is_ok());
         assert!(validate_endpoint("http://localhost:9000").is_ok());
+        assert!(validate_endpoint("http://127.0.0.1:9000").is_ok());
+        assert!(validate_endpoint("http://[::1]:9000").is_ok());
         assert!(validate_endpoint("http://minio.internal").is_err());
+        assert!(validate_endpoint("https://").is_err());
+        assert!(validate_endpoint("https:///bucket").is_err());
         assert!(validate_endpoint("https://user:pw@s3.example.test").is_err());
         assert!(validate_endpoint("https://s3.example.test/?x=1").is_err());
+        assert!(validate_endpoint("https://s3.example.test/#frag").is_err());
         assert!(validate_endpoint("s3.example.test").is_err());
+
+        assert!(parse_strict_bool("FLAG", "1").unwrap());
+        assert!(!parse_strict_bool("FLAG", "false").unwrap());
+        assert!(parse_strict_bool("FLAG", "maybe").is_err());
     }
 }

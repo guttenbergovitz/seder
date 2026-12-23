@@ -141,11 +141,11 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
 
 ## Next horizons
 
-Open work is tracked in [Beads](guides/beads.md) as individual issues. Known gaps:
-PostgreSQL has no live test for password reset or TOTP; SSO sign-ins and API tokens bypass
-two-factor. Migrations commit per migration, in one transaction each. Locale-aware lists still scan a whole type. Slug claims
-are enforced by the database (ADR 0089); the translation-key index that would speed up
-localised lookups is not done.
+Open work is tracked in [Beads](guides/beads.md) as individual issues. Known operational
+boundaries: SSO sign-ins and personal API tokens bypass TOTP two-factor checks;
+multi-file migrations commit one transaction per file; locale-aware lists scan a type
+page by page without a separate translation-key index yet (slug lookups use indexed
+`slug_claims` prefilters).
 
 All four pillars of [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)
 are implemented.
