@@ -125,6 +125,15 @@ The response contains the items and a `meta` object:
 `count` is the number of items in this page, not the total. `has_next` is `true` when
 another page exists; page through a list with `offset`, and stop when it is `false`.
 
+When more than one page exists (or `offset > 0`), paginated list endpoints
+(`GET /api/v1/content/{type}`, `GET /api/v1/search`, and `GET /api/v1/audit`) also
+emit an **RFC 8288 `Link`** header with standard `rel="first"`, `rel="prev"`, and
+`rel="next"` relations preserving all non-pagination query parameters:
+
+```http
+Link: </api/v1/content/articles?sort=title&limit=5&offset=0>; rel="first", </api/v1/content/articles?sort=title&limit=5&offset=5>; rel="next"
+```
+
 ### Predicates
 
 Each predicate is an object with `field`, `operator` and `value`:
@@ -479,9 +488,11 @@ GET /api/v1/schema.json
 GET /api/v1/manifest
 ```
 
-`GET /api/v1/openapi.json` returns an OpenAPI 3.1.0 specification covering every
-`/api/v1` route, parameter default/bound, `Idempotency-Key` and `If-Match` header,
-`SederProblemDetails` (`code`), and `SederRecordEnvelope` (`revision`, `status`,
+`GET /api/v1/openapi.json` returns an OpenAPI 3.1.0 specification (with explicit
+`jsonSchemaDialect: "https://json-schema.org/draft/2020-12/schema"`) covering every
+`/api/v1` route, parameter default/bound, `Idempotency-Key`, `If-Match`, and RFC 8288
+`Link` headers, `SederProblemDetails` (`code`), `SederSearchResponse`,
+`SederAuditListResponse`, and `SederRecordEnvelope` (`revision`, `status`,
 localisation fields).
 
 `GET /api/v1/schema.json` returns a standalone **JSON Schema Draft 2020-12**
@@ -493,8 +504,9 @@ incremental build manifest read from a single transactional database snapshot
 (SQLite `DEFERRED`, PostgreSQL `REPEATABLE READ READ ONLY`), containing the
 `schema_version` digest plus every published item's `id`, `type`, `slug`,
 `locale`, `revision`, `updated_at`, public `content_hash`, and outbound
-`references` with a strong body-hash `ETag` (`304 Not Modified`), designed for
-Hugo, Zola, Astro, and custom incremental build scripts.
+`references` with a strong body-hash `ETag` (`304 Not Modified`) and an RFC 8288
+`Link: </api/v1/schema.json>; rel="describedby"; type="application/schema+json"`
+header, designed for Hugo, Zola, Astro, and custom incremental build scripts.
 
 Generate offline artefacts from the CLI with
 `seder codegen ts|openapi|json-schema|config-schema|graphql`. See the

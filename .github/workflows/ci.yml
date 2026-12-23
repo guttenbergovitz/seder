@@ -49,6 +49,9 @@ jobs:
       - name: Check committed admin bundle
         working-directory: crates/api/frontend
         run: npm run check
+      - name: Type-check generated TypeScript SDK (tsc --strict)
+        working-directory: crates/api/frontend
+        run: npm run check:codegen-ts
       - name: Install Chromium
         working-directory: crates/api/frontend
         run: npm exec -- playwright install --with-deps chromium

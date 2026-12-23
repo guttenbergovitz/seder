@@ -149,6 +149,7 @@ pub(super) struct UpdatePayload {
 
 pub(super) async fn list_content(
     Extension(state): Extension<AppState>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
     Path(record_type): Path<String>,
     Query(query): Query<ListQuery>,
@@ -362,6 +363,10 @@ pub(super) async fn list_content(
             body,
         )
             .into_response();
+        if let Some(link) = pagination_link_header(uri.path(), uri.query(), limit, offset, has_next)
+        {
+            response.headers_mut().insert(header::LINK, link);
+        }
         budget.mark(&mut response);
         return with_private_draft_headers(response, &etag);
     }
@@ -428,6 +433,11 @@ pub(super) async fn list_content(
                 body,
             )
                 .into_response();
+            if let Some(link) =
+                pagination_link_header(uri.path(), uri.query(), limit, offset, has_next)
+            {
+                response.headers_mut().insert(header::LINK, link);
+            }
             budget.mark(&mut response);
             with_cache_headers(response, cache_control, &etag)
         }

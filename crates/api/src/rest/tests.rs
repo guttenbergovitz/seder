@@ -6244,3 +6244,372 @@ collections:
         "all three surfaces must attribute audit events identically: {after_audit:?}"
     );
 }
+
+#[tokio::test]
+async fn live_rest_responses_validate_against_generated_openapi_schemas_and_rfc8288_links() {
+    let yaml = r#"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true, searchable: true }
+      slug: { type: slug, uses: title }
+singletons:
+  site:
+    name: Site
+    singular_name: Site
+    fields:
+      brand: { type: text, required: true }
+forms:
+  contact:
+    name: Contact
+    fields:
+      email: { type: email, required: true }
+"#;
+    let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
+    let repo: Arc<dyn storage::Repository> = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let admin = User {
+        id: "u-admin-standards".into(),
+        username: "standards_admin".into(),
+        email: None,
+        role: Role::Admin,
+        active: true,
+        password_hash: "unused".into(),
+        created_at: "1".into(),
+        updated_at: "1".into(),
+    };
+    repo.create_user(&admin).await.unwrap();
+    let (_, admin_tok) = auth::create_user_api_token(repo.as_ref(), &admin.id, "rest")
+        .await
+        .unwrap();
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        Arc::clone(&registry),
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+
+    // Fetch live OpenAPI 3.1.0 spec from the server.
+    let (status, _, spec) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/openapi.json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let validate_against_openapi = |path: &str,
+                                    method: &str,
+                                    code: &str,
+                                    media: &str,
+                                    payload: &Value| {
+        let schema_node =
+            &spec["paths"][path][method]["responses"][code]["content"][media]["schema"];
+        assert!(
+            schema_node.is_object(),
+            "missing OpenAPI schema for {method} {path} {code} {media}"
+        );
+        let wrapper = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "components": spec["components"],
+            "allOf": [schema_node]
+        });
+        let validator = jsonschema::draft202012::new(&wrapper).unwrap_or_else(|error| {
+            panic!("failed to compile OpenAPI schema for {method} {path}: {error}")
+        });
+        let errors: Vec<String> = validator
+            .iter_errors(payload)
+            .map(|e| format!("{}: {e}", e.instance_path()))
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "live response for {method} {path} {code} failed OpenAPI schema validation:\nerrors: {errors:?}\npayload: {payload}"
+        );
+    };
+
+    // Create two published articles + singleton so pagination has multiple pages.
+    let (s1, _, created1) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"data":{"title":"Alpha Article"},"publish":true}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::CREATED);
+    validate_against_openapi(
+        "/api/v1/content/articles",
+        "post",
+        "201",
+        "application/json",
+        &created1,
+    );
+    let first_id = created1["id"].as_str().unwrap().to_owned();
+
+    let (s2, _, created2) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/articles")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"data":{"title":"Beta Article"},"publish":true}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::CREATED);
+    validate_against_openapi(
+        "/api/v1/content/articles",
+        "post",
+        "201",
+        "application/json",
+        &created2,
+    );
+
+    let (s_site, _, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/content/site")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"data":{"brand":"Seder Press"},"publish":true}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_site, StatusCode::CREATED);
+
+    // 1. Paginated list page 1 & page 2: validate schema + RFC 8288 Link headers.
+    let (s_p1, h_p1, page1) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=1&offset=0&sort=title")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_p1, StatusCode::OK);
+    validate_against_openapi(
+        "/api/v1/content/articles",
+        "get",
+        "200",
+        "application/json",
+        &page1,
+    );
+    let link_p1 = h_p1
+        .get(header::LINK)
+        .expect("paginated list page 1 must emit RFC 8288 Link header")
+        .to_str()
+        .unwrap();
+    assert!(
+        link_p1.contains("</api/v1/content/articles?sort=title&limit=1&offset=0>; rel=\"first\""),
+        "{link_p1}"
+    );
+    assert!(
+        link_p1.contains("</api/v1/content/articles?sort=title&limit=1&offset=1>; rel=\"next\""),
+        "{link_p1}"
+    );
+    assert!(!link_p1.contains("rel=\"prev\""), "{link_p1}");
+
+    let (s_p2, h_p2, page2) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/content/articles?limit=1&offset=1&sort=title")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_p2, StatusCode::OK);
+    validate_against_openapi(
+        "/api/v1/content/articles",
+        "get",
+        "200",
+        "application/json",
+        &page2,
+    );
+    let link_p2 = h_p2
+        .get(header::LINK)
+        .expect("paginated list page 2 must emit RFC 8288 Link header")
+        .to_str()
+        .unwrap();
+    assert!(link_p2.contains("rel=\"first\""), "{link_p2}");
+    assert!(
+        link_p2.contains("</api/v1/content/articles?sort=title&limit=1&offset=0>; rel=\"prev\""),
+        "{link_p2}"
+    );
+    assert!(!link_p2.contains("rel=\"next\""), "{link_p2}");
+
+    // 2. Single record & singleton responses validate against OpenAPI schemas.
+    let (s_one, _, one) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!("/api/v1/content/articles/{first_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_one, StatusCode::OK);
+    validate_against_openapi(
+        "/api/v1/content/articles/{id}",
+        "get",
+        "200",
+        "application/json",
+        &one,
+    );
+
+    let (s_sing, _, sing) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/singletons/site")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_sing, StatusCode::OK);
+    validate_against_openapi(
+        "/api/v1/singletons/site",
+        "get",
+        "200",
+        "application/json",
+        &sing,
+    );
+
+    // 3. Search response validates against SederSearchResponse + emits RFC 8288 Link header.
+    let (s_search, h_search, search_body) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/search?q=Article&limit=1&offset=0")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_search, StatusCode::OK);
+    validate_against_openapi(
+        "/api/v1/search",
+        "get",
+        "200",
+        "application/json",
+        &search_body,
+    );
+    let link_search = h_search
+        .get(header::LINK)
+        .expect("paginated search must emit RFC 8288 Link header")
+        .to_str()
+        .unwrap();
+    assert!(link_search.contains("rel=\"next\""), "{link_search}");
+
+    // 4. Manifest validates against SederManifest + emits RFC 8288 rel="describedby".
+    let (s_man, h_man, manifest) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/manifest")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_man, StatusCode::OK);
+    validate_against_openapi(
+        "/api/v1/manifest",
+        "get",
+        "200",
+        "application/json",
+        &manifest,
+    );
+    assert_eq!(
+        h_man.get(header::LINK).unwrap(),
+        "</api/v1/schema.json>; rel=\"describedby\"; type=\"application/schema+json\""
+    );
+
+    // 5. Audit list validates against SederAuditListResponse + emits RFC 8288 Link header.
+    let (s_aud, h_aud, audit_body) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/audit?limit=1&offset=0")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_aud, StatusCode::OK);
+    validate_against_openapi(
+        "/api/v1/audit",
+        "get",
+        "200",
+        "application/json",
+        &audit_body,
+    );
+    let link_aud = h_aud
+        .get(header::LINK)
+        .expect("paginated audit list must emit RFC 8288 Link header")
+        .to_str()
+        .unwrap();
+    assert!(link_aud.contains("rel=\"next\""), "{link_aud}");
+
+    // 6. Error responses (400, 401, 404) validate against RFC 9457 SederProblemDetails.
+    for (uri, expected_status, path_key, code_str) in [
+        (
+            "/api/v1/content/articles?limit=999",
+            StatusCode::BAD_REQUEST,
+            "/api/v1/content/articles",
+            "400",
+        ),
+        (
+            "/api/v1/audit",
+            StatusCode::UNAUTHORIZED,
+            "/api/v1/audit",
+            "401",
+        ),
+        (
+            "/api/v1/content/articles/does-not-exist",
+            StatusCode::NOT_FOUND,
+            "/api/v1/content/articles/{id}",
+            "404",
+        ),
+    ] {
+        let (err_status, err_headers, err_body) = send_json(
+            &app,
+            Request::builder().uri(uri).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(err_status, expected_status);
+        assert_eq!(
+            err_headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/problem+json"
+        );
+        validate_against_openapi(
+            path_key,
+            "get",
+            code_str,
+            "application/problem+json",
+            &err_body,
+        );
+    }
+}
