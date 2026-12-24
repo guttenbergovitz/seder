@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
+/// YAML configuration for the opt-in `seo` preset on a record type.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Preset {
+    /// Simple boolean toggle (`seo: true` or `seo: false`).
     Enabled(bool),
+    /// Per-key source field or pattern mappings.
     Sources(BTreeMap<Key, String>),
 }
 
@@ -21,19 +24,28 @@ impl Preset {
     }
 }
 
+/// Supported keys within the built-in `seo` preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Key {
+    /// Document `<title>` value.
     Title,
+    /// Meta description value.
     Description,
+    /// Canonical URL or root-relative path.
     Canonical,
+    /// Robots `noindex` directive.
     Noindex,
+    /// Robots `nofollow` directive.
     Nofollow,
+    /// Open Graph title (`og:title`).
     OgTitle,
+    /// Open Graph description (`og:description`).
     OgDescription,
 }
 
 impl Key {
+    /// Every supported SEO key in resolution order.
     pub const ALL: [Self; 7] = [
         Self::Title,
         Self::Description,
@@ -44,6 +56,8 @@ impl Key {
         Self::OgDescription,
     ];
 
+    /// Serialised JSON/YAML key name.
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Title => "title",
@@ -56,6 +70,8 @@ impl Key {
         }
     }
 
+    /// Returns whether this key holds a boolean robots directive rather than text.
+    #[must_use]
     pub fn is_directive(self) -> bool {
         matches!(self, Self::Noindex | Self::Nofollow)
     }
@@ -203,12 +219,19 @@ pub fn clean_overrides(data: &mut Map<String, Value>) {
     }
 }
 
+/// Effective SEO metadata computed for a record, together with which keys came from explicit overrides.
 #[derive(Debug, Serialize)]
 pub struct Resolved {
+    /// Final SEO values keyed by [`Key::name`].
     pub values: Map<String, Value>,
+    /// Keys supplied explicitly in the record's `seo` object rather than derived from defaults.
     pub overridden_fields: Vec<&'static str>,
 }
 
+/// Resolves effective SEO metadata for `data` according to `definition`'s `seo` preset.
+///
+/// Returns `None` when the record type does not enable the SEO preset.
+#[must_use]
 pub fn resolve(
     definition: &RecordType,
     data: &Value,
@@ -307,10 +330,6 @@ fn configured_value(
 }
 
 fn description_text(value: &Value) -> Option<String> {
-    if let Some(text) = value.as_str() {
-        return shorten(text);
-    }
-    rich_text::validate(value, "").ok()?;
     fn first_paragraph(node: &Value) -> Option<String> {
         let content = node.get("content")?.as_array()?;
         if node.get("type")?.as_str()? == "paragraph" {
@@ -327,6 +346,11 @@ fn description_text(value: &Value) -> Option<String> {
             content.iter().find_map(first_paragraph)
         }
     }
+
+    if let Some(text) = value.as_str() {
+        return shorten(text);
+    }
+    rich_text::validate(value, "").ok()?;
     first_paragraph(value)
 }
 
@@ -346,6 +370,7 @@ fn shorten(text: &str) -> Option<String> {
 }
 
 /// Encode the same two path segments used by the public record route.
+#[must_use]
 pub fn public_path(record_type: &str, id: &str) -> String {
     use std::fmt::Write as _;
     let mut path = String::new();
@@ -407,7 +432,7 @@ collections:
                 "og_title":"Gdańsk (Local)", "og_description":"First paragraph", "noindex":false, "nofollow":false
             })
         );
-        assert!(result.overridden_fields.is_empty());
+        assert_eq!(result.overridden_fields, Vec::<&str>::new());
         assert_eq!(public_path("sp acé", "x/y"), "/sp%20ac%C3%A9/x%2Fy");
     }
 

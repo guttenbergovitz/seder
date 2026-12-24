@@ -1,3 +1,5 @@
+//! Schema registry validation and runtime record/form payload validation.
+
 use crate::{
     value::{is_valid_date, is_valid_email, is_valid_web_url, normalise_datetime, slugify},
     BlockVariant, BlockVariants, Field, FieldMap, FieldOptions, Registry,
@@ -6,14 +8,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
+/// Default maximum number of items in a repeatable `collection` or `block` field.
 pub const MAX_COLLECTION_ITEMS: usize = 100;
+/// Default maximum number of choices in a `select` field with `multiple: true`.
 pub const MAX_SELECT_ITEMS: usize = 100;
+/// Maximum allowed nesting depth for structural fields (`set`, `collection`, `block`).
 pub const MAX_NESTED_FIELD_DEPTH: usize = 4;
+/// Default maximum number of referenced media IDs in a `file` or `image` field with `multiple: true`.
 pub const MAX_ASSET_ITEMS: usize = 100;
 
+/// A single schema or payload validation failure tied to a field path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldError {
+    /// Dot- and bracket-delimited path to the offending field or setting.
     pub path: String,
+    /// Human-readable description of the validation failure.
     pub message: String,
 }
 
@@ -45,6 +54,16 @@ fn grid_cell(field: &Field) -> bool {
     )
 }
 
+/// Validates every type, field, locale policy, form and webhook in `registry`.
+///
+/// # Errors
+///
+/// Returns every collected [`FieldError`] when the schema contains invalid definitions,
+/// broken references, duplicate keys or conflicting settings.
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates all top-level registry sections in a single pass"
+)]
 pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
     let mut errors = Vec::new();
     if let Some(locales) = &registry.locales {
@@ -179,7 +198,7 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
                     ),
                 });
             }
-            let size = serde_json::to_vec(const_val).map(|v| v.len()).unwrap_or(0);
+            let size = serde_json::to_vec(const_val).map_or(0, |v| v.len());
             if size > crate::MAX_JSON_BYTES {
                 errors.push(FieldError {
                     path: format!("{record_type}.constants.{const_key}"),
@@ -355,6 +374,10 @@ fn validate_taxonomy_assignments(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive validation across all Field variants and admin options"
+)]
 fn validate_field_definition(
     registry: &Registry,
     path: &str,
@@ -745,7 +768,7 @@ fn validate_field_definition(
                     errors.push(FieldError {
                         path: path.to_string(),
                         message: format!("limit must be between 1 and {MAX_ASSET_ITEMS}"),
-                    })
+                    });
                 }
                 _ => {}
             }
@@ -844,6 +867,7 @@ fn validate_field_definition(
 }
 
 /// Whether a scalar operand has the expected type for a field.
+#[must_use]
 pub fn scalar_value(field: &Field, value: &Value) -> bool {
     match field {
         Field::Boolean { .. } => value.is_boolean(),
@@ -868,6 +892,10 @@ pub fn scalar_value(field: &Field, value: &Value) -> bool {
 ///
 /// Prefer [`validate_record`] on hot write/verification paths where `registry` has already
 /// been validated with [`validate_registry`] at startup.
+///
+/// # Errors
+///
+/// Returns every collected [`FieldError`] from [`validate_registry`] or [`validate_record`].
 pub fn validate(type_key: &str, data: &Value, registry: &Registry) -> Result<(), Vec<FieldError>> {
     validate_registry(registry)?;
     validate_record(type_key, data, registry)
@@ -876,6 +904,11 @@ pub fn validate(type_key: &str, data: &Value, registry: &Registry) -> Result<(),
 /// Validates a single record `data` payload against `type_key` without re-validating the
 /// entire `registry`. Callers must have validated `registry` with [`validate_registry`] once
 /// at load time.
+///
+/// # Errors
+///
+/// Returns every collected [`FieldError`] when `type_key` is unknown, `data` is not an
+/// object, contains unknown fields, or fails any field constraint.
 pub fn validate_record(
     type_key: &str,
     data: &Value,
@@ -884,7 +917,7 @@ pub fn validate_record(
     let record_type = registry.get_type(type_key).ok_or_else(|| {
         vec![FieldError {
             path: String::new(),
-            message: format!("unknown type: {}", type_key),
+            message: format!("unknown type: {type_key}"),
         }]
     })?;
 
@@ -900,7 +933,7 @@ pub fn validate_record(
     // Check for unknown fields
     for key in obj.keys() {
         if !record_type.fields.contains_key(key)
-            && !(key == "seo" && record_type.seo_preset().is_some())
+            && (key != "seo" || record_type.seo_preset().is_none())
         {
             errors.push(FieldError {
                 path: key.clone(),
@@ -927,6 +960,11 @@ pub fn validate_record(
 }
 
 /// Validates a public submission payload against a YAML-defined `FormDefinition` (ADR 0010).
+///
+/// # Errors
+///
+/// Returns every collected [`FieldError`] when `data` is not an object, contains undeclared
+/// keys (other than the configured honeypot), or violates a form field constraint.
 pub fn validate_form_submission(
     form: &crate::FormDefinition,
     data: &Value,
@@ -1078,10 +1116,10 @@ fn validate_blocks(
                 }
             }
             BlockVariant::Reference { .. } => {
-                if !object
+                if object
                     .get("ref")
                     .and_then(Value::as_str)
-                    .is_some_and(|id| !id.trim().is_empty())
+                    .is_none_or(|id| id.trim().is_empty())
                 {
                     errors.push(FieldError {
                         path: format!("{item_path}.ref"),
@@ -1093,6 +1131,10 @@ fn validate_blocks(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive runtime validation across all Field variants"
+)]
 pub(crate) fn validate_field(
     path: &str,
     field: &Field,
@@ -1128,7 +1170,7 @@ pub(crate) fn validate_field(
                         if s.chars().count() > *max {
                             errors.push(FieldError {
                                 path: path.to_string(),
-                                message: format!("max_length {} exceeded", max),
+                                message: format!("max_length {max} exceeded"),
                             });
                         }
                     }
@@ -1171,9 +1213,9 @@ pub(crate) fn validate_field(
                 }
             }
             Field::Datetime { .. } => {
-                if !val
+                if val
                     .as_str()
-                    .is_some_and(|value| normalise_datetime(value).is_some())
+                    .is_none_or(|value| normalise_datetime(value).is_none())
                 {
                     errors.push(FieldError {
                         path: path.to_string(),
@@ -1258,7 +1300,7 @@ pub(crate) fn validate_field(
                         if n < *min_val {
                             errors.push(FieldError {
                                 path: path.to_string(),
-                                message: format!("value {} below min {}", n, min_val),
+                                message: format!("value {n} below min {min_val}"),
                             });
                         }
                     }
@@ -1266,7 +1308,7 @@ pub(crate) fn validate_field(
                         if n > *max_val {
                             errors.push(FieldError {
                                 path: path.to_string(),
-                                message: format!("value {} above max {}", n, max_val),
+                                message: format!("value {n} above max {max_val}"),
                             });
                         }
                     }
@@ -1401,9 +1443,7 @@ fn validate_json_field_value(
             message: format!("JSON value exceeds maximum depth of {}", field.max_depth),
         });
     }
-    let bytes = serde_json::to_vec(val)
-        .map(|v| v.len())
-        .unwrap_or(usize::MAX);
+    let bytes = serde_json::to_vec(val).map_or(usize::MAX, |v| v.len());
     if bytes > field.max_bytes {
         errors.push(FieldError {
             path: path.to_owned(),
@@ -1450,7 +1490,7 @@ mod tests {
 
     #[test]
     fn test_valid_document() {
-        let yaml = r#"
+        let yaml = r"
 collections:
   articles:
     name: Articles
@@ -1465,7 +1505,7 @@ collections:
       views:
         type: integer
         min: 0
-"#;
+";
         let registry = Registry::from_yaml(yaml).unwrap();
         let data = json!({
             "title": "Hello",
@@ -1479,7 +1519,7 @@ collections:
 
     #[test]
     fn required_text_rejects_whitespace_only_values() {
-        let yaml = r#"
+        let yaml = r"
 collections:
   articles:
     name: Articles
@@ -1490,7 +1530,7 @@ collections:
         required: true
       summary:
         type: text
-"#;
+";
         let registry = Registry::from_yaml(yaml).unwrap();
         for blank in ["   ", "\t\n"] {
             let errors = validate("articles", &json!({"title": blank}), &registry).unwrap_err();
@@ -1509,7 +1549,7 @@ collections:
 
     #[test]
     fn test_missing_required() {
-        let yaml = r#"
+        let yaml = r"
 collections:
   articles:
     name: Articles
@@ -1518,7 +1558,7 @@ collections:
       title:
         type: text
         required: true
-"#;
+";
         let registry = Registry::from_yaml(yaml).unwrap();
         let data = json!({});
 
@@ -1532,7 +1572,7 @@ collections:
 
     #[test]
     fn test_max_length_exceeded() {
-        let yaml = r#"
+        let yaml = r"
 collections:
   articles:
     name: Articles
@@ -1541,7 +1581,7 @@ collections:
       title:
         type: text
         max_length: 5
-"#;
+";
         let registry = Registry::from_yaml(yaml).unwrap();
         let data = json!({"title": "too long"});
 
@@ -1554,7 +1594,7 @@ collections:
 
     #[test]
     fn test_unknown_field() {
-        let yaml = r#"
+        let yaml = r"
 collections:
   articles:
     name: Articles
@@ -1562,7 +1602,7 @@ collections:
     fields:
       title:
         type: text
-"#;
+";
         let registry = Registry::from_yaml(yaml).unwrap();
         let data = json!({"title": "OK", "unknown": "bad"});
 
@@ -1601,7 +1641,7 @@ collections:
                 .map(|error| error.path)
                 .collect::<Vec<_>>()
         };
-        assert!(errors(serde_json::json!(["a", "b"])).is_empty());
+        assert_eq!(errors(serde_json::json!(["a", "b"])), Vec::<String>::new());
         assert_eq!(errors(serde_json::json!(["a", 1])), ["media[1]"]);
         assert_eq!(errors(serde_json::json!(["a", "b", "c"])), ["media"]);
         assert_eq!(errors(serde_json::json!("a")), ["media"]);
@@ -1612,7 +1652,7 @@ collections:
 
     #[test]
     fn validates_editor_field_placement() {
-        let config = r#"
+        let config = r"
 collections:
   guides:
     name: Guides
@@ -1628,7 +1668,7 @@ collections:
           text:
             fields:
               body: {type: text}
-"#;
+";
         let registry = crate::Registry::from_yaml(config).unwrap();
         assert!(super::validate_registry(&registry).is_ok());
         let mut project = registry.clone();

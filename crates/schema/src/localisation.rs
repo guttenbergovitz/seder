@@ -1,3 +1,5 @@
+//! Instance locale configuration, fallback chains and per-type localisation policies (ADR 0008, ADR 0037).
+
 use crate::{
     validate::FieldError, BlockVariant, Field, FieldMap, RecordType, Registry, MEDIA_TYPE,
 };
@@ -9,20 +11,25 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalesConfig {
+    /// Default locale tag used when no locale is requested or as the final fallback.
     pub default: String,
+    /// Ordered list of locale tags supported by the instance.
     pub supported: Vec<String>,
+    /// Optional per-locale fallback lists consulted before the default locale.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub fallbacks: IndexMap<String, Vec<String>>,
 }
 
 impl LocalesConfig {
     /// Returns whether `locale` is declared in `supported`.
+    #[must_use]
     pub fn is_supported(&self, locale: &str) -> bool {
         self.supported.iter().any(|item| item == locale)
     }
 
     /// Returns the ordered fallback chain for `locale` (excluding `locale` itself),
     /// following configured `fallbacks` and ending with `default` when distinct.
+    #[must_use]
     pub fn fallback_chain<'a>(&'a self, locale: &str) -> Vec<&'a str> {
         let mut chain = Vec::new();
         let mut visited = HashSet::new();
@@ -63,6 +70,7 @@ impl LocalesConfig {
 
     /// Returns the ordered list of locales to consult when resolving `requested`
     /// under `policy`, starting with `requested` itself.
+    #[must_use]
     pub fn candidate_locales<'a>(
         &'a self,
         requested: &'a str,
@@ -114,6 +122,7 @@ pub enum LocalisationFallback {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalisationPolicy {
+    /// Whether content is shared, field-localised or document-localised.
     #[serde(default)]
     pub mode: LocalisationMode,
     /// Editorial fallback when reading/editing drafts.
@@ -361,7 +370,7 @@ mod tests {
 
     #[test]
     fn fallback_chain_follows_configured_order_and_appends_default() {
-        let yaml = r#"
+        let yaml = r"
 locales:
   default: en
   supported: [en, pt, pt-BR, pl]
@@ -379,7 +388,7 @@ collections:
       title: {type: text, required: true, localized: true}
       slug: {type: slug, uses: title, localized: true}
       views: {type: integer, default: 0}
-"#;
+";
         let registry = Registry::from_yaml(yaml).unwrap();
         assert!(validate_registry(&registry).is_ok());
         let locales = registry.locales.as_ref().unwrap();
@@ -402,7 +411,7 @@ collections:
 
     #[test]
     fn rejects_invalid_locales_and_policy_combinations() {
-        let yaml = r#"
+        let yaml = r"
 locales:
   default: fr
   supported: [en, pl]
@@ -436,7 +445,7 @@ collections:
         localized: true
         fields:
           heading: {type: text, localized: true}
-"#;
+";
         let registry = Registry::from_yaml(yaml).unwrap();
         let errors = validate_registry(&registry).unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
@@ -449,7 +458,7 @@ collections:
 
     #[test]
     fn rejects_localised_mode_without_top_level_locales() {
-        let yaml = r#"
+        let yaml = r"
 collections:
   pages:
     name: Pages
@@ -458,7 +467,7 @@ collections:
       mode: document
     fields:
       title: {type: text, required: true}
-"#;
+";
         let registry = Registry::from_yaml(yaml).unwrap();
         let errors = validate_registry(&registry).unwrap_err();
         assert!(

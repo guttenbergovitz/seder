@@ -1,5 +1,8 @@
+//! `ProseMirror`-compatible structured rich text and standalone table validation and rendering (ADR 0051, ADR 0053, ADR 0056, ADR 0081).
+
 use crate::{validate::FieldError, value::is_valid_web_url};
 use serde_json::{Map, Value};
+use std::fmt::Write as _;
 
 const MAX_DEPTH: usize = 16;
 const MAX_NODES: usize = 2_048;
@@ -7,32 +10,44 @@ const MAX_TEXT_LENGTH: usize = 100_000;
 const MAX_LINK_LENGTH: usize = 2_048;
 const MAX_ALT_LENGTH: usize = 1_000;
 const MAX_CAPTION_LENGTH: usize = 500;
+/// Maximum number of rows permitted in a rich-text or standalone table.
 pub const MAX_TABLE_ROWS: usize = 100;
+/// Maximum number of columns permitted in a rich-text or standalone table.
 pub const MAX_TABLE_COLUMNS: usize = 20;
 
 /// Where header cells must appear in a table field (ADR 0053).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HeaderCells {
+    /// No header cells are permitted.
     None,
+    /// Only the first row contains header cells.
     Row,
+    /// Only the first column contains header cells.
     Column,
+    /// Both the first row and the first column contain header cells.
     Both,
 }
 
 /// What a table may contain. Rich text tables use [`TableRules::RICH_TEXT`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableRules {
+    /// Whether links are allowed inside table cells.
     pub links: bool,
+    /// Whether block images are allowed inside table cells.
     pub images: bool,
     /// Required header placement; `None` lets editors choose.
     pub header: Option<HeaderCells>,
+    /// Maximum permitted number of rows.
     pub max_rows: usize,
+    /// Maximum permitted number of columns.
     pub max_columns: usize,
+    /// Whether the table may declare a caption attribute.
     pub caption: bool,
 }
 
 impl TableRules {
+    /// Default rules applied to tables embedded inside `richtext` documents.
     pub const RICH_TEXT: Self = Self {
         links: true,
         images: true,
@@ -44,6 +59,10 @@ impl TableRules {
 }
 
 /// Validates a standalone table, such as a `table` field value.
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `table` is not a valid table node or violates `rules`.
 pub fn validate_table(table: &Value, path: &str, rules: TableRules) -> Result<(), FieldError> {
     let mut writer = DocumentWriter {
         root_table: rules,
@@ -53,6 +72,10 @@ pub fn validate_table(table: &Value, path: &str, rules: TableRules) -> Result<()
 }
 
 /// Renders a standalone table as escaped HTML; see [`render_html_with`].
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `table` fails validation against `rules`.
 pub fn render_table_with(
     table: &Value,
     path: &str,
@@ -78,11 +101,16 @@ pub struct GridSlot {
     pub cell: usize,
     /// Whether this is the cell's top-left position.
     pub origin: bool,
+    /// Whether the underlying cell is a `tableHeader` (`<th>`).
     pub header: bool,
 }
 
 /// Expands a valid table so every row has one slot per column, repeating
 /// merged cells in each position they cover (ADR 0053).
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `table` fails [`validate_table`].
 pub fn table_grid(table: &Value, path: &str) -> Result<Vec<Vec<GridSlot>>, FieldError> {
     validate_table(table, path, TableRules::RICH_TEXT)?;
     let rows = table["content"].as_array().map_or(&[][..], Vec::as_slice);
@@ -95,7 +123,12 @@ pub fn table_grid(table: &Value, path: &str) -> Result<Vec<Vec<GridSlot>>, Field
                 column += 1;
             }
             // Validation bounded both spans by the table size.
-            let span = |key| node["attrs"][key].as_u64().map_or(1, |span| span as usize);
+            let span = |key| {
+                node["attrs"][key]
+                    .as_u64()
+                    .and_then(|span| usize::try_from(span).ok())
+                    .unwrap_or(1)
+            };
             let (colspan, rowspan) = (span("colspan"), span("rowspan"));
             let header = node["type"] == "tableHeader";
             for (offset, slots) in grid[row..row + rowspan].iter_mut().enumerate() {
@@ -123,16 +156,24 @@ pub fn table_grid(table: &Value, path: &str) -> Result<Vec<Vec<GridSlot>>, Field
 
 /// How an image node's media reference is delivered (ADR 0051).
 pub struct ImageSource {
+    /// Public delivery URL for the resolved media asset.
     pub url: String,
     /// The media item's own alternative text, used when the node has none.
     pub alt: Option<String>,
+    /// Intrinsic pixel width of the delivered image, if known.
     pub width: Option<u64>,
+    /// Intrinsic pixel height of the delivered image, if known.
     pub height: Option<u64>,
 }
 
 /// Looks up how an image node's media ID is delivered.
 pub type ImageResolver<'r> = &'r dyn Fn(&str) -> Option<ImageSource>;
 
+/// Validates a `richtext` document against the allowed node, mark and size rules.
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] on the first structural, attribute, nesting or length violation.
 pub fn validate(document: &Value, path: &str) -> Result<(), FieldError> {
     let mut writer = DocumentWriter::default();
     writer.node(document, path, Kind::Document, 0)
@@ -140,6 +181,10 @@ pub fn validate(document: &Value, path: &str) -> Result<(), FieldError> {
 
 /// Renders escaped HTML. Image nodes are omitted; use [`render_html_with`]
 /// to deliver them.
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `document` fails [`validate`].
 pub fn render_html(document: &Value, path: &str) -> Result<String, FieldError> {
     render_html_with(document, path, &|_| None)
 }
@@ -147,6 +192,10 @@ pub fn render_html(document: &Value, path: &str) -> Result<String, FieldError> {
 /// Renders escaped HTML, delivering image nodes through `resolve`. A node
 /// whose media item `resolve` does not return is omitted, so unpublished
 /// media never appear.
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `document` fails [`validate`].
 pub fn render_html_with(
     document: &Value,
     path: &str,
@@ -163,6 +212,7 @@ pub fn render_html_with(
 
 /// Media IDs referenced by image nodes, with the path of each `media`
 /// attribute. Malformed nodes are skipped; validation reports them.
+#[must_use]
 pub fn media_references(document: &Value, path: &str) -> Vec<(String, String)> {
     fn walk(value: &Value, path: &str, found: &mut Vec<(String, String)>) {
         let Some(object) = value.as_object() else {
@@ -456,6 +506,10 @@ impl DocumentWriter<'_> {
     /// A table in the `prosemirror-tables` format (ADR 0053). Occupancy is
     /// computed with spans so that every row covers the same columns and no
     /// cells overlap, which keeps the check valid once spans may exceed 1.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass table grid validation and HTML emission shares row/column span state"
+    )]
     fn table(
         &mut self,
         node: &Map<String, Value>,
@@ -715,7 +769,7 @@ impl DocumentWriter<'_> {
         self.escaped(&alt);
         self.write("\"");
         if let (Some(width), Some(height)) = (source.width, source.height) {
-            tag.push_str(&format!(" width=\"{width}\" height=\"{height}\""));
+            let _ = write!(tag, " width=\"{width}\" height=\"{height}\"");
         }
         tag.push_str(" loading=\"lazy\">");
         self.write(&tag);
@@ -872,15 +926,20 @@ fn error(path: &str, message: impl Into<String>) -> FieldError {
     }
 }
 
-/// Deterministically renders a validated ProseMirror JSON document (or
+/// Deterministically renders a validated `ProseMirror` JSON document (or
 /// standalone `table` node) as clean, token-efficient Markdown for LLM
 /// delivery (`/llms.txt`, `Accept: text/markdown`, and MCP Resources; ADR 0081).
+#[must_use]
 pub fn render_markdown(node: &Value) -> String {
     let mut out = String::new();
     render_md_block(node, &mut out, 0);
     out.trim().to_string()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive match over ProseMirror block node kinds"
+)]
 fn render_md_block(node: &Value, out: &mut String, depth: usize) {
     if depth > MAX_DEPTH {
         return;
@@ -992,14 +1051,14 @@ fn render_md_block(node: &Value, out: &mut String, depth: usize) {
                 })
                 .unwrap_or_default();
             if !src.is_empty() {
-                out.push_str(&format!("![{alt}]({src})"));
+                let _ = write!(out, "![{alt}]({src})");
                 if let Some(caption) = attrs
                     .and_then(|a| a.get("caption"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|c| !c.is_empty())
                 {
-                    out.push_str(&format!("\n*{caption}*"));
+                    let _ = write!(out, "\n*{caption}*");
                 }
             }
         }
@@ -1018,7 +1077,7 @@ fn render_md_block(node: &Value, out: &mut String, depth: usize) {
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or(url);
             if !url.is_empty() {
-                out.push_str(&format!("[{title}]({url})"));
+                let _ = write!(out, "[{title}]({url})");
             }
         }
         _ => {
@@ -1141,7 +1200,10 @@ mod tests {
     use serde_json::json;
 
     fn doc(content: Value) -> Value {
-        json!({"type": "doc", "content": content})
+        let mut map = Map::new();
+        map.insert("type".to_string(), Value::String("doc".to_string()));
+        map.insert("content".to_string(), content);
+        Value::Object(map)
     }
 
     fn paragraph(text: &str) -> Value {

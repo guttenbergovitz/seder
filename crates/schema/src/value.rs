@@ -1,3 +1,5 @@
+//! Value parsing, normalisation and validation helpers for dates, datetimes, emails, URLs and slugs.
+
 use time::{
     format_description::{self, well_known::Rfc3339},
     Date, OffsetDateTime, PrimitiveDateTime, UtcOffset,
@@ -12,6 +14,7 @@ const DATETIME_INPUT_FRACTION_FORMAT: &str =
 
 /// Civil UTC date and time for Unix seconds: year, month, day, hour, minute
 /// and second.
+#[must_use]
 pub fn utc_from_unix(seconds: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = seconds.div_euclid(86_400);
     let seconds_of_day = seconds.rem_euclid(86_400);
@@ -47,6 +50,7 @@ pub fn utc_from_unix(seconds: i64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 /// Formats a stored Unix-seconds timestamp as RFC 3339 in UTC.
+#[must_use]
 pub fn rfc3339_from_unix(value: &str) -> Option<String> {
     let (year, month, day, hour, minute, second) = utc_from_unix(value.parse().ok()?);
     Some(format!(
@@ -54,6 +58,8 @@ pub fn rfc3339_from_unix(value: &str) -> Option<String> {
     ))
 }
 
+/// Converts arbitrary text into a lowercase ASCII hyphen-separated slug.
+#[must_use]
 pub fn slugify(input: &str) -> String {
     let transliterated = deunicode::deunicode(input);
     let mut slug = String::with_capacity(transliterated.len());
@@ -70,6 +76,8 @@ pub fn slugify(input: &str) -> String {
     slug
 }
 
+/// Returns whether `input` is a valid ISO 8601 calendar date (`YYYY-MM-DD`).
+#[must_use]
 pub fn is_valid_date(input: &str) -> bool {
     if input.len() != 10 || !input.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
         return false;
@@ -80,6 +88,8 @@ pub fn is_valid_date(input: &str) -> bool {
     Date::parse(input, &format).is_ok()
 }
 
+/// Returns whether `input` is a syntactically valid email address.
+#[must_use]
 pub fn is_valid_email(input: &str) -> bool {
     let Some((local, domain)) = input.split_once('@') else {
         return false;
@@ -114,6 +124,8 @@ pub fn is_valid_email(input: &str) -> bool {
         })
 }
 
+/// Returns whether `input` is a valid HTTP or HTTPS web URL with a host.
+#[must_use]
 pub fn is_valid_web_url(input: &str) -> bool {
     let Some((scheme, remainder)) = input.split_once("://") else {
         return false;
@@ -141,6 +153,8 @@ fn has_space_or_control(input: &str) -> bool {
         .any(|character| character.is_whitespace() || character.is_control())
 }
 
+/// Parses an RFC 3339 timestamp and formats it in canonical UTC (`Z`).
+#[must_use]
 pub fn normalise_datetime(input: &str) -> Option<String> {
     OffsetDateTime::parse(input, &Rfc3339)
         .ok()?
@@ -149,6 +163,8 @@ pub fn normalise_datetime(input: &str) -> Option<String> {
         .ok()
 }
 
+/// Parses an RFC 3339 timestamp into Unix seconds.
+#[must_use]
 pub fn unix_from_datetime(input: &str) -> Option<i64> {
     Some(
         OffsetDateTime::parse(input, &Rfc3339)
@@ -157,12 +173,16 @@ pub fn unix_from_datetime(input: &str) -> Option<i64> {
     )
 }
 
+/// Converts an RFC 3339 timestamp into a UTC `datetime-local` input value without the trailing `Z`.
+#[must_use]
 pub fn datetime_to_input(input: &str) -> Option<String> {
     let mut datetime = normalise_datetime(input)?;
     datetime.pop();
     Some(datetime)
 }
 
+/// Parses a UTC `datetime-local` HTML input value into a canonical RFC 3339 string.
+#[must_use]
 pub fn datetime_from_input(input: &str) -> Option<String> {
     let format = match input.len() {
         16 => DATETIME_INPUT_MINUTES_FORMAT,

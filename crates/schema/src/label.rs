@@ -88,6 +88,7 @@ pub(crate) fn validate(path: &str, record_type: &RecordType, errors: &mut Vec<Fi
 
 /// Returns the configured label, or the `title` or `name` value, for a
 /// record's data. `None` means the caller should fall back to the record ID.
+#[must_use]
 pub fn record_label(record_type: &RecordType, data: &Value) -> Option<String> {
     label_with(record_type, |name| data.get(name))
 }
@@ -103,7 +104,7 @@ pub(crate) fn label_with<'a>(
                 match part {
                     Part::Text(literal) => text.push_str(literal),
                     Part::Field(name) => {
-                        push_value(&mut text, record_type.fields.get(name), value(name))
+                        push_value(&mut text, record_type.fields.get(name), value(name));
                     }
                 }
             }
@@ -122,7 +123,7 @@ pub(crate) fn label_with<'a>(
 pub(crate) fn push_value(text: &mut String, field: Option<&Field>, value: Option<&Value>) {
     match (field, value) {
         (Some(Field::Select { options, .. }), Some(Value::String(key))) => {
-            text.push_str(options.get(key).map_or(key.as_str(), String::as_str))
+            text.push_str(options.get(key).map_or(key.as_str(), String::as_str));
         }
         (_, Some(Value::String(value))) => text.push_str(value),
         (_, Some(value @ (Value::Number(_) | Value::Bool(_)))) => text.push_str(&value.to_string()),
@@ -142,20 +143,20 @@ mod tests {
         .unwrap()
     }
 
-    fn label(setting: &str, data: serde_json::Value) -> Option<String> {
+    fn label(setting: &str, data: &serde_json::Value) -> Option<String> {
         let registry = registry(setting);
-        super::record_label(&registry.collections["people"], &data)
+        super::record_label(&registry.collections["people"], data)
     }
 
     #[test]
     fn renders_field_names_and_patterns() {
         let data = json!({"first": "Zoë", "last": "Kowalska", "role": "lead"});
-        assert_eq!(label("last", data.clone()).as_deref(), Some("Kowalska"));
+        assert_eq!(label("last", &data).as_deref(), Some("Kowalska"));
         assert_eq!(
-            label("{last}, {first} ({role})", data).as_deref(),
+            label("{last}, {first} ({role})", &data).as_deref(),
             Some("Kowalska, Zoë (Lead editor)")
         );
-        assert_eq!(label("{first}", json!({"first": "  "})), None);
+        assert_eq!(label("{first}", &json!({"first": "  "})), None);
     }
 
     #[test]
