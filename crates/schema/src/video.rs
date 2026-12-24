@@ -23,14 +23,20 @@ const KEYS: [&str; 10] = [
 /// A supported video host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
+    /// `YouTube` (privacy-enhanced `youtube-nocookie.com` player).
     YouTube,
+    /// Vimeo (with `dnt=1` player).
     Vimeo,
+    /// Dailymotion.
     Dailymotion,
 }
 
 impl Provider {
+    /// Every supported video provider in canonical order.
     pub const ALL: [Self; 3] = [Self::YouTube, Self::Vimeo, Self::Dailymotion];
 
+    /// Stable serialisation key for this video provider.
+    #[must_use]
     pub fn key(self) -> &'static str {
         match self {
             Self::YouTube => "youtube",
@@ -39,6 +45,8 @@ impl Provider {
         }
     }
 
+    /// Human-readable display name for this video provider.
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::YouTube => "YouTube",
@@ -52,6 +60,7 @@ impl Provider {
     }
 
     /// The provider's oEmbed endpoint; the video link goes in `url`.
+    #[must_use]
     pub fn oembed_endpoint(self) -> &'static str {
         match self {
             Self::YouTube => "https://www.youtube.com/oembed",
@@ -74,13 +83,17 @@ impl Provider {
 /// privacy hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoRef {
+    /// Hosting provider recognised from the URL.
     pub provider: Provider,
+    /// Provider-specific video identifier.
     pub id: String,
+    /// Optional privacy hash for unlisted Vimeo videos.
     pub hash: Option<String>,
 }
 
 impl VideoRef {
     /// The canonical public link, which is also sent to oEmbed.
+    #[must_use]
     pub fn canonical_url(&self) -> String {
         match (self.provider, &self.hash) {
             (Provider::YouTube, _) => format!("https://www.youtube.com/watch?v={}", self.id),
@@ -93,6 +106,7 @@ impl VideoRef {
     }
 
     /// The player loaded after a click; fixed origins only.
+    #[must_use]
     pub fn player_url(&self) -> String {
         match (self.provider, &self.hash) {
             (Provider::YouTube, _) => {
@@ -121,6 +135,7 @@ impl VideoRef {
     }
 
     /// The stored value before any oEmbed metadata is added.
+    #[must_use]
     pub fn to_value(&self) -> Value {
         let mut value = Map::new();
         value.insert("provider".into(), self.provider.key().into());
@@ -162,6 +177,7 @@ fn dailymotion_id(id: &str) -> bool {
 }
 
 /// Recognises a pasted video link. Other hosts and forms return `None`.
+#[must_use]
 pub fn parse_url(input: &str) -> Option<VideoRef> {
     let input = input.trim();
     if input.len() > MAX_URL {
@@ -228,6 +244,12 @@ fn error(path: &str, message: impl Into<String>) -> FieldError {
 
 /// Checks a stored video value. The link must name the same video as
 /// `provider`, `id` and `hash`; text is plain and bounded.
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `value` is not a valid video object, references an
+/// unsupported provider or mismatched link, contains unknown keys, has an untrusted
+/// thumbnail host, or violates text/dimension limits.
 pub fn validate(value: &Value, path: &str) -> Result<VideoRef, FieldError> {
     let object = value
         .as_object()
@@ -277,7 +299,7 @@ pub fn validate(value: &Value, path: &str) -> Result<VideoRef, FieldError> {
     match object.get("thumbnail") {
         None | Some(Value::Null) => {}
         Some(Value::String(link)) => {
-            let allowed = url::Url::parse(link).ok().is_some_and(|link| {
+            let allowed = url::Url::parse(link).is_ok_and(|link| {
                 link.scheme() == "https"
                     && link.as_str().len() <= MAX_URL
                     && link
@@ -328,6 +350,10 @@ fn escape(text: &str) -> String {
 
 /// Escaped HTML for a valid video: a link to the video with its thumbnail
 /// that a script may replace with `data-player` on click (ADR 0056).
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `value` fails [`validate`].
 pub fn render_html(value: &Value, path: &str) -> Result<String, FieldError> {
     let video = validate(value, path)?;
     let text = |key: &str| {

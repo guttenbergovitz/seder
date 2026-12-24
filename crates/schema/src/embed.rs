@@ -14,19 +14,28 @@ const MAX_CAPTION: usize = 500;
 /// A recognised link.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Embed {
+    /// A video hosted on an allowlisted provider.
     Video(video::VideoRef),
+    /// A social media post from an allowlisted provider or Mastodon instance.
     Post(Post),
+    /// A map link from Google Maps or OpenStreetMap.
     Map(MapLink),
 }
 
+/// Supported social post providers for rich-text embeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostProvider {
+    /// X (formerly Twitter).
     X,
+    /// Bluesky.
     Bluesky,
+    /// A federated Mastodon instance listed in `MASTODON_INSTANCES`.
     Mastodon,
 }
 
 impl PostProvider {
+    /// Stable serialisation key for this provider.
+    #[must_use]
     pub fn key(self) -> &'static str {
         match self {
             Self::X => "x",
@@ -35,6 +44,8 @@ impl PostProvider {
         }
     }
 
+    /// Human-readable display name for this provider.
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::X => "X",
@@ -45,6 +56,7 @@ impl PostProvider {
 
     /// Fixed oEmbed endpoint for non-federated providers.
     /// For federated providers (Mastodon), use [`Post::oembed_endpoint`].
+    #[must_use]
     pub fn oembed_endpoint(self) -> &'static str {
         match self {
             Self::X => "https://publish.x.com/oembed",
@@ -54,8 +66,10 @@ impl PostProvider {
     }
 }
 
+/// A parsed social post embed reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Post {
+    /// The platform hosting the post.
     pub provider: PostProvider,
     /// Canonical link to the post, sent to oEmbed.
     pub url: String,
@@ -64,6 +78,7 @@ pub struct Post {
 impl Post {
     /// Returns the oEmbed endpoint URL for this post, including federated
     /// Mastodon instances (`https://<host>/api/oembed`, ADR 0076).
+    #[must_use]
     pub fn oembed_endpoint(&self) -> String {
         match self.provider {
             PostProvider::X | PostProvider::Bluesky => self.provider.oembed_endpoint().to_owned(),
@@ -79,6 +94,7 @@ impl Post {
 }
 
 /// Parses a comma-separated `MASTODON_INSTANCES` allowlist into normalised hostnames (ADR 0076).
+#[must_use]
 pub fn parse_mastodon_instances(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
@@ -101,19 +117,24 @@ pub fn parse_mastodon_instances(raw: &str) -> Vec<String> {
 }
 
 /// Reads the configured `MASTODON_INSTANCES` allowlist from the environment.
+#[must_use]
 pub fn configured_mastodon_instances() -> Vec<String> {
     std::env::var("MASTODON_INSTANCES")
-        .map(|raw| parse_mastodon_instances(&raw))
-        .unwrap_or_default()
+        .map_or_else(|_| Vec::new(), |raw| parse_mastodon_instances(&raw))
 }
 
+/// Supported map providers for rich-text embeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapProvider {
+    /// Google Maps.
     Google,
+    /// OpenStreetMap.
     OpenStreetMap,
 }
 
 impl MapProvider {
+    /// Stable serialisation key for this map provider.
+    #[must_use]
     pub fn key(self) -> &'static str {
         match self {
             Self::Google => "google",
@@ -121,6 +142,8 @@ impl MapProvider {
         }
     }
 
+    /// Human-readable display name for this map provider.
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Google => "Google Maps",
@@ -132,19 +155,27 @@ impl MapProvider {
 /// Where a map link points.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Place {
+    /// Geographic coordinates and zoom level.
     Point {
+        /// Latitude in decimal degrees (`-90.0..=90.0`).
         lat: f64,
+        /// Longitude in decimal degrees (`-180.0..=180.0`).
         lng: f64,
+        /// Map zoom level (`1..=20`).
         zoom: u8,
     },
+    /// Free-text place search query.
     Search(String),
     /// Google's opaque embed parameter from its "Embed a map" code.
     GoogleEmbed(String),
 }
 
+/// A parsed map embed link.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapLink {
+    /// The map service hosting the embed.
     pub provider: MapProvider,
+    /// The location or query targeted by the link.
     pub place: Place,
     /// A place name from the link, if any.
     pub label: Option<String>,
@@ -152,6 +183,7 @@ pub struct MapLink {
 
 impl MapLink {
     /// The map page loaded after a click; fixed origins only.
+    #[must_use]
     pub fn embed_url(&self) -> String {
         let encode =
             |text: &str| url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
@@ -200,6 +232,7 @@ impl MapLink {
 
 impl Embed {
     /// The stored value before any looked-up metadata.
+    #[must_use]
     pub fn to_value(&self, link: &str) -> Value {
         match self {
             Self::Video(video) => video.to_value(),
@@ -225,15 +258,19 @@ fn coordinate(text: &str, limit: f64) -> Option<f64> {
 }
 
 fn point(lat: &str, lng: &str, zoom: Option<&str>) -> Option<Place> {
-    let zoom = zoom
-        .map(|zoom| {
-            zoom.trim_end_matches('z')
-                .parse::<f64>()
-                .ok()
-                .map(|zoom| zoom.round() as u8)
-        })
-        .unwrap_or(Some(15))?
-        .clamp(1, 20);
+    let zoom = zoom.map_or(Some(15_u8), |zoom| {
+        let parsed = zoom.trim_end_matches('z').parse::<f64>().ok()?;
+        if !parsed.is_finite() {
+            return None;
+        }
+        let clamped = parsed.round().clamp(1.0, 20.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to finite 1.0..=20.0 before narrowing to u8"
+        )]
+        Some(clamped as u8)
+    })?;
     Some(Place::Point {
         lat: coordinate(lat, 90.0)?,
         lng: coordinate(lng, 180.0)?,
@@ -244,8 +281,7 @@ fn point(lat: &str, lng: &str, zoom: Option<&str>) -> Option<Place> {
 fn decode(text: &str) -> String {
     url::form_urlencoded::parse(format!("x={text}").as_bytes())
         .next()
-        .map(|(_, value)| value.into_owned())
-        .unwrap_or_default()
+        .map_or_else(String::new, |(_, value)| value.into_owned())
 }
 
 fn post(host: &str, segments: &[&str], mastodon_instances: &[String]) -> Option<Post> {
@@ -381,11 +417,13 @@ fn map(input: &url::Url, host: &str, segments: &[&str]) -> Option<MapLink> {
 }
 
 /// Recognises a video, post or map link. Other links return `None`.
+#[must_use]
 pub fn parse_url(input: &str) -> Option<Embed> {
     parse_url_with_instances(input, &configured_mastodon_instances())
 }
 
 /// Recognises a video, post or map link using an explicit Mastodon instance allowlist (ADR 0076).
+#[must_use]
 pub fn parse_url_with_instances(input: &str, mastodon_instances: &[String]) -> Option<Embed> {
     if let Some(video) = video::parse_url(input) {
         return Some(Embed::Video(video));
@@ -435,6 +473,12 @@ fn check_text(
 
 /// Checks a stored embed. Videos follow [`video::validate`]; posts and maps
 /// keep only their link and plain text.
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `value` is not a valid embed object, references an
+/// unsupported provider or link, contains unknown keys, uses a non-canonical post URL,
+/// or exceeds text length limits.
 pub fn validate(value: &Value, path: &str) -> Result<Embed, FieldError> {
     let object = value
         .as_object()
@@ -453,14 +497,11 @@ pub fn validate(value: &Value, path: &str) -> Result<Embed, FieldError> {
         .get("url")
         .and_then(Value::as_str)
         .ok_or_else(|| error(&format!("{path}.url"), "expected a link"))?;
-    let embed = match parse_url(link) {
-        Some(embed @ (Embed::Post(_) | Embed::Map(_))) => embed,
-        _ => {
-            return Err(error(
-                &format!("{path}.url"),
-                "not a supported video, post or map link",
-            ))
-        }
+    let Some(embed @ (Embed::Post(_) | Embed::Map(_))) = parse_url(link) else {
+        return Err(error(
+            &format!("{path}.url"),
+            "not a supported video, post or map link",
+        ));
     };
     let (expected, keys): (&str, &[&str]) = match &embed {
         Embed::Post(post) => (
@@ -494,6 +535,7 @@ pub fn validate(value: &Value, path: &str) -> Result<Embed, FieldError> {
 }
 
 /// Characters of editor-visible text an embed adds to its document.
+#[must_use]
 pub fn text_length(value: &Value) -> usize {
     ["title", "author", "text", "caption"]
         .iter()
@@ -520,6 +562,10 @@ fn escape(text: &str) -> String {
 /// Escaped HTML for a valid embed. Videos and maps render a link that a
 /// script may replace with `data-player` on click; posts render as a
 /// quotation without the provider's script.
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `value` fails [`validate`].
 pub fn render_html(value: &Value, path: &str) -> Result<String, FieldError> {
     let embed = validate(value, path)?;
     let text = |key: &str| {

@@ -12,6 +12,8 @@ use std::collections::HashSet;
 
 const FIRST_PUBLICATION: &str = "first_published_at";
 
+/// Returns whether any field on `definition` falls back to `first_published_at`.
+#[must_use]
 pub fn uses_first_publication(definition: &RecordType) -> bool {
     definition.fields.values().any(|field| {
         field
@@ -20,6 +22,8 @@ pub fn uses_first_publication(definition: &RecordType) -> bool {
     })
 }
 
+/// Returns whether a JSON field value is `null` or a whitespace-only string.
+#[must_use]
 pub fn is_blank(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty())
 }
@@ -195,6 +199,7 @@ pub(crate) fn validate(path: &str, definition: &RecordType, errors: &mut Vec<Fie
 
 /// Values derived for currently blank fields. Stored overrides stay untouched.
 /// A source that cannot be represented by its destination is unavailable.
+#[must_use]
 pub fn values(
     definition: &RecordType,
     data: &Value,

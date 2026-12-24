@@ -10,6 +10,7 @@ use serde_json::Value;
 /// structured `richtext` AST nodes to plain text. If no fields on the content
 /// type are explicitly marked `searchable: true`, `body` falls back to `title`
 /// so admin and MCP search still index the record's label.
+#[must_use]
 pub fn extract_searchable_document(definition: &RecordType, data: &Value) -> (String, String) {
     let title = label::record_label(definition, data).unwrap_or_default();
     let mut parts = Vec::new();
