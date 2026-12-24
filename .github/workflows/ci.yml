@@ -111,7 +111,7 @@ jobs:
         run: |
           uid="$(docker run --rm --entrypoint id seder:ci -u)"
           test "$uid" -ne 0
-          docker run --rm seder:ci --version
+          docker run --rm seder:ci seder --version
           docker run --rm --entrypoint test seder:ci -f /usr/share/doc/seder/LICENSE
           docker run --rm --entrypoint test seder:ci -f /usr/share/doc/seder/LICENSE-MIT
           docker run --rm --entrypoint test seder:ci -f /usr/share/doc/seder/LICENSE-APACHE
