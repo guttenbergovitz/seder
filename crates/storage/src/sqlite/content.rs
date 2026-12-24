@@ -1,9 +1,25 @@
 //! `ContentRepository` implementation for `SqliteRepository`.
 
-use super::*;
+use super::{
+    check_inbound_references, check_relation_targets, complete_idempotency_in,
+    copy_translation_claims, hierarchy, insert_audit_event, insert_webhook_delivery, params,
+    parent_graph, record_from_row, revision_from_row, schedule, sqlite_path, sqlite_scalar,
+    translation_from_row, trashed_from_row, write_revision_references, write_slug_claims, Arc,
+    AuditEvent, ClaimScope, ClaimSource, DuePublication, Error, HashMap, IdempotencyComplete,
+    OptionalExtension, Publication, PublishedManifestRow, PublishedManifestSnapshot,
+    PublishedSelect, Record, RecordRevision, RecordTranslation, ReferenceInspector,
+    RelationReference, ReviewState, ReviewStatus, RevisionConflict, RevisionRow, Schedule,
+    ScheduleChange, SingletonExists, SlugClaim, SqliteRepository, TransactionBehavior,
+    TrashedRecord, Value, WebhookDelivery, TRASH_SELECT,
+};
 use crate::{CreateRecordCommand, PublishRecordCommand, StorageResult, UpdateRecordCommand};
 use async_trait::async_trait;
+use std::fmt::Write as _;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "transactional SQLite record mutations keep checks and writes together"
+)]
 #[async_trait]
 impl crate::ContentRepository for SqliteRepository {
     async fn replace_slug_claims(
@@ -1232,7 +1248,7 @@ impl crate::ContentRepository for SqliteRepository {
                 );
                 if let Some(ref owner) = created_by {
                     bound.push(rusqlite::types::Value::Text(owner.clone()));
-                    sql.push_str(&format!(" AND created_by = ?{}", bound.len()));
+                    let _ = write!(sql, " AND created_by = ?{}", bound.len());
                 }
                 sql.push_str(" GROUP BY type");
                 let mut stmt = conn.prepare(&sql)?;
@@ -1292,16 +1308,13 @@ impl crate::ContentRepository for SqliteRepository {
             );
             if let Some(ref owner) = created_by {
                 bound.push(rusqlite::types::Value::Text(owner.clone()));
-                sql.push_str(&format!(" AND created_by = ?{}", bound.len()));
+                let _ = write!(sql, " AND created_by = ?{}", bound.len());
             }
             if pending_only {
                 sql.push_str(" AND (published_revision IS NULL OR published_revision != revision)");
             }
             bound.push(rusqlite::types::Value::Integer(limit_i64));
-            sql.push_str(&format!(
-                " ORDER BY updated_at DESC, id ASC LIMIT ?{}",
-                bound.len()
-            ));
+            let _ = write!(sql, " ORDER BY updated_at DESC, id ASC LIMIT ?{}", bound.len());
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(bound), record_from_row)?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -1379,16 +1392,21 @@ impl crate::ContentRepository for SqliteRepository {
                 // Missing values sort first when ascending and last when descending, as the
                 // in-memory order does. The id tie-break always ascends.
                 let direction = if sort.ascending { "ASC" } else { "DESC" };
-                sql.push_str(&format!(
+                let _ = write!(
+                    sql,
                     " ORDER BY (json_extract(v.data, ?) IS NOT NULL) {direction}, json_extract(v.data, ?) {direction}, r.id ASC"
-                ));
+                );
                 args.push(sqlite_path(&sort.field)?);
                 args.push(sqlite_path(&sort.field)?);
             }
         }
         sql.push_str(" LIMIT ? OFFSET ?");
-        args.push(Sql::Integer(select.limit as i64));
-        args.push(Sql::Integer(select.offset as i64));
+        args.push(Sql::Integer(
+            i64::try_from(select.limit).unwrap_or(i64::MAX),
+        ));
+        args.push(Sql::Integer(
+            i64::try_from(select.offset).unwrap_or(i64::MAX),
+        ));
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || -> StorageResult<_> {
             let conn = conn
@@ -1478,8 +1496,9 @@ impl crate::ContentRepository for SqliteRepository {
                  WHERE (v.record_id, v.revision) > (?1, ?2)
                  ORDER BY v.record_id, v.revision LIMIT ?3",
             )?;
+            let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
             let rows =
-                statement.query_map(params![after_id, after_revision, limit as i64], |row| {
+                statement.query_map(params![after_id, after_revision, limit_i64], |row| {
                     let data: String = row.get(3)?;
                     Ok((
                         row.get::<_, String>(0)?,

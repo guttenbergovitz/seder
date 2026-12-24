@@ -1,6 +1,9 @@
 //! `RoleRepository` implementation for `PostgresRepository`.
 
-use super::*;
+use super::{
+    AccessScope, AuthError, BTreeMap, FieldAccess, HashMap, IsolationLevel, PostgresRepository,
+    Role, RoleDefinition, RolePermission,
+};
 use crate::{StorageError, StorageResult};
 use async_trait::async_trait;
 
@@ -29,6 +32,10 @@ fn role_permission_from_pg_row(row: &tokio_postgres::Row) -> StorageResult<RoleP
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "transactional PostgreSQL role bundle import validates and applies all role/permission changes together"
+)]
 #[async_trait]
 impl crate::RoleRepository for PostgresRepository {
     async fn list_roles(&self) -> StorageResult<Vec<RoleDefinition>> {

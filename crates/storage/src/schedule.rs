@@ -1,33 +1,52 @@
 use serde_json::Value;
 
+/// Stored publish/unpublish schedule metadata for a single record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Schedule {
+    /// Monotonic optimistic concurrency version for schedule updates.
     pub version: i64,
+    /// Optional Unix timestamp when `revision` is scheduled to publish.
     pub publish_at: Option<i64>,
+    /// Optional Unix timestamp when the live record is scheduled to unpublish.
     pub unpublish_at: Option<i64>,
+    /// Draft revision pinned for scheduled publication, if `publish_at` is set.
     pub revision: Option<i64>,
+    /// Last scheduler error message that paused this schedule, if any.
     pub error: Option<String>,
 }
 
 impl Schedule {
+    /// Returns whether either a publish or unpublish timestamp is currently scheduled.
+    #[must_use]
     pub fn is_active(&self) -> bool {
         self.publish_at.is_some() || self.unpublish_at.is_some()
     }
 }
 
+/// Input parameters for atomically updating a record's publication schedule.
 #[derive(Debug, Clone, Copy)]
 pub struct ScheduleChange {
+    /// Expected current `schedule_version` for optimistic concurrency.
     pub version: i64,
+    /// Expected current draft revision to pin when `publish_at` is set.
     pub revision: i64,
+    /// New scheduled publish timestamp in Unix seconds, or `None` to clear.
     pub publish_at: Option<i64>,
+    /// New scheduled unpublish timestamp in Unix seconds, or `None` to clear.
     pub unpublish_at: Option<i64>,
 }
 
+/// A record whose scheduled publish or unpublish time has been reached.
 pub struct DuePublication {
+    /// Owning record identifier.
     pub id: String,
+    /// Current `schedule_version` passed back to apply/fail the scheduled action.
     pub version: i64,
+    /// Content type key of the record.
     pub record_type: String,
+    /// Snapshot data of the pinned scheduled revision, when publishing.
     pub data: Option<Value>,
+    /// `true` when `unpublish_at` is due; `false` when `publish_at` is due.
     pub expires: bool,
     /// The revision the schedule will publish, for the approval check.
     pub revision: Option<i64>,

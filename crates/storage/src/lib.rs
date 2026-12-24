@@ -1,3 +1,5 @@
+//! Storage traits, domain data transfer types, SQLite and PostgreSQL backends for Seder.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, error::Error, fmt};
@@ -45,17 +47,24 @@ pub struct PublishedSelect {
     pub locale: Option<String>,
     /// `(target type, target id)`: the published revision must hold a relation to it.
     pub references_to: Option<(String, String)>,
+    /// Optional sort field and direction applied before paging.
     pub sort: Option<PublishedSort>,
+    /// Maximum number of published records to return.
     pub limit: usize,
+    /// Number of matching records to skip before collecting a page.
     pub offset: usize,
 }
 
 /// One stored revision of a record, as the reference index backfill reads it.
 #[derive(Debug, Clone)]
 pub struct RevisionRow {
+    /// Owning record identifier.
     pub record_id: String,
+    /// Content type key of the owning record.
     pub record_type: String,
+    /// Monotonic revision number.
     pub revision: i64,
+    /// Stored JSON payload for this revision.
     pub data: Value,
 }
 
@@ -63,26 +72,38 @@ pub struct RevisionRow {
 /// descending; ties keep ascending id order.
 #[derive(Debug, Clone)]
 pub struct PublishedSort {
+    /// Top-level field name to sort by.
     pub field: String,
+    /// `true` for ascending order, `false` for descending.
     pub ascending: bool,
     /// Numbers compare as numbers; everything else compares as text in byte order.
     pub numeric: bool,
 }
 
+/// A persisted content record returned by storage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
+    /// Stable unique record identifier.
     pub id: String,
+    /// Content type key declared in the schema registry.
     #[serde(rename = "type")]
     pub record_type: String,
+    /// Stored JSON field payload for the record.
     pub data: Value,
+    /// Creation timestamp in Unix seconds.
     pub created_at: String,
+    /// Last modification timestamp in Unix seconds.
     pub updated_at: String,
+    /// Current draft revision number (omitted from public JSON serialisation).
     #[serde(skip)]
     pub revision: i64,
+    /// Locale tag for document-localised records (`localisation.mode: document`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// Shared identifier linking document-localised editions of the same logical item.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_id: Option<String>,
+    /// Identifier of the user who created the record, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
 }
@@ -99,13 +120,18 @@ pub enum PublicationStatus {
     Changed,
 }
 
+/// Publication status, revision metadata and active schedule for a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publication {
+    /// Whether the record is a draft, published cleanly, or published with newer draft edits.
     pub status: PublicationStatus,
+    /// Current draft revision number.
     pub draft_revision: i64,
+    /// Scheduled publish and unpublish timestamps and version.
     pub schedule: Schedule,
     /// Unix seconds, like the other record timestamps.
     pub first_published_at: Option<String>,
+    /// Timestamp of the most recent publication in Unix seconds.
     pub last_published_at: Option<String>,
 }
 
@@ -132,37 +158,54 @@ impl Publication {
     }
 }
 
+/// Input payload for creating a new record in storage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRecord {
+    /// Content type key for the new record.
     #[serde(rename = "type")]
     pub record_type: String,
+    /// Initial JSON field data.
     pub data: Value,
+    /// Optional locale tag for document-localised editions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// Optional base record identifier linking document-localised editions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_id: Option<String>,
+    /// Optional user identifier of the creator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
 }
 
+/// Input payload for replacing a record's draft data in storage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateRecord {
+    /// Replacement JSON field payload.
     pub data: Value,
 }
 
 /// A stored non-default locale overlay (ADR 0013) or complete edition (ADR 0037).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordTranslation {
+    /// Owning record identifier.
     pub record_id: String,
+    /// Locale tag of this translation.
     pub locale: String,
+    /// Current draft translation JSON data.
     pub data: Value,
+    /// Current draft translation revision number.
     pub revision: i64,
+    /// Revision number currently published live, if any.
     pub published_revision: Option<i64>,
+    /// Snapshot of the published translation data, if published.
     pub published_data: Option<Value>,
+    /// Last modification timestamp in Unix seconds.
     pub updated_at: String,
 }
 
 impl RecordTranslation {
+    /// Derives the publication status of this translation from its draft and published revisions.
+    #[must_use]
     pub fn publication_status(&self) -> PublicationStatus {
         match self.published_revision {
             None => PublicationStatus::Draft,
@@ -175,16 +218,22 @@ impl RecordTranslation {
 /// A stored historical snapshot in `record_revisions` (ADR 0009, ADR 0072).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordRevision {
+    /// Owning record identifier.
     pub record_id: String,
+    /// Monotonic revision number.
     pub revision: i64,
+    /// JSON snapshot saved at this revision.
     pub data: Value,
+    /// Snapshot creation timestamp in Unix seconds.
     pub created_at: String,
 }
 
 /// Raised when an update's `expected_revision` does not match the stored revision (ADR 0072).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RevisionConflict {
+    /// Revision number expected by the caller.
     pub expected: i64,
+    /// Revision number currently stored in the database.
     pub actual: i64,
 }
 
@@ -203,22 +252,32 @@ impl Error for RevisionConflict {}
 /// One public form submission stored in `form_submissions` (ADR 0010).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormSubmission {
+    /// Unique submission identifier.
     pub id: String,
+    /// Schema key of the form that received this submission.
     pub form_key: String,
+    /// Validated submission JSON payload.
     pub data: Value,
+    /// Editorial triage status (for example, `"new"`, `"read"` or `"archived"`).
     pub status: String,
+    /// Submission timestamp in Unix seconds.
     pub submitted_at: String,
+    /// Optional salted hash of the submitter IP address.
     pub ip_hash: Option<String>,
 }
 
 /// Search visibility scope for full-text search indexes (ADR 0019).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchScope {
+    /// Published live snapshots visible to public surfaces.
     Published,
+    /// Current editorial drafts visible only to authenticated editors.
     Draft,
 }
 
 impl SearchScope {
+    /// Returns the stored database representation of this search scope.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Published => "published",
@@ -226,6 +285,8 @@ impl SearchScope {
         }
     }
 
+    /// Parses a stored scope string (`"published"` or `"draft"`).
+    #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "published" => Some(Self::Published),
@@ -239,20 +300,30 @@ impl SearchScope {
 /// scanning every record into application memory (`seder-4os.3`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CollectionDashboardStats {
+    /// Total active (non-trashed) records of this type.
     pub total: usize,
+    /// Active records with a currently published revision.
     pub published: usize,
+    /// Active records with a pending review request on the current draft revision.
     pub pending: usize,
+    /// Active records with an active publish or unpublish schedule.
     pub scheduled: usize,
 }
 
 /// One row stored in the full-text search index (`records_fts` / `records_search`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredSearchEntry {
+    /// Owning record identifier.
     pub record_id: String,
+    /// Content type key of the owning record.
     pub record_type: String,
+    /// Visibility scope (`Published` or `Draft`).
     pub scope: SearchScope,
+    /// Locale tag (or empty string for shared/default records).
     pub locale: String,
+    /// Indexed record title text.
     pub title: String,
+    /// Indexed record body text.
     pub body: String,
 }
 
@@ -269,10 +340,15 @@ pub struct StoredSearchEntry {
 ///   query response, never across backends or persisted as scores.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
+    /// Matched record identifier.
     pub id: String,
+    /// Content type key of the matched record.
     pub record_type: String,
+    /// Locale of the matched translation or edition, if applicable.
     pub locale: Option<String>,
+    /// Backend-relative relevance score where higher means a stronger match.
     pub rank: f64,
+    /// Optional highlighted excerpt returned by the search engine.
     pub snippet: Option<String>,
 }
 
@@ -291,6 +367,7 @@ pub const MAX_SEARCH_FETCH: usize = 2000;
 /// Decomposes characters to Unicode NFD, strips combining diacritical marks, and folds
 /// non-decomposing Latin letters (`ł` → `l`, `đ`/`ð` → `d`, `ø` → `o`, `ß` → `ss`,
 /// `æ` → `ae`, `œ` → `oe`, `ħ` → `h`, `ŧ` → `t`, `ı` → `i`, `þ` → `th`).
+#[must_use]
 pub fn fold_search_text(input: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
 
@@ -328,6 +405,7 @@ pub fn fold_search_text(input: &str) -> String {
 /// Extracts safe, diacritic-folded Unicode alphanumeric tokens from a raw user search string.
 /// Every token is returned; callers that accept user input check the count against
 /// `MAX_SEARCH_TOKENS`.
+#[must_use]
 pub fn search_tokens(raw: &str) -> Vec<String> {
     fold_search_text(raw)
         .split(|ch: char| !ch.is_alphanumeric())
@@ -338,6 +416,7 @@ pub fn search_tokens(raw: &str) -> Vec<String> {
 }
 
 /// Formats a safe SQLite FTS5 `MATCH` expression from user input.
+#[must_use]
 pub fn fts5_match_query(raw: &str, prefix: bool) -> Option<String> {
     let tokens = search_tokens(raw);
     if tokens.is_empty() {
@@ -360,6 +439,7 @@ pub fn fts5_match_query(raw: &str, prefix: bool) -> Option<String> {
 }
 
 /// Formats a safe PostgreSQL `to_tsquery('simple', ...)` expression from user input.
+#[must_use]
 pub fn postgres_tsquery(raw: &str, prefix: bool) -> Option<String> {
     let tokens = search_tokens(raw);
     if tokens.is_empty() {
@@ -383,8 +463,11 @@ pub fn postgres_tsquery(raw: &str, prefix: bool) -> Option<String> {
 /// An applied schema data migration recorded in `schema_migrations` (ADR 0016).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedMigration {
+    /// Migration file identifier (for example, `"0001_rename_title"`).
     pub id: String,
+    /// SHA-256 hex digest of the canonical migration file contents.
     pub checksum: String,
+    /// Timestamp when the migration was applied in Unix seconds.
     pub applied_at: String,
 }
 
@@ -395,37 +478,60 @@ pub enum MigrationRewrite {
     /// once per migration even when several translations and the base record change together.
     /// Refused unless the translation still has `expected_revision` and `expected_published`.
     Translation {
+        /// Identifier of the owning record.
         record_id: String,
+        /// Locale tag of the translation being rewritten.
         locale: String,
+        /// Optimistic concurrency precondition for the translation draft revision.
         expected_revision: i64,
+        /// Optimistic concurrency precondition for the published translation revision.
         expected_published: Option<i64>,
+        /// Rewritten draft JSON payload.
         draft: Value,
+        /// Rewritten published JSON payload, if the translation is published.
         published: Option<Value>,
+        /// Slug claims derived from the rewritten draft payload.
         draft_claims: Vec<SlugClaim>,
+        /// Slug claims derived from the rewritten published payload.
         published_claims: Vec<SlugClaim>,
     },
     /// A record's draft and, when present, published snapshot. Refused unless the record still
     /// has `expected_revision` and `expected_published`.
     Record {
+        /// Identifier of the record being rewritten.
         id: String,
+        /// Optimistic concurrency precondition for the draft revision.
         expected_revision: i64,
+        /// Optimistic concurrency precondition for the published revision.
         expected_published: Option<i64>,
+        /// Rewritten draft JSON payload.
         draft: Value,
+        /// Rewritten published JSON payload, if the record is published.
         published: Option<Value>,
         /// Relation references of the rewritten draft and published data, as the application
         /// reads them from those values.
         draft_references: Vec<RelationReference>,
+        /// Relation references extracted from the rewritten published snapshot.
         published_references: Vec<RelationReference>,
+        /// Slug claims derived from the rewritten draft payload.
         draft_claims: Vec<SlugClaim>,
+        /// Slug claims derived from the rewritten published payload.
         published_claims: Vec<SlugClaim>,
     },
     /// Every stored record of a type, trashed ones included, as the migration read them. A record
     /// created or removed since then would be missed by the migration, so it is refused.
-    TypeCount { record_type: String, expected: i64 },
+    TypeCount {
+        /// Content type key whose total record count is checked.
+        record_type: String,
+        /// Expected number of rows (including trashed records) for `record_type`.
+        expected: i64,
+    },
     /// Replaces all full-text search index entries for `record_id` inside the migration
     /// transaction so search state commits or rolls back atomically with the migration.
     ReplaceSearch {
+        /// Owning record identifier whose search rows are replaced.
         record_id: String,
+        /// Replacement search entries for draft and published scopes.
         entries: Vec<StoredSearchEntry>,
     },
 }
@@ -433,25 +539,40 @@ pub enum MigrationRewrite {
 /// An append-only editorial or administrative audit event (ADR 0072).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
+    /// Unique audit event identifier.
     pub id: String,
+    /// Event timestamp in Unix seconds.
     pub timestamp: String,
+    /// Optional user ID of the actor who performed the action.
     pub actor_id: Option<String>,
+    /// Username or principal label of the actor.
     pub actor_username: String,
+    /// Machine-readable action name (for example, `"record.published"`).
     pub action: String,
+    /// Resource kind or content type affected by the action.
     pub resource_type: String,
+    /// Identifier of the affected resource.
     pub resource_id: String,
+    /// Structured JSON metadata associated with the event.
     pub details: Value,
 }
 
+/// A typed outbound relation or media reference extracted from a record payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationReference {
+    /// Field path where the reference occurs.
     pub path: String,
+    /// Required target content type key.
     pub target_type: String,
+    /// Referenced target record identifier.
     pub target_id: String,
+    /// Optional scalar equality filter that the target record must satisfy.
     pub filter: serde_json::Map<String, Value>,
 }
 
 impl RelationReference {
+    /// Returns whether `data` satisfies every scalar equality predicate in `self.filter`.
+    #[must_use]
     pub fn matches_filter(&self, data: &Value) -> bool {
         self.filter
             .iter()
@@ -459,6 +580,7 @@ impl RelationReference {
     }
 }
 
+/// Error raised when a record references a missing, trashed, wrong-type or filter-mismatched target.
 #[derive(Debug)]
 pub struct InvalidReference(pub RelationReference);
 
@@ -481,11 +603,16 @@ impl fmt::Display for InvalidReference {
 
 impl Error for InvalidReference {}
 
+/// Error raised when deleting or trashing a record still referenced by another active record.
 #[derive(Debug)]
 pub struct InboundReference {
+    /// Identifier of the referencing record.
     pub record_id: String,
+    /// Content type key of the referencing record.
     pub record_type: String,
+    /// Whether the inbound reference comes from the published snapshot rather than the draft.
     pub published: bool,
+    /// Field path holding the reference.
     pub field_path: String,
 }
 
@@ -506,6 +633,7 @@ impl fmt::Display for InboundReference {
 
 impl Error for InboundReference {}
 
+/// Callback used by storage to inspect a candidate record payload for references to a target type.
 pub type ReferenceInspector = Box<dyn Fn(&str, &str, &Value) -> Option<String> + Send + Sync>;
 
 fn inspect_active_references(
@@ -539,10 +667,15 @@ fn inspect_active_references(
 /// hold the same (type, locale, field, value) in any source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlugClaim {
+    /// Whether the claim belongs to the base record or a translation.
     pub scope: ClaimScope,
+    /// Schema name of the slug field.
     pub field: String,
+    /// Locale tag (or empty string for shared/default records).
     pub locale: String,
+    /// Canonical slug string value.
     pub value: String,
+    /// Whether the claim comes from the draft or published revision.
     pub source: ClaimSource,
 }
 
@@ -550,11 +683,15 @@ pub struct SlugClaim {
 /// The two never conflict with each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClaimScope {
+    /// Base record field.
     Record,
+    /// Translation overlay field.
     Translation,
 }
 
 impl ClaimScope {
+    /// Returns the stored database representation of this claim scope.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Record => "record",
@@ -562,6 +699,8 @@ impl ClaimScope {
         }
     }
 
+    /// Parses a stored claim scope string (`"record"` or `"translation"`).
+    #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "record" => Some(Self::Record),
@@ -571,13 +710,18 @@ impl ClaimScope {
     }
 }
 
+/// Revision source of a slug claim (`draft` or `published`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClaimSource {
+    /// Claim held by the current draft revision.
     Draft,
+    /// Claim held by the live published revision.
     Published,
 }
 
 impl ClaimSource {
+    /// Returns the stored database representation of this claim source.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "draft",
@@ -585,6 +729,8 @@ impl ClaimSource {
         }
     }
 
+    /// Parses a stored claim source string (`"draft"` or `"published"`).
+    #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "draft" => Some(Self::Draft),
@@ -597,12 +743,19 @@ impl ClaimSource {
 /// One row persisted in `slug_claims`, including its owning record and type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StoredSlugClaim {
+    /// Content type key of the owning record.
     pub record_type: String,
+    /// Base record or translation claim scope.
     pub scope: ClaimScope,
+    /// Locale tag (or empty string for shared records).
     pub locale: String,
+    /// Schema name of the slug field.
     pub field: String,
+    /// Claimed canonical slug value.
     pub value: String,
+    /// Draft or published source.
     pub source: ClaimSource,
+    /// Owning record identifier.
     pub record_id: String,
 }
 
@@ -610,7 +763,9 @@ pub struct StoredSlugClaim {
 /// asked for it is rolled back in the same transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlugConflict {
+    /// Name of the conflicting slug field.
     pub field: String,
+    /// Conflicting slug value already held by another record.
     pub value: String,
 }
 
@@ -626,6 +781,7 @@ impl std::fmt::Display for SlugConflict {
 
 impl std::error::Error for SlugConflict {}
 
+/// Error raised when creating a second active record for a singleton content type.
 #[derive(Debug)]
 pub struct SingletonExists(pub String);
 
@@ -641,21 +797,28 @@ impl std::error::Error for SingletonExists {}
 /// until restored or permanently purged.
 #[derive(Debug, Clone)]
 pub struct TrashedRecord {
+    /// Snapshot of the trashed record metadata and draft data.
     pub record: Record,
     /// Unix seconds, like the other record timestamps.
     pub deleted_at: String,
+    /// Optional user identifier of the actor who trashed the record.
     pub deleted_by: Option<String>,
 }
 
 /// Status of a review request (ADR 0085).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewStatus {
+    /// Waiting for reviewer decision.
     InReview,
+    /// Approved for publication on the matching revision.
     Approved,
+    /// Sent back to the author with feedback.
     Rejected,
 }
 
 impl ReviewStatus {
+    /// Returns the stored database representation of this review status.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InReview => "in_review",
@@ -664,6 +827,8 @@ impl ReviewStatus {
         }
     }
 
+    /// Parses a stored review status string (`"in_review"`, `"approved"` or `"rejected"`).
+    #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "in_review" => Some(Self::InReview),
@@ -679,11 +844,17 @@ impl ReviewStatus {
 /// so an approval never covers text that changed afterwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewState {
+    /// Owning record identifier.
     pub record_id: String,
+    /// Exact draft revision covered by this review state.
     pub revision: i64,
+    /// Current review status (`InReview`, `Approved` or `Rejected`).
     pub status: ReviewStatus,
+    /// User identifier of the author who requested review.
     pub requested_by: Option<String>,
+    /// User identifier of the reviewer who approved or rejected the revision.
     pub decided_by: Option<String>,
+    /// Optional editorial review note or rejection reason.
     pub note: Option<String>,
     /// Unix seconds, like the other record timestamps.
     pub updated_at: String,
@@ -695,11 +866,17 @@ pub struct ReviewState {
 pub struct WebhookDelivery {
     /// The form submission this delivery carries. Deleting the submission deletes it.
     pub subject: Option<String>,
+    /// Auto-assigned delivery row identifier.
     pub id: i64,
+    /// Configured webhook name (or form webhook identifier).
     pub webhook: String,
+    /// Destination HTTP or HTTPS URL.
     pub url: String,
+    /// Event name delivered in `X-Seder-Event`.
     pub event: String,
+    /// Serialised JSON request body.
     pub body: String,
+    /// Legacy `X-Seder-Signature` HMAC-SHA256 digest over `body`.
     pub signature: Option<String>,
     /// `X-Seder-Signature-V2`: HMAC over `signed_at` and the body, so a receiver can reject a
     /// replayed delivery. Set together with `signed_at` when the delivery is queued.
@@ -708,39 +885,61 @@ pub struct WebhookDelivery {
     pub signed_at: Option<i64>,
     /// `pending`, `delivered` or `failed`.
     pub status: String,
+    /// Number of delivery attempts executed so far.
     pub attempts: i64,
+    /// Error summary from the latest failed delivery attempt, if any.
     pub last_error: Option<String>,
+    /// Unix seconds when the next retry is eligible.
     pub next_attempt_at: i64,
+    /// Creation timestamp in Unix seconds.
     pub created_at: i64,
+    /// Last modification timestamp in Unix seconds.
     pub updated_at: i64,
 }
 
 /// One translation entry in a transactional content bundle import (`seder content import`).
 #[derive(Debug, Clone)]
 pub struct ImportBundleTranslation {
+    /// Locale tag for this translation.
     pub locale: String,
+    /// Draft translation JSON payload.
     pub draft_data: Value,
+    /// Slug claims extracted from `draft_data`.
     pub draft_claims: Vec<SlugClaim>,
+    /// Whether this translation should be marked published after import.
     pub published: bool,
+    /// Published translation payload when distinct from `draft_data`.
     pub published_data: Option<Value>,
+    /// Slug claims extracted from the published translation payload.
     pub published_claims: Vec<SlugClaim>,
 }
 
 /// One record entry in a transactional content bundle import (`seder content import`).
 #[derive(Debug, Clone)]
 pub struct ImportBundleRecord {
+    /// Stable record identifier to upsert.
     pub id: String,
+    /// Content type key of the record.
     pub record_type: String,
+    /// Optional locale tag for document-localised records.
     pub locale: Option<String>,
+    /// Draft JSON payload to store.
     pub draft_data: Value,
+    /// Outbound relation references in `draft_data`.
     pub draft_references: Vec<RelationReference>,
+    /// Slug claims extracted from `draft_data`.
     pub draft_claims: Vec<SlugClaim>,
+    /// Whether the record should be published after import.
     pub published: bool,
     /// When `published` is true and the live snapshot differs from `draft_data`.
     pub published_data: Option<Value>,
+    /// Outbound relation references in the published snapshot.
     pub published_references: Vec<RelationReference>,
+    /// Slug claims extracted from the published snapshot.
     pub published_claims: Vec<SlugClaim>,
+    /// Per-locale translations imported alongside the base record.
     pub translations: Vec<ImportBundleTranslation>,
+    /// Whether the record type is a singleton.
     pub singleton: bool,
     /// Parent field name when `record_type` is a hierarchical taxonomy; `apply_content_bundle`
     /// verifies that the resulting vocabulary graph is acyclic inside the same transaction.
@@ -750,19 +949,28 @@ pub struct ImportBundleRecord {
 /// Counts returned by [`MigrationAndMetaRepository::apply_content_bundle`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImportBundleOutcome {
+    /// Number of base records created or updated.
     pub records_written: usize,
+    /// Number of base records published live.
     pub records_published: usize,
+    /// Number of per-locale translations written.
     pub translations_written: usize,
+    /// Number of stale records removed because `--prune` was enabled.
     pub records_pruned: usize,
 }
 
 /// Persisted outcome of an idempotent REST mutation keyed by `Idempotency-Key` (ADR 0094).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdempotencyRecord {
+    /// Scoped key combining endpoint/actor namespace and caller `Idempotency-Key`.
     pub scope_key: String,
+    /// SHA-256 hex digest of the canonical request payload.
     pub request_hash: String,
+    /// HTTP status code persisted on completion (`0` while in flight).
     pub status_code: u16,
+    /// Serialised JSON response body (or crash-recovery sentinel).
     pub response_body: String,
+    /// Creation timestamp in Unix seconds.
     pub created_at: String,
     /// Monotonic per-claim fencing token owned by the active request.
     pub claim_token: String,
@@ -786,7 +994,10 @@ pub const IDEMPOTENCY_PENDING_PUBLISH_SENTINEL: &str = "__seder_pending_publish"
 pub enum IdempotencyClaim {
     /// This caller acquired the key with `claim_token` and must pass it to transaction
     /// completion or release so a stale request cannot overwrite a reclaimed slot.
-    Acquired { claim_token: String },
+    Acquired {
+        /// Unique fencing token owned by this in-flight request.
+        claim_token: String,
+    },
     /// A completed mutation with the same key and request hash already committed.
     Replay(IdempotencyRecord),
     /// The same key was already claimed with a different request payload.
@@ -798,9 +1009,11 @@ pub enum IdempotencyClaim {
 /// Idempotency completion written inside the same database transaction as the mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdempotencyComplete {
+    /// Scoped idempotency key previously claimed by the caller.
     pub scope_key: String,
     /// Fencing token returned by [`WebhookAndFormRepository::claim_idempotency_key`].
     pub claim_token: String,
+    /// Final HTTP status code to persist for replay.
     pub status_code: u16,
     /// Serialised JSON response body. When empty on record creation, storage records a sentinel
     /// containing the created record ID so retries never duplicate the record after a crash.
@@ -814,8 +1027,11 @@ pub struct IdempotencyComplete {
 /// captured inside a single consistent database snapshot.
 #[derive(Debug, Clone)]
 pub struct PublishedManifestRow {
+    /// Current draft record row.
     pub draft: Record,
+    /// Live published record snapshot, if published.
     pub published: Option<Record>,
+    /// Publication state and schedule metadata.
     pub publication: Publication,
 }
 
@@ -823,7 +1039,9 @@ pub struct PublishedManifestRow {
 /// for a set of content types, read in a single database transaction.
 #[derive(Debug, Clone)]
 pub struct PublishedManifestSnapshot {
+    /// Published records and their publication metadata.
     pub records: Vec<PublishedManifestRow>,
+    /// Per-record translations keyed by base record identifier.
     pub translations: HashMap<String, Vec<RecordTranslation>>,
 }
 
@@ -831,21 +1049,34 @@ pub struct PublishedManifestSnapshot {
 /// never observe torn writes across concurrent requests or pooled connections.
 #[derive(Debug, Clone)]
 pub struct StoreVerificationSnapshot {
+    /// Distinct content type keys present in `records`.
     pub record_types: Vec<String>,
+    /// All active (non-trashed) draft records.
     pub live_records: Vec<Record>,
+    /// All live published snapshots.
     pub published_records: Vec<Record>,
     /// `(record_id, record_type)` pairs whose `published_revision` is set but missing from `record_revisions`.
     pub published_missing_revision_ids: Vec<(String, String)>,
+    /// All trashed records currently in the trash.
     pub trashed_records: Vec<TrashedRecord>,
+    /// All stored translations grouped by owning record identifier.
     pub translations: HashMap<String, Vec<RecordTranslation>>,
+    /// All rows persisted in `slug_claims`.
     pub slug_claims: Vec<StoredSlugClaim>,
     /// Orphaned or mismatched rows between `slug_claim_owners` and `slug_claims`.
     pub slug_claim_owner_anomalies: Vec<String>,
+    /// All entries currently indexed in full-text search.
     pub search_entries: Vec<StoredSearchEntry>,
     /// Backend-level structural integrity errors (e.g. SQLite `quick_check` / `foreign_key_check`).
     pub storage_integrity_errors: Vec<String>,
 }
 
+/// Opens a read-write repository for `database_url` (PostgreSQL or SQLite) and ensures
+/// tables, indexes and startup maintenance invariants are initialised.
+///
+/// # Errors
+///
+/// Returns a [`StorageError`] if connecting to the database or running startup DDL fails.
 pub async fn create_repository(database_url: &str) -> StorageResult<Box<dyn Repository>> {
     if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
         let repo = postgres::PostgresRepository::connect(database_url).await?;
@@ -859,6 +1090,10 @@ pub async fn create_repository(database_url: &str) -> StorageResult<Box<dyn Repo
 
 /// Opens the configured database in strict read-only mode without running schema
 /// initialisation, DDL statements, WAL mode changes, or startup backfills.
+///
+/// # Errors
+///
+/// Returns a [`StorageError`] if the database cannot be opened read-only or connected to.
 pub async fn create_readonly_repository(database_url: &str) -> StorageResult<Box<dyn Repository>> {
     if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
         let repo = postgres::PostgresRepository::connect_readonly(database_url).await?;
@@ -875,6 +1110,10 @@ pub async fn create_readonly_repository(database_url: &str) -> StorageResult<Box
 /// On PostgreSQL, disables the 30-second HTTP `statement_timeout` by default (unless the
 /// operator explicitly set `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS`) so large offline
 /// migrations, bundle imports, or verifications do not time out prematurely.
+///
+/// # Errors
+///
+/// Returns a [`StorageError`] if pool configuration parsing fails or the database cannot be opened.
 pub async fn create_maintenance_repository(
     database_url: &str,
     readonly: bool,

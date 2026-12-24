@@ -1,3 +1,5 @@
+//! PostgreSQL storage backend, connection pool, TLS configuration and schema bootstrap.
+
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, ClaimScope, ClaimSource, DuePublication, FieldAccess, InvalidReference,
@@ -6,11 +8,13 @@ use crate::{
     RolePermission, Schedule, ScheduleChange, Session, SingletonExists, SlugClaim, SlugConflict,
     TrashedRecord, User,
 };
+
 use crate::{
     IdempotencyClaim, IdempotencyComplete, MigrationRewrite, PublishedManifestRow,
     PublishedManifestSnapshot, TotpRecord, WebhookDelivery, IDEMPOTENCY_CREATED_ID_SENTINEL,
     IDEMPOTENCY_IN_PROGRESS_TTL_SECS, IDEMPOTENCY_PENDING_PUBLISH_SENTINEL,
 };
+
 use crate::{PublishedSelect, RevisionRow};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -31,6 +35,7 @@ mod tests;
 mod tls;
 mod webhooks_forms;
 
+/// PostgreSQL-backed implementation of Seder's storage repository traits.
 pub struct PostgresRepository {
     pub(super) pool: Pool,
 }
@@ -38,9 +43,13 @@ pub struct PostgresRepository {
 /// Validated connection pool and timeout settings for PostgreSQL (`seder-l58.12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolConfig {
+    /// Number of pooled PostgreSQL connections.
     pub size: usize,
+    /// TCP/TLS connection timeout in milliseconds.
     pub connect_timeout_ms: u64,
+    /// Per-session PostgreSQL `lock_timeout` in milliseconds.
     pub lock_timeout_ms: u64,
+    /// Per-session PostgreSQL `statement_timeout` in milliseconds (`0` disables timeout).
     pub statement_timeout_ms: u64,
 }
 
@@ -92,6 +101,11 @@ pub(super) fn parse_env_u64(name: &str, default: u64, min: u64, max: u64) -> Res
 
 impl PoolConfig {
     /// Reads and validates PostgreSQL pool settings from environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if any `SEDER_POSTGRES_*` environment variable is unreadable
+    /// or outside its permitted integer range.
     pub fn from_env() -> Result<Self, String> {
         let defaults = Self::default();
         Ok(Self {
@@ -123,6 +137,10 @@ impl PoolConfig {
     /// Disables `statement_timeout` (`0`) by default so large offline migrations or
     /// verifications are not aborted by the 30-second HTTP request timeout, while still
     /// honouring an explicit `SEDER_POSTGRES_STATEMENT_TIMEOUT_MS` override.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if any `SEDER_POSTGRES_*` environment variable is invalid.
     pub fn for_maintenance_from_env() -> Result<Self, String> {
         let mut config = Self::from_env()?;
         if std::env::var("SEDER_POSTGRES_STATEMENT_TIMEOUT_MS").is_err() {
@@ -133,6 +151,10 @@ impl PoolConfig {
 }
 
 /// Validates PostgreSQL pool and TLS environment variables at startup without connecting.
+///
+/// # Errors
+///
+/// Returns an error message if pool limits or `SEDER_POSTGRES_CA_CERT` cannot be parsed.
 pub fn validate_pool_env() -> Result<(), String> {
     PoolConfig::from_env()?;
     tls::client_config_from_env().map_err(|error| error.to_string())?;
@@ -141,6 +163,11 @@ pub fn validate_pool_env() -> Result<(), String> {
 
 /// Creates an isolated PostgreSQL schema for integration tests and returns a `postgresql://`
 /// URI scoped to that schema via `options=-c%20search_path%3D<schema_name>`.
+///
+/// # Errors
+///
+/// Returns a [`crate::StorageError`] if `schema_name` is invalid, connecting fails, or
+/// `CREATE SCHEMA` fails.
 pub async fn create_isolated_schema(
     connection_string: &str,
     schema_name: &str,
@@ -185,40 +212,37 @@ pub(super) async fn open_connection(
     pg_config.keepalives(true);
     pg_config.keepalives_idle(TCP_KEEPALIVES_IDLE);
 
-    let client = match pg_config.get_ssl_mode() {
-        SslMode::Disable => {
-            let (client, connection) = tokio::time::timeout(timeout, pg_config.connect(NoTls))
-                .await
-                .map_err(|_| {
-                    format!(
-                        "timed out connecting to PostgreSQL after {}ms",
-                        config.connect_timeout_ms
-                    )
-                })??;
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("PostgreSQL connection error: {}", e);
-                }
-            });
-            client
-        }
-        SslMode::Prefer | SslMode::Require | _ => {
-            let tls = tls::RustlsMakeTlsConnect::from_env()?;
-            let (client, connection) = tokio::time::timeout(timeout, pg_config.connect(tls))
-                .await
-                .map_err(|_| {
-                    format!(
-                        "timed out connecting to PostgreSQL after {}ms",
-                        config.connect_timeout_ms
-                    )
-                })??;
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("PostgreSQL connection error: {}", e);
-                }
-            });
-            client
-        }
+    let client = if pg_config.get_ssl_mode() == SslMode::Disable {
+        let (client, connection) = tokio::time::timeout(timeout, pg_config.connect(NoTls))
+            .await
+            .map_err(|_| {
+                format!(
+                    "timed out connecting to PostgreSQL after {}ms",
+                    config.connect_timeout_ms
+                )
+            })??;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                eprintln!("PostgreSQL connection error: {e}");
+            }
+        });
+        client
+    } else {
+        let tls = tls::RustlsMakeTlsConnect::from_env()?;
+        let (client, connection) = tokio::time::timeout(timeout, pg_config.connect(tls))
+            .await
+            .map_err(|_| {
+                format!(
+                    "timed out connecting to PostgreSQL after {}ms",
+                    config.connect_timeout_ms
+                )
+            })??;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                eprintln!("PostgreSQL connection error: {e}");
+            }
+        });
+        client
     };
     let readonly_clause = if readonly {
         " SET default_transaction_read_only = on;"
@@ -611,11 +635,28 @@ pub(super) async fn check_inbound_references(
 const INIT_LOCK_NS: i32 = 0x7365_6465;
 
 impl PostgresRepository {
+    /// Connects to PostgreSQL using pool settings from [`PoolConfig::from_env`] and ensures
+    /// schema tables, indexes and startup backfills are initialised.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::StorageError`] if pool configuration is invalid, connecting fails,
+    /// or schema initialisation fails.
     pub async fn connect(connection_string: &str) -> crate::StorageResult<Self> {
         let config = PoolConfig::from_env()?;
         Self::connect_with_config(connection_string, config).await
     }
 
+    /// Connects to PostgreSQL with an explicit [`PoolConfig`] and runs idempotent schema
+    /// initialisation under a per-schema advisory lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::StorageError`] if opening pooled connections or running startup DDL fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs idempotent PostgreSQL DDL and startup backfills under one advisory lock"
+    )]
     pub async fn connect_with_config(
         connection_string: &str,
         config: PoolConfig,
@@ -639,7 +680,7 @@ impl PostgresRepository {
 
         client
             .execute(
-                r#"
+                r"
             CREATE TABLE IF NOT EXISTS records (
                 id TEXT PRIMARY KEY,
                 type TEXT NOT NULL,
@@ -649,7 +690,7 @@ impl PostgresRepository {
                 locale TEXT,
                 base_id TEXT
             )
-            "#,
+            ",
                 &[],
             )
             .await?;
@@ -1123,12 +1164,12 @@ impl PostgresRepository {
 
         client
             .execute(
-                r#"
+                r"
             CREATE TABLE IF NOT EXISTS schema_metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             )
-            "#,
+            ",
                 &[],
             )
             .await?;
@@ -1402,11 +1443,21 @@ impl PostgresRepository {
 
     /// Opens PostgreSQL connections with `default_transaction_read_only = on` without
     /// acquiring the initialisation advisory lock or executing DDL/backfill statements.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::StorageError`] if pool configuration is invalid or connecting fails.
     pub async fn connect_readonly(connection_string: &str) -> crate::StorageResult<Self> {
         let config = PoolConfig::from_env()?;
         Self::connect_readonly_with_config(connection_string, config).await
     }
 
+    /// Opens read-only PostgreSQL connections with an explicit [`PoolConfig`] without
+    /// executing DDL or startup backfills.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::StorageError`] if opening pooled read-only connections fails.
     pub async fn connect_readonly_with_config(
         connection_string: &str,
         config: PoolConfig,
@@ -1428,10 +1479,10 @@ impl PostgresRepository {
     }
 
     pub(super) fn generate_id() -> Result<String, getrandom::Error> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut bytes = [0_u8; 16];
         getrandom::fill(&mut bytes)?;
         let mut id = String::with_capacity(bytes.len() * 2);
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         for byte in bytes {
             id.push(HEX[usize::from(byte >> 4)] as char);
             id.push(HEX[usize::from(byte & 0x0f)] as char);
@@ -1467,6 +1518,10 @@ pub(super) async fn write_revision_references(
     Ok(())
 }
 
+#[expect(
+    clippy::option_option,
+    reason = "distinguishes unchecked (None) from expected-unpublished (Some(None)) and expected-revision (Some(Some(rev)))"
+)]
 pub(super) async fn rewrite_record_in(
     transaction: &Transaction<'_>,
     id: &str,
@@ -1548,7 +1603,8 @@ pub(super) async fn rewrite_record_in(
 /// `expected_revision`; nothing is written then.
 #[expect(
     clippy::too_many_arguments,
-    reason = "mirrors the SQLite implementation; the migration check adds revision bump and expectation flags"
+    clippy::option_option,
+    reason = "mirrors the SQLite implementation; adds revision bump and tri-state published expectation"
 )]
 pub(super) async fn rewrite_translation_in(
     transaction: &Transaction<'_>,
@@ -1681,6 +1737,10 @@ pub(super) async fn complete_idempotency_in(
     Ok(())
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly as a function item with owned Iterator/Option::map adapters"
+)]
 pub(super) fn revision_from_pg_row(
     row: tokio_postgres::Row,
 ) -> crate::StorageResult<RecordRevision> {
@@ -1694,6 +1754,10 @@ pub(super) fn revision_from_pg_row(
     })
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly as a function item with owned Iterator/Option::map adapters"
+)]
 pub(super) fn translation_from_pg_row(
     row: tokio_postgres::Row,
 ) -> crate::StorageResult<RecordTranslation> {
@@ -1714,6 +1778,10 @@ pub(super) fn translation_from_pg_row(
     })
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly as a function item with owned Iterator/Option::map adapters"
+)]
 pub(super) fn user_from_pg_row(row: tokio_postgres::Row) -> crate::StorageResult<User> {
     let role_str: String = row.get(3);
     let role = Role::parse(&role_str).ok_or_else(|| format!("unknown role '{role_str}'"))?;

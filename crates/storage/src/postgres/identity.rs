@@ -1,6 +1,9 @@
 //! `IdentityRepository` implementation for `PostgresRepository`.
 
-use super::*;
+use super::{
+    require_assignable_role, user_from_pg_row, ApiToken, AuthError, IsolationLevel, PasswordReset,
+    PostgresRepository, Role, Session, TotpRecord, User,
+};
 use crate::{StorageError, StorageResult};
 use async_trait::async_trait;
 

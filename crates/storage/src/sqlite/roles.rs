@@ -1,6 +1,9 @@
 //! `RoleRepository` implementation for `SqliteRepository`.
 
-use super::*;
+use super::{
+    params, AccessScope, Arc, AuthError, BTreeMap, Error, FieldAccess, HashMap, OptionalExtension,
+    Role, RoleDefinition, RolePermission, SqliteRepository, TransactionBehavior,
+};
 use crate::{StorageError, StorageResult};
 use async_trait::async_trait;
 
@@ -47,6 +50,10 @@ fn role_permission_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RolePer
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "transactional SQLite role bundle import validates and applies all role/permission changes together"
+)]
 #[async_trait]
 impl crate::RoleRepository for SqliteRepository {
     async fn list_roles(&self) -> StorageResult<Vec<RoleDefinition>> {

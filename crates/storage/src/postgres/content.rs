@@ -1,11 +1,26 @@
 //! `ContentRepository` implementation for `PostgresRepository`.
 
-use super::*;
+use super::{
+    check_inbound_references, check_relation_targets, complete_idempotency_in,
+    copy_translation_claims, hierarchy, insert_audit_event, insert_webhook_delivery, parent_graph,
+    pg_json, revision_from_pg_row, schedule, translation_from_pg_row, trashed_from_row,
+    write_revision_references, write_slug_claims, AuditEvent, ClaimScope, ClaimSource,
+    DuePublication, HashMap, IdempotencyComplete, IsolationLevel, PostgresRepository, Publication,
+    PublishedManifestRow, PublishedManifestSnapshot, PublishedSelect, Record, RecordRevision,
+    RecordTranslation, ReferenceInspector, RelationReference, ReviewState, ReviewStatus,
+    RevisionConflict, RevisionRow, Schedule, ScheduleChange, SingletonExists, SlugClaim,
+    TrashedRecord, Value, WebhookDelivery, TRASH_SELECT,
+};
 use crate::{
     CreateRecordCommand, PublishRecordCommand, StorageError, StorageResult, UpdateRecordCommand,
 };
 use async_trait::async_trait;
+use std::fmt::Write as _;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "transactional PostgreSQL record mutations keep checks and writes together"
+)]
 #[async_trait]
 impl crate::ContentRepository for PostgresRepository {
     async fn replace_slug_claims(
@@ -499,6 +514,8 @@ impl crate::ContentRepository for PostgresRepository {
         offset: usize,
     ) -> StorageResult<Vec<TrashedRecord>> {
         let conn = self.pool.get().await?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
         let rows = conn
                 .query(
                     &format!(
@@ -507,7 +524,7 @@ impl crate::ContentRepository for PostgresRepository {
                                   id COLLATE \"C\" ASC
                          LIMIT $2 OFFSET $3"
                     ),
-                    &[&record_type, &(limit as i64), &(offset as i64)],
+                    &[&record_type, &limit_i64, &offset_i64],
                 )
                 .await?;
         Ok(rows
@@ -1302,13 +1319,15 @@ impl crate::ContentRepository for PostgresRepository {
         offset: usize,
     ) -> StorageResult<Vec<Record>> {
         let conn = self.pool.get().await?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
         let rows = conn
             .query(
                 "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
              FROM records r JOIN record_revisions v
                ON v.record_id = r.id AND v.revision = r.published_revision
              WHERE r.type = $1 AND r.deleted_at IS NULL ORDER BY r.id COLLATE \"C\" LIMIT $2 OFFSET $3",
-                &[&record_type, &(limit as i64), &(offset as i64)],
+                &[&record_type, &limit_i64, &offset_i64],
             )
             .await?;
         rows.into_iter()
@@ -1353,29 +1372,32 @@ impl crate::ContentRepository for PostgresRepository {
         for (field, value) in &select.equals {
             let key = bind(&mut args, field.clone());
             let expected = bind(&mut args, pg_json(value)?);
-            sql.push_str(&format!(
+            let _ = write!(
+                sql,
                 " AND (v.data::jsonb -> {key}::text) = {expected}::text::jsonb"
-            ));
+            );
         }
         for (field, value) in &select.contains {
             let key = bind(&mut args, field.clone());
             let expected = bind(&mut args, serde_json::json!([value]).to_string());
-            sql.push_str(&format!(
+            let _ = write!(
+                sql,
                 " AND (v.data::jsonb -> {key}::text) @> {expected}::text::jsonb"
-            ));
+            );
         }
         if let Some(locale) = &select.locale {
             let locale = bind(&mut args, locale.clone());
-            sql.push_str(&format!(" AND r.locale = {locale}"));
+            let _ = write!(sql, " AND r.locale = {locale}");
         }
         if let Some((target_type, target_id)) = &select.references_to {
             let target_type = bind(&mut args, target_type.clone());
             let target_id = bind(&mut args, target_id.clone());
-            sql.push_str(&format!(
+            let _ = write!(
+                sql,
                 " AND EXISTS (SELECT 1 FROM record_revision_references ref
                    WHERE ref.record_id = r.id AND ref.revision = r.published_revision
                      AND ref.target_type = {target_type} AND ref.target_id = {target_id})"
-            ));
+            );
         }
         match &select.sort {
             None => sql.push_str(" ORDER BY r.id COLLATE \"C\" ASC"),
@@ -1394,14 +1416,15 @@ impl crate::ContentRepository for PostgresRepository {
                     format!("({text}) COLLATE \"C\"")
                 };
                 let direction = if sort.ascending { "ASC" } else { "DESC" };
-                sql.push_str(&format!(
+                let _ = write!(
+                    sql,
                     " ORDER BY ({value} IS NOT NULL) {direction}, {value} {direction}, r.id COLLATE \"C\" ASC"
-                ));
+                );
             }
         }
-        let limit = bind(&mut args, select.limit as i64);
-        let offset = bind(&mut args, select.offset as i64);
-        sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+        let limit = bind(&mut args, i64::try_from(select.limit).unwrap_or(i64::MAX));
+        let offset = bind(&mut args, i64::try_from(select.offset).unwrap_or(i64::MAX));
+        let _ = write!(sql, " LIMIT {limit} OFFSET {offset}");
         let conn = self.pool.get().await?;
         let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = args
             .iter()
@@ -1433,9 +1456,11 @@ impl crate::ContentRepository for PostgresRepository {
         offset: usize,
     ) -> StorageResult<Vec<Record>> {
         let conn = self.pool.get().await?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
         let rows = conn.query(
             "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by FROM records WHERE type = $1 AND deleted_at IS NULL ORDER BY id COLLATE \"C\" LIMIT $2 OFFSET $3",
-            &[&record_type, &(limit as i64), &(offset as i64)],
+            &[&record_type, &limit_i64, &offset_i64],
         ).await?;
 
         let mut records = Vec::new();
@@ -1490,13 +1515,14 @@ impl crate::ContentRepository for PostgresRepository {
             None => (String::new(), -1_i64),
         };
         let conn = self.pool.get().await?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = conn
             .query(
                 "SELECT v.record_id, r.type, v.revision, v.data FROM record_revisions v
                  JOIN records r ON r.id = v.record_id
                  WHERE (v.record_id, v.revision) > ($1, $2)
                  ORDER BY v.record_id, v.revision LIMIT $3",
-                &[&after_id, &after_revision, &(limit as i64)],
+                &[&after_id, &after_revision, &limit_i64],
             )
             .await?;
         rows.into_iter()

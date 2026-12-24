@@ -1,8 +1,9 @@
 //! `SearchRepository` implementation for `PostgresRepository`.
 
-use super::*;
+use super::PostgresRepository;
 use crate::StorageResult;
 use async_trait::async_trait;
+use std::fmt::Write as _;
 
 #[async_trait]
 impl crate::SearchRepository for PostgresRepository {
@@ -112,17 +113,18 @@ impl crate::SearchRepository for PostgresRepository {
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&ts_expr, &scope];
         if let Some(ref rt) = record_type {
             params.push(rt);
-            sql.push_str(&format!(" AND record_type = ${}", params.len()));
+            let _ = write!(sql, " AND record_type = ${}", params.len());
         }
         if let Some(ref loc) = locale {
             params.push(loc);
-            sql.push_str(&format!(" AND (locale = ${} OR locale = '')", params.len()));
+            let _ = write!(sql, " AND (locale = ${} OR locale = '')", params.len());
         }
         params.push(&limit);
-        sql.push_str(&format!(
+        let _ = write!(
+            sql,
             " ORDER BY rank DESC, record_id ASC, locale ASC LIMIT ${}",
             params.len()
-        ));
+        );
 
         let rows = client.query(&sql, &params).await?;
         let mut hits = Vec::with_capacity(rows.len());

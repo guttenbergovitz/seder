@@ -19,10 +19,12 @@ use std::collections::HashMap;
 /// slug claims, translations, and point-in-time manifest snapshots.
 #[async_trait]
 pub trait ContentRepository: Send + Sync {
+    /// Inserts a new record without relation checks, singleton enforcement or slug claims.
     async fn create(&self, record: &CreateRecord) -> StorageResult<Record> {
         self.create_with_references(record, Vec::new()).await
     }
 
+    /// Inserts a new record after verifying all outbound `references`.
     async fn create_with_references(
         &self,
         record: &CreateRecord,
@@ -60,15 +62,18 @@ pub trait ContentRepository: Send + Sync {
     /// optional transactional idempotency completion.
     async fn create_record(&self, command: CreateRecordCommand<'_>) -> StorageResult<Record>;
 
+    /// Reads the active (non-trashed) draft record for `id`, if it exists.
     async fn read(&self, id: &str) -> StorageResult<Option<Record>>;
 
     /// Fetches draft (live) records for every existing ID in `ids` in constant query count.
     async fn read_batch(&self, ids: &[String]) -> StorageResult<HashMap<String, Record>>;
 
+    /// Replaces the draft payload of `id` without relation checks or revision guards.
     async fn update(&self, id: &str, record: &UpdateRecord) -> StorageResult<Record> {
         self.update_with_references(id, record, Vec::new()).await
     }
 
+    /// Replaces the draft payload of `id` after verifying all outbound `references`.
     async fn update_with_references(
         &self,
         id: &str,
@@ -78,6 +83,7 @@ pub trait ContentRepository: Send + Sync {
         self.update_checked(id, record, references, None).await
     }
 
+    /// Replaces the draft payload of `id` after verifying `references` and an optional hierarchy edge.
     async fn update_checked(
         &self,
         id: &str,
@@ -89,6 +95,7 @@ pub trait ContentRepository: Send + Sync {
             .await
     }
 
+    /// Replaces the draft payload of `id` with optional optimistic concurrency and slug claim checks.
     async fn update_checked_revision(
         &self,
         id: &str,
@@ -115,12 +122,15 @@ pub trait ContentRepository: Send + Sync {
     /// in `audit.details` is populated with the new revision number before committing).
     async fn update_record(&self, command: UpdateRecordCommand<'_>) -> StorageResult<Record>;
 
+    /// Verifies that the active parent edges of `vocabulary` (on `field`) contain no cycles.
     async fn check_vocabulary_hierarchy(&self, vocabulary: &str, field: &str) -> StorageResult<()>;
 
+    /// Permanently deletes record `id` without checking inbound references.
     async fn delete(&self, id: &str) -> StorageResult<bool> {
         self.delete_with_reference_check(id, None).await
     }
 
+    /// Permanently deletes record `id`, refusing when `inspector` finds an active inbound reference.
     async fn delete_with_reference_check(
         &self,
         id: &str,
@@ -163,8 +173,10 @@ pub trait ContentRepository: Send + Sync {
         claims: Option<Vec<SlugClaim>>,
     ) -> StorageResult<bool>;
 
+    /// Reads a single trashed record by `id`, if it is currently in the Trash.
     async fn read_trashed(&self, id: &str) -> StorageResult<Option<TrashedRecord>>;
 
+    /// Lists trashed records, optionally filtered to `record_type`, ordered most recently trashed first.
     async fn list_trashed(
         &self,
         record_type: Option<&str>,
@@ -203,10 +215,12 @@ pub trait ContentRepository: Send + Sync {
     /// Active records are never purged.
     async fn purge_trashed(&self, id: &str) -> StorageResult<bool>;
 
+    /// Publishes the current draft of `id` without revision or reference checks.
     async fn publish(&self, id: &str) -> StorageResult<bool> {
         self.publish_revision(id, None).await
     }
 
+    /// Publishes `id` when its current draft matches `expected` (if supplied).
     async fn publish_revision(&self, id: &str, expected: Option<i64>) -> StorageResult<bool> {
         self.publish_checked(id, expected, Vec::new(), None, Vec::new(), false)
             .await
@@ -260,6 +274,7 @@ pub trait ContentRepository: Send + Sync {
         self.discard_checked(id, None, Vec::new()).await
     }
 
+    /// Replaces the draft with the published snapshot when `expected` matches and `references` remain valid.
     async fn discard_checked(
         &self,
         id: &str,
@@ -270,6 +285,7 @@ pub trait ContentRepository: Send + Sync {
     /// Publication state for each existing record among `ids`.
     async fn publication(&self, ids: &[String]) -> StorageResult<HashMap<String, Publication>>;
 
+    /// Withdraws the live published snapshot of `id` without queuing webhooks.
     async fn unpublish(&self, id: &str) -> StorageResult<bool> {
         self.unpublish_with_outbox(id, Vec::new()).await
     }
@@ -294,6 +310,7 @@ pub trait ContentRepository: Send + Sync {
         idempotency: Option<&IdempotencyComplete>,
     ) -> StorageResult<bool>;
 
+    /// Updates a record's scheduled publish/unpublish timestamps guarded by `ScheduleChange::version`.
     async fn change_schedule(
         &self,
         id: &str,
@@ -301,6 +318,7 @@ pub trait ContentRepository: Send + Sync {
         references: Vec<RelationReference>,
     ) -> StorageResult<bool>;
 
+    /// Returns up to `limit` records whose scheduled publish or unpublish timestamp is at or before `now`.
     async fn due_publications(&self, now: i64, limit: i64) -> StorageResult<Vec<DuePublication>>;
 
     /// Applies one due publish or expiry, and stores `outbox` in the same transaction
@@ -317,8 +335,10 @@ pub trait ContentRepository: Send + Sync {
         require_approval: bool,
     ) -> StorageResult<bool>;
 
+    /// Records a scheduler error on `due` so it does not retry in a tight loop until edited.
     async fn fail_due_publication(&self, due: &DuePublication, error: &str) -> StorageResult<()>;
 
+    /// Reads the live published snapshot of `id`, if published and not trashed.
     async fn read_published(&self, id: &str) -> StorageResult<Option<Record>>;
 
     /// Fetches published snapshots for every published ID in `ids` in constant query count.
@@ -352,6 +372,7 @@ pub trait ContentRepository: Send + Sync {
         limit: usize,
     ) -> StorageResult<Vec<Record>>;
 
+    /// Lists published snapshots of `record_type` ordered deterministically for paging.
     async fn list_published(
         &self,
         record_type: &str,
@@ -375,6 +396,7 @@ pub trait ContentRepository: Send + Sync {
         needle: &str,
     ) -> StorageResult<Vec<String>>;
 
+    /// Lists active (non-trashed) draft records of `record_type` ordered deterministically for paging.
     async fn list(
         &self,
         record_type: &str,
@@ -398,6 +420,7 @@ pub trait ContentRepository: Send + Sync {
         limit: usize,
     ) -> StorageResult<Vec<RevisionRow>>;
 
+    /// Lists every translation row stored for `record_id`, ordered by locale.
     async fn list_translations(&self, record_id: &str) -> StorageResult<Vec<RecordTranslation>>;
 
     /// Fetches all translations for every record ID in `record_ids` in constant query count.
@@ -406,6 +429,7 @@ pub trait ContentRepository: Send + Sync {
         record_ids: &[String],
     ) -> StorageResult<HashMap<String, Vec<RecordTranslation>>>;
 
+    /// Fetches a single translation row for `(record_id, locale)`, if present.
     async fn get_translation(
         &self,
         record_id: &str,
@@ -444,10 +468,13 @@ pub trait ContentRepository: Send + Sync {
         outbox: Vec<WebhookDelivery>,
     ) -> StorageResult<bool>;
 
+    /// Deletes the translation row (and its slug claims) for `(record_id, locale)`.
     async fn delete_translation(&self, record_id: &str, locale: &str) -> StorageResult<bool>;
 
+    /// Lists all persisted historical revisions of `record_id`, newest first.
     async fn list_revisions(&self, record_id: &str) -> StorageResult<Vec<RecordRevision>>;
 
+    /// Fetches a single historical revision snapshot for `(record_id, revision)`.
     async fn get_revision(
         &self,
         record_id: &str,
@@ -467,9 +494,13 @@ pub trait ContentRepository: Send + Sync {
 /// and personal API bearer tokens.
 #[async_trait]
 pub trait IdentityRepository: Send + Sync {
+    /// Returns the total number of persisted user accounts.
     async fn count_users(&self) -> StorageResult<i64>;
+    /// Lists all user accounts ordered by creation time/username.
     async fn list_users(&self) -> StorageResult<Vec<User>>;
+    /// Looks up a user account by its unique `id`.
     async fn get_user_by_id(&self, id: &str) -> StorageResult<Option<User>>;
+    /// Looks up a user account by exact `username`.
     async fn get_user_by_username(&self, username: &str) -> StorageResult<Option<User>>;
     /// Finds the account whose stored (lower-cased) email matches exactly.
     async fn get_user_by_email(&self, email: &str) -> StorageResult<Option<User>>;
@@ -496,6 +527,7 @@ pub trait IdentityRepository: Send + Sync {
     ) -> StorageResult<()>;
     /// Inserts the initial administrator only when the user store is empty.
     async fn bootstrap_admin(&self, user: &User) -> StorageResult<bool>;
+    /// Inserts a new user account, failing on duplicate username, duplicate email or unknown role.
     async fn create_user(&self, user: &User) -> StorageResult<User>;
     /// Updates role and active state, rejecting demotion or deactivation of the
     /// last active administrator and revoking sessions on deactivation.
@@ -522,13 +554,17 @@ pub trait IdentityRepository: Send + Sync {
         password_hash: &str,
         now: &str,
     ) -> StorageResult<User>;
+    /// Persists a new browser admin session.
     async fn create_session(&self, session: &Session) -> StorageResult<()>;
+    /// Looks up a live (unexpired) session and its active user by hashed session token.
     async fn get_session(
         &self,
         token_hash: &str,
         now: i64,
     ) -> StorageResult<Option<(Session, User)>>;
+    /// Deletes a single browser session by hashed token.
     async fn delete_session(&self, token_hash: &str) -> StorageResult<()>;
+    /// Deletes every active browser session belonging to `user_id`.
     async fn delete_user_sessions(&self, user_id: &str) -> StorageResult<()>;
     /// Returns the account's TOTP record, pending or confirmed (ADR 0087).
     async fn get_totp(&self, user_id: &str) -> StorageResult<Option<TotpRecord>>;
@@ -572,6 +608,7 @@ pub trait IdentityRepository: Send + Sync {
         token_hash: &str,
         now: i64,
     ) -> StorageResult<Option<String>>;
+    /// Deletes a pending two-factor login challenge by hashed token.
     async fn delete_login_challenge(&self, token_hash: &str) -> StorageResult<()>;
     /// Stores a reset token for a user and revokes that user's earlier unused tokens.
     async fn create_password_reset(&self, reset: &PasswordReset) -> StorageResult<()>;
@@ -584,9 +621,13 @@ pub trait IdentityRepository: Send + Sync {
         password_hash: &str,
         updated_at: &str,
     ) -> StorageResult<Option<String>>;
+    /// Persists a newly minted personal API bearer token record.
     async fn create_api_token(&self, token: &ApiToken) -> StorageResult<()>;
+    /// Lists all personal API tokens belonging to `user_id`.
     async fn list_api_tokens(&self, user_id: &str) -> StorageResult<Vec<ApiToken>>;
+    /// Resolves the active user owning an unrevoked API token matching `token_hash`.
     async fn get_user_by_api_token(&self, token_hash: &str) -> StorageResult<Option<User>>;
+    /// Marks personal API token `id` as revoked at `revoked_at`.
     async fn revoke_api_token(&self, id: &str, revoked_at: &str) -> StorageResult<bool>;
     /// Deletes browser sessions expired at or before `expires_before`. Active sessions are
     /// never removed (`seder-l58.18`).
@@ -599,20 +640,28 @@ pub trait IdentityRepository: Send + Sync {
 /// Custom role definitions, per-type permissions, and atomic role bundle export/import.
 #[async_trait]
 pub trait RoleRepository: Send + Sync {
+    /// Lists all system and custom role definitions ordered by slug.
     async fn list_roles(&self) -> StorageResult<Vec<RoleDefinition>>;
+    /// Fetches a single role definition by `slug`.
     async fn get_role(&self, slug: &str) -> StorageResult<Option<RoleDefinition>>;
+    /// Creates or updates a custom role definition, refusing system role mutations.
     async fn upsert_role(&self, role: RoleDefinition) -> StorageResult<RoleDefinition>;
+    /// Deletes a custom role when it is not a system role and no user is assigned to it.
     async fn delete_role(&self, slug: &str) -> StorageResult<bool>;
+    /// Lists all per-type permission rows configured for `role_slug`.
     async fn list_role_permissions(&self, role_slug: &str) -> StorageResult<Vec<RolePermission>>;
+    /// Fetches the permission rule for `(role_slug, record_type)`, if configured.
     async fn get_role_permission(
         &self,
         role_slug: &str,
         record_type: &str,
     ) -> StorageResult<Option<RolePermission>>;
+    /// Inserts or replaces a per-type permission rule for a role.
     async fn upsert_role_permission(
         &self,
         permission: RolePermission,
     ) -> StorageResult<RolePermission>;
+    /// Deletes the per-type permission rule for `(role_slug, record_type)`.
     async fn delete_role_permission(
         &self,
         role_slug: &str,
@@ -641,6 +690,7 @@ pub trait RoleRepository: Send + Sync {
 /// Full-text search index operations (SQLite FTS5 / PostgreSQL `tsvector`).
 #[async_trait]
 pub trait SearchRepository: Send + Sync {
+    /// Inserts or replaces the full-text search index row for `(id, scope, locale)`.
     async fn upsert_search_document(
         &self,
         id: &str,
@@ -650,12 +700,14 @@ pub trait SearchRepository: Send + Sync {
         title: &str,
         body: &str,
     ) -> StorageResult<()>;
+    /// Removes search index rows matching `id`, optionally narrowed by `scope` and `locale`.
     async fn delete_search_document(
         &self,
         id: &str,
         scope: Option<SearchScope>,
         locale: Option<&str>,
     ) -> StorageResult<()>;
+    /// Executes a ranked full-text search query within `scope`, optionally filtered by type and locale.
     async fn search_documents(
         &self,
         query: &str,
@@ -672,7 +724,9 @@ pub trait SearchRepository: Send + Sync {
 /// Outbound webhook outbox, public form submissions, audit log, and REST idempotency keys.
 #[async_trait]
 pub trait WebhookAndFormRepository: Send + Sync {
+    /// Appends an immutable audit event row to `audit_events`.
     async fn append_audit_event(&self, event: &AuditEvent) -> StorageResult<()>;
+    /// Lists audit events ordered newest first for administrative review.
     async fn list_audit_events(
         &self,
         limit: usize,
@@ -712,11 +766,13 @@ pub trait WebhookAndFormRepository: Send + Sync {
     /// Deletes delivered and failed deliveries last updated before `updated_before`. Pending
     /// deliveries are never purged. Returns how many rows were removed.
     async fn purge_webhook_deliveries(&self, updated_before: i64) -> StorageResult<usize>;
+    /// Persists a validated public form submission together with its outbound webhook deliveries.
     async fn create_form_submission(
         &self,
         submission: &FormSubmission,
         outbox: Vec<WebhookDelivery>,
     ) -> StorageResult<()>;
+    /// Lists submissions for `form_key`, optionally filtered by `status`, newest first.
     async fn list_form_submissions(
         &self,
         form_key: &str,
@@ -724,6 +780,7 @@ pub trait WebhookAndFormRepository: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> StorageResult<Vec<FormSubmission>>;
+    /// Returns `(total, unread)` submission counts for `form_key`.
     async fn count_form_submissions(&self, form_key: &str) -> StorageResult<(usize, usize)>;
     /// Sets a submission's status, only when it belongs to `form_key`.
     async fn set_form_submission_status(
@@ -777,6 +834,7 @@ pub trait WebhookAndFormRepository: Send + Sync {
 /// Schema checkpoints, data migrations, migrator lock, content bundles, and store inspection.
 #[async_trait]
 pub trait MigrationAndMetaRepository: Send + Sync {
+    /// Reads a key from `schema_metadata`, if present.
     async fn get_metadata(&self, key: &str) -> StorageResult<Option<String>>;
     /// Writes the schema checkpoint (hash, definition and form settings) only if the stored
     /// hash is still `expected` (`None` means no hash is stored). Returns `false`, and writes
@@ -788,8 +846,11 @@ pub trait MigrationAndMetaRepository: Send + Sync {
         definition: &str,
         forms: &str,
     ) -> StorageResult<bool>;
+    /// Inserts or replaces a key-value entry in `schema_metadata`.
     async fn set_metadata(&self, key: &str, value: &str) -> StorageResult<()>;
+    /// Lists all applied schema data migrations ordered by identifier.
     async fn list_applied_migrations(&self) -> StorageResult<Vec<AppliedMigration>>;
+    /// Records an applied migration entry in `schema_migrations`.
     async fn record_migration(&self, migration: &AppliedMigration) -> StorageResult<()>;
     /// Writes every rewrite in order and records the migration, in one transaction. Returns
     /// `Ok(false)` and writes nothing when any rewrite finds its record or translation at a

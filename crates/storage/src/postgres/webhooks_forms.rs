@@ -1,6 +1,9 @@
 //! `WebhookAndFormRepository` implementation for `PostgresRepository`.
 
-use super::*;
+use super::{
+    insert_webhook_delivery, webhook_delivery_from_row, AuditEvent, IdempotencyClaim,
+    IsolationLevel, PostgresRepository, Value, WebhookDelivery, IDEMPOTENCY_IN_PROGRESS_TTL_SECS,
+};
 use crate::StorageResult;
 use async_trait::async_trait;
 
@@ -361,7 +364,7 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
                 &[&updated_before],
             )
             .await?;
-        Ok(deleted as usize)
+        Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
     }
 
     async fn get_idempotency_key(
@@ -524,6 +527,6 @@ impl crate::WebhookAndFormRepository for PostgresRepository {
                 &[&created_before_unix],
             )
             .await?;
-        Ok(deleted as usize)
+        Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
     }
 }
