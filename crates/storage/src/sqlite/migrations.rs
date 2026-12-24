@@ -1,9 +1,19 @@
 //! `MigrationAndMetaRepository` implementation for `SqliteRepository`.
 
-use super::*;
+use super::{
+    check_relation_targets, hierarchy, insert_audit_event, params, parent_graph, rewrite_record_in,
+    rewrite_translation_in, schedule, write_revision_references, write_slug_claims,
+    AppliedMigration, Arc, AuditEvent, Error, HashMap, MigrationRewrite, OptionalExtension, Record,
+    RecordTranslation, RelationReference, SlugClaim, SqliteRepository, TransactionBehavior,
+    TrashedRecord, Value,
+};
 use crate::StorageResult;
 use async_trait::async_trait;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "transactional SQLite migration, bundle import and verify snapshot routines run in a single transaction"
+)]
 #[async_trait]
 impl crate::MigrationAndMetaRepository for SqliteRepository {
     async fn get_metadata(&self, key: &str) -> StorageResult<Option<String>> {

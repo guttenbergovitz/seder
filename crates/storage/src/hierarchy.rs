@@ -5,11 +5,15 @@ use std::error::Error;
 /// A parent edge whose active revisions must remain acyclic.
 #[derive(Debug, Clone)]
 pub struct HierarchyParent {
+    /// Taxonomy vocabulary type key.
     pub vocabulary: String,
+    /// Schema field name holding the parent reference (typically `"parent"`).
     pub field: &'static str,
+    /// Referenced parent term record identifier.
     pub target_id: String,
 }
 
+/// Error raised when a taxonomy parent assignment would introduce a cycle.
 #[derive(Debug)]
 pub struct HierarchyCycle;
 

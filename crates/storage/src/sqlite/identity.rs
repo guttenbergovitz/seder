@@ -1,6 +1,9 @@
 //! `IdentityRepository` implementation for `SqliteRepository`.
 
-use super::*;
+use super::{
+    params, user_from_row, ApiToken, Arc, AuthError, Error, OptionalExtension, PasswordReset, Role,
+    Session, SqliteRepository, TotpRecord, TransactionBehavior, User,
+};
 use crate::StorageResult;
 use async_trait::async_trait;
 

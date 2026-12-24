@@ -1,8 +1,9 @@
 //! `SearchRepository` implementation for `SqliteRepository`.
 
-use super::*;
+use super::{params, Arc, Error, SqliteRepository};
 use crate::StorageResult;
 use async_trait::async_trait;
+use std::fmt::Write as _;
 
 #[async_trait]
 impl crate::SearchRepository for SqliteRepository {
@@ -132,17 +133,18 @@ impl crate::SearchRepository for SqliteRepository {
             ];
             if let Some(rt) = record_type {
                 bound.push(rusqlite::types::Value::Text(rt));
-                sql.push_str(&format!(" AND record_type = ?{}", bound.len()));
+                let _ = write!(sql, " AND record_type = ?{}", bound.len());
             }
             if let Some(loc) = locale {
                 bound.push(rusqlite::types::Value::Text(loc));
-                sql.push_str(&format!(" AND (locale = ?{} OR locale = '')", bound.len()));
+                let _ = write!(sql, " AND (locale = ?{} OR locale = '')", bound.len());
             }
             bound.push(rusqlite::types::Value::Integer(limit));
-            sql.push_str(&format!(
+            let _ = write!(
+                sql,
                 " ORDER BY rank DESC, record_id ASC, locale ASC LIMIT ?{}",
                 bound.len()
-            ));
+            );
 
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;

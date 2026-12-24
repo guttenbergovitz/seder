@@ -17,6 +17,7 @@ mod core_tests {
     /// test cannot change what the test sees. Schemas are not dropped afterwards;
     /// remove them with `DROP SCHEMA seder_test_% CASCADE` when the database is reused.
     async fn new_test_schema() -> (String, String) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         assert!(
             should_test_postgres(),
             "set TEST_POSTGRES=1 when running ignored PostgreSQL tests"
@@ -24,7 +25,6 @@ mod core_tests {
         let conn_str = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
             "host=localhost user=postgres password=postgres dbname=seder_test".to_string()
         });
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let schema = format!(
             "seder_test_{}_{}",
             std::process::id(),
@@ -589,23 +589,23 @@ mod core_tests {
             });
             let assigned = assign.await.unwrap();
             let deleted = delete.await.unwrap();
-            let assigned_ok = assigned.is_ok();
-            let deleted_ok = matches!(deleted, Ok(true));
+            let did_assign = assigned.is_ok();
+            let did_delete = matches!(deleted, Ok(true));
             // Exactly one of the two wins: the assignment is kept and the delete refused, or
             // the delete goes first and the assignment is refused. Both succeeding leaves a
             // user on a deleted role.
             assert!(
-                assigned_ok ^ deleted_ok,
+                did_assign ^ did_delete,
                 "round {round}: assigned={assigned:?} deleted={deleted:?}"
             );
-            if !assigned_ok {
+            if !did_assign {
                 assert!(
                     assigned.unwrap_err().contains("does not exist"),
                     "round {round}: refused assignment names the missing role"
                 );
             }
             // Clean up the round's role (kept by the assignment, so refused for deletion).
-            if assigned_ok {
+            if did_assign {
                 assert!(first.get_role(&slug).await.unwrap().is_some());
             }
         }

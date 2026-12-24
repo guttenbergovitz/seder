@@ -1,3 +1,5 @@
+//! SQLite storage backend, schema bootstrap, and online backup/restore.
+
 use crate::{
     hierarchy, inspect_active_references, schedule, AccessScope, ApiToken, AppliedMigration,
     AuditEvent, AuthError, DuePublication, FieldAccess, InvalidReference, PasswordReset,
@@ -5,12 +7,14 @@ use crate::{
     ReviewState, ReviewStatus, RevisionConflict, Role, RoleDefinition, RolePermission, Schedule,
     ScheduleChange, Session, SingletonExists, TrashedRecord, User,
 };
+
 use crate::{
     ClaimScope, ClaimSource, IdempotencyClaim, IdempotencyComplete, MigrationRewrite,
     PublishedManifestRow, PublishedManifestSnapshot, SlugClaim, SlugConflict, TotpRecord,
     WebhookDelivery, IDEMPOTENCY_CREATED_ID_SENTINEL, IDEMPOTENCY_IN_PROGRESS_TTL_SECS,
     IDEMPOTENCY_PENDING_PUBLISH_SENTINEL,
 };
+
 use crate::{PublishedSelect, RevisionRow};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -27,6 +31,7 @@ mod search;
 mod tests;
 mod webhooks_forms;
 
+/// SQLite-backed implementation of Seder's storage repository traits.
 pub struct SqliteRepository {
     pub(super) conn: Arc<Mutex<Connection>>,
 }
@@ -35,6 +40,11 @@ pub struct SqliteRepository {
 ///
 /// The snapshot is written to a sibling `.partial` file, checked with `integrity_check`,
 /// fsynced and renamed over `destination`, so a failed run never replaces an existing backup.
+///
+/// # Errors
+///
+/// Returns an error if `database_url` is not a file-backed SQLite database, `destination`
+/// points at the live database or already exists without `force`, or `VACUUM INTO`/sync fails.
 pub fn backup_database(
     database_url: &str,
     destination: &std::path::Path,
@@ -107,6 +117,11 @@ pub fn backup_database(
 /// Restores a backup over the SQLite database at `database_url`. The backup is checked first: a
 /// damaged or non-SQLite file is refused and nothing is written. An existing database is replaced
 /// only with `force`. Stop the server first, so no connection writes during the swap.
+///
+/// # Errors
+///
+/// Returns an error if `database_url` is not a file-backed SQLite database, `backup` fails
+/// SQLite `PRAGMA integrity_check`, the destination exists without `force`, or file replacement fails.
 pub fn restore_database(
     backup: &std::path::Path,
     database_url: &str,
@@ -590,6 +605,17 @@ pub(super) fn check_inbound_references(
 }
 
 impl SqliteRepository {
+    /// Opens a SQLite database at `path`, enables foreign keys and WAL mode, and runs
+    /// idempotent schema initialisation and startup backfills inside one immediate transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::StorageError`] if SQLite cannot open `path`, refuses WAL mode, or
+    /// fails any bootstrap DDL or integrity backfill step.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs initial SQLite DDL and startup backfills inside one immediate transaction"
+    )]
     pub async fn connect(path: &str) -> crate::StorageResult<Self> {
         let path = path.to_string();
         tokio::task::spawn_blocking(move || {
@@ -611,8 +637,10 @@ impl SqliteRepository {
                             if attempts < 200
                                 && matches!(
                                     error.sqlite_error_code(),
-                                    Some(rusqlite::ErrorCode::DatabaseBusy)
-                                        | Some(rusqlite::ErrorCode::DatabaseLocked)
+                                    Some(
+                                        rusqlite::ErrorCode::DatabaseBusy
+                                            | rusqlite::ErrorCode::DatabaseLocked
+                                    )
                                 ) =>
                         {
                             attempts += 1;
@@ -630,7 +658,7 @@ impl SqliteRepository {
             // the same file would otherwise both see a column missing and both add it.
             conn.execute_batch("BEGIN IMMEDIATE")?;
             conn.execute(
-                r#"
+                r"
                 CREATE TABLE IF NOT EXISTS records (
                     id TEXT PRIMARY KEY,
                     type TEXT NOT NULL,
@@ -640,7 +668,7 @@ impl SqliteRepository {
                     locale TEXT,
                     base_id TEXT
                 )
-                "#,
+                ",
                 [],
             )?;
 
@@ -654,12 +682,12 @@ impl SqliteRepository {
             )?;
 
             conn.execute(
-                r#"
+                r"
                 CREATE TABLE IF NOT EXISTS schema_metadata (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 )
-                "#,
+                ",
                 [],
             )?;
 
@@ -1111,6 +1139,11 @@ impl SqliteRepository {
 
     /// Opens an existing SQLite database file in strict read-only mode without
     /// altering journal mode, creating tables, or executing startup backfills.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::StorageError`] if `path` is `:memory:`, does not exist, or cannot
+    /// be opened in SQLite read-only mode.
     pub async fn connect_readonly(path: &str) -> crate::StorageResult<Self> {
         let path = path.to_string();
         tokio::task::spawn_blocking(move || {
@@ -1135,10 +1168,10 @@ impl SqliteRepository {
     }
 
     pub(super) fn generate_id() -> Result<String, getrandom::Error> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut bytes = [0_u8; 16];
         getrandom::fill(&mut bytes)?;
         let mut id = String::with_capacity(bytes.len() * 2);
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         for byte in bytes {
             id.push(HEX[usize::from(byte >> 4)] as char);
             id.push(HEX[usize::from(byte & 0x0f)] as char);
@@ -1179,6 +1212,10 @@ pub(super) fn write_revision_references(
 
 /// Writes a record snapshot inside an open transaction. `Ok(false)` when the record is no
 /// longer at `expected_revision`; nothing is written then.
+#[expect(
+    clippy::option_option,
+    reason = "distinguishes unchecked (None) from expected-unpublished (Some(None)) and expected-revision (Some(Some(rev)))"
+)]
 pub(super) fn rewrite_record_in(
     conn: &Connection,
     id: &str,
@@ -1246,7 +1283,8 @@ pub(super) fn rewrite_record_in(
 /// `expected_revision`; nothing is written then.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the migration check adds revision bump and expectation flags to an already wide parameter list"
+    clippy::option_option,
+    reason = "the migration check adds revision bump and tri-state published expectation to an already wide parameter list"
 )]
 pub(super) fn rewrite_translation_in(
     conn: &Connection,

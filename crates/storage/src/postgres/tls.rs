@@ -18,7 +18,7 @@ use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream}
 use tokio_rustls::client::TlsStream as RustlsClientStream;
 use tokio_rustls::TlsConnector;
 
-/// Builds a `rustls::ClientConfig` trusting Mozilla's WebPKI root certificates plus any
+/// Builds a `rustls::ClientConfig` trusting Mozilla's `WebPKI` root certificates plus any
 /// extra PEM certificates referenced by `SEDER_POSTGRES_CA_CERT`.
 pub(super) fn client_config_from_env() -> Result<Arc<ClientConfig>, Box<dyn Error + Send + Sync>> {
     let mut roots = RootCertStore::empty();
