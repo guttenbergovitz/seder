@@ -2,6 +2,7 @@
 
 use crate::validate::FieldError;
 use serde_json::Value;
+use std::fmt::Write as _;
 
 const MAX_LABEL_CHARS: usize = 200;
 const MAX_ADDRESS_CHARS: usize = 500;
@@ -28,6 +29,12 @@ fn is_supported_map_url(url: &str) -> bool {
 }
 
 /// Validates a `location` field value against ADR 0074.
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] when `value` is not a valid location object, contains
+/// unknown keys, has out-of-range coordinates, exceeds string limits, or uses an
+/// unsupported `map_url` host.
 pub fn validate(value: &Value, path: &str) -> Result<(), FieldError> {
     let Some(obj) = value.as_object() else {
         return Err(FieldError {
@@ -119,11 +126,16 @@ pub fn validate(value: &Value, path: &str) -> Result<(), FieldError> {
 }
 
 /// Builds the keyless default OpenStreetMap URL for `(lat, lng)`.
+#[must_use]
 pub fn default_osm_url(lat: f64, lng: f64) -> String {
     format!("https://www.openstreetmap.org/?mlat={lat:.6}&mlon={lng:.6}#map=15/{lat:.6}/{lng:.6}")
 }
 
 /// Renders an escaped, privacy-first click-to-load location card/link for templates (ADR 0074).
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] if `value` fails [`validate`].
 pub fn render_html(value: &Value, path: &str) -> Result<String, FieldError> {
     validate(value, path)?;
     let lat = value["lat"].as_f64().unwrap_or(0.0);
@@ -139,8 +151,7 @@ pub fn render_html(value: &Value, path: &str) -> Result<String, FieldError> {
         .filter(|s| !s.is_empty());
     let href = value["map_url"]
         .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_osm_url(lat, lng));
+        .map_or_else(|| default_osm_url(lat, lng), str::to_owned);
 
     let mut out = format!(
         "<figure class='location-embed' data-lat='{lat:.6}' data-lng='{lng:.6}'><a href='{}' rel='noopener noreferrer' target='_blank'>{}</a>",
@@ -148,7 +159,7 @@ pub fn render_html(value: &Value, path: &str) -> Result<String, FieldError> {
         escape_html(label),
     );
     if let Some(addr) = address {
-        out.push_str(&format!("<figcaption>{}</figcaption>", escape_html(addr)));
+        let _ = write!(out, "<figcaption>{}</figcaption>", escape_html(addr));
     }
     out.push_str("</figure>");
     Ok(out)

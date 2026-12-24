@@ -1,3 +1,5 @@
+//! Integration tests for schema registry and record validation.
+
 use schema::{
     validate::{validate, validate_registry},
     Registry,
@@ -36,7 +38,7 @@ collections:
 #[test]
 fn taxonomy_assignment_declarations_validate_targets_and_collisions() {
     let registry = Registry::from_yaml(
-        r#"
+        r"
 collections:
   articles:
     name: Articles
@@ -53,7 +55,7 @@ taxonomies:
     name: Labels
     singular_name: Label
     fields: {}
-"#,
+",
     )
     .unwrap();
     let errors = validate_registry(&registry).unwrap_err();
@@ -78,7 +80,7 @@ taxonomies:
 
 #[test]
 fn component_block_variants_validate_registry_and_entry_shapes() {
-    let yaml = r#"
+    let yaml = r"
 collections:
   pages:
     name: Pages
@@ -98,7 +100,7 @@ components:
     singular_name: Promotion
     fields:
       label: {type: text, required: true}
-"#;
+";
     let registry = Registry::from_yaml(yaml).unwrap();
     assert!(validate_registry(&registry).is_ok());
     assert!(validate("promos", &json!({"label": "Join"}), &registry).is_ok());
@@ -159,7 +161,7 @@ components:
 
 #[test]
 fn registry_resolves_relation_targets_across_record_kinds_and_nested_fields() {
-    let yaml = r#"
+    let yaml = r"
 collections:
   articles:
     name: Articles
@@ -189,7 +191,7 @@ taxonomies:
     name: Tags
     singular_name: Tag
     fields: {}
-"#;
+";
     let registry = Registry::from_yaml(yaml).unwrap();
     assert!(validate_registry(&registry).is_ok());
     for (target, path) in [
@@ -208,7 +210,7 @@ taxonomies:
 
 #[test]
 fn typed_blocks_validate_variant_shape_fields_and_nesting() {
-    let yaml = r#"
+    let yaml = r"
 collections:
   articles:
     name: Articles
@@ -230,7 +232,7 @@ collections:
                 type: set
                 fields:
                   url: {type: url}
-"#;
+";
     let registry = Registry::from_yaml(yaml).unwrap();
     assert!(validate_registry(&registry).is_ok());
     for (from, to) in [
@@ -283,7 +285,7 @@ collections:
 
 #[test]
 fn multiple_selects_validate_shapes_keys_and_limits() {
-    let yaml = r#"
+    let yaml = r"
 collections:
   articles:
     name: Articles
@@ -304,7 +306,7 @@ collections:
         type: select
         options: {draft: Draft}
         default: draft
-"#;
+";
     let registry = Registry::from_yaml(yaml).unwrap();
     assert!(validate_registry(&registry).is_ok());
     for (from, to) in [
@@ -419,7 +421,7 @@ collections:
 
 #[test]
 fn test_valid_document_passes() {
-    let yaml = r#"
+    let yaml = r"
 collections:
   articles:
     name: Articles
@@ -428,7 +430,7 @@ collections:
       title:
         type: text
         required: true
-"#;
+";
     let registry = Registry::from_yaml(yaml).unwrap();
     let data = json!({"title": "Hello"});
     assert!(validate("articles", &data, &registry).is_ok());
@@ -436,7 +438,7 @@ collections:
 
 #[test]
 fn test_missing_required_field_fails() {
-    let yaml = r#"
+    let yaml = r"
 collections:
   articles:
     name: Articles
@@ -445,7 +447,7 @@ collections:
       title:
         type: text
         required: true
-"#;
+";
     let registry = Registry::from_yaml(yaml).unwrap();
     let data = json!({});
 
@@ -460,7 +462,7 @@ collections:
 
 #[test]
 fn test_max_length_violation_fails() {
-    let yaml = r#"
+    let yaml = r"
 collections:
   articles:
     name: Articles
@@ -469,7 +471,7 @@ collections:
       title:
         type: text
         max_length: 5
-"#;
+";
     let registry = Registry::from_yaml(yaml).unwrap();
     let data = json!({"title": "too long"});
 
@@ -483,7 +485,7 @@ collections:
 
 #[test]
 fn test_unknown_field_fails() {
-    let yaml = r#"
+    let yaml = r"
 collections:
   articles:
     name: Articles
@@ -491,7 +493,7 @@ collections:
     fields:
       title:
         type: text
-"#;
+";
     let registry = Registry::from_yaml(yaml).unwrap();
     let data = json!({"title": "OK", "unknown": "bad"});
 
@@ -505,7 +507,7 @@ collections:
 
 #[test]
 fn test_integer_min_max_validation() {
-    let yaml = r#"
+    let yaml = r"
 collections:
   articles:
     name: Articles
@@ -515,7 +517,7 @@ collections:
         type: integer
         min: 0
         max: 100
-"#;
+";
     let registry = Registry::from_yaml(yaml).unwrap();
 
     // Valid
@@ -809,7 +811,7 @@ fn admin_labels_help_and_visibility_are_checked() {
 #[test]
 fn editor_sections_and_layout_validate_options() {
     let valid = Registry::from_yaml(
-        r#"
+        r"
 collections:
   articles:
     name: Articles
@@ -820,7 +822,7 @@ collections:
       title: {type: text, required: true}
       slug: {type: slug, uses: title, admin: {section: Metadata, collapsible: true, collapsed: true}}
       summary: {type: textarea, admin: {section: Metadata}}
-"#,
+",
     )
     .unwrap();
     validate_registry(&valid).unwrap();

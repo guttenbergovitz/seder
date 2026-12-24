@@ -6,6 +6,10 @@ to the product contract.
 
 ## [Unreleased]
 
+### Changed
+
+- Enforced `#![deny(missing_docs, clippy::pedantic)]` in the `schema` crate (ADR 0092, `seder-ykn.5`, `seder-ykn.6`), documenting every public item and resolving all pedantic warnings across `crates/schema`.
+
 ## [0.57.0] - 2026-12-24
 
 ### Added

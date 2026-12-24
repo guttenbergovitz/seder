@@ -1,3 +1,7 @@
+//! Schema definitions, YAML/JSON parsing, validation and content-model helpers for Seder.
+
+#![deny(missing_docs, clippy::pedantic)]
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,21 +19,29 @@ pub mod validate;
 pub mod value;
 pub mod video;
 
+/// Parsed project schema declaring content types, forms, locales and webhooks.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
+    /// Optional instance-level locale configuration and fallback chains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locales: Option<localisation::LocalesConfig>,
+    /// Multi-record content types (including the built-in `media` collection).
     #[serde(default)]
     pub collections: IndexMap<String, RecordType>,
+    /// Single-record content types (such as site settings or a home page).
     #[serde(default)]
     pub singletons: IndexMap<String, RecordType>,
+    /// Classification vocabularies referenced by other record types.
     #[serde(default)]
     pub taxonomies: IndexMap<String, RecordType>,
+    /// Reusable block component definitions referenced from `block` fields.
     #[serde(default)]
     pub components: IndexMap<String, RecordType>,
+    /// YAML-defined public submission forms (ADR 0010).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub forms: IndexMap<String, FormDefinition>,
+    /// Outbound content lifecycle webhooks (ADR 0018).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub webhooks: Vec<WebhookDefinition>,
 }
@@ -37,10 +49,13 @@ pub struct Registry {
 /// Content lifecycle events that can trigger outbound webhooks (ADR 0018).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub enum WebhookEvent {
+    /// A record revision was published live.
     #[serde(rename = "record.published")]
     RecordPublished,
+    /// A live record was unpublished.
     #[serde(rename = "record.unpublished")]
     RecordUnpublished,
+    /// A record was moved to trash or permanently deleted.
     #[serde(rename = "record.deleted")]
     RecordDeleted,
     /// A draft was sent for review (ADR 0085). Emitted only for approval workflows.
@@ -58,6 +73,8 @@ pub enum WebhookEvent {
 }
 
 impl WebhookEvent {
+    /// Returns the wire-format event name (for example, `"record.published"`).
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RecordPublished => "record.published",
@@ -75,7 +92,9 @@ impl WebhookEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum WebhookTypes {
+    /// Wildcard selector (`"*"`).
     All(String),
+    /// Explicit list of content-type keys (or `"*"`).
     List(Vec<String>),
 }
 
@@ -86,6 +105,8 @@ impl Default for WebhookTypes {
 }
 
 impl WebhookTypes {
+    /// Returns whether this filter includes `record_type`.
+    #[must_use]
     pub fn matches(&self, record_type: &str) -> bool {
         match self {
             Self::All(pattern) => pattern == "*",
@@ -98,11 +119,16 @@ impl WebhookTypes {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookDefinition {
+    /// Unique identifier for this webhook subscription.
     pub name: String,
+    /// Target HTTP or HTTPS endpoint receiving signed JSON payloads.
     pub url: String,
+    /// Lifecycle events that trigger delivery to `url`.
     pub events: Vec<WebhookEvent>,
+    /// Content types eligible to trigger this webhook.
     #[serde(default)]
     pub types: WebhookTypes,
+    /// Optional HMAC-SHA256 signing secret (literal or `${ENV_VAR}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
 }
@@ -123,10 +149,13 @@ impl std::fmt::Debug for WebhookDefinition {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormNotify {
+    /// Recipient email addresses notified on each accepted submission.
     #[serde(default)]
     pub to: Vec<String>,
+    /// Optional custom email subject line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// Optional `Reply-To` field name or email address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
 }
@@ -135,22 +164,30 @@ pub struct FormNotify {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormDefinition {
+    /// Human-readable display name of the form.
     pub name: String,
+    /// Optional introductory description shown with the form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional label for the submit button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit_label: Option<String>,
+    /// Optional confirmation message returned after submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
+    /// Optional hidden spam-trap field name that must remain empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub honeypot: Option<String>,
+    /// Optional email notification configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<FormNotify>,
+    /// Optional webhook URL notified when a submission is accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_url: Option<String>,
     /// Optional HMAC-SHA256 signing secret (literal or `${ENV_VAR}`) for `webhook_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_secret: Option<String>,
+    /// Optional number of days to retain submissions before pruning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
     /// Role slugs that may read and export this form's submissions in the admin inbox.
@@ -158,6 +195,7 @@ pub struct FormDefinition {
     /// administrators. Viewers never see submissions unless listed here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_roles: Option<Vec<String>>,
+    /// Ordered map of fields accepted by the form.
     pub fields: FieldMap,
 }
 
@@ -184,6 +222,11 @@ impl std::fmt::Debug for FormDefinition {
 
 /// Deserialises JSON while rejecting duplicate object keys at any nesting depth,
 /// matching Seder's strict YAML parsing semantics (`seder-k9s.15`).
+///
+/// # Errors
+///
+/// Returns an error message if `text` is invalid JSON, repeats an object key at any
+/// nesting level, or fails to deserialise into `T`.
 pub fn parse_json_strict<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     struct UniqueJson;
 
@@ -251,12 +294,16 @@ pub fn parse_json_strict<T: serde::de::DeserializeOwned>(text: &str) -> Result<T
     serde_json::from_str::<T>(text).map_err(|error| error.to_string())
 }
 
-/// Key of the built-in media record type (ADR 0049).
 /// Largest YAML or JSON document an import or a schema load reads, in bytes.
 pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Reads a document whole, refusing one larger than [`MAX_DOCUMENT_BYTES`]. The read is
 /// bounded, so a file that grows during the read cannot exceed the limit either.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if the file cannot be opened or read, is not valid UTF-8,
+/// or exceeds [`MAX_DOCUMENT_BYTES`].
 pub fn read_document(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
@@ -290,6 +337,11 @@ pub fn read_document(path: &std::path::Path) -> std::io::Result<String> {
 /// Parses YAML into `T`, refusing a mapping that repeats a key at any depth. Typed maps
 /// such as collections and fields would otherwise keep only the last of two entries with
 /// the same name, silently.
+///
+/// # Errors
+///
+/// Returns a [`serde_saphyr::Error`] if `text` is malformed YAML, repeats a mapping key,
+/// exceeds [`MAX_YAML_NODES`] or [`MAX_YAML_EXPANDED_BYTES`], or does not match `T`.
 pub fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde_saphyr::Error> {
     check_expansion(text)?;
     serde_saphyr::from_str_with_options(text, yaml_options())
@@ -452,6 +504,7 @@ impl<'de> serde::de::Visitor<'de> for NodeBudget<'_> {
     }
 }
 
+/// Key of the built-in media record type (ADR 0049).
 pub const MEDIA_TYPE: &str = "media";
 
 /// Parent relation of a hierarchical vocabulary.
@@ -478,7 +531,7 @@ pub const MEDIA_FORMATS: [(&str, bool); 12] = [
     ("txt", false),
 ];
 
-const MEDIA_DEFINITION: &str = r#"
+const MEDIA_DEFINITION: &str = r"
 name: Media
 singular_name: Media item
 label: title
@@ -498,10 +551,11 @@ fields:
   height: {type: integer, min: 1}
   sha256: {type: text, max_length: 64}
   folder: {type: text, max_length: 200}
-"#;
+";
 
 /// A logical media folder: up to three `/`-separated segments of lowercase
 /// letters, digits, `-` and `_`. Folders group uploads; they are not paths.
+#[must_use]
 pub fn is_valid_folder(folder: &str) -> bool {
     let segments: Vec<&str> = folder.split('/').collect();
     (1..=3).contains(&segments.len())
@@ -518,6 +572,11 @@ pub fn is_valid_folder(folder: &str) -> bool {
 impl Registry {
     /// Parses project YAML and adds the built-in media type, whose key is
     /// reserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`serde_saphyr::Error`] if `yaml` fails [`parse_yaml`], declares a type
+    /// using the reserved [`MEDIA_TYPE`] key, or specifies a malformed form `inbox_roles` slug.
     pub fn from_yaml(yaml: &str) -> Result<Self, serde_saphyr::Error> {
         let mut registry: Self = parse_yaml(yaml)?;
         if registry.get_type(MEDIA_TYPE).is_some() {
@@ -594,6 +653,8 @@ impl Registry {
         Ok(registry)
     }
 
+    /// Looks up a record type by key across collections, singletons, taxonomies and components.
+    #[must_use]
     pub fn get_type(&self, type_key: &str) -> Option<&RecordType> {
         self.collections
             .get(type_key)
@@ -613,18 +674,26 @@ impl Registry {
     }
 }
 
+/// Definition of a collection, singleton, taxonomy or component record type.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordType {
+    /// Plural human-readable display name.
     pub name: String,
+    /// Singular human-readable display name.
     pub singular_name: String,
+    /// Ordered field definitions belonging to this record type.
     pub fields: FieldMap,
+    /// Taxonomy vocabulary keys assigned to this record type.
     #[serde(default)]
     pub taxonomies: Vec<String>,
+    /// Whether revision history is retained on updates.
     #[serde(default)]
     pub versioning: bool,
+    /// Whether a taxonomy supports a self-referential `parent` hierarchy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hierarchical: bool,
+    /// Opt-in SEO metadata preset configuration (ADR 0045).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seo: Option<seo::Preset>,
     /// A field name or `{field}` pattern for record pickers (ADR 0042).
@@ -666,8 +735,10 @@ pub enum Workflow {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EditorLayout {
+    /// Render field groups as switchable tabs (default).
     #[default]
     Tabs,
+    /// Render field groups vertically as stacked sections.
     Sections,
 }
 
@@ -675,6 +746,7 @@ pub enum EditorLayout {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordAdmin {
+    /// Overrides whether field groups render as tabs or stacked sections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<EditorLayout>,
 }
@@ -683,14 +755,19 @@ pub struct RecordAdmin {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectionPermissions {
+    /// Roles permitted to create records of this type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create: Option<Vec<String>>,
+    /// Roles permitted to read drafts of this type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<Vec<String>>,
+    /// Roles permitted to update drafts of this type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<Vec<String>>,
+    /// Roles permitted to trash or delete records of this type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete: Option<Vec<String>>,
+    /// Roles permitted to publish or unpublish records of this type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<Vec<String>>,
     /// Who may approve a pending review (ADR 0085).
@@ -708,6 +785,7 @@ pub struct CollectionPermissions {
 impl CollectionPermissions {
     /// Returns `Some(true/false)` when `action` has an explicit role list,
     /// or `None` when the global role policy applies.
+    #[must_use]
     pub fn allows(&self, action: &str, role: &str) -> Option<bool> {
         let list = match action {
             "create" => self.create.as_ref(),
@@ -724,231 +802,346 @@ impl CollectionPermissions {
 }
 
 impl RecordType {
+    /// Returns the active SEO preset if `seo` is enabled on this record type.
+    #[must_use]
     pub fn seo_preset(&self) -> Option<&seo::Preset> {
         self.seo.as_ref().filter(|preset| preset.is_enabled())
     }
 
+    /// Returns the effective localisation policy, defaulting to [`localisation::LocalisationMode::Shared`].
+    #[must_use]
     pub fn localisation_policy(&self) -> localisation::LocalisationPolicy {
         self.localisation.unwrap_or_default()
     }
 }
 
+/// Typed schema definition of a content or form field.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 #[serde(deny_unknown_fields)]
 pub enum Field {
+    /// Single-line plain text field.
     Text {
+        /// Whether a non-empty value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Whether this field is included in full-text search indexing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         searchable: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Optional maximum length in Unicode scalar values.
         #[serde(default)]
         max_length: Option<usize>,
+        /// Optional default value.
         #[serde(default)]
         default: Option<String>,
     },
+    /// Multi-line plain text field.
     Textarea {
+        /// Whether a non-empty value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Whether this field is included in full-text search indexing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         searchable: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Optional maximum length in Unicode scalar values.
         #[serde(default)]
         max_length: Option<usize>,
+        /// Optional default value.
         #[serde(default)]
         default: Option<String>,
     },
+    /// Structured `ProseMirror`-compatible rich text document.
     Richtext {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Whether this field is included in full-text search indexing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         searchable: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
     },
+    /// Canonical URL-safe lowercase slug field, optionally derived from another field.
     Slug {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Whether this field is included in full-text search indexing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         searchable: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional maximum length in Unicode scalar values.
         #[serde(default)]
         max_length: Option<usize>,
+        /// Optional static canonical slug default.
         #[serde(default)]
         default: Option<String>,
+        /// Optional top-level text field name used to generate the slug automatically.
         #[serde(default)]
         uses: Option<String>,
     },
+    /// Calendar date in `YYYY-MM-DD` format.
     Date {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Optional default date (`YYYY-MM-DD`).
         #[serde(default)]
         default: Option<String>,
     },
+    /// RFC 3339 date-time normalised to UTC.
     Datetime {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Optional default RFC 3339 timestamp.
         #[serde(default)]
         default: Option<String>,
     },
+    /// Syntactically validated email address field.
     Email {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Whether this field is included in full-text search indexing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         searchable: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Optional default email address.
         #[serde(default)]
         default: Option<String>,
     },
+    /// Absolute HTTP or HTTPS URL field.
     Url {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Whether this field is included in full-text search indexing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         searchable: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Optional default URL.
         #[serde(default)]
         default: Option<String>,
     },
+    /// Finite floating-point numeric field.
     Number {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Optional inclusive minimum bound.
         #[serde(default)]
         min: Option<f64>,
+        /// Optional inclusive maximum bound.
         #[serde(default)]
         max: Option<f64>,
+        /// Optional default numeric value.
         #[serde(default)]
         default: Option<f64>,
     },
+    /// Single- or multi-choice enumeration field backed by labelled option keys.
     Select {
+        /// Whether at least one option must be selected.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Ordered map from stored option key to human-readable label.
         options: IndexMap<String, String>,
+        /// Optional default key (single) or array of keys (multiple).
         #[serde(default)]
         default: Option<serde_json::Value>,
+        /// Whether multiple option keys may be selected.
         #[serde(default)]
         multiple: bool,
+        /// Optional maximum number of selected options when `multiple` is `true`.
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// Signed 64-bit integer field.
     Integer {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Optional inclusive minimum bound.
         #[serde(default)]
         min: Option<i64>,
+        /// Optional inclusive maximum bound.
         #[serde(default)]
         max: Option<i64>,
+        /// Optional default integer value.
         #[serde(default)]
         default: Option<i64>,
     },
+    /// Boolean toggle field.
     Boolean {
+        /// Whether an explicit boolean value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
+        /// Optional default boolean value.
         #[serde(default)]
         default: Option<bool>,
     },
+    /// Fixed-structure nested group of fields stored as a JSON object.
     Set {
+        /// Whether the nested object is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Nested fields contained in this set.
         fields: IndexMap<String, Field>,
     },
+    /// Ordered repeatable list of structured objects sharing a field schema.
     Collection {
+        /// Whether the array is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Nested fields present on each item in the collection.
         fields: IndexMap<String, Field>,
+        /// Optional maximum number of items permitted.
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// Ordered polymorphic stream of inline or reusable component blocks.
     Block {
+        /// Whether the block array is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Declared block variants keyed by their `type` discriminator.
         blocks: BlockVariants,
+        /// Optional maximum number of blocks permitted.
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// Single or multiple reference to records of another content type.
     Relation {
+        /// Whether at least one target record ID is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Target record type key.
         to: String,
+        /// Whether multiple target record IDs may be referenced.
         #[serde(default)]
         multiple: bool,
+        /// Optional scalar equality filter restricting eligible target records.
         #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
         filter: serde_json::Map<String, Value>,
     },
@@ -960,10 +1153,13 @@ pub enum Field {
     Table(TableField),
     /// A video from an allowlisted provider with oEmbed metadata (ADR 0056).
     Video {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
     },
@@ -971,10 +1167,13 @@ pub enum Field {
     Json(JsonField),
     /// Geographic location with coordinates, optional address/label and map link (ADR 0074).
     Location {
+        /// Whether a value is required.
         #[serde(default)]
         required: bool,
+        /// Whether this field stores per-locale overlays in `fields` mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         localized: bool,
+        /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
     },
@@ -984,9 +1183,12 @@ pub enum Field {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JsonShape {
+    /// Only JSON objects are accepted (default).
     #[default]
     Object,
+    /// Only JSON arrays are accepted.
     Array,
+    /// Any valid JSON value is accepted.
     Any,
 }
 
@@ -1001,27 +1203,38 @@ pub enum JsonWritePolicy {
     All,
 }
 
+/// Default serialised byte budget for a `json` field when `max_bytes` is omitted.
 pub const DEFAULT_JSON_MAX_BYTES: usize = 16_384;
+/// Hard upper limit in bytes for any `json` field or record-type constant.
 pub const MAX_JSON_BYTES: usize = 65_536;
+/// Default nesting depth budget for a `json` field when `max_depth` is omitted.
 pub const DEFAULT_JSON_MAX_DEPTH: usize = 6;
+/// Hard upper nesting depth limit for any `json` field or record-type constant.
 pub const MAX_JSON_DEPTH: usize = 8;
 
 /// Options of a `json` integration-data field (ADR 0073).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JsonField {
+    /// Whether a value is required.
     #[serde(default)]
     pub required: bool,
+    /// Whether this field stores per-locale overlays in `fields` mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub localized: bool,
+    /// Optional admin editor presentation overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<FieldAdmin>,
+    /// Permitted top-level JSON container shape.
     #[serde(default)]
     pub shape: JsonShape,
+    /// Whether admin editors may modify this field or only API clients may write it.
     #[serde(default)]
     pub write: JsonWritePolicy,
+    /// Maximum serialised UTF-8 byte length permitted for this field.
     #[serde(default = "JsonField::default_max_bytes")]
     pub max_bytes: usize,
+    /// Maximum container nesting depth permitted for this field.
     #[serde(default = "JsonField::default_max_depth")]
     pub max_depth: usize,
 }
@@ -1040,8 +1253,11 @@ impl JsonField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TableCellKind {
+    /// Plain formatted text paragraphs.
     Text,
+    /// Inline hyperlinks inside cell paragraphs.
     Link,
+    /// Block images inside cells.
     Image,
 }
 
@@ -1049,20 +1265,28 @@ pub enum TableCellKind {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableField {
+    /// Whether a table value is required.
     #[serde(default)]
     pub required: bool,
+    /// Whether this field stores per-locale overlays in `fields` mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub localized: bool,
+    /// Optional admin editor presentation overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<FieldAdmin>,
+    /// Allowed content kinds inside table cells.
     #[serde(default = "TableField::default_cells")]
     pub cells: Vec<TableCellKind>,
+    /// Required header cell placement.
     #[serde(default = "TableField::default_header")]
     pub header: rich_text::HeaderCells,
+    /// Optional maximum number of rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rows: Option<usize>,
+    /// Optional maximum number of columns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_columns: Option<usize>,
+    /// Whether the table supports an optional caption.
     #[serde(default)]
     pub caption: bool,
 }
@@ -1077,6 +1301,7 @@ impl TableField {
     }
 
     /// The validator rules these options describe.
+    #[must_use]
     pub fn rules(&self) -> rich_text::TableRules {
         rich_text::TableRules {
             links: self.cells.contains(&TableCellKind::Link),
@@ -1094,14 +1319,19 @@ impl TableField {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssetField {
+    /// Whether at least one media record ID is required.
     #[serde(default)]
     pub required: bool,
+    /// Whether this field stores per-locale overlays in `fields` mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub localized: bool,
+    /// Optional admin editor presentation overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<FieldAdmin>,
+    /// Whether multiple media IDs may be stored as an ordered array.
     #[serde(default)]
     pub multiple: bool,
+    /// Optional maximum number of media IDs when `multiple` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// Format names from `MEDIA_FORMATS` that uploads must match. Omitted: `file`
@@ -1117,9 +1347,15 @@ pub struct AssetField {
 /// Editor placement overrides for a top-level field.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "maps directly to YAML admin presentation flags"
+)]
 pub struct FieldAdmin {
+    /// Main column or sidebar placement override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<FieldPlacement>,
+    /// Optional editor tab name grouping related fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
     /// Optional visual section name grouping fields inside a tab.
@@ -1150,6 +1386,7 @@ pub struct FieldAdmin {
 
 impl FieldAdmin {
     /// Whether the editor leaves the stored value untouched.
+    #[must_use]
     pub fn keeps_stored_value(&self) -> bool {
         self.hidden || self.readonly
     }
@@ -1159,28 +1396,46 @@ impl FieldAdmin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FieldDisplay {
+    /// Render repeatable collection items as an editable table grid.
     Table,
 }
 
+/// Column placement for a top-level field in the admin editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FieldPlacement {
+    /// Render in the primary editor column.
     Main,
+    /// Render in the secondary inspector sidebar.
     Sidebar,
 }
 
+/// Ordered map of field names to their schema definitions.
 pub type FieldMap = IndexMap<String, Field>;
+/// Ordered map of `select` option keys to display labels.
 pub type FieldOptions = IndexMap<String, String>;
+/// Ordered map of `block` variant keys to their definitions.
 pub type BlockVariants = IndexMap<String, BlockVariant>;
 
+/// A variant allowed inside a `block` field: either inline fields or a reusable component reference.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum BlockVariant {
-    Inline { fields: FieldMap },
-    Reference { component: String },
+    /// Inline block carrying its own nested field map.
+    Inline {
+        /// Ordered field definitions belonging to this inline block variant.
+        fields: FieldMap,
+    },
+    /// Reference to a record of a declared `component` type.
+    Reference {
+        /// Target component type key declared under `components`.
+        component: String,
+    },
 }
 
 impl Field {
+    /// Returns the lowercase YAML/JSON type tag name for this field.
+    #[must_use]
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Text { .. } => "text",
@@ -1208,6 +1463,8 @@ impl Field {
         }
     }
 
+    /// Returns the optional admin presentation metadata for this field.
+    #[must_use]
     pub fn admin(&self) -> Option<&FieldAdmin> {
         match self {
             Self::Text { admin, .. }
@@ -1234,6 +1491,8 @@ impl Field {
         }
     }
 
+    /// Returns the optional read-time fallback expression configured on this field.
+    #[must_use]
     pub fn fallback(&self) -> Option<&str> {
         match self {
             Self::Text { fallback, .. }
@@ -1251,6 +1510,7 @@ impl Field {
     }
 
     /// An explicitly configured default, before applying write or read policy.
+    #[must_use]
     pub fn default_value(&self) -> Option<Value> {
         match self {
             Field::Text { default, .. }
@@ -1271,6 +1531,7 @@ impl Field {
     }
 
     /// Whether this field stores per-locale overlay values in `fields` mode (ADR 0008).
+    #[must_use]
     pub fn is_localized(&self) -> bool {
         match self {
             Self::Text { localized, .. }
@@ -1297,6 +1558,8 @@ impl Field {
         }
     }
 
+    /// Whether this field is marked `searchable: true` for full-text search indexing.
+    #[must_use]
     pub fn is_searchable(&self) -> bool {
         match self {
             Field::Text { searchable, .. }
@@ -1309,33 +1572,37 @@ impl Field {
         }
     }
 
+    /// Whether this field requires a non-null value on records and forms.
+    #[must_use]
     pub fn is_required(&self) -> bool {
         match self {
-            Field::Text { required, .. } => *required,
-            Field::Textarea { required, .. } => *required,
-            Field::Richtext { required, .. } => *required,
-            Field::Slug { required, .. } => *required,
-            Field::Date { required, .. } => *required,
-            Field::Datetime { required, .. } => *required,
-            Field::Email { required, .. } | Field::Url { required, .. } => *required,
-            Field::Number { required, .. } => *required,
-            Field::Select { required, .. } => *required,
-            Field::Integer { required, .. } => *required,
-            Field::Boolean { required, .. } => *required,
-            Field::Set { required, .. } => *required,
-            Field::Collection { required, .. } => *required,
-            Field::Block { required, .. } => *required,
-            Field::Relation { required, .. } => *required,
+            Field::Text { required, .. }
+            | Field::Textarea { required, .. }
+            | Field::Richtext { required, .. }
+            | Field::Slug { required, .. }
+            | Field::Date { required, .. }
+            | Field::Datetime { required, .. }
+            | Field::Email { required, .. }
+            | Field::Url { required, .. }
+            | Field::Number { required, .. }
+            | Field::Select { required, .. }
+            | Field::Integer { required, .. }
+            | Field::Boolean { required, .. }
+            | Field::Set { required, .. }
+            | Field::Collection { required, .. }
+            | Field::Block { required, .. }
+            | Field::Relation { required, .. }
+            | Field::Video { required, .. }
+            | Field::Location { required, .. } => *required,
             Field::File(asset) | Field::Image(asset) => asset.required,
             Field::Table(table) => table.required,
-            Field::Video { required, .. } => *required,
             Field::Json(json) => json.required,
-            Field::Location { required, .. } => *required,
         }
     }
 
     /// Whether the admin editor must preserve the stored value without overwriting it
     /// (ADR 0054 presentation flags or ADR 0073 `json` write policy).
+    #[must_use]
     pub fn keeps_stored_value_in_editor(&self) -> bool {
         self.admin().is_some_and(FieldAdmin::keeps_stored_value)
             || matches!(
@@ -1348,6 +1615,7 @@ impl Field {
     }
 
     /// The options of a `file` or `image` field.
+    #[must_use]
     pub fn asset(&self) -> Option<&AssetField> {
         match self {
             Field::File(asset) | Field::Image(asset) => Some(asset),
@@ -1362,7 +1630,7 @@ mod tests {
 
     #[test]
     fn test_parse_minimal_schema() {
-        let yaml = r#"
+        let yaml = r"
 collections:
   articles:
     name: Articles
@@ -1378,7 +1646,7 @@ collections:
       views:
         type: integer
         min: 0
-"#;
+";
         let registry = Registry::from_yaml(yaml).unwrap();
         // The project type plus the built-in media type.
         assert_eq!(registry.collections.len(), 2);
@@ -1481,7 +1749,8 @@ mod document_limit_tests {
         std::fs::write(&small, "collections: {}\n").unwrap();
         assert!(read_document(&small).is_ok());
         let big = dir.join("big.yaml");
-        std::fs::write(&big, vec![b'#'; MAX_DOCUMENT_BYTES as usize + 1]).unwrap();
+        let over_limit = usize::try_from(MAX_DOCUMENT_BYTES).unwrap_or(usize::MAX) + 1;
+        std::fs::write(&big, vec![b'#'; over_limit]).unwrap();
         let err = read_document(&big).unwrap_err().to_string();
         assert!(err.contains("limit"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1514,11 +1783,12 @@ mod yaml_budget_tests {
 
     #[test]
     fn billion_laughs_is_refused() {
+        use std::fmt::Write as _;
         // Each level references the previous one nine times: about 387 million nodes.
         let mut text = String::from("l0: &l0 [x, x, x, x, x, x, x, x, x]\n");
         for level in 1..=9 {
             let copies = vec![format!("*l{}", level - 1); 9].join(", ");
-            text.push_str(&format!("l{level}: &l{level} [{copies}]\n"));
+            let _ = writeln!(text, "l{level}: &l{level} [{copies}]");
         }
         assert!(parse_yaml::<serde_json::Value>(&text).is_err());
     }

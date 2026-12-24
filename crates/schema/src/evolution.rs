@@ -17,11 +17,14 @@ pub enum ChangeKind {
     Acknowledge,
 }
 
+/// A single schema difference between an older and a newer registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     /// `type` or `type.field.nested`.
     pub path: String,
+    /// Classification of how this change affects stored content.
     pub kind: ChangeKind,
+    /// Human-readable summary of the change.
     pub message: &'static str,
 }
 
@@ -32,6 +35,10 @@ pub struct Change {
 /// notification targets, and preview URL templates can hold credentials. Schema changes
 /// concern types and fields, which this form keeps. Both sides of a comparison go through
 /// the same function, so older stored definitions compare as they did.
+///
+/// # Errors
+///
+/// Returns an error if the normalised registry cannot be serialised to JSON.
 pub fn normalised(registry: &Registry) -> Result<String, serde_json::Error> {
     let mut stored = registry.clone();
     stored.webhooks.clear();
@@ -52,6 +59,10 @@ pub fn normalised(registry: &Registry) -> Result<String, serde_json::Error> {
 /// The form settings that stay in the stored schema comparison. Notification addresses and the
 /// webhook URL of a form are operator settings and can hold credentials, so they are left out;
 /// changing them does not ask for an acknowledgement.
+///
+/// # Errors
+///
+/// Returns an error if the form definitions cannot be serialised to JSON.
 pub fn forms_projection(registry: &Registry) -> Result<String, serde_json::Error> {
     let mut forms = serde_json::to_value(&registry.forms)?;
     if let Some(map) = forms.as_object_mut() {
@@ -110,6 +121,7 @@ fn compare_locales(old: &Registry, new: &Registry) -> Vec<Change> {
 }
 
 /// Lists the differences between `old` and `new`, by record type and field.
+#[must_use]
 pub fn compare(old: &Registry, new: &Registry) -> Vec<Change> {
     let mut changes = Vec::new();
     for (key, old_type) in old.all_types() {
@@ -328,7 +340,7 @@ mod tests {
                 ("pages.note".into(), ChangeKind::Safe, "field added"),
             ]
         );
-        assert!(compare(&old, &old).is_empty());
+        assert_eq!(compare(&old, &old), Vec::new());
         // Formatting and comments do not change the normalised form.
         let reformatted = Registry::from_yaml(
             "# pages\ncollections:\n  pages:\n    singular_name: Page\n    name: Pages\n    fields:\n      title:\n        type: text\n        required: true\n      old: {type: text}\n      rows: {type: collection, fields: {name: {type: text}}}\n",
