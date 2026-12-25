@@ -1,6 +1,11 @@
-//! Public REST cache headers, ETags and conditional responses.
+//! Public REST cache headers, `ETags` and conditional responses.
 
-use super::*;
+use super::{
+    expand_rest_record, expand_specs_for, header, problem, serialize_json_vec, AppState,
+    ExpandBudget, HeaderMap, HeaderValue, IntoResponse, Json, ResolvedRecord, Response, RestRecord,
+    StatusCode, Value,
+};
+use std::fmt::Write as _;
 
 pub(super) const DEFAULT_PUBLIC_CACHE_MAX_AGE: u64 = 60;
 
@@ -20,8 +25,9 @@ pub(super) fn public_cache_max_age(state: &AppState, record_type: Option<&str>) 
     std::env::var("PUBLIC_CACHE_MAX_AGE")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .map(|secs| secs.min(MAX_PUBLIC_CACHE_MAX_AGE))
-        .unwrap_or(DEFAULT_PUBLIC_CACHE_MAX_AGE)
+        .map_or(DEFAULT_PUBLIC_CACHE_MAX_AGE, |secs| {
+            secs.min(MAX_PUBLIC_CACHE_MAX_AGE)
+        })
 }
 
 pub(super) fn public_cache_control(state: &AppState, record_type: Option<&str>) -> HeaderValue {
@@ -48,7 +54,7 @@ pub(super) fn strip_weak_etag(tag: &str) -> &str {
 pub(super) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     let target = strip_weak_etag(etag);
     headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
-        value.to_str().ok().is_some_and(|raw| {
+        value.to_str().is_ok_and(|raw| {
             raw.split(',').any(|candidate| {
                 let c = candidate.trim();
                 c == "*" || strip_weak_etag(c) == target
@@ -94,9 +100,8 @@ pub(super) async fn public_record_response(
             (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
         };
         let (parts, body) = response.into_parts();
-        let bytes = match axum::body::to_bytes(body, usize::MAX).await {
-            Ok(bytes) => bytes,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         let etag = body_etag(&bytes);
         if if_none_match_matches(headers, &etag) {
@@ -157,14 +162,14 @@ pub(super) fn with_cache_headers(
     response
 }
 
-/// A strong ETag: SHA-256 of the exact bytes sent.
+/// A strong `ETag`: SHA-256 of the exact bytes sent.
 pub(super) fn body_etag(body: &[u8]) -> String {
     let digest = <sha2::Sha256 as sha2::Digest>::digest(body);
     format!(
         "\"{}\"",
-        digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
+        digest.iter().fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
     )
 }

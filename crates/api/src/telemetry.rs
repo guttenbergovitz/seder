@@ -407,9 +407,7 @@ fn is_safe_request_id(value: &str) -> bool {
 }
 
 fn env_non_empty(name: &str) -> bool {
-    env::var(name)
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty())
+    env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
 #[cfg(test)]

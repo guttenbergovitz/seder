@@ -14,6 +14,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 
 mod audit;
 mod cache;
@@ -28,18 +29,28 @@ mod schedule;
 mod search;
 mod translations;
 
-use audit::*;
-use cache::*;
-use expand::*;
-use forms::*;
-use lifecycle::*;
-use manifest::*;
-use preview::*;
-use records::*;
-use review::*;
-use schedule::*;
-use search::*;
-use translations::*;
+use audit::list_audit_events;
+use cache::{
+    body_etag, if_none_match_matches, not_modified_response, public_cache_control,
+    public_record_response, with_cache_headers,
+};
+use expand::{expand_rest_record, expand_rest_records_batch, expand_specs_for, ExpandBudget};
+use forms::{get_form_definition, submit_form};
+use lifecycle::{
+    delete_content, list_revisions, publish_content, restore_revision, unpublish_content,
+};
+use manifest::{get_json_schema, get_manifest};
+use preview::{create_preview_token, get_signed_preview};
+use records::{
+    create_content, get_content, get_content_by_slug, get_singleton, list_content, update_content,
+    RestRecord, UpdatePayload,
+};
+use review::{approve_review, reject_review, request_review};
+use schedule::{get_schedule, set_schedule};
+use search::{search_published, suggest_published};
+use translations::{
+    delete_translation, publish_translation, save_translation, unpublish_translation,
+};
 
 pub fn router() -> Router {
     Router::new()
@@ -162,7 +173,7 @@ pub(crate) async fn problem_json_errors(
         text
     };
     let mut converted = problem(status, title, detail, None);
-    for (name, value) in parts.headers.iter() {
+    for (name, value) in &parts.headers {
         if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
             converted.headers_mut().append(name.clone(), value.clone());
         }
@@ -204,10 +215,10 @@ pub(super) fn idempotency_hash(bytes: &[u8]) -> String {
     let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes);
     format!(
         "sha256:{}",
-        digest
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
+        digest.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
     )
 }
 

@@ -23,6 +23,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 pub(super) const TRASH_PATH: &str = "/admin/settings/trash";
 const PAGE_SIZE: usize = 50;
@@ -34,6 +35,7 @@ pub(super) struct TrashForm {
     confirm: Option<String>,
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn page(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -90,8 +92,7 @@ pub(super) async fn page(
                 .await
                 .ok()
                 .flatten()
-                .map(|user| user.username)
-                .unwrap_or_else(|| user_id.clone()),
+                .map_or_else(|| user_id.clone(), |user| user.username),
             None => String::from("—"),
         };
         let mut actions = String::new();
@@ -118,14 +119,13 @@ pub(super) async fn page(
                 &action(ButtonVariant::Danger, "Delete permanently", Some(Icon::Trash), true, "", ""),
             ));
         }
-        rows.push_str(&format!(
-            "<tr><td><strong>{title}</strong><div>{kind}</div></td><td class='ui-table__cell--mono'>{deleted}</td><td>{by}</td><td>{actions}</td></tr>",
+        let _ = write!(rows, "<tr><td><strong>{title}</strong><div>{kind}</div></td><td class='ui-table__cell--mono'>{deleted}</td><td>{by}</td><td>{actions}</td></tr>",
             title = escape_html(&record_label(&record.data, &record.id)),
             kind = badge(&record.record_type, BadgeTone::Neutral),
             deleted = escape_html(&display_timestamp(&item.deleted_at)),
             by = escape_html(&deleted_by),
             actions = actions,
-        ));
+        );
     }
 
     let mut content = String::from(
@@ -168,9 +168,8 @@ pub(super) async fn page(
         } else {
             String::from("<span class='button button-secondary' aria-disabled='true'>Next</span>")
         };
-        content.push_str(&format!(
-            "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {page}</span>{next}</nav>"
-        ));
+        let _ = write!(content, "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {page}</span>{next}</nav>"
+        );
     }
     content.push_str("</section></div>");
 
@@ -310,8 +309,7 @@ fn record_label(data: &Value, id: &str) -> String {
         .find_map(|key| data.get(*key).and_then(Value::as_str))
         .map(str::trim)
         .filter(|label| !label.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| id.to_owned())
+        .map_or_else(|| id.to_owned(), str::to_owned)
 }
 
 #[cfg(test)]

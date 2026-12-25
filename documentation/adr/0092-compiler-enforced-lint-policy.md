@@ -93,3 +93,12 @@ Option C.
   packages (`package = "..."`).
 - Documentation and pedantic debt stays visible through `task lint:ratchet` and beads.
 - `cargo deny` is a local check until `seder-ykn.13` lands.
+
+## Amendment (2026-12-25): ratchet complete
+
+`schema`, `storage`, `application` and `api` are at zero for `missing_docs` and
+`clippy::pedantic` on production code. Both lints are enforced by a crate-level `deny` in each
+crate root rather than by `[workspace.lints]`: the shared table would also cover test code, which
+the ratchet never measured. `storage`, `application` and `api` use
+`cfg_attr(not(test), deny(...))`; `schema` denies both in all builds. This supersedes the
+"moves into `[workspace.lints]`" rule in the decision above for these two lints.

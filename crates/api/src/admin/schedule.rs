@@ -173,6 +173,7 @@ pub(super) fn badge(schedule: &Schedule) -> String {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) fn render(
     panel: &mut String,
     id: &str,

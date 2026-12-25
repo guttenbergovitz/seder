@@ -1,7 +1,10 @@
-//! OpenID Connect sign-in routes (ADR 0084).
+//! `OpenID` Connect sign-in routes (ADR 0084).
 
 use super::session::LoginRateLimiter;
-use super::*;
+use super::{
+    auth, header, internal_error, render_login, session_cookie, AppState, Deserialize, Extension,
+    HeaderMap, HeaderValue, Html, IntoResponse, Query, Redirect, Response, StatusCode,
+};
 use crate::oidc::{OidcConfig, OidcError, VerifiedIdentity};
 use std::error::Error;
 use storage::User;
@@ -211,6 +214,7 @@ mod tests {
     use storage::prelude::*;
     use storage::sqlite::SqliteRepository;
     use storage::Repository;
+    use storage::Role;
 
     fn config(auto_provision: bool) -> OidcConfig {
         OidcConfig {

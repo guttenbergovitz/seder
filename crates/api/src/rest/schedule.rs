@@ -1,6 +1,10 @@
 //! Publication schedule for a draft: read and set or clear (ADR 0085, Seder schedule API).
 
-use super::*;
+use super::{
+    authenticate_type_policy, forbidden_ownership_response, json, map_app_error, problem, Action,
+    AppState, ApplicationError, Deserialize, Extension, HeaderMap, IntoResponse, Json, Path,
+    Response, StatusCode, Value,
+};
 
 #[derive(Deserialize)]
 pub(super) struct SchedulePayload {
@@ -19,8 +23,7 @@ pub(super) struct SchedulePayload {
 fn now_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
+        .map_or_default(|duration| duration.as_secs().cast_signed())
 }
 
 fn timestamp(time: Option<i64>) -> Value {
@@ -39,6 +42,7 @@ fn schedule_json(publication: &application::Publication) -> Value {
     })
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
 fn deadline(value: Option<String>) -> Result<Option<i64>, Box<Response>> {
     match value
         .as_deref()

@@ -1,6 +1,6 @@
 //! Bounded relation and media expansion for `?expand=`.
 
-use super::*;
+use super::{AppState, HeaderValue, ResolvedRecord, Response, RestRecord, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -33,7 +33,7 @@ pub(super) fn parse_expand_param(raw: Option<&str>) -> Result<Vec<ExpandSpec>, S
         }
         specs.push(ExpandSpec {
             field: parts[0].to_string(),
-            nested: parts.get(1).map(|part| part.to_string()),
+            nested: parts.get(1).map(std::string::ToString::to_string),
         });
     }
     if specs.len() > MAX_EXPAND_SPECS {
@@ -133,6 +133,7 @@ impl ExpandBudget {
     }
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
 pub(super) fn expanded_record_to_value(record: RestRecord, is_media: bool) -> Value {
     let mut val = serde_json::to_value(&record).unwrap_or(Value::Null);
     if is_media {
@@ -161,6 +162,7 @@ pub(super) async fn expand_rest_record(
 /// Expands `?expand=` across a whole page of REST records in a constant number of storage
 /// queries (at most one batch per expansion depth, `seder-4os.5`), preserving `ExpandBudget`
 /// truncation and cycle protection.
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn expand_rest_records_batch(
     state: &AppState,
     records: &mut [RestRecord],
@@ -466,6 +468,7 @@ fn hydrate_nested(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{http::StatusCode, response::IntoResponse};
 
     #[test]
     fn expand_grammar_refuses_depth_three_and_empty_parts() {

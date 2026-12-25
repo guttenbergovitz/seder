@@ -19,6 +19,7 @@ use axum::{
     Extension,
 };
 use serde::Deserialize;
+use std::fmt::Write as _;
 
 pub(super) const ACCOUNT_PATH: &str = "/admin/account";
 pub(super) const USERS_PATH: &str = "/admin/settings/users";
@@ -126,10 +127,9 @@ fn require_admin(session: &AuthenticatedSession) -> Option<Response> {
 
 fn role_tone(role: &Role) -> BadgeTone {
     match role {
-        Role::Admin => BadgeTone::Accent,
+        Role::Admin | Role::Custom(_) => BadgeTone::Accent,
         Role::Editor => BadgeTone::Success,
         Role::Viewer => BadgeTone::Neutral,
-        Role::Custom(_) => BadgeTone::Accent,
     }
 }
 
@@ -164,13 +164,12 @@ fn render_role_radio_cards(
         } else {
             candidate.description.as_str()
         };
-        html.push_str(&format!(
-            "<label class='ui-radio-card'><input type='radio' name='{}' value='{}'{checked}><span class='ui-radio-card__body'><span class='ui-radio-card__title'>{}</span><span class='ui-radio-card__desc'>{}</span></span></label>",
+        let _ = write!(html, "<label class='ui-radio-card'><input type='radio' name='{}' value='{}'{checked}><span class='ui-radio-card__body'><span class='ui-radio-card__title'>{}</span><span class='ui-radio-card__desc'>{}</span></span></label>",
             escape_html(name),
             escape_html(&candidate.slug),
             escape_html(&candidate.name),
             escape_html(description),
-        ));
+        );
     }
     html.push_str("</fieldset>");
     html
@@ -350,6 +349,7 @@ pub(super) async fn revoke_own_token(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn render_account_page(
     state: &AppState,
     session: &AuthenticatedSession,
@@ -465,19 +465,19 @@ pub(super) async fn render_account_page(
             } else {
                 String::from("<span class='field-note'>Revoked</span>")
             };
-            token_rows.push_str(&format!(
-                "<tr><td><strong>{tname}</strong></td><td>{status_cell}</td><td class='ui-table__cell--mono'>{}</td><td class='ui-table__cell--actions'>{action_cell}</td></tr>",
+            let _ = write!(token_rows, "<tr><td><strong>{tname}</strong></td><td>{status_cell}</td><td class='ui-table__cell--mono'>{}</td><td class='ui-table__cell--actions'>{action_cell}</td></tr>",
                 escape_html(&display_timestamp(&token.created_at)),
-            ));
+            );
         }
-        tokens_body.push_str(&format!(
+        let _ = write!(
+            tokens_body,
             "<div class='ui-box ui-box--flush'>{}</div>",
             data_table(
                 "ui-table",
                 &["Label", "Status", "Created", "Action"],
                 &token_rows,
             )
-        ));
+        );
     }
     tokens_body.push_str("</div>");
     content.push_str(&setting_section(
@@ -543,27 +543,24 @@ pub(super) async fn create(
     if form.password.len() < MIN_PASSWORD_LEN {
         errors.push("Password must be at least 8 characters long.");
     }
-    let role = match Role::parse(&form.role) {
-        Some(role) => {
-            let exists = role.is_system()
-                || state
-                    .service
-                    .get_role(role.as_str())
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some();
-            if exists {
-                role
-            } else {
-                errors.push("Choose an existing workspace role.");
-                Role::Viewer
-            }
-        }
-        None => {
-            errors.push("Choose a valid role.");
+    let role = if let Some(role) = Role::parse(&form.role) {
+        let exists = role.is_system()
+            || state
+                .service
+                .get_role(role.as_str())
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+        if exists {
+            role
+        } else {
+            errors.push("Choose an existing workspace role.");
             Role::Viewer
         }
+    } else {
+        errors.push("Choose a valid role.");
+        Role::Viewer
     };
     if !errors.is_empty() {
         return render_users_page(
@@ -797,6 +794,7 @@ pub(super) async fn revoke_token(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn render_users_page(
     state: &AppState,
     session: &AuthenticatedSession,
@@ -874,8 +872,7 @@ async fn render_users_page(
             badge("Disabled", BadgeTone::Danger)
         };
         let drawer_id = format!("manage-user-{id}");
-        rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{status_badge}</td><td class='ui-table__cell--actions'>{}</td></tr>",
+        let _ = write!(rows, "<tr><td>{}</td><td>{}</td><td>{status_badge}</td><td class='ui-table__cell--actions'>{}</td></tr>",
             identity(
                 &user.username,
                 &format!("Updated {}", display_timestamp(&user.updated_at)),
@@ -897,7 +894,7 @@ async fn render_users_page(
                 " button-small",
                 &format!(" data-open-dialog='{drawer_id}' aria-haspopup='dialog'"),
             ),
-        ));
+        );
 
         let checked = if user.active { " checked" } else { "" };
         let drawer_body = format!(
@@ -943,10 +940,11 @@ async fn render_users_page(
     if users.is_empty() {
         content.push_str(&alert("", "No user accounts exist yet."));
     } else {
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             "<section class='ui-box ui-box--flush'>{}</section>",
             data_table("ui-table", &["User", "Role", "Status", "Action"], &rows)
-        ));
+        );
     }
     content.push_str("</div>");
 

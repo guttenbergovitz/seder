@@ -1,6 +1,10 @@
 //! Publish, unpublish, discard, duplicate, bulk actions and revision restore.
 
-use super::*;
+use super::{
+    actor_name, csrf_valid, editor_error_messages, editor_response, internal_error, media, Action,
+    AppState, ApplicationError, AuthenticatedSession, Extension, Form, IntoResponse, MutationForm,
+    Path, Redirect, Response, Role, StatusCode, Value, MEDIA_TYPE,
+};
 
 pub(super) async fn unpublish_record(
     Extension(state): Extension<AppState>,
@@ -95,6 +99,7 @@ pub(super) async fn discard_record(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn duplicate_record(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,

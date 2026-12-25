@@ -1,6 +1,9 @@
 //! Published search and suggestions.
 
-use super::*;
+use super::{
+    header, map_app_error, pagination_link_header, problem, public_cache_control, AppState,
+    Deserialize, Extension, IntoResponse, Json, Query, Response, Serialize, StatusCode,
+};
 
 #[derive(Deserialize)]
 pub(super) struct SearchQuery {
@@ -65,7 +68,10 @@ pub(super) async fn search_published(
             None,
         );
     }
-    let (limit, offset) = (limit as usize, offset as usize);
+    let (limit, offset) = (
+        usize::try_from(limit).unwrap_or(usize::MAX),
+        usize::try_from(offset).unwrap_or(usize::MAX),
+    );
     let record_type = query
         .record_type
         .as_deref()
@@ -120,7 +126,7 @@ pub(super) async fn suggest_published(
     Extension(state): Extension<AppState>,
     Query(query): Query<SearchQuery>,
 ) -> Response {
-    let limit = query.limit.unwrap_or(8).clamp(1, 20) as usize;
+    let limit = usize::try_from(query.limit.unwrap_or(8).clamp(1, 20)).unwrap_or(1);
     let record_type = query
         .record_type
         .as_deref()

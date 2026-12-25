@@ -2,7 +2,7 @@
 
 use std::{error::Error, fs, path::Path};
 
-pub const STARTER_SCHEMA: &str = r#"# Starter Seder content schema.
+pub const STARTER_SCHEMA: &str = r"# Starter Seder content schema.
 # Run `seder schema-plan` before applying breaking edits to existing data.
 
 locales:
@@ -104,9 +104,9 @@ singletons:
         type: text
         localized: true
         max_length: 200
-"#;
+";
 
-pub const STARTER_ENV_EXAMPLE: &str = r#"# Copy to .env (or export in your process manager) before starting Seder.
+pub const STARTER_ENV_EXAMPLE: &str = r"# Copy to .env (or export in your process manager) before starting Seder.
 HOST=127.0.0.1
 PORT=3000
 
@@ -124,9 +124,9 @@ COOKIE_SECURE=0
 # First-run administrator bootstrap (used only when the user store is empty).
 ADMIN_USERNAME=admin
 ADMIN_PASSWORD=change-this-password
-"#;
+";
 
-pub const STARTER_README: &str = r#"# Seder CMS starter project
+pub const STARTER_README: &str = r"# Seder CMS starter project
 
 This project was scaffolded with `seder init`. No Node.js or frontend build
 step is required to run Seder — admin assets are embedded in the binary.
@@ -155,7 +155,7 @@ seder
 - Recover administrator access: `RECOVERY_PASSWORD=... seder reset-admin <username>`
 - Back up `./data/seder.db` and `./data/media` together (`./data/media/cache`
   is rebuildable and can be excluded).
-"#;
+";
 
 /// Scaffolds a runnable self-hosted Seder project in `target_dir`.
 /// Refuses to overwrite any file it would write (schema, `.env.example`, README) unless

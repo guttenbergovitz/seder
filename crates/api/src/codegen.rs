@@ -1,10 +1,10 @@
-//! OpenAPI 3.1 specification and strict TypeScript type codegen from `Registry` (ADR 0082).
+//! `OpenAPI` 3.1 specification and strict TypeScript type codegen from `Registry` (ADR 0082).
 
 use schema::{BlockVariant, Field, FieldMap, JsonShape, RecordType, Registry};
 use serde_json::{json, Map, Value};
 use std::fmt::Write as _;
 
-/// Converts a snake_case or kebab-case identifier to PascalCase (e.g. `blog_posts` -> `BlogPosts`).
+/// Converts a `snake_case` or kebab-case identifier to `PascalCase` (e.g. `blog_posts` -> `BlogPosts`).
 fn pascal_case(raw: &str) -> String {
     let mut out = String::new();
     for segment in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -50,6 +50,7 @@ fn is_field_required(field: &Field) -> bool {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 fn field_to_openapi(field: &Field, registry: &Registry) -> Value {
     match field {
         Field::Text { max_length, .. }
@@ -200,7 +201,8 @@ fn record_type_data_openapi(def: &RecordType, registry: &Registry) -> Value {
     schema
 }
 
-/// Generates an OpenAPI 3.1.0 specification reflecting the active `Registry`.
+/// Generates an `OpenAPI` 3.1.0 specification reflecting the active `Registry`.
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub fn generate_openapi(registry: &Registry) -> Value {
     let mut schemas = Map::new();
     schemas.insert(
@@ -1276,6 +1278,7 @@ fn fields_to_ts_object(fields: &FieldMap, indent: usize) -> String {
 }
 
 /// Generates strict, zero-`any` TypeScript definitions from `Registry` (ADR 0082).
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub fn generate_typescript(registry: &Registry) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -1386,7 +1389,7 @@ pub fn generate_typescript(registry: &Registry) -> String {
 }
 
 /// Rewrites JSON Pointer `$ref` prefixes (e.g. `#/components/schemas/` -> `#/$defs/`) so
-/// OpenAPI 3.1 and standalone JSON Schema Draft 2020-12 share one schema generator.
+/// `OpenAPI` 3.1 and standalone JSON Schema Draft 2020-12 share one schema generator.
 fn rewrite_schema_refs(value: Value, from_prefix: &str, to_prefix: &str) -> Value {
     match value {
         Value::Object(map) => Value::Object(
@@ -1422,8 +1425,10 @@ pub fn generate_json_schema(registry: &Registry) -> Value {
         .get("components")
         .and_then(|c| c.get("schemas"))
         .cloned()
-        .map(|schemas| rewrite_schema_refs(schemas, "#/components/schemas/", "#/$defs/"))
-        .unwrap_or_else(|| Value::Object(Map::new()));
+        .map_or_else(
+            || Value::Object(Map::new()),
+            |schemas| rewrite_schema_refs(schemas, "#/components/schemas/", "#/$defs/"),
+        );
 
     let record_refs: Vec<Value> = registry
         .all_types()
@@ -1459,6 +1464,7 @@ pub fn generate_json_schema(registry: &Registry) -> Value {
 
 /// Generates a JSON Schema Draft 2020-12 describing Seder's `contenttypes.yaml` schema
 /// format for IDE autocompletion and offline CI validation (ADR 0095).
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub fn generate_config_schema() -> Value {
     let field_types = [
         "text",
@@ -1818,7 +1824,7 @@ pub fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send +
             "--schema" => {
                 idx += 1;
                 let path = args.get(idx).ok_or("--schema requires a file path")?;
-                schema_path = path.clone();
+                schema_path.clone_from(path);
             }
             "--force" => force = true,
             other => return Err(format!("unknown codegen option '{other}'").into()),

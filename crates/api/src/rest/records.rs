@@ -1,6 +1,18 @@
 //! Content listing, reads, creation and updates.
 
-use super::*;
+use super::{
+    authenticate_type_policy, body_etag, claim_idempotency, complete_idempotency,
+    expand_rest_record, expand_rest_records_batch, expand_specs_for, forbidden_fields_response,
+    forbidden_ownership_response, header, idempotency_hash, idempotency_scope,
+    if_none_match_matches, json, known_collection_or_taxonomy, map_app_error,
+    not_modified_response, pagination_link_header, parse_idempotency_key, problem,
+    public_cache_control, public_record_response, release_idempotency, replayed_json_response,
+    serialize_json_string, serialize_json_vec, with_cache_headers, Action, AppState, Deserialize,
+    Direction, ExpandBudget, Extension, HeaderMap, HeaderValue, IdempotencyGate, IntoResponse,
+    Json, Operator, Path, Predicate, PublishedQuery, Query, ResolvedRecord, Response, Serialize,
+    Sort, StatusCode, Value,
+};
+use std::fmt::Write as _;
 
 #[derive(Serialize)]
 pub(super) struct RestAlternate {
@@ -147,6 +159,7 @@ pub(super) struct UpdatePayload {
     pub(super) expected_revision: Option<i64>,
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn list_content(
     Extension(state): Extension<AppState>,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
@@ -251,8 +264,8 @@ pub(super) async fn list_content(
             None,
         );
     }
-    let limit = limit as usize;
-    let offset = offset as usize;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
     if query.draft {
         if query.filter.is_some()
             || query.predicates.is_some()
@@ -494,6 +507,7 @@ pub(super) async fn get_content_by_slug(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn get_content(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,
@@ -559,9 +573,8 @@ pub(super) async fn get_content(
                         false,
                     );
                     let (parts, body) = response.into_parts();
-                    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
-                        Ok(bytes) => bytes,
-                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     };
                     let etag = draft_etag(resolved.record.revision, &bytes);
                     if if_none_match_matches(&headers, &etag) {
@@ -640,6 +653,7 @@ pub(super) async fn get_content(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn get_singleton(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,
@@ -715,9 +729,8 @@ pub(super) async fn get_singleton(
                         false,
                     );
                     let (parts, body) = response.into_parts();
-                    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
-                        Ok(bytes) => bytes,
-                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     };
                     let etag = draft_etag(resolved.record.revision, &bytes);
                     if if_none_match_matches(&headers, &etag) {
@@ -795,6 +808,7 @@ pub(super) async fn get_singleton(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn create_content(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,
@@ -1043,6 +1057,7 @@ pub(super) async fn create_content(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn update_content(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,
@@ -1184,7 +1199,7 @@ fn draft_etag(revision: i64, body: &[u8]) -> String {
     let digest = <sha2::Sha256 as sha2::Digest>::digest(body);
     let mut prefix = String::with_capacity(16);
     for byte in &digest[..8] {
-        prefix.push_str(&format!("{byte:02x}"));
+        let _ = write!(prefix, "{byte:02x}");
     }
     format!("\"{revision}-{prefix}\"")
 }
@@ -1210,7 +1225,7 @@ fn private_not_modified(etag: &str) -> Response {
 }
 
 /// Reads `If-Match` for an optimistic-concurrency check. `*` asks for no revision check.
-/// Accepts either a quoted/bare revision (`"3"` or `3`) or a verbatim draft ETag emitted
+/// Accepts either a quoted/bare revision (`"3"` or `3`) or a verbatim draft `ETag` emitted
 /// by `GET ?draft=true` (`"3-<hex>"`). Any other value is refused with `400 Bad Request`.
 pub(super) fn parse_if_match(headers: &HeaderMap) -> Result<Option<i64>, Box<Response>> {
     let Some(value) = headers.get(header::IF_MATCH) else {

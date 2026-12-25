@@ -19,6 +19,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 #[derive(Deserialize)]
 pub(super) struct StatusForm {
@@ -47,6 +48,7 @@ fn may_manage_inbox(form: &schema::FormDefinition, role: &storage::Role) -> bool
     may_read_inbox(form, role) && role.can(Action::Update)
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn inbox_page(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -64,13 +66,17 @@ pub(super) async fn inbox_page(
         .map(|s| s.trim())
         .filter(|s| matches!(*s, "unread" | "read"))
         .unwrap_or("all");
-    let search_q = query.get("q").map(|s| s.trim()).unwrap_or_default();
+    let search_q = query.get("q").map_or_default(|s| s.trim());
     let search_lower = search_q.to_lowercase();
     let page: usize = query
         .get("page")
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|p| *p >= 1)
         .unwrap_or(1);
+    #[expect(
+        clippy::items_after_statements,
+        reason = "declared next to its only use"
+    )]
     const PAGE_SIZE: usize = 25;
 
     let (total, unread) = match state.service.count_form_submissions(&form_key).await {
@@ -139,10 +145,10 @@ pub(super) async fn inbox_page(
     let form_key_html = escape_html(&form_key);
     let csrf = escape_html(&session.csrf_token);
     let mailer = Mailer::from_env();
-    let mailer_status = mailer
-        .host_summary()
-        .map(|host| format!("SMTP ({host})"))
-        .unwrap_or_else(|| "Not configured".to_string());
+    let mailer_status = mailer.host_summary().map_or_else(
+        || "Not configured".to_string(),
+        |host| format!("SMTP ({host})"),
+    );
     let subtitle = form
         .description
         .as_deref()
@@ -178,8 +184,7 @@ pub(super) async fn inbox_page(
     };
 
     content.push_str("<section class='ui-box ui-box--flush'>");
-    content.push_str(&format!(
-        "<form method='get' action='/admin/forms/{form_key_html}' class='ui-filter-bar' role='search' aria-label='Filter submissions'>\
+    let _ = write!(content, "<form method='get' action='/admin/forms/{form_key_html}' class='ui-filter-bar' role='search' aria-label='Filter submissions'>\
         <input class='ui-input ui-filter-bar__search' type='search' name='q' value='{}' placeholder='Search submissions…' aria-label='Search submissions'>\
         <select class='ui-select ui-filter-bar__select' name='status' aria-label='Filter by status'>\
         <option value='all'{}>All statuses</option>\
@@ -191,7 +196,7 @@ pub(super) async fn inbox_page(
         selected("all"),
         selected("unread"),
         selected("read"),
-    ));
+    );
 
     let mut drawers = String::new();
     if filtered.is_empty() {
@@ -202,9 +207,10 @@ pub(super) async fn inbox_page(
         } else {
             String::from("No submissions match your current filters.")
         };
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             "<div class='ui-panel-body'><p class='field-note'>{msg}</p></div>"
-        ));
+        );
     } else {
         let can_manage = session.role.can(Action::Update);
         let mut rows = String::new();
@@ -217,8 +223,7 @@ pub(super) async fn inbox_page(
             } else {
                 badge("Read", BadgeTone::Neutral)
             };
-            rows.push_str(&format!(
-                "<tr><td><strong>{}</strong><br><small class='field-note'>{}</small></td><td>{status_badge}</td><td class='ui-table__cell--mono'>{}</td><td class='ui-table__cell--actions'>{}</td></tr>",
+            let _ = write!(rows, "<tr><td><strong>{}</strong><br><small class='field-note'>{}</small></td><td>{status_badge}</td><td class='ui-table__cell--mono'>{}</td><td class='ui-table__cell--actions'>{}</td></tr>",
                 escape_html(&summary_primary),
                 escape_html(&summary_secondary),
                 escape_html(&display_timestamp(&sub.submitted_at)),
@@ -230,20 +235,18 @@ pub(super) async fn inbox_page(
                     " button-small",
                     &format!(" data-open-dialog='{drawer_id}' aria-haspopup='dialog'"),
                 ),
-            ));
+            );
 
             let mut detail_fields = String::from("<dl class='publish-meta'>");
             if let Some(obj) = sub.data.as_object() {
                 for field_name in form.fields.keys() {
-                    let val = obj
-                        .get(field_name)
-                        .map(format_cell_value)
-                        .unwrap_or_default();
-                    detail_fields.push_str(&format!(
+                    let val = obj.get(field_name).map_or_default(format_cell_value);
+                    let _ = write!(
+                        detail_fields,
                         "<dt>{}</dt><dd>{}</dd>",
                         escape_html(field_name),
                         escape_html(&val),
-                    ));
+                    );
                 }
             }
             detail_fields.push_str("</dl>");
@@ -313,9 +316,8 @@ pub(super) async fn inbox_page(
                     "<span class='button button-secondary' aria-disabled='true'>Next</span>",
                 )
             };
-            content.push_str(&format!(
-                "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
-            ));
+            let _ = write!(content, "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
+            );
         }
     }
 
@@ -435,8 +437,7 @@ pub(super) async fn export_csv(
                 .data
                 .as_object()
                 .and_then(|obj| obj.get(*key))
-                .map(format_cell_value)
-                .unwrap_or_default();
+                .map_or_default(format_cell_value);
             csv.push_str(&csv_escape(&val));
         }
         csv.push('\n');
@@ -495,7 +496,7 @@ fn format_cell_value(value: &Value) -> String {
             .collect::<Vec<_>>()
             .join(", "),
         Value::Null => String::new(),
-        other => other.to_string(),
+        Value::Object(_) => value.to_string(),
     }
 }
 

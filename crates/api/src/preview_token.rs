@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::{
     env,
     time::{SystemTime, UNIX_EPOCH},
@@ -29,13 +30,13 @@ impl PreviewConfig {
         let secret = env::var("PREVIEW_SECRET")
             .ok()
             .filter(|value| !value.is_empty())
-            .map(String::into_bytes)
-            .unwrap_or_else(random_secret_bytes);
+            .map_or_else(random_secret_bytes, String::into_bytes);
         let ttl_seconds = env::var("PREVIEW_TTL_SECONDS")
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .map(|secs| secs.clamp(MIN_TTL_SECONDS, MAX_TTL_SECONDS))
-            .unwrap_or(DEFAULT_TTL_SECONDS);
+            .map_or(DEFAULT_TTL_SECONDS, |secs| {
+                secs.clamp(MIN_TTL_SECONDS, MAX_TTL_SECONDS)
+            });
         let url_template = env::var("PREVIEW_URL_TEMPLATE")
             .ok()
             .map(|value| value.trim().to_string())
@@ -157,8 +158,7 @@ pub struct PreviewClaims {
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 fn random_secret_bytes() -> Vec<u8> {
@@ -282,7 +282,7 @@ fn percent_encode(raw: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             out.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out

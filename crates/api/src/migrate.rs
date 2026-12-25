@@ -295,7 +295,7 @@ pub async fn run_migrations_with_heartbeat(
                 .into(),
         );
     }
-    let _heartbeat = spawn_migration_heartbeat(std::sync::Arc::clone(&repository), owner.clone());
+    let heartbeat = spawn_migration_heartbeat(std::sync::Arc::clone(&repository), owner.clone());
     let result = run_migrations_inner(
         repository.as_ref(),
         migrations,
@@ -307,7 +307,7 @@ pub async fn run_migrations_with_heartbeat(
         backup,
     )
     .await;
-    drop(_heartbeat);
+    drop(heartbeat);
     let release_result = repository.release_migration_lock(&owner).await;
     match (result, release_result) {
         (Ok(summary), Ok(())) => Ok(summary),
@@ -387,6 +387,7 @@ pub async fn run_migrations_checked(
     clippy::too_many_arguments,
     reason = "internal migration runner carries dry-run, lock-owner, acknowledge, and optional pre-apply backup"
 )]
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn run_migrations_inner(
     repository: &dyn Repository,
     migrations: &[LoadedMigration],
@@ -645,6 +646,7 @@ fn check_rename_typo(
 
 /// Checks every changed record and translation as the write path would see it: a translation
 /// is validated merged over its base record, as the localisation service does.
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 fn validate_staged(registry: &Registry, staged: &Staged) -> Result<(), Vec<String>> {
     if let Err(found) = schema::validate::validate_registry(registry) {
         return Err(found
@@ -799,6 +801,7 @@ fn validate_staged(registry: &Registry, staged: &Staged) -> Result<(), Vec<Strin
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 fn apply_operation(
     staged: &mut Staged,
     op: &MigrationOp,
@@ -1110,10 +1113,7 @@ impl Staged {
             records: Vec::new(),
             translations: Vec::new(),
             translations_by_record: HashMap::new(),
-            types: types
-                .iter()
-                .map(|record_type| record_type.to_string())
-                .collect(),
+            types: types.iter().map(std::string::ToString::to_string).collect(),
         };
         for record_type in types {
             // Page through the whole type: a single capped read would leave every record past the
@@ -1210,6 +1210,7 @@ impl Staged {
 
     /// The writes that make the staged state real. Records run before translations so storage
     /// bumps each touched record's revision once per migration and updates slug claims atomically.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     fn rewrites(&self, registry: &Registry) -> Vec<MigrationRewrite> {
         let mut rewrites = Vec::new();
         let record_by_id: HashMap<&str, &StagedRecord> = self
@@ -1235,20 +1236,16 @@ impl Staged {
             let published_claims = if record.trashed {
                 Vec::new()
             } else {
-                record
-                    .published
-                    .as_ref()
-                    .map(|published| {
-                        application::extract_slug_claims(
-                            registry,
-                            &record.record_type,
-                            published,
-                            storage::ClaimScope::Record,
-                            storage::ClaimSource::Published,
-                            record.locale.as_deref(),
-                        )
-                    })
-                    .unwrap_or_default()
+                record.published.as_ref().map_or_default(|published| {
+                    application::extract_slug_claims(
+                        registry,
+                        &record.record_type,
+                        published,
+                        storage::ClaimScope::Record,
+                        storage::ClaimSource::Published,
+                        record.locale.as_deref(),
+                    )
+                })
             };
             rewrites.push(MigrationRewrite::Record {
                 id: record.id.clone(),
@@ -1261,13 +1258,9 @@ impl Staged {
                     &record.record_type,
                     &record.draft,
                 ),
-                published_references: record
-                    .published
-                    .as_ref()
-                    .map(|published| {
-                        application::record_references(registry, &record.record_type, published)
-                    })
-                    .unwrap_or_default(),
+                published_references: record.published.as_ref().map_or_default(|published| {
+                    application::record_references(registry, &record.record_type, published)
+                }),
                 draft_claims,
                 published_claims,
             });
@@ -1290,7 +1283,7 @@ impl Staged {
                 translation
                     .published_data
                     .as_ref()
-                    .map(|published| {
+                    .map_or_default(|published| {
                         application::extract_slug_claims(
                             registry,
                             record_type,
@@ -1300,7 +1293,6 @@ impl Staged {
                             Some(&translation.locale),
                         )
                     })
-                    .unwrap_or_default()
             };
             rewrites.push(MigrationRewrite::Translation {
                 record_id: translation.record_id.clone(),
@@ -1530,6 +1522,10 @@ fn convert_in_object(
     Ok(true)
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "value is known to be in range"
+)]
 fn convert_value(value: &Value, target: ConvertTarget) -> Result<Value, String> {
     match target {
         ConvertTarget::Text => match value {

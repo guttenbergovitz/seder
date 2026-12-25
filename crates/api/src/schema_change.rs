@@ -233,8 +233,8 @@ pub async fn evaluate_reload(
     };
     Ok(Evaluation {
         decision,
-        definition,
         hash,
+        definition,
         forms,
         expected,
     })

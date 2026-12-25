@@ -1,6 +1,12 @@
 //! Typeahead, geocoding, embed and navigation lookups for editor fields.
 
-use super::*;
+use super::{
+    csrf_valid, escape_html, header, internal_error, record_data, Action, AppState,
+    ApplicationError, AuthenticatedSession, Deserialize, Extension, Form, Html, IntoResponse, Json,
+    Map, MutationForm, Path, PublicationStatus, Query, RecordType, Registry, Response, StatusCode,
+    Value,
+};
+use std::fmt::Write as _;
 
 #[derive(Deserialize)]
 pub(super) struct OptionsQuery {
@@ -192,7 +198,7 @@ pub(super) async fn navigation_records(
         } else {
             "No matching records."
         };
-        html.push_str(&format!("<p class='nav-record-empty'>{message}</p>"));
+        let _ = write!(html, "<p class='nav-record-empty'>{message}</p>");
     } else {
         for (record, label) in matching {
             let href = format!("/admin/records/{}/edit", record.id);
@@ -201,17 +207,15 @@ pub(super) async fn navigation_records(
                 Some(PublicationStatus::Changed) => ("changed", "Changed"),
                 Some(PublicationStatus::Draft) | None => ("draft", "Draft"),
             };
-            html.push_str(&format!(
-                "<a class='nav-record' href='{}'><span class='nav-record__title'>{}</span><span class='nav-record__meta'><span class='nav-record__status nav-record__status--{status_key}'>{status_label}</span><small>{}</small></span></a>",
+            let _ = write!(html, "<a class='nav-record' href='{}'><span class='nav-record__title'>{}</span><span class='nav-record__meta'><span class='nav-record__status nav-record__status--{status_key}'>{status_label}</span><small>{}</small></span></a>",
                 escape_html(&href),
                 escape_html(&label),
                 escape_html(&record.id[..record.id.len().min(8)]),
-            ));
+            );
         }
         if total > shown {
-            html.push_str(&format!(
-                "<p class='nav-record-more'>Showing {shown} of {total} — refine filter or open full table.</p>"
-            ));
+            let _ = write!(html, "<p class='nav-record-more'>Showing {shown} of {total} — refine filter or open full table.</p>"
+            );
         }
     }
     html.push_str("</div>");

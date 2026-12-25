@@ -1,7 +1,11 @@
 //! Webhook delivery history for administrators (ADR 0091). It shows status, attempts and
 //! the last error. Bodies, signatures and target URLs are never rendered.
 
-use super::*;
+use super::{
+    admin_page, escape_html, fields, internal_error, ui, AppState, AuthenticatedSession, Extension,
+    Html, IntoResponse, Response, StatusCode,
+};
+use std::fmt::Write as _;
 
 const HISTORY_LIMIT: i64 = 100;
 
@@ -21,8 +25,8 @@ pub(super) async fn delivery_history_page(
 
     let rows: String = deliveries
         .iter()
-        .map(|delivery| {
-            format!(
+        .fold(String::new(), |mut out, delivery| {
+let _ = write!(out,
                 "<tr><td>{time}</td><td>{webhook}</td><td>{event}</td><td>{status}</td><td>{attempts}</td><td>{error}</td></tr>",
                 time = fields::display_timestamp(&delivery.created_at.to_string()),
                 webhook = escape_html(&delivery.webhook),
@@ -33,9 +37,9 @@ pub(super) async fn delivery_history_page(
                     Some(error) => escape_html(&hide_urls(error)),
                     None => String::from("—"),
                 },
-            )
-        })
-        .collect();
+            );
+out
+});
 
     let mut content = String::from(
         "<div class='page-header'><div class='page-heading'><h1>Webhook deliveries</h1><p class='dashboard-subtitle'>Recent webhook and form-notification deliveries. A failed delivery is retried with backoff; the payload is not shown here.</p></div></div><div class='ui-stack u-gap-large'>",

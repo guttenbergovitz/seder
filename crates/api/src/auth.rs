@@ -22,8 +22,7 @@ pub const MIN_PASSWORD_LEN: usize = 8;
 pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs().cast_signed())
 }
 
 pub fn now_timestamp() -> String {

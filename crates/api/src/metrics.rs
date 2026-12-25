@@ -1,4 +1,4 @@
-//! Opt-in OpenMetrics / Prometheus metrics registry and HTTP endpoint (ADR 0096).
+//! Opt-in `OpenMetrics` / Prometheus metrics registry and HTTP endpoint (ADR 0096).
 //!
 //! Disabled by default so operational metrics are never exposed without explicit
 //! operator consent. Operators enable metrics either:
@@ -150,7 +150,7 @@ impl MetricsRegistry {
             let mut map = self
                 .requests_total
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *map.entry((method, route, status_class)).or_insert(0) += 1;
         }
         let secs = duration.as_secs_f64();
@@ -182,8 +182,9 @@ impl MetricsRegistry {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Renders all process, HTTP, and domain metrics in Prometheus / OpenMetrics
+    /// Renders all process, HTTP, and domain metrics in Prometheus / `OpenMetrics`
     /// text exposition format (`0.0.4`).
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub fn render_openmetrics(&self) -> String {
         let mut out = String::with_capacity(2048);
         let version = env!("CARGO_PKG_VERSION");
@@ -217,7 +218,7 @@ impl MetricsRegistry {
             let map = self
                 .requests_total
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.iter().map(|(&k, &v)| (k, v)).collect()
         };
         for ((method, route, status_class), count) in snapshot {
@@ -244,6 +245,7 @@ impl MetricsRegistry {
             out,
             "seder_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {inf_count}"
         );
+        #[expect(clippy::cast_precision_loss, reason = "approximate value for display")]
         let sum_secs = (self.duration_sum_micros.load(Ordering::Relaxed) as f64) / 1_000_000.0;
         let total_count = self.duration_count.load(Ordering::Relaxed);
         let _ = writeln!(out, "seder_http_request_duration_seconds_sum {sum_secs:.6}");
@@ -355,7 +357,7 @@ pub struct MetricsEndpointState {
     pub bearer_token: Option<String>,
 }
 
-/// Serves `GET /metrics` in Prometheus / OpenMetrics text format, enforcing
+/// Serves `GET /metrics` in Prometheus / `OpenMetrics` text format, enforcing
 /// `METRICS_BEARER_TOKEN` in constant time when configured.
 pub async fn metrics_handler(
     State(state): State<MetricsEndpointState>,

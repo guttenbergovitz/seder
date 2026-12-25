@@ -15,6 +15,7 @@ fn gql_error(code: &'static str, message: impl Into<String>) -> async_graphql::E
         .extend_with(|_, extensions| extensions.set("code", code))
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
 fn map_app_error(error: application::ApplicationError) -> async_graphql::Error {
     if let application::ApplicationError::Storage(inner) = &error {
         tracing::error!(error = %inner, "GraphQL storage error");
@@ -133,8 +134,8 @@ async fn run_search_page(
             locale.as_deref(),
             application::SearchScope::Published,
             prefix,
-            limit as usize,
-            offset as usize,
+            usize::try_from(limit).unwrap_or_default(),
+            usize::try_from(offset).unwrap_or_default(),
         )
         .await
         .map_err(map_app_error)?;
@@ -157,6 +158,7 @@ async fn run_search_page(
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn run_list_page(
     ctx: &Context<'_>,
     service: &ContentService,
@@ -235,7 +237,7 @@ async fn run_list_page(
         })
         .collect();
 
-    let limit_usize = limit as usize;
+    let limit_usize = usize::try_from(limit).unwrap_or_default();
     let query_limit = if fetch_extra_for_has_next {
         limit_usize + 1
     } else {
@@ -251,7 +253,7 @@ async fn run_list_page(
                 references_id: references_id.as_deref(),
                 sort,
                 limit: query_limit,
-                offset: offset as usize,
+                offset: usize::try_from(offset).unwrap_or_default(),
             },
         )
         .await
@@ -1291,14 +1293,14 @@ fn schedule_view(state: &application::Publication) -> PublicationSchedule {
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
+        .map_or_default(|duration| duration.as_secs().cast_signed())
 }
 
 fn schedule_timestamp(time: Option<i64>) -> Option<String> {
     time.and_then(|time| schema::value::rfc3339_from_unix(&time.to_string()))
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
 fn schedule_deadline(value: Option<String>) -> Result<Option<i64>> {
     match value
         .as_deref()
@@ -1330,6 +1332,10 @@ pub struct DocumentAlternate {
     pub is_default: bool,
 }
 
+#[expect(
+    clippy::option_option,
+    reason = "distinguishes not fetched from absent"
+)]
 #[derive(SimpleObject)]
 #[graphql(complex)]
 pub struct Document {

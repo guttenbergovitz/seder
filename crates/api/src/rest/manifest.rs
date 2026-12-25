@@ -1,8 +1,13 @@
 //! Standalone JSON Schema 2020-12 (`/api/v1/schema.json`) and incremental SSG
 //! content manifest (`/api/v1/manifest`) endpoints (ADR 0095).
 
-use super::*;
+use super::{
+    body_etag, header, if_none_match_matches, json, map_app_error, not_modified_response, problem,
+    public_cache_control, serialize_json_vec, with_cache_headers, AppState, Deserialize, Extension,
+    HeaderMap, HeaderValue, IntoResponse, Query, Response, Serialize, StatusCode, Value,
+};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +72,7 @@ pub(super) async fn get_json_schema(
 /// Serves a deterministic manifest of all published records with `schema_version`,
 /// per-record `content_hash`, `revision`, and outbound public `references` for
 /// incremental static site builds (Hugo, Zola, Astro) (ADR 0095).
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn get_manifest(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,
@@ -203,7 +209,7 @@ fn sha256_prefixed(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(7 + digest.len() * 2);
     out.push_str("sha256:");
     for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
+        let _ = write!(out, "{byte:02x}");
     }
     out
 }

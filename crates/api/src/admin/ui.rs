@@ -1,4 +1,5 @@
 use schema::Registry;
+use std::fmt::Write as _;
 
 #[derive(Clone, Copy)]
 pub enum Icon {
@@ -92,6 +93,7 @@ pub(super) async fn readable_types(
     readable
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub fn admin_page(
     registry: &Registry,
     role: &storage::Role,
@@ -105,15 +107,14 @@ pub fn admin_page(
         "<div class='admin-shell'><aside class='admin-sidebar'><div class='sidebar-header'><a class='brand' href='/admin/dashboard' data-tooltip='Seder · Overview'><span class='brand-mark'><svg viewBox='0 0 128 128' fill='currentColor' aria-hidden='true'><path fill-rule='evenodd' d='M19 18Q29 31 49 31H85C99 31 106 48 106 64C106 93 88 111 64 111C27 111 11 69 36 48C22 46 25 35 19 18ZM60 47H53C43 47 36 55 36 65C36 81 49 93 66 93C83 93 93 82 93 67C93 55 85 47 73 47V69L66.5 62.5 60 69Z'/></svg></span><span class='brand-text'><strong>Seder</strong><small>A little order.</small></span></a><button type='button' class='nav-pane__icon-btn sidebar-collapse-btn' data-sidebar-collapse aria-expanded='true' aria-label='Collapse sidebar' data-tooltip='Collapse sidebar'>{}</button></div><details class='admin-navigation' open><summary class='admin-navigation-toggle'>Menu</summary><nav aria-label='Administration'><p class='nav-label'>Workspace</p>",
         icon(Icon::ArrowLeft),
     );
-    body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/dashboard' data-tooltip='Overview'>{}<span>Overview</span></a>",
+    let _ = write!(body, "<a class='nav-link{}' href='/admin/dashboard' data-tooltip='Overview'>{}<span>Overview</span></a>",
         if active == Some("dashboard") {
             " active"
         } else {
             ""
         },
         icon(Icon::Layout)
-    ));
+    );
     let (library, content_types): (Vec<_>, Vec<_>) = registry
         .collections
         .iter()
@@ -139,18 +140,16 @@ pub fn admin_page(
         let group_active = definitions
             .iter()
             .any(|(key, _)| active == Some(key.as_str()));
-        body.push_str(&format!(
-            "<details class='nav-group' data-nav-group='{}'{} open><summary>{}<span>{}</span>{}</summary><div class='nav-group-items'>",
+        let _ = write!(body, "<details class='nav-group' data-nav-group='{}'{} open><summary>{}<span>{}</span>{}</summary><div class='nav-group-items'>",
             heading.to_lowercase(),
             if group_active { " data-nav-active" } else { "" },
             icon(Icon::Folder),
             heading,
             icon(Icon::ChevronRight),
-        ));
+        );
         for (key, definition) in definitions {
             let escaped_name = escape_html(&definition.name);
-            body.push_str(&format!(
-                "<a class='nav-link{}' href='/admin/{}' data-tooltip='{}'{}{}>{}<span>{}</span>{}</a>",
+            let _ = write!(body, "<a class='nav-link{}' href='/admin/{}' data-tooltip='{}'{}{}>{}<span>{}</span>{}</a>",
                 if active == Some(key.as_str()) {
                     " active"
                 } else {
@@ -171,7 +170,7 @@ pub fn admin_page(
                 icon(item_icon),
                 escaped_name,
                 icon(Icon::ChevronRight)
-            ));
+            );
         }
         body.push_str("</div></details>");
     }
@@ -181,12 +180,11 @@ pub fn admin_page(
         .any(|form| super::forms_inbox::may_read_inbox(form, role))
     {
         let forms_active = active.is_some_and(|key| key.starts_with("/forms/"));
-        body.push_str(&format!(
-            "<details class='nav-group' data-nav-group='forms'{} open><summary>{}<span>Forms</span>{}</summary><div class='nav-group-items'>",
+        let _ = write!(body, "<details class='nav-group' data-nav-group='forms'{} open><summary>{}<span>Forms</span>{}</summary><div class='nav-group-items'>",
             if forms_active { " data-nav-active" } else { "" },
             icon(Icon::Inbox),
             icon(Icon::ChevronRight),
-        ));
+        );
         for (key, form) in registry
             .forms
             .iter()
@@ -195,8 +193,7 @@ pub fn admin_page(
             let expected = format!("/forms/{key}");
             let is_active = active == Some(expected.as_str());
             let escaped_name = escape_html(&form.name);
-            body.push_str(&format!(
-                "<a class='nav-link{}' href='/admin/forms/{}' data-tooltip='{}'{}>{}<span>{}</span>{}</a>",
+            let _ = write!(body, "<a class='nav-link{}' href='/admin/forms/{}' data-tooltip='{}'{}>{}<span>{}</span>{}</a>",
                 if is_active { " active" } else { "" },
                 escape_html(key),
                 escaped_name,
@@ -208,7 +205,7 @@ pub fn admin_page(
                 icon(Icon::Inbox),
                 escaped_name,
                 icon(Icon::ChevronRight),
-            ));
+            );
         }
         body.push_str("</div></details>");
     }
@@ -221,14 +218,12 @@ pub fn admin_page(
         || active == Some("/settings/mcp")
         || active == Some("/settings/ai")
         || active.is_some_and(|key| registry.singletons.contains_key(key));
-    body.push_str(&format!(
-        "<details class='nav-group' data-nav-group='settings'{} open><summary>{}<span>Settings</span>{}</summary><div class='nav-group-items'>",
+    let _ = write!(body, "<details class='nav-group' data-nav-group='settings'{} open><summary>{}<span>Settings</span>{}</summary><div class='nav-group-items'>",
         if settings_active { " data-nav-active" } else { "" },
         icon(Icon::Sliders),
         icon(Icon::ChevronRight),
-    ));
-    body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/settings/users' data-tooltip='Users &amp; access'{}>{}<span>Users &amp; access</span>{}</a>",
+    );
+    let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/users' data-tooltip='Users &amp; access'{}>{}<span>Users &amp; access</span>{}</a>",
         if active == Some("/settings/users") {
             " active"
         } else {
@@ -241,9 +236,8 @@ pub fn admin_page(
         },
         icon(Icon::User),
         icon(Icon::ChevronRight),
-    ));
-    body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/settings/roles' data-tooltip='Roles &amp; permissions'{}>{}<span>Roles &amp; permissions</span>{}</a>",
+    );
+    let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/roles' data-tooltip='Roles &amp; permissions'{}>{}<span>Roles &amp; permissions</span>{}</a>",
         if active == Some("/settings/roles") {
             " active"
         } else {
@@ -256,9 +250,8 @@ pub fn admin_page(
         },
         icon(Icon::Key),
         icon(Icon::ChevronRight),
-    ));
-    body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/settings/audit' data-tooltip='Audit log'{}>{}<span>Audit log</span>{}</a>",
+    );
+    let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/audit' data-tooltip='Audit log'{}>{}<span>Audit log</span>{}</a>",
         if active == Some("/settings/audit") {
             " active"
         } else {
@@ -271,9 +264,8 @@ pub fn admin_page(
         },
         icon(Icon::Eye),
         icon(Icon::ChevronRight),
-    ));
-    body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/settings/webhooks' data-tooltip='Webhook deliveries'{}>{}<span>Webhook deliveries</span>{}</a>",
+    );
+    let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/webhooks' data-tooltip='Webhook deliveries'{}>{}<span>Webhook deliveries</span>{}</a>",
         if active == Some("/settings/webhooks") {
             " active"
         } else {
@@ -286,9 +278,8 @@ pub fn admin_page(
         },
         icon(Icon::Eye),
         icon(Icon::ChevronRight),
-    ));
-    body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/settings/trash' data-tooltip='Trash'{}>{}<span>Trash</span>{}</a>",
+    );
+    let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/trash' data-tooltip='Trash'{}>{}<span>Trash</span>{}</a>",
         if active == Some("/settings/trash") {
             " active"
         } else {
@@ -301,9 +292,8 @@ pub fn admin_page(
         },
         icon(Icon::Trash),
         icon(Icon::ChevronRight),
-    ));
-    body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/settings/mcp' data-tooltip='Agent access (MCP)'{}>{}<span>Agent access (MCP)</span>{}</a>",
+    );
+    let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/mcp' data-tooltip='Agent access (MCP)'{}>{}<span>Agent access (MCP)</span>{}</a>",
         if active == Some("/settings/mcp") {
             " active"
         } else {
@@ -316,9 +306,8 @@ pub fn admin_page(
         },
         icon(Icon::Code),
         icon(Icon::ChevronRight),
-    ));
-    body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/settings/ai' data-tooltip='AI assistant'{}>{}<span>AI assistant</span>{}</a>",
+    );
+    let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/ai' data-tooltip='AI assistant'{}>{}<span>AI assistant</span>{}</a>",
         if active == Some("/settings/ai") {
             " active"
         } else {
@@ -331,9 +320,8 @@ pub fn admin_page(
         },
         icon(Icon::Edit),
         icon(Icon::ChevronRight),
-    ));
-    body.push_str(&format!(
-        "<a class='nav-link{}' href='/admin/settings/schema' data-tooltip='Content schema'{}>{}<span>Content schema</span>{}</a>",
+    );
+    let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/schema' data-tooltip='Content schema'{}>{}<span>Content schema</span>{}</a>",
         if active == Some("/settings/schema") {
             " active"
         } else {
@@ -346,11 +334,10 @@ pub fn admin_page(
         },
         icon(Icon::Sliders),
         icon(Icon::ChevronRight),
-    ));
+    );
     for (key, definition) in &registry.singletons {
         let escaped_name = escape_html(&definition.name);
-        body.push_str(&format!(
-            "<a class='nav-link{}' href='/admin/settings/content/{}' data-tooltip='{}'{}>{}<span>{}</span>{}</a>",
+        let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/content/{}' data-tooltip='{}'{}>{}<span>{}</span>{}</a>",
             if active == Some(key.as_str()) {
                 " active"
             } else {
@@ -366,10 +353,9 @@ pub fn admin_page(
             icon(Icon::File),
             escaped_name,
             icon(Icon::ChevronRight)
-        ));
+        );
     }
-    body.push_str(&format!(
-        "</div></details></nav></details><div class='sidebar-footer'><a class='nav-link{}' href='/admin/account' data-tooltip='My account'{}>{}<span>My account</span>{}</a>",
+    let _ = write!(body, "</div></details></nav></details><div class='sidebar-footer'><a class='nav-link{}' href='/admin/account' data-tooltip='My account'{}>{}<span>My account</span>{}</a>",
         if active == Some("/account") {
             " active"
         } else {
@@ -382,9 +368,8 @@ pub fn admin_page(
         },
         icon(Icon::User),
         icon(Icon::ChevronRight),
-    ));
-    body.push_str(&format!(
-        "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button class='sign-out' type='submit' data-tooltip='Sign out'>{}<span>Sign out</span></button></form></div><div class='pane-resizer' data-resize-target='sidebar' role='separator' aria-orientation='vertical' aria-label='Resize sidebar' title='Drag to resize · double-click to reset' tabindex='0'></div></aside><section class='nav-layer nav-pane' data-nav-layer='records' hidden aria-label='Records'><header class='nav-pane__header'><button type='button' class='nav-pane__icon-btn' data-nav-back aria-label='Close records pane' title='Close records pane'>{}</button><div class='nav-pane__heading'><strong data-nav-layer-title></strong><span class='nav-pane__count' data-nav-layer-count></span></div><div class='nav-pane__actions'><a class='nav-pane__icon-btn' data-nav-new href='#' aria-label='New record' title='New record'>{}</a><button type='button' class='nav-pane__icon-btn' data-nav-pane-collapse aria-label='Collapse records pane' title='Collapse records pane'>{}</button></div></header><div class='nav-pane__search'><input type='search' class='ui-input nav-pane__filter' data-nav-search placeholder='Filter records…' aria-label='Filter records' autocomplete='off'></div><div class='nav-pane__body' data-nav-records></div><footer class='nav-pane__footer'><a class='nav-pane__all-link' data-nav-all href='#'>Open full table →</a></footer><div class='pane-resizer' data-resize-target='nav-pane' role='separator' aria-orientation='vertical' aria-label='Resize records pane' title='Drag to resize · double-click to reset' tabindex='0'></div></section><div class='admin-workspace'><header class='admin-topbar'><a class='mobile-brand' href='/admin/dashboard'>Seder</a><button type='button' class='button button-secondary nav-pane-restore' data-nav-pane-expand hidden aria-label='Show records pane'>{}<span data-nav-pane-expand-label>Records</span></button><span class='topbar-note'>A quiet place for thoughtful content.</span><button type='button' class='button button-secondary ui-command-trigger' data-command-open aria-label='Quick search'><span>Search…</span><kbd class='ui-kbd'>⌘K</kbd></button>{}</header><main class='admin-main'>{}</main></div></div>{}",
+    );
+    let _ = write!(body, "<form method='post' action='/admin/logout'><input type='hidden' name='csrf_token' value='{}'><button class='sign-out' type='submit' data-tooltip='Sign out'>{}<span>Sign out</span></button></form></div><div class='pane-resizer' data-resize-target='sidebar' role='separator' aria-orientation='vertical' aria-label='Resize sidebar' title='Drag to resize · double-click to reset' tabindex='0'></div></aside><section class='nav-layer nav-pane' data-nav-layer='records' hidden aria-label='Records'><header class='nav-pane__header'><button type='button' class='nav-pane__icon-btn' data-nav-back aria-label='Close records pane' title='Close records pane'>{}</button><div class='nav-pane__heading'><strong data-nav-layer-title></strong><span class='nav-pane__count' data-nav-layer-count></span></div><div class='nav-pane__actions'><a class='nav-pane__icon-btn' data-nav-new href='#' aria-label='New record' title='New record'>{}</a><button type='button' class='nav-pane__icon-btn' data-nav-pane-collapse aria-label='Collapse records pane' title='Collapse records pane'>{}</button></div></header><div class='nav-pane__search'><input type='search' class='ui-input nav-pane__filter' data-nav-search placeholder='Filter records…' aria-label='Filter records' autocomplete='off'></div><div class='nav-pane__body' data-nav-records></div><footer class='nav-pane__footer'><a class='nav-pane__all-link' data-nav-all href='#'>Open full table →</a></footer><div class='pane-resizer' data-resize-target='nav-pane' role='separator' aria-orientation='vertical' aria-label='Resize records pane' title='Drag to resize · double-click to reset' tabindex='0'></div></section><div class='admin-workspace'><header class='admin-topbar'><a class='mobile-brand' href='/admin/dashboard'>Seder</a><button type='button' class='button button-secondary nav-pane-restore' data-nav-pane-expand hidden aria-label='Show records pane'>{}<span data-nav-pane-expand-label>Records</span></button><span class='topbar-note'>A quiet place for thoughtful content.</span><button type='button' class='button button-secondary ui-command-trigger' data-command-open aria-label='Quick search'><span>Search…</span><kbd class='ui-kbd'>⌘K</kbd></button>{}</header><main class='admin-main'>{}</main></div></div>{}",
         escape_html(csrf_token),
         icon(Icon::LogOut),
         icon(Icon::ArrowLeft),
@@ -394,7 +379,7 @@ pub fn admin_page(
         theme_toggle(),
         content,
         command_palette_dialog(),
-    ));
+    );
     document(title, &body)
 }
 
@@ -431,6 +416,7 @@ pub fn button(
 }
 
 /// Link styled as a button, for navigation that needs no form or CSRF token.
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
 pub fn link_button(variant: ButtonVariant, label: &str, href: &str) -> String {
     let variant = match variant {
         ButtonVariant::Primary => "primary",
@@ -456,6 +442,7 @@ pub(super) fn form_action(variant: ButtonVariant, label: &str, intent: &str) -> 
 }
 
 /// Additional classes and attributes are trusted markup supplied by the caller.
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
 pub fn action(
     variant: ButtonVariant,
     label: &str,
@@ -470,7 +457,7 @@ pub fn action(
         ButtonVariant::Danger => "danger",
     };
     let kind = if submit { "submit" } else { "button" };
-    let symbol = symbol.map(icon).unwrap_or_default();
+    let symbol = symbol.map_or_default(icon);
     let label = escape_html(label);
     format!(
         "<button class='button button-{variant}{classes}' type='{kind}'{attributes}>{symbol}<span>{label}</span></button>"
@@ -568,9 +555,7 @@ pub fn panel_start(id: &str, title: &str, metadata: Option<&str>) -> String {
 }
 
 fn panel_header(id: &str, title: &str, metadata: Option<&str>) -> String {
-    let metadata = metadata
-        .map(|value| format!("<span>{}</span>", escape_html(value)))
-        .unwrap_or_default();
+    let metadata = metadata.map_or_default(|value| format!("<span>{}</span>", escape_html(value)));
     format!(
         "<div class='panel-header'><h2 id='{}'>{}</h2>{metadata}</div>",
         escape_html(id),
@@ -585,6 +570,7 @@ pub enum BadgeTone {
     Danger,
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
 pub fn badge(label: &str, tone: BadgeTone) -> String {
     let modifier = match tone {
         BadgeTone::Neutral => "",
@@ -607,10 +593,10 @@ pub fn alert(classes: &str, message: &str) -> String {
 }
 
 pub fn validation_alert(errors: &[&str]) -> String {
-    let items = errors
-        .iter()
-        .map(|error| format!("<li>{}</li>", escape_html(error)))
-        .collect::<String>();
+    let items = errors.iter().fold(String::new(), |mut out, error| {
+        let _ = write!(out, "<li>{}</li>", escape_html(error));
+        out
+    });
     format!(
         "<div class='alert' role='alert'>{}<div><h2>Please correct these errors</h2><ul>{items}</ul></div></div>",
         icon(Icon::Alert)
@@ -635,9 +621,8 @@ pub fn drawer(
     attributes: &str,
     body: &str,
 ) -> String {
-    let subtitle = subtitle
-        .map(|text| format!("<p class='field-note'>{}</p>", escape_html(text)))
-        .unwrap_or_default();
+    let subtitle =
+        subtitle.map_or_default(|text| format!("<p class='field-note'>{}</p>", escape_html(text)));
     let close = icon_action(Icon::Close, "Close", "", " data-close-dialog");
     let content = format!(
         "<div class='ui-drawer__header'><div><h2 id='{}'>{}</h2>{subtitle}</div>{close}</div><div class='ui-drawer__body'>{body}</div>",
@@ -655,10 +640,10 @@ pub fn drawer(
 
 /// Renders a data table with trusted header and row cell markup.
 pub fn data_table(class: &str, headers: &[&str], rows: &str) -> String {
-    let head = headers
-        .iter()
-        .map(|header| format!("<th scope='col'>{header}</th>"))
-        .collect::<String>();
+    let head = headers.iter().fold(String::new(), |mut out, header| {
+        let _ = write!(out, "<th scope='col'>{header}</th>");
+        out
+    });
     let table = format!(
         "<table class='{class}'><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>"
     );
@@ -676,14 +661,13 @@ pub fn stat_grid(aria_label: &str, items: &[(&str, String, Option<&str>)]) -> St
         escape_html(aria_label)
     );
     for (label, value, note) in items {
-        let note_html = note
-            .map(|text| format!("<span class='ui-stat__note'>{}</span>", escape_html(text)))
-            .unwrap_or_default();
-        html.push_str(&format!(
-            "<div class='ui-stat'><span class='ui-stat__label'>{}</span><strong class='ui-stat__value'>{}</strong>{note_html}</div>",
+        let note_html = note.map_or_default(|text| {
+            format!("<span class='ui-stat__note'>{}</span>", escape_html(text))
+        });
+        let _ = write!(html, "<div class='ui-stat'><span class='ui-stat__label'>{}</span><strong class='ui-stat__value'>{}</strong>{note_html}</div>",
             escape_html(label),
             escape_html(value),
-        ));
+        );
     }
     html.push_str("</section>");
     html
@@ -694,8 +678,7 @@ pub fn identity(name: &str, meta: &str, badges: &str, small: bool) -> String {
     let initial = name
         .chars()
         .find(|ch| ch.is_alphanumeric())
-        .map(|ch| ch.to_uppercase().to_string())
-        .unwrap_or_else(|| String::from("?"));
+        .map_or_else(|| String::from("?"), |ch| ch.to_uppercase().to_string());
     let avatar_class = if small {
         "avatar avatar--small"
     } else {
@@ -795,14 +778,12 @@ fn json_node(
     open_depth: usize,
 ) {
     use serde_json::Value;
-    let key = key
-        .map(|key| {
-            format!(
-                "<span class='json-key'>{}</span><span class='json-punct'>: </span>",
-                escape_html(&Value::from(key).to_string())
-            )
-        })
-        .unwrap_or_default();
+    let key = key.map_or_default(|key| {
+        format!(
+            "<span class='json-key'>{}</span><span class='json-punct'>: </span>",
+            escape_html(&Value::from(key).to_string())
+        )
+    });
     let comma = if last {
         ""
     } else {
@@ -839,17 +820,17 @@ fn json_node(
                 Value::Null => "json-null",
                 _ => "json-punct",
             };
-            html.push_str(&format!(
+            let _ = write!(
+                html,
                 "<div class='json-line'>{key}<span class='{class}'>{}</span>{comma}</div>",
                 escape_html(&value.to_string())
-            ));
+            );
             return;
         }
     };
-    html.push_str(&format!(
-        "<details class='json-node'{}><summary>{key}<span class='json-punct'>{open}</span><span class='json-folded'> <span class='json-count'>{count}</span> <span class='json-punct'>{close}</span>{comma}</span></summary><div class='json-children'>",
+    let _ = write!(html, "<details class='json-node'{}><summary>{key}<span class='json-punct'>{open}</span><span class='json-folded'> <span class='json-count'>{count}</span> <span class='json-punct'>{close}</span>{comma}</span></summary><div class='json-children'>",
         if depth < open_depth { " open" } else { "" }
-    ));
+    );
     let total = children.len();
     for (index, (child_key, child)) in children.into_iter().enumerate() {
         json_node(
@@ -861,7 +842,6 @@ fn json_node(
             open_depth,
         );
     }
-    html.push_str(&format!(
-        "</div><div class='json-line json-close'><span class='json-punct'>{close}</span>{comma}</div></details>"
-    ));
+    let _ = write!(html, "</div><div class='json-line json-close'><span class='json-punct'>{close}</span>{comma}</div></details>"
+    );
 }

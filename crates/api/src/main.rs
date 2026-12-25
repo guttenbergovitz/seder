@@ -1,3 +1,8 @@
+//! The `seder` binary: command line, HTTP server and delivery APIs.
+
+// Production code only: ADR 0092 excludes `cfg(test)` code from the ratchet.
+#![cfg_attr(not(test), deny(missing_docs, clippy::pedantic))]
+
 use application::{publication_clock, ContentService};
 use async_graphql::{EmptySubscription, Schema};
 use axum::{http::HeaderMap, response::Html, Extension};
@@ -11,6 +16,11 @@ mod client_ip;
 mod codegen;
 mod content_sync;
 mod cors;
+#[expect(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    reason = "async-graphql derives and resolvers require `async` signatures"
+)]
 mod graphql;
 mod init;
 mod limits;
@@ -30,6 +40,7 @@ mod totp;
 use admin::{AdminCredentials, AppState};
 use graphql::{AuthenticatedRole, MutationAccess, MutationRoot, QueryRoot};
 
+/// GraphQL schema served by the binary.
 pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
 /// Every subcommand `main` handles before starting the server. A word not listed here is
@@ -245,7 +256,6 @@ fn parse_single_username_arg(
         [flag] if flag.starts_with('-') => {
             Err(format!("unknown option '{flag}' for `seder {command}` (usage: {usage})").into())
         }
-        [] => Err(format!("usage: {usage}").into()),
         [_, extra, ..] => Err(format!(
             "unexpected argument '{extra}' for `seder {command}` (usage: {usage})"
         )
@@ -353,6 +363,7 @@ fn format_verify_report(report: &application::VerificationReport) -> String {
 }
 
 #[tokio::main]
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -478,7 +489,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
                 } else {
                     print!("{}", format_verify_report(&report));
                 }
-                std::process::exit(if report.is_ok() { 0 } else { 1 });
+                std::process::exit(i32::from(!report.is_ok()));
             }
             Err(error) => {
                 if json {
@@ -927,20 +938,21 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
                         tracing::error!(error = %error, "Session retention sweep failed");
                     }
                     if idempotency_retention_secs > 0 {
-                        let cutoff = now.saturating_sub(idempotency_retention_secs as i64);
+                        let cutoff = now.saturating_sub(idempotency_retention_secs.cast_signed());
                         if let Err(error) = service.purge_expired_idempotency_keys(cutoff).await {
                             tracing::error!(error = %error, "Idempotency key retention sweep failed");
                         }
                     }
                     if revoked_token_retention_days > 0 {
                         let cutoff =
-                            now.saturating_sub((revoked_token_retention_days as i64) * 86_400);
+                            now.saturating_sub(revoked_token_retention_days.cast_signed() * 86_400);
                         if let Err(error) = service.purge_revoked_api_tokens(cutoff).await {
                             tracing::error!(error = %error, "API token retention sweep failed");
                         }
                     }
                     if audit_retention_days > 0 {
-                        let cutoff = now.saturating_sub((audit_retention_days as i64) * 86_400);
+                        let cutoff =
+                            now.saturating_sub(audit_retention_days.cast_signed() * 86_400);
                         if let Err(error) = service.purge_audit_events(cutoff).await {
                             tracing::error!(error = %error, "Audit retention sweep failed");
                         }
@@ -1053,18 +1065,15 @@ async fn execute_graphql_with_timeout(
     schema: &AppSchema,
     request: async_graphql::Request,
 ) -> async_graphql::Response {
-    match tokio::time::timeout(graphql_timeout(), schema.execute(request)).await {
-        Ok(response) => response,
-        Err(_) => {
-            let mut err = async_graphql::ServerError::new(
-                "GraphQL query exceeded the server time budget.",
-                None,
-            );
-            let mut ext = async_graphql::ErrorExtensionValues::default();
-            ext.set("code", "REQUEST_TIMEOUT");
-            err.extensions = Some(ext);
-            async_graphql::Response::from_errors(vec![err])
-        }
+    if let Ok(response) = tokio::time::timeout(graphql_timeout(), schema.execute(request)).await {
+        response
+    } else {
+        let mut err =
+            async_graphql::ServerError::new("GraphQL query exceeded the server time budget.", None);
+        let mut ext = async_graphql::ErrorExtensionValues::default();
+        ext.set("code", "REQUEST_TIMEOUT");
+        err.extensions = Some(ext);
+        async_graphql::Response::from_errors(vec![err])
     }
 }
 
@@ -1133,9 +1142,8 @@ fn switch_from_env(name: &str, default: bool) -> Result<bool, Box<dyn Error + Se
 
 fn parse_switch(name: &str, value: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
+        "1" | "true" | "yes" | "on" | "" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
-        "" => Ok(true),
         other => {
             Err(format!("{name} must be on/off (1/0, true/false, yes/no): got '{other}'").into())
         }

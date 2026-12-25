@@ -11,6 +11,7 @@ use crate::admin::{
 };
 use schema::{BlockVariant, BlockVariants, Field, FieldMap, FieldOptions};
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 
 const DISABLED: Control = Control::new("Disabled", "disabled", &[]);
 const CHECKED: Control = Control::new("Checked", "checked", &[]);
@@ -324,10 +325,9 @@ fn field_feedback_markup() -> String {
             Some("This name appears on published articles."),
             errors.iter().copied(),
         );
-        markup.push_str(&format!(
-            "<div data-variant='{state}'{hidden}>{}<input id='{id}' type='text' value='{value}'{}>{}</div></div>",
+        let _ = write!(markup, "<div data-variant='{state}'{hidden}>{}<input id='{id}' type='text' value='{value}'{}>{}</div></div>",
             labelled_field(&id, "Display name", "", ""), feedback.attributes, feedback.markup,
-        ));
+        );
     }
     markup
 }
@@ -466,8 +466,7 @@ fn relation_markup() -> String {
     };
     let records = json!(["maritime-history", "architecture"]);
     let mut markup = format!(
-        "<datalist id='{}'><option value='maritime-history'>Maritime history</option><option value='architecture'>Architecture</option><option value='ecology'>Ecology</option></datalist>",
-        list_id
+        "<datalist id='{list_id}'><option value='maritime-history'>Maritime history</option><option value='architecture'>Architecture</option><option value='ecology'>Ecology</option></datalist>"
     );
     render_editor_field(&mut markup, "topics", &field, Some(&records), None, &[]);
     markup
@@ -530,12 +529,12 @@ fn publish_panel_markup() -> String {
         ("changed", PublicationStatus::Changed, Some("1797183061")),
     ]
     .into_iter()
-    .map(|(key, status, time)| {
+    .fold(String::new(), |mut out, (key, status, time)| {
         let time = time.map(str::to_string);
         let state = Publication {
             status,
             draft_revision: 1,
-            schedule: Default::default(),
+            schedule: application::Schedule::default(),
             first_published_at: time.clone(),
             last_published_at: time,
         };
@@ -552,12 +551,13 @@ fn publish_panel_markup() -> String {
             )
             .replace("id='publishing'", &format!("id='{key}-publishing'"))
             .replace("publishing-title", &format!("{key}-publishing-title"));
-        format!(
+        let _ = write!(
+            out,
             "<div data-variant='{key}'{}>{panel}{dialogs}</div>",
             if key == "draft" { "" } else { " hidden" },
-        )
+        );
+        out
     })
-    .collect()
 }
 
 fn color_tokens_markup() -> String {
@@ -586,9 +586,8 @@ fn color_tokens_markup() -> String {
     ];
     let mut html = String::from("<div class='palette'>");
     for (class, label, token) in swatches {
-        html.push_str(&format!(
-            "<div class='swatch'><div class='swatch__chip {class}'></div><div class='swatch__meta'><strong>{label}</strong><code>{token}</code></div></div>"
-        ));
+        let _ = write!(html, "<div class='swatch'><div class='swatch__chip {class}'></div><div class='swatch__meta'><strong>{label}</strong><code>{token}</code></div></div>"
+        );
     }
     html.push_str("</div>");
     html
@@ -609,9 +608,8 @@ fn typography_scale_markup() -> String {
     ];
     let mut html = String::from("<div class='type-scale'>");
     for (token, meta, class, sample) in steps {
-        html.push_str(&format!(
-            "<div class='type-scale__row'><div class='type-scale__meta'><code>{token}</code><span>{meta}</span></div><p class='type-scale__sample {class}'>{sample}</p></div>"
-        ));
+        let _ = write!(html, "<div class='type-scale__row'><div class='type-scale__meta'><code>{token}</code><span>{meta}</span></div><p class='type-scale__sample {class}'>{sample}</p></div>"
+        );
     }
     html.push_str("</div>");
     html
@@ -631,9 +629,8 @@ fn spacing_scale_markup() -> String {
     let mut html =
         String::from("<div class='ui-stack'><div class='ui-box'><div class='space-scale'>");
     for (token, size, bar) in steps {
-        html.push_str(&format!(
-            "<div class='space-scale__row'><code>{token}</code><span>{size}</span><div class='space-scale__bar {bar}'></div></div>"
-        ));
+        let _ = write!(html, "<div class='space-scale__row'><code>{token}</code><span>{size}</span><div class='space-scale__bar {bar}'></div></div>"
+        );
     }
     html.push_str("</div></div><div class='ui-cluster'><div class='ui-box'><code>--radius-control</code> (9px)</div><div class='ui-box ui-box--raised'><code>--radius-panel</code> (14px)</div></div></div>");
     html
@@ -670,10 +667,11 @@ fn all_icons_markup() -> String {
     ];
     let mut html = String::from("<div class='icon-gallery'>");
     for (name, symbol) in all {
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<div class='icon-tile'>{}<code>{name}</code></div>",
             icon(symbol),
-        ));
+        );
     }
     html.push_str("</div>");
     html

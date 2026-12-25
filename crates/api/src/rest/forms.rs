@@ -1,6 +1,9 @@
 //! Public form definitions and submissions.
 
-use super::*;
+use super::{
+    auth, map_app_error, problem, AppState, Deserialize, Extension, HeaderMap, IntoResponse, Json,
+    Path, Response, StatusCode, Value,
+};
 
 pub(super) async fn get_form_definition(
     Extension(state): Extension<AppState>,
@@ -52,6 +55,7 @@ pub(super) fn check_form_rate_limit(bucket_key: &str) -> bool {
     true
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn submit_form(
     Extension(state): Extension<AppState>,
     Path(form_key): Path<String>,

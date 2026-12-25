@@ -87,6 +87,7 @@ pub struct ImportSummary {
     pub records_pruned: usize,
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub async fn run_cli(
     service: &ContentService,
     registry: &Registry,
@@ -356,6 +357,7 @@ fn ensure_no_escaping_symlink(
 /// Exports all non-media content types into deterministic files under `dir`.
 /// Prevents filename collisions across locales/records, removes stale files from
 /// previous exports, and refuses symlinks escaping `dir`.
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub async fn export_dir(
     service: &ContentService,
     registry: &Registry,
@@ -387,6 +389,10 @@ pub async fn export_dir(
         records.sort_by(|a, b| a.id.cmp(&b.id));
 
         // First collect exportable items for this type so we can detect stem collisions upfront.
+        #[expect(
+            clippy::items_after_statements,
+            reason = "declared next to its only use"
+        )]
         struct PreparedExport {
             id: String,
             locale: Option<String>,
@@ -586,6 +592,7 @@ pub async fn import_dir(
 
 /// `prune` moves every live record that the bundle does not name to the trash. It is an
 /// explicit operator choice; the startup import never prunes.
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub async fn import_dir_with(
     service: &ContentService,
     registry: &Registry,
@@ -757,6 +764,10 @@ pub async fn import_dir_with(
     // refusal found during the write would leave earlier items behind. Relations to records
     // this import writes later are left out of validation, as the write leaves them out.
     let mut keep = std::collections::BTreeSet::new();
+    #[expect(
+        clippy::items_after_statements,
+        reason = "declared next to its only use"
+    )]
     struct ValidatedItem {
         item: CanonicalRecordFile,
         target: Option<String>,
@@ -1551,11 +1562,8 @@ impl GitMirrorConfig {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())?;
-        let flag = |key: &str| {
-            env::var(key)
-                .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
-                .unwrap_or(false)
-        };
+        let flag =
+            |key: &str| env::var(key).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
         let branch = env::var("GIT_BRANCH")
             .ok()
             .map(|v| v.trim().to_string())

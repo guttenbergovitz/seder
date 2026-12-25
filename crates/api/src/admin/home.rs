@@ -1,6 +1,11 @@
 //! Health probes, the welcome page and the dashboard.
 
-use super::*;
+use super::{
+    admin_page, badge, document, editable_taxonomies, escape_html, fields, header, icon,
+    internal_error, theme_toggle, ui, Action, AppState, AuthenticatedSession, BadgeTone, Extension,
+    HashMap, Html, Icon, IntoResponse, Json, PublicationStatus, Response, StatusCode, MEDIA_TYPE,
+};
+use std::fmt::Write as _;
 
 pub(super) async fn health() -> impl IntoResponse {
     (StatusCode::OK, "ok")
@@ -59,7 +64,7 @@ pub(super) async fn welcome_page(
         String::new()
     };
 
-    let stats = ui::stat_grid(
+    let instance_summary = ui::stat_grid(
         "Instance summary",
         &[
             ("Collections", collections_count.to_string(), None),
@@ -89,7 +94,7 @@ pub(super) async fn welcome_page(
                 {catalogue_link}\
               </div>\
             </section>\
-            {stats}\
+            {instance_summary}\
             <section class='ui-grid ui-grid--three' aria-label='API endpoints'>\
               <article class='ui-box ui-stack u-gap-small'>\
                 <div class='ui-cluster u-gap-small'>{}<h3>REST API</h3></div>\
@@ -125,6 +130,7 @@ pub(super) async fn welcome_page(
     Html(document("Welcome", &body))
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn dashboard(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -168,7 +174,7 @@ pub(super) async fn dashboard(
         .collection_dashboard_stats(&all_scope_keys, None)
         .await
     {
-        Ok(stats) => stats,
+        Ok(rows) => rows,
         Err(error) => return internal_error(error),
     };
     if !own_scope_keys.is_empty() {
@@ -177,7 +183,7 @@ pub(super) async fn dashboard(
             .collection_dashboard_stats(&own_scope_keys, Some(&session.user_id))
             .await
         {
-            Ok(stats) => stats,
+            Ok(rows) => rows,
             Err(error) => return internal_error(error),
         };
         stats_by_type.extend(own_stats);
@@ -277,12 +283,10 @@ pub(super) async fn dashboard(
                         .registry
                         .collections
                         .get(&rec.record_type)
-                        .map(|def| def.name.clone())
-                        .unwrap_or_else(|| rec.record_type.clone());
+                        .map_or_else(|| rec.record_type.clone(), |def| def.name.clone());
                     let status = pub_map
                         .get(&rec.id)
-                        .map(|p| p.status)
-                        .unwrap_or(PublicationStatus::Draft);
+                        .map_or(PublicationStatus::Draft, |p| p.status);
                     Some((policy.filter_read_record(rec), type_name, status))
                 })
                 .collect()
@@ -308,12 +312,13 @@ pub(super) async fn dashboard(
             .can_perform(primary.key, &session.role, Action::Create)
             .await
         {
-            content.push_str(&format!(
+            let _ = write!(
+                content,
                 "<a class='button button-primary' href='/admin/{}/new'>{}<span>New {}</span></a>",
                 escape_html(primary.key),
                 icon(Icon::Plus),
                 escape_html(primary.singular_name),
-            ));
+            );
         }
     }
     content.push_str("</div></div>");
@@ -337,11 +342,10 @@ pub(super) async fn dashboard(
             PublicationStatus::Changed => badge("Changed", BadgeTone::Accent),
             _ => badge("Draft", BadgeTone::Neutral),
         };
-        draft_rows.push_str(&format!(
-            "<li class='dashboard-entry-row'><a class='dashboard-entry-link' href='/admin/records/{id}/edit'><strong>{label}</strong><small>{}</small></a><div class='dashboard-entry-meta'>{status_badge}<span class='dashboard-time'>{}</span></div></li>",
+        let _ = write!(draft_rows, "<li class='dashboard-entry-row'><a class='dashboard-entry-link' href='/admin/records/{id}/edit'><strong>{label}</strong><small>{}</small></a><div class='dashboard-entry-meta'>{status_badge}<span class='dashboard-time'>{}</span></div></li>",
             escape_html(&type_name),
             escape_html(&fields::display_timestamp(&rec.updated_at)),
-        ));
+        );
     }
 
     let mut recent_rows = String::new();
@@ -353,11 +357,10 @@ pub(super) async fn dashboard(
             PublicationStatus::Changed => badge("Changed", BadgeTone::Accent),
             PublicationStatus::Draft => badge("Draft", BadgeTone::Neutral),
         };
-        recent_rows.push_str(&format!(
-            "<li class='dashboard-entry-row'><a class='dashboard-entry-link' href='/admin/records/{id}/edit'><strong>{label}</strong><small>{}</small></a><div class='dashboard-entry-meta'>{status_badge}<span class='dashboard-time'>{}</span></div></li>",
+        let _ = write!(recent_rows, "<li class='dashboard-entry-row'><a class='dashboard-entry-link' href='/admin/records/{id}/edit'><strong>{label}</strong><small>{}</small></a><div class='dashboard-entry-meta'>{status_badge}<span class='dashboard-time'>{}</span></div></li>",
             escape_html(&type_name),
             escape_html(&fields::display_timestamp(&rec.updated_at)),
-        ));
+        );
     }
 
     content.push_str("<div class='dashboard-workbench'><div class='dashboard-main ui-stack'>");
@@ -367,9 +370,10 @@ pub(super) async fn dashboard(
             "<p class='field-note'>All collection entries are published and up to date.</p>",
         );
     } else {
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             "<ul class='dashboard-entry-list'>{draft_rows}</ul>"
-        ));
+        );
     }
     content.push_str("</section>");
 
@@ -377,9 +381,10 @@ pub(super) async fn dashboard(
     if recent_rows.is_empty() {
         content.push_str("<p class='field-note'>No entries created yet.</p>");
     } else {
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             "<ul class='dashboard-entry-list'>{recent_rows}</ul>"
-        ));
+        );
     }
     content.push_str("</section></div>");
 
@@ -403,13 +408,12 @@ pub(super) async fn dashboard(
             } else {
                 String::new()
             };
-            content.push_str(&format!(
-                "<li class='dashboard-type-row'><a class='dashboard-type-row__link' href='/admin/{}'><strong>{}</strong><span class='dashboard-type-row__counts'>{} / {} published</span></a>{create_link}</li>",
+            let _ = write!(content, "<li class='dashboard-type-row'><a class='dashboard-type-row__link' href='/admin/{}'><strong>{}</strong><span class='dashboard-type-row__counts'>{} / {} published</span></a>{create_link}</li>",
                 escape_html(item.key),
                 escape_html(item.name),
                 item.published,
                 item.total,
-            ));
+            );
         }
         content.push_str("</ul></section>");
     }
@@ -433,12 +437,11 @@ pub(super) async fn dashboard(
             } else {
                 String::new()
             };
-            content.push_str(&format!(
-                "<li class='dashboard-type-row'><a class='dashboard-type-row__link' href='/admin/{}'><strong>{}</strong><span class='dashboard-type-row__counts'>{}</span></a>{create_link}</li>",
+            let _ = write!(content, "<li class='dashboard-type-row'><a class='dashboard-type-row__link' href='/admin/{}'><strong>{}</strong><span class='dashboard-type-row__counts'>{}</span></a>{create_link}</li>",
                 escape_html(key),
                 escape_html(&definition.name),
                 escape_html(&definition.singular_name),
-            ));
+            );
         }
         content.push_str("</ul></section>");
     }
@@ -451,17 +454,17 @@ pub(super) async fn dashboard(
             } else {
                 let mut audit_rows = String::new();
                 for event in &events {
-                    audit_rows.push_str(&format!(
-                        "<li class='dashboard-activity-row'><div class='dashboard-activity-row__top'><strong>{}</strong>{}</div><code class='dashboard-activity-row__resource'>{}/{}</code></li>",
+                    let _ = write!(audit_rows, "<li class='dashboard-activity-row'><div class='dashboard-activity-row__top'><strong>{}</strong>{}</div><code class='dashboard-activity-row__resource'>{}/{}</code></li>",
                         escape_html(&event.actor_username),
                         badge(&event.action, BadgeTone::Neutral),
                         escape_html(&event.resource_type),
                         escape_html(&event.resource_id[..event.resource_id.len().min(8)]),
-                    ));
+                    );
                 }
-                content.push_str(&format!(
+                let _ = write!(
+                    content,
                     "<ul class='dashboard-activity-list'>{audit_rows}</ul>"
-                ));
+                );
             }
         }
         content.push_str("</section>");

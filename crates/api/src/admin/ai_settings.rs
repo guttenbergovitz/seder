@@ -21,6 +21,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::fmt::Write as _;
 
 pub(super) const AI_SETTINGS_PATH: &str = "/admin/settings/ai";
 
@@ -212,6 +213,7 @@ pub(super) async fn generate_draft(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn render_page(
     state: &AppState,
     session: &AuthenticatedSession,
@@ -253,19 +255,20 @@ async fn render_page(
         AiProvider::Gemini,
     ]
     .iter()
-    .map(|provider| {
+    .fold(String::new(), |mut out, provider| {
         let selected = if *provider == settings.provider {
             " selected"
         } else {
             ""
         };
-        format!(
+        let _ = write!(
+            out,
             "<option value='{}'{selected}>{}</option>",
             provider.as_str(),
             escape_html(provider.label())
-        )
-    })
-    .collect::<String>();
+        );
+        out
+    });
 
     let disabled_attr = if locked_by_env { " disabled" } else { "" };
     let form_html = format!(

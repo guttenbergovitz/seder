@@ -1,7 +1,12 @@
 //! Audit log page.
 
-use super::*;
+use super::{
+    admin_page, escape_html, fields, internal_error, ui, AppState, AuthenticatedSession, Extension,
+    HashMap, Html, IntoResponse, Query, Response, StatusCode,
+};
+use std::fmt::Write as _;
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn audit_log_page(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -10,6 +15,10 @@ pub(super) async fn audit_log_page(
     if !session.role.can_manage_users() {
         return StatusCode::FORBIDDEN.into_response();
     }
+    #[expect(
+        clippy::items_after_statements,
+        reason = "declared next to its only use"
+    )]
     const AUDIT_WINDOW: usize = 500;
     let mut all_events = match state.service.list_audit_events(AUDIT_WINDOW + 1, 0).await {
         Ok(events) => events,
@@ -17,10 +26,10 @@ pub(super) async fn audit_log_page(
     };
     let audit_truncated = all_events.len() > AUDIT_WINDOW;
     all_events.truncate(AUDIT_WINDOW);
-    let search_q = query.get("q").map(|s| s.trim()).unwrap_or_default();
-    let actor_filter = query.get("actor").map(|s| s.trim()).unwrap_or_default();
-    let action_filter = query.get("action").map(|s| s.trim()).unwrap_or_default();
-    let type_filter = query.get("type").map(|s| s.trim()).unwrap_or_default();
+    let search_q = query.get("q").map_or_default(|s| s.trim());
+    let actor_filter = query.get("actor").map_or_default(|s| s.trim());
+    let action_filter = query.get("action").map_or_default(|s| s.trim());
+    let type_filter = query.get("type").map_or_default(|s| s.trim());
     let page: usize = query
         .get("page")
         .and_then(|s| s.parse::<usize>().ok())
@@ -66,6 +75,10 @@ pub(super) async fn audit_log_page(
         })
         .collect();
 
+    #[expect(
+        clippy::items_after_statements,
+        reason = "declared next to its only use"
+    )]
     const PAGE_SIZE: usize = 25;
     let total_matching = filtered.len();
     let total_pages = total_matching.div_ceil(PAGE_SIZE).max(1);
@@ -78,10 +91,10 @@ pub(super) async fn audit_log_page(
         .copied()
         .collect();
 
-    let latest_time = filtered
-        .first()
-        .map(|event| fields::display_timestamp(&event.timestamp))
-        .unwrap_or_else(|| String::from("—"));
+    let latest_time = filtered.first().map_or_else(
+        || String::from("—"),
+        |event| fields::display_timestamp(&event.timestamp),
+    );
 
     let mut content = String::from(
         "<div class='page-header'><div class='page-heading'><h1>Audit log</h1><p class='dashboard-subtitle'>Immutable trail of editorial publications, updates, restores, and administrative changes.</p></div></div><div class='ui-stack u-gap-large'>",
@@ -109,7 +122,7 @@ pub(super) async fn audit_log_page(
         for val in values {
             let sel = if val == current { " selected" } else { "" };
             let esc = escape_html(val);
-            out.push_str(&format!("<option value='{esc}'{sel}>{esc}</option>"));
+            let _ = write!(out, "<option value='{esc}'{sel}>{esc}</option>");
         }
         out
     };
@@ -120,8 +133,7 @@ pub(super) async fn audit_log_page(
     };
 
     content.push_str("<section class='ui-box ui-box--flush'>");
-    content.push_str(&format!(
-        "<form method='get' action='/admin/settings/audit' class='ui-filter-bar' role='search' aria-label='Filter audit events'>\
+    let _ = write!(content, "<form method='get' action='/admin/settings/audit' class='ui-filter-bar' role='search' aria-label='Filter audit events'>\
         <input class='ui-input ui-filter-bar__search' type='search' name='q' value='{}' placeholder='Search actor, action, or resource…' aria-label='Search audit events'>\
         <select class='ui-select ui-filter-bar__select' name='actor' aria-label='Filter by actor'>{}</select>\
         <select class='ui-select ui-filter-bar__select' name='action' aria-label='Filter by action'>{}</select>\
@@ -131,7 +143,7 @@ pub(super) async fn audit_log_page(
         build_options(&actors, actor_filter, "All actors"),
         build_options(&actions, action_filter, "All actions"),
         build_options(&resource_types, type_filter, "All types"),
-    ));
+    );
 
     if page_events.is_empty() {
         let msg = if all_events.is_empty() {
@@ -139,21 +151,21 @@ pub(super) async fn audit_log_page(
         } else {
             "No audit events match your current filters."
         };
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             "<div class='ui-panel-body'><p class='field-note'>{msg}</p></div>"
-        ));
+        );
     } else {
         let mut rows = String::new();
         for event in page_events {
             let time = fields::display_timestamp(&event.timestamp);
-            rows.push_str(&format!(
-                "<tr><td class='ui-table__cell--mono'>{}</td><td><strong>{}</strong></td><td>{}</td><td class='ui-table__cell--mono'><code>{}/{}</code></td></tr>",
+            let _ = write!(rows, "<tr><td class='ui-table__cell--mono'>{}</td><td><strong>{}</strong></td><td>{}</td><td class='ui-table__cell--mono'><code>{}/{}</code></td></tr>",
                 escape_html(&time),
                 escape_html(&event.actor_username),
                 ui::badge(&event.action, ui::BadgeTone::Neutral),
                 escape_html(&event.resource_type),
                 escape_html(&event.resource_id),
-            ));
+            );
         }
         content.push_str(&ui::data_table(
             "ui-table",
@@ -190,9 +202,8 @@ pub(super) async fn audit_log_page(
                     "<span class='button button-secondary' aria-disabled='true'>Next</span>",
                 )
             };
-            content.push_str(&format!(
-                "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
-            ));
+            let _ = write!(content, "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
+            );
         }
     }
     content.push_str("</section></div>");
