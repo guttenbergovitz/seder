@@ -1,6 +1,8 @@
 //! Construction, storage and media wiring for `ContentService`.
 
-use crate::*;
+use crate::{
+    ApplicationError, Arc, ContentService, MediaStore, Registry, Repository, StorageError,
+};
 
 impl ContentService {
     /// Queues the webhook deliveries for a lifecycle event. A failure to queue is
@@ -68,6 +70,7 @@ impl ContentService {
         });
     }
 
+    /// Creates a service over a schema registry and a repository.
     pub fn new(registry: Arc<Registry>, repository: Arc<dyn Repository>) -> Self {
         Self {
             registry,
@@ -89,6 +92,7 @@ impl ContentService {
     }
 
     /// Rebuilds the content service for a new registry over the same stores.
+    #[must_use]
     pub fn with_registry(&self, registry: Arc<Registry>) -> Self {
         Self {
             registry,
@@ -99,6 +103,7 @@ impl ContentService {
     }
 
     /// Enables uploads and original delivery from local storage.
+    #[must_use]
     pub fn with_media_store(mut self, store: MediaStore) -> Self {
         self.media = Some(store);
         self
@@ -109,6 +114,8 @@ impl ContentService {
         &self.repository
     }
 
+    /// The configured media store, if any.
+    #[must_use]
     pub fn media_store(&self) -> Option<&MediaStore> {
         self.media.as_ref()
     }

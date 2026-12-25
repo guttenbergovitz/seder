@@ -1,13 +1,23 @@
 //! Publication, unpublication, scheduling and discard.
 
-use crate::*;
+use crate::{
+    record_references, record_write_error, ApplicationError, AuditEvent, ContentService, HashMap,
+    Publication, PublicationStatus, PublishRecordCommand, Record, ScheduleChange, SearchScope,
+};
 
 impl ContentService {
+    /// # Errors
+    ///
+    /// Fails if the record is not publishable (schema, references or a missing approval), if it changed concurrently, or if the repository fails.
     pub async fn publish(&self, id: &str) -> Result<bool, ApplicationError> {
         self.publish_inner(id, None, None, None).await
     }
 
     /// Publishes the record and persists `audit` in the same storage transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not publishable (schema, references or a missing approval), if it changed concurrently, or if the repository fails.
     pub async fn publish_audited(
         &self,
         id: &str,
@@ -18,6 +28,10 @@ impl ContentService {
 
     /// Publishes the record and persists `audit` and optional `idempotency` completion
     /// in the same storage transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not publishable (schema, references or a missing approval), if it changed concurrently, or if the repository fails.
     pub async fn publish_audited_idempotent(
         &self,
         id: &str,
@@ -29,6 +43,10 @@ impl ContentService {
 
     /// Publishes the draft only if it is still at `expected_revision`. A client that
     /// read revision N and asks to publish N cannot publish text saved after that read.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not publishable (schema, references or a missing approval), if it changed concurrently, or if the repository fails.
     pub async fn publish_expected(
         &self,
         id: &str,
@@ -40,6 +58,10 @@ impl ContentService {
 
     /// Same as [`ContentService::publish_expected`], persisting `audit` in the same
     /// storage transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not publishable (schema, references or a missing approval), if it changed concurrently, or if the repository fails.
     pub async fn publish_expected_audited(
         &self,
         id: &str,
@@ -52,6 +74,10 @@ impl ContentService {
 
     /// Same as [`ContentService::publish_expected_audited`], also completing `idempotency`
     /// in the same storage transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not publishable (schema, references or a missing approval), if it changed concurrently, or if the repository fails.
     pub async fn publish_expected_audited_idempotent(
         &self,
         id: &str,
@@ -88,11 +114,18 @@ impl ContentService {
         Ok(true)
     }
 
+    /// # Errors
+    ///
+    /// Fails if the record is not publishable (schema, references or a missing approval), if it changed concurrently, or if the repository fails.
     pub async fn publish_snapshot(&self, record: &Record) -> Result<(), ApplicationError> {
         self.publish_snapshot_inner(record, None, None).await
     }
 
     /// Publishes `record` and persists `audit` in the same storage transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not publishable (schema, references or a missing approval), if it changed concurrently, or if the repository fails.
     pub async fn publish_snapshot_audited(
         &self,
         record: &Record,
@@ -156,12 +189,19 @@ impl ContentService {
     /// Withdraws the record from the public API and keeps its draft.
     // ponytail: published hosts that embed an unpublished component omit it;
     // a guard like ADR 0040's deletion check is the upgrade if that matters.
+    /// # Errors
+    ///
+    /// Fails if the record changed concurrently, cannot be withdrawn, or the repository fails.
     pub async fn unpublish(&self, id: &str) -> Result<bool, ApplicationError> {
         self.unpublish_inner(id, None, None).await
     }
 
     /// Same as [`ContentService::unpublish`], persisting `audit` in the same storage
     /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record changed concurrently, cannot be withdrawn, or the repository fails.
     pub async fn unpublish_audited(
         &self,
         id: &str,
@@ -172,6 +212,10 @@ impl ContentService {
 
     /// Same as [`ContentService::unpublish_audited`], also completing `idempotency` in the
     /// same storage transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record changed concurrently, cannot be withdrawn, or the repository fails.
     pub async fn unpublish_audited_idempotent(
         &self,
         id: &str,
@@ -219,6 +263,10 @@ impl ContentService {
     }
 
     /// Restores the draft to the published revision.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record cannot be discarded to its published snapshot or the repository fails.
     pub async fn discard_changes(&self, id: &str) -> Result<bool, ApplicationError> {
         let Some(published) = self.public_record(id).await? else {
             return Ok(false);
@@ -238,6 +286,9 @@ impl ContentService {
         Ok(discarded)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn publication(
         &self,
         ids: &[String],
@@ -248,6 +299,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Fails if the times are invalid, the record does not exist, is not publishable, changed concurrently or the repository fails.
     pub async fn change_schedule(
         &self,
         id: &str,
@@ -369,6 +423,10 @@ impl ContentService {
         Ok((references, Some(claims)))
     }
 
+    /// # Errors
+    ///
+    /// Fails if the due actions cannot be read or one fails for a reason other than being refused.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub async fn apply_due_schedules(&self, now: i64) -> Result<(), ApplicationError> {
         const BATCH: i64 = 50;
         let mut first_transient_error: Option<ApplicationError> = None;
@@ -378,7 +436,7 @@ impl ContentService {
                 .due_publications(now, BATCH)
                 .await
                 .map_err(ApplicationError::Storage)?;
-            let full = due.len() == BATCH as usize;
+            let full = usize::try_from(BATCH).is_ok_and(|batch| due.len() == batch);
             let mut progressed = 0usize;
             for action in due {
                 let prepared = if action.expires {

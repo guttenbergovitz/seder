@@ -4,6 +4,12 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
+## [Unreleased]
+
+### Changed
+
+- Enforced `missing_docs` and `clippy::pedantic` on production code in the `storage` and `application` crates (ADR 0092, `seder-ykn.7` to `seder-ykn.10`). No intended behaviour change.
+
 ## [0.57.1] - 2026-12-24
 
 ### Changed

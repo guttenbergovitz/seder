@@ -13,30 +13,45 @@ use storage::{PublicationStatus, Record, RecordTranslation};
 /// A published locale variant of a record, used for canonical URLs and `hreflang`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocaleAlternate {
+    /// Locale code.
     pub locale: String,
+    /// Slug of the record in this locale.
     pub slug: Option<String>,
+    /// Whether this is the default locale.
     pub is_default: bool,
 }
 
 /// Editorial translation completeness and publication state for one locale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocaleCompleteness {
+    /// Locale code.
     pub locale: String,
+    /// Whether this is the default locale.
     pub is_default: bool,
+    /// Whether any translation exists for the locale.
     pub has_translation: bool,
+    /// Publication state of the translation.
     pub publication_status: PublicationStatus,
+    /// Number of localisable fields with a translation.
     pub translated_fields: usize,
+    /// Number of localisable fields in the type.
     pub total_localisable_fields: usize,
+    /// Names of localisable fields still untranslated.
     pub missing_fields: Vec<String>,
 }
 
 impl ContentService {
     /// Returns the instance locale configuration, if any.
+    #[must_use]
     pub fn locales(&self) -> Option<&LocalesConfig> {
         self.registry.locales.as_ref()
     }
 
     /// Validates an optional locale query parameter against `registry.locales`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplicationError::InvalidQuery`] if the requested locale is not configured.
     pub fn resolve_locale_param(
         &self,
         requested: Option<&str>,
@@ -58,6 +73,10 @@ impl ContentService {
     }
 
     /// Resolves a draft record view for `requested_locale` under its type policy.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the requested locale is unknown or the repository fails.
     pub async fn preview_record_view_localized(
         &self,
         id: &str,
@@ -73,6 +92,10 @@ impl ContentService {
     /// Resolves a published record view for `requested_locale` under its type policy.
     /// Hidden fields are removed at this boundary, so every public surface gets the
     /// same stripped result.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the requested locale is unknown or the repository fails.
     pub async fn public_record_view_localized(
         &self,
         id: &str,
@@ -87,6 +110,10 @@ impl ContentService {
     /// Batch-resolves published localized views for every ID in `ids` in a constant number of
     /// storage queries (`read_batch`, `read_published_batch`, `list_translations_batch`, and
     /// `publication`), avoiding N+1 resolution on pages and `?expand=` lists (`seder-4os.5`).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the requested locale is unknown or the repository fails.
     pub async fn public_record_views_localized_batch(
         &self,
         ids: &[String],
@@ -179,6 +206,10 @@ impl ContentService {
 
     /// Batch-resolves draft localized views for every ID in `ids` in a constant number of
     /// storage queries (`seder-4os.5`).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the requested locale is unknown or the repository fails.
     pub async fn preview_record_views_localized_batch(
         &self,
         ids: &[String],
@@ -238,7 +269,7 @@ impl ContentService {
             if let Some(resolved) = self.resolve_draft_record_in_memory(
                 record,
                 requested_locale,
-                translations,
+                &translations,
                 publication,
             ) {
                 out.insert(id, resolved);
@@ -247,6 +278,7 @@ impl ContentService {
         Ok(out)
     }
 
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     fn resolve_public_record_in_memory(
         &self,
         base_draft: Record,
@@ -260,9 +292,7 @@ impl ContentService {
             let published = published_base?;
             return Some(self.resolve_with_publication(published, publication));
         };
-        let target_locale = requested_locale
-            .map(str::to_owned)
-            .unwrap_or_else(|| locales.default.clone());
+        let target_locale = requested_locale.map_or_else(|| locales.default.clone(), str::to_owned);
         let policy = definition.localisation_policy();
         match policy.mode {
             LocalisationMode::Shared => {
@@ -324,8 +354,10 @@ impl ContentService {
                 let resolved_locale = candidates
                     .iter()
                     .find(|candidate| field_locales.values().any(|loc| loc == **candidate))
-                    .map(|candidate| (*candidate).to_owned())
-                    .unwrap_or_else(|| locales.default.clone());
+                    .map_or_else(
+                        || locales.default.clone(),
+                        |candidate| (*candidate).to_owned(),
+                    );
                 record.data = Value::Object(merged);
                 record.locale = Some(resolved_locale.clone());
                 let mut resolved = self.resolve_with_publication(record, publication);
@@ -333,7 +365,7 @@ impl ContentService {
                 resolved.resolved_locale = Some(resolved_locale);
                 resolved.field_locales = field_locales;
                 resolved.alternates =
-                    self.compute_alternates(definition, locales, &base_obj, true, &translations);
+                    Self::compute_alternates(definition, locales, &base_obj, true, &translations);
                 Some(resolved)
             }
             LocalisationMode::Document => {
@@ -348,7 +380,7 @@ impl ContentService {
                     .and_then(|r| r.data.as_object())
                     .cloned()
                     .unwrap_or_default();
-                let alternates = self.compute_alternates(
+                let alternates = Self::compute_alternates(
                     definition,
                     locales,
                     &base_published_obj,
@@ -372,7 +404,7 @@ impl ContentService {
                             let mut edition = base_draft;
                             edition.data = pub_data.clone();
                             edition.locale = Some(resolved_loc.clone());
-                            edition.updated_at = translation.updated_at.clone();
+                            edition.updated_at.clone_from(&translation.updated_at);
                             edition.revision = translation
                                 .published_revision
                                 .unwrap_or(translation.revision);
@@ -389,11 +421,12 @@ impl ContentService {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     fn resolve_draft_record_in_memory(
         &self,
         mut record: Record,
         requested_locale: Option<&str>,
-        translations: Vec<RecordTranslation>,
+        translations: &[RecordTranslation],
         publication: Option<&storage::Publication>,
     ) -> Option<ResolvedRecord> {
         let Some(locales) = self.registry.locales.as_ref() else {
@@ -403,9 +436,7 @@ impl ContentService {
             return Some(self.resolve_with_publication(record, publication));
         };
         let policy = definition.localisation_policy();
-        let target_locale = requested_locale
-            .map(str::to_owned)
-            .unwrap_or_else(|| locales.default.clone());
+        let target_locale = requested_locale.map_or_else(|| locales.default.clone(), str::to_owned);
         if policy.mode == LocalisationMode::Shared {
             let mut resolved = self.resolve_with_publication(record, publication);
             resolved.requested_locale = Some(target_locale);
@@ -461,8 +492,10 @@ impl ContentService {
                 let resolved_locale = candidates
                     .iter()
                     .find(|candidate| field_locales.values().any(|loc| loc == **candidate))
-                    .map(|candidate| (*candidate).to_owned())
-                    .unwrap_or_else(|| locales.default.clone());
+                    .map_or_else(
+                        || locales.default.clone(),
+                        |candidate| (*candidate).to_owned(),
+                    );
                 record.data = Value::Object(merged);
                 record.locale = Some(resolved_locale.clone());
                 let mut resolved = self.resolve_with_publication(record, publication);
@@ -470,7 +503,7 @@ impl ContentService {
                 resolved.resolved_locale = Some(resolved_locale);
                 resolved.field_locales = field_locales;
                 resolved.alternates =
-                    self.compute_alternates(definition, locales, &base_obj, true, &translations);
+                    Self::compute_alternates(definition, locales, &base_obj, true, translations);
                 Some(resolved)
             }
             LocalisationMode::Document => {
@@ -481,12 +514,12 @@ impl ContentService {
                         let mut resolved = self.resolve_with_publication(record, publication);
                         resolved.requested_locale = Some(target_locale);
                         resolved.resolved_locale = Some(locales.default.clone());
-                        resolved.alternates = self.compute_alternates(
+                        resolved.alternates = Self::compute_alternates(
                             definition,
                             locales,
                             &base_obj,
                             false,
-                            &translations,
+                            translations,
                         );
                         return Some(resolved);
                     }
@@ -495,16 +528,16 @@ impl ContentService {
                         let base_obj = record.data.as_object().cloned().unwrap_or_default();
                         record.data = translation.data.clone();
                         record.locale = Some(resolved_loc.clone());
-                        record.updated_at = translation.updated_at.clone();
+                        record.updated_at.clone_from(&translation.updated_at);
                         let mut resolved = self.resolve_with_publication(record, publication);
                         resolved.requested_locale = Some(target_locale);
                         resolved.resolved_locale = Some(resolved_loc);
-                        resolved.alternates = self.compute_alternates(
+                        resolved.alternates = Self::compute_alternates(
                             definition,
                             locales,
                             &base_obj,
                             false,
-                            &translations,
+                            translations,
                         );
                         return Some(resolved);
                     }
@@ -569,6 +602,10 @@ impl ContentService {
     /// Resolves a published singleton view for `requested_locale`.
     /// The published singleton as anonymous readers see it: fields listed in
     /// `permissions.hidden_from_public` are removed, including derived values.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the requested locale is unknown or the repository fails.
     pub async fn public_singleton_view_localized(
         &self,
         record_type: &str,
@@ -602,6 +639,7 @@ impl ContentService {
 
     /// Resolves a published or draft record according to its content type's
     /// localisation policy (ADR 0008, ADR 0013, ADR 0037).
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub(crate) async fn resolve_record_for_locale(
         &self,
         mut record: Record,
@@ -714,8 +752,10 @@ impl ContentService {
                 let resolved_locale = candidates
                     .iter()
                     .find(|candidate| field_locales.values().any(|loc| loc == **candidate))
-                    .map(|candidate| (*candidate).to_owned())
-                    .unwrap_or_else(|| locales.default.clone());
+                    .map_or_else(
+                        || locales.default.clone(),
+                        |candidate| (*candidate).to_owned(),
+                    );
 
                 record.data = Value::Object(merged);
                 record.locale = Some(resolved_locale.clone());
@@ -724,7 +764,7 @@ impl ContentService {
                 resolved.resolved_locale = Some(resolved_locale);
                 resolved.field_locales = field_locales;
                 resolved.alternates =
-                    self.compute_alternates(definition, locales, &base_obj, true, &translations);
+                    Self::compute_alternates(definition, locales, &base_obj, true, &translations);
                 Ok(Some(resolved))
             }
             LocalisationMode::Document => {
@@ -736,7 +776,7 @@ impl ContentService {
                         let mut resolved = self.resolve_record(record).await?;
                         resolved.requested_locale = Some(target_locale);
                         resolved.resolved_locale = Some(locales.default.clone());
-                        resolved.alternates = self.compute_alternates(
+                        resolved.alternates = Self::compute_alternates(
                             definition,
                             locales,
                             &base_obj,
@@ -755,11 +795,11 @@ impl ContentService {
                             let base_obj = record.data.as_object().cloned().unwrap_or_default();
                             record.data = edition_data.clone();
                             record.locale = Some(resolved_loc.clone());
-                            record.updated_at = translation.updated_at.clone();
+                            record.updated_at.clone_from(&translation.updated_at);
                             let mut resolved = self.resolve_record(record).await?;
                             resolved.requested_locale = Some(target_locale);
                             resolved.resolved_locale = Some(resolved_loc);
-                            resolved.alternates = self.compute_alternates(
+                            resolved.alternates = Self::compute_alternates(
                                 definition,
                                 locales,
                                 &base_obj,
@@ -814,7 +854,7 @@ impl ContentService {
             .and_then(|r| r.data.as_object())
             .cloned()
             .unwrap_or_default();
-        let alternates = self.compute_alternates(
+        let alternates = Self::compute_alternates(
             definition,
             locales,
             &base_published_obj,
@@ -838,7 +878,7 @@ impl ContentService {
                     let mut edition = base_draft;
                     edition.data = pub_data.clone();
                     edition.locale = Some(resolved_loc.clone());
-                    edition.updated_at = translation.updated_at.clone();
+                    edition.updated_at.clone_from(&translation.updated_at);
                     edition.revision = translation
                         .published_revision
                         .unwrap_or(translation.revision);
@@ -856,6 +896,11 @@ impl ContentService {
     /// Resolves every published record across `record_types` from a single transactional
     /// database snapshot (SQLite `DEFERRED`, PostgreSQL `REPEATABLE READ READ ONLY`),
     /// avoiding torn reads across concurrent publishes and N+1 localisation queries.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the requested locale is unknown or the repository fails.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub async fn published_manifest_snapshot(
         &self,
         record_types: &[String],
@@ -909,9 +954,8 @@ impl ContentService {
                 continue;
             };
 
-            let target_locale = requested_locale
-                .map(str::to_owned)
-                .unwrap_or_else(|| locales.default.clone());
+            let target_locale =
+                requested_locale.map_or_else(|| locales.default.clone(), str::to_owned);
             let policy = definition.localisation_policy();
 
             match policy.mode {
@@ -1003,8 +1047,10 @@ impl ContentService {
                     let resolved_locale = candidates
                         .iter()
                         .find(|candidate| field_locales.values().any(|loc| loc == **candidate))
-                        .map(|candidate| (*candidate).to_owned())
-                        .unwrap_or_else(|| locales.default.clone());
+                        .map_or_else(
+                            || locales.default.clone(),
+                            |candidate| (*candidate).to_owned(),
+                        );
                     record.data = Value::Object(merged);
                     record.locale = Some(resolved_locale.clone());
                     let mut resolved =
@@ -1012,7 +1058,7 @@ impl ContentService {
                     resolved.requested_locale = Some(target_locale);
                     resolved.resolved_locale = Some(resolved_locale);
                     resolved.field_locales = field_locales;
-                    resolved.alternates = self.compute_alternates(
+                    resolved.alternates = Self::compute_alternates(
                         definition,
                         locales,
                         &base_obj,
@@ -1040,7 +1086,7 @@ impl ContentService {
                         .and_then(|r| r.data.as_object())
                         .cloned()
                         .unwrap_or_default();
-                    let alternates = self.compute_alternates(
+                    let alternates = Self::compute_alternates(
                         definition,
                         locales,
                         &base_published_obj,
@@ -1067,7 +1113,7 @@ impl ContentService {
                                 let mut edition = row.draft;
                                 edition.data = pub_data.clone();
                                 edition.locale = Some(resolved_loc.clone());
-                                edition.updated_at = translation.updated_at.clone();
+                                edition.updated_at.clone_from(&translation.updated_at);
                                 edition.revision = translation
                                     .published_revision
                                     .unwrap_or(translation.revision);
@@ -1090,7 +1136,6 @@ impl ContentService {
     }
 
     fn compute_alternates(
-        &self,
         definition: &RecordType,
         locales: &LocalesConfig,
         base_obj: &Map<String, Value>,
@@ -1162,6 +1207,10 @@ impl ContentService {
 
     /// Saves a translation as `policy` allows: the overlay keeps the values of the fields the role
     /// may not write, and a write to one of them is not stored.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the translation data is invalid, a slug is taken, the record does not exist or the repository fails.
     pub async fn save_translation_as(
         &self,
         id: &str,
@@ -1180,6 +1229,11 @@ impl ContentService {
 
     /// Creates or updates a non-default locale overlay (`fields` mode) or complete
     /// document edition (`document` mode).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the translation data is invalid, a slug is taken, the record does not exist or the repository fails.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub async fn save_translation(
         &self,
         id: &str,
@@ -1364,6 +1418,10 @@ impl ContentService {
     }
 
     /// Publishes the stored draft of a non-default locale translation/edition.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the translation is missing or not publishable, a slug is taken, it changed concurrently or the repository fails.
     pub async fn publish_translation(
         &self,
         id: &str,
@@ -1474,6 +1532,10 @@ impl ContentService {
     }
 
     /// Unpublishes a non-default locale translation/edition (or the base record for the default locale).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the repository cannot withdraw the translation.
     pub async fn unpublish_translation(
         &self,
         id: &str,
@@ -1521,6 +1583,10 @@ impl ContentService {
     }
 
     /// Removes a non-default locale translation/edition.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the default locale is targeted or the repository fails.
     pub async fn delete_translation(
         &self,
         id: &str,
@@ -1551,6 +1617,10 @@ impl ContentService {
     }
 
     /// Reports per-locale completeness and publication state for `id`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the requested locale is unknown or the repository fails.
     pub async fn translation_completeness(
         &self,
         id: &str,
@@ -1590,8 +1660,7 @@ impl ContentService {
             .publication(std::slice::from_ref(&record.id))
             .await?
             .remove(id)
-            .map(|p| p.status)
-            .unwrap_or(PublicationStatus::Draft);
+            .map_or(PublicationStatus::Draft, |p| p.status);
         let translations = self
             .repository
             .list_translations(id)
@@ -1731,6 +1800,8 @@ impl ContentService {
     }
 }
 
+/// Name of the field used as the type's slug: `slug` if present, else the first slug field.
+#[must_use]
 pub fn primary_slug_field(definition: &RecordType) -> Option<&str> {
     definition
         .fields

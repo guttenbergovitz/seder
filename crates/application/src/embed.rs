@@ -34,6 +34,10 @@ impl std::fmt::Display for LookupError {
 
 /// Recognises a video link and adds the provider's title, author,
 /// thumbnail and size. Blocking; call it off the async runtime.
+///
+/// # Errors
+///
+/// Fails if the link is not a supported provider or the provider lookup fails.
 pub fn lookup_video(link: &str) -> Result<Value, LookupError> {
     let video = schema::video::parse_url(link).ok_or(LookupError::Unsupported(
         "Use a YouTube, Vimeo or Dailymotion video link.",
@@ -48,6 +52,10 @@ pub fn lookup_video(link: &str) -> Result<Value, LookupError> {
 
 /// Recognises a video, post or map link for rich text. Videos and posts add
 /// oEmbed metadata; maps are parsed only. Blocking.
+///
+/// # Errors
+///
+/// Fails if the link is not a supported provider or the provider lookup fails.
 pub fn lookup(link: &str) -> Result<Value, LookupError> {
     let embed = schema::embed::parse_url(link).ok_or(LookupError::Unsupported(
         "Use a YouTube, Vimeo, Dailymotion, X, Bluesky, Google Maps or OpenStreetMap link.",
@@ -176,15 +184,12 @@ fn decode_entities(text: &str) -> String {
                 .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()))
                 .and_then(char::from_u32),
         };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
+        if let Some(c) = decoded {
+            out.push(c);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
         }
     }
     out.push_str(rest);

@@ -1,12 +1,19 @@
 //! Draft creation and updates, revisions, slug rules and shape validation.
 
-use crate::*;
+use crate::{
+    media_references, prepare_fields, record_references, record_write_error, seo, slugify,
+    upload_error, ApplicationError, AuditEvent, ContentService, CreateRecord, CreateRecordCommand,
+    Field, FieldError, HierarchyParent, Record, RecordRevision, Registry, RelationReference,
+    SearchScope, TypePolicy, UpdateRecord, UpdateRecordCommand, Value, MEDIA_FILE_FIELDS,
+    MEDIA_TYPE, TAXONOMY_PARENT,
+};
 
 /// Metadata key and version of the relation reference index backfill.
 const REVISION_REFERENCES_METADATA_KEY: &str = "revision_references_version";
 const REVISION_REFERENCES_VERSION: &str = "1";
 
 /// Slug values a record or translation claims in storage: one claim per non-empty slug field.
+#[must_use]
 pub fn extract_slug_claims(
     registry: &Registry,
     record_type: &str,
@@ -38,6 +45,9 @@ pub fn extract_slug_claims(
 }
 
 impl ContentService {
+    /// # Errors
+    ///
+    /// Fails if the data or locale is invalid, a singleton already exists, a slug or idempotency claim conflicts, or the repository fails.
     pub async fn create_draft(
         &self,
         record_type: &str,
@@ -47,6 +57,9 @@ impl ContentService {
             .await
     }
 
+    /// # Errors
+    ///
+    /// Fails if the data or locale is invalid, a singleton already exists, a slug or idempotency claim conflicts, or the repository fails.
     pub async fn create_draft_by(
         &self,
         record_type: &str,
@@ -57,6 +70,9 @@ impl ContentService {
             .await
     }
 
+    /// # Errors
+    ///
+    /// Fails if the data or locale is invalid, a singleton already exists, a slug or idempotency claim conflicts, or the repository fails.
     pub async fn create_draft_localized(
         &self,
         record_type: &str,
@@ -68,6 +84,9 @@ impl ContentService {
             .await
     }
 
+    /// # Errors
+    ///
+    /// Fails if the data or locale is invalid, a singleton already exists, a slug or idempotency claim conflicts, or the repository fails.
     pub async fn create_draft_localized_by(
         &self,
         record_type: &str,
@@ -90,6 +109,10 @@ impl ContentService {
 
     /// Creates a draft and persists `audit` in the same storage transaction so an audit
     /// write failure rolls back the record creation.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the data or locale is invalid, a singleton already exists, a slug or idempotency claim conflicts, or the repository fails.
     pub async fn create_draft_audited(
         &self,
         record_type: &str,
@@ -117,6 +140,9 @@ impl ContentService {
         clippy::too_many_arguments,
         reason = "mirrors create_draft_audited with optional transactional idempotency completion"
     )]
+    /// # Errors
+    ///
+    /// Fails if the data or locale is invalid, a singleton already exists, a slug or idempotency claim conflicts, or the repository fails.
     pub async fn create_draft_audited_idempotent(
         &self,
         record_type: &str,
@@ -221,6 +247,10 @@ impl ContentService {
 
     /// Creates a draft under an ID taken from an export, so relations and media that name
     /// the record keep resolving on a fresh database. Only import uses this path.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the identifier is taken or invalid, the type is unknown, the data is invalid or the repository fails.
     pub async fn create_draft_with_id(
         &self,
         id: &str,
@@ -327,6 +357,10 @@ impl ContentService {
     ///
     /// Checks schema field types, block variants, rich-text structure, image
     /// references, slug uniqueness, and relation target existence.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the type is unknown, the data is invalid or the repository fails.
     pub async fn validate_draft_dry_run(
         &self,
         record_type: &str,
@@ -397,10 +431,16 @@ impl ContentService {
         Ok(data)
     }
 
+    /// # Errors
+    ///
+    /// Fails if the record does not exist, the data is invalid, the revision is stale, or the repository fails.
     pub async fn update_draft(&self, id: &str, data: Value) -> Result<Record, ApplicationError> {
         self.update_draft_checked(id, data, None).await
     }
 
+    /// # Errors
+    ///
+    /// Fails if the record does not exist, the data is invalid, the revision is stale, or the repository fails.
     pub async fn update_draft_checked(
         &self,
         id: &str,
@@ -413,6 +453,10 @@ impl ContentService {
 
     /// Updates a draft and persists `audit` in the same storage transaction so an audit
     /// write failure rolls back the revision change.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record does not exist, the data is invalid, the revision is stale, or the repository fails.
     pub async fn update_draft_audited(
         &self,
         id: &str,
@@ -507,6 +551,10 @@ impl ContentService {
     }
 
     /// Lists stored revisions of `id` in reverse chronological order (ADR 0009, ADR 0072).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn list_revisions(&self, id: &str) -> Result<Vec<RecordRevision>, ApplicationError> {
         self.repository
             .list_revisions(id)
@@ -517,6 +565,10 @@ impl ContentService {
     /// Restores historical `revision` as a new draft revision without rewriting history (ADR 0009).
     /// Restores an older revision as the new draft. Fields the role may not write keep their
     /// current values: an old revision must not overwrite a read-only or hidden field.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record or revision does not exist, or the repository fails.
     pub async fn restore_revision(
         &self,
         id: &str,
@@ -529,6 +581,10 @@ impl ContentService {
 
     /// Restores `revision` as a new draft revision and writes `audit` in the same
     /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record or revision does not exist, or the repository fails.
     pub async fn restore_revision_audited(
         &self,
         id: &str,
@@ -713,6 +769,10 @@ impl ContentService {
     /// Fills the relation reference index for revisions written before it existed. Runs once:
     /// the metadata key records the version that finished, so later starts skip the scan.
     /// Returns the number of revisions indexed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the repository cannot read revisions or store references.
     pub async fn backfill_revision_references(&self) -> Result<usize, ApplicationError> {
         const BATCH: usize = 500;
         let stored = self
@@ -762,6 +822,11 @@ impl ContentService {
 
     /// Gives every existing record and translation its slug claims. A unit that clashes
     /// with another record's claim is reported and left unclaimed (ADR 0089).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the repository cannot read records or store slug claims.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub async fn backfill_slug_claims(&self) -> Result<Vec<String>, ApplicationError> {
         use storage::{ClaimScope, ClaimSource};
         let mut problems = Vec::new();
@@ -772,19 +837,15 @@ impl ContentService {
             .chain(self.registry.singletons.keys())
             .cloned()
             .collect();
-        let translation_locales: Vec<String> = self
-            .registry
-            .locales
-            .as_ref()
-            .map(|locales| {
+        let translation_locales: Vec<String> =
+            self.registry.locales.as_ref().map_or_default(|locales| {
                 locales
                     .supported
                     .iter()
                     .filter(|locale| **locale != locales.default)
                     .cloned()
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         for record_type in &types {
             for record in self.all_records(record_type, false).await? {
                 let claims = self.slug_claims(
@@ -1045,6 +1106,7 @@ impl ContentService {
 }
 
 /// Record IDs that can appear in URLs and file names without escaping.
+#[must_use]
 pub fn is_portable_record_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id

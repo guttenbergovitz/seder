@@ -1,6 +1,11 @@
 //! Public, preview and resolved reads, options and published queries.
 
-use crate::*;
+use crate::{
+    compare_json_values, fallback, media, record_references, render_with_components, seo, Action,
+    ApplicationError, BTreeMap, BlockVariant, ContentService, Direction, Error, Field, FieldError,
+    HashMap, Map, MediaStore, Publication, PublishedQuery, Record, RecordOption, RenderMode,
+    ResolvedRecord, Role, Value, MAX_COLLECTION_ITEMS, MEDIA_TYPE,
+};
 
 /// Most rows one published query returns: the REST maximum of 100 plus one row to tell whether
 /// another page exists.
@@ -33,6 +38,7 @@ impl ContentService {
     /// Removes the fields the content type keeps from anonymous readers
     /// (`permissions.hidden_from_public`). Every public API surface applies this
     /// to what it returns; internal reads keep the full record.
+    #[must_use]
     pub fn public_record_view(&self, mut record: Record) -> Record {
         let hidden = self
             .registry
@@ -50,6 +56,7 @@ impl ContentService {
     }
 
     /// [`Self::public_record_view`] for a resolved record.
+    #[must_use]
     pub fn public_resolved_view(&self, mut resolved: ResolvedRecord) -> ResolvedRecord {
         // Alternates carry each locale's slug. When the slug field is hidden from the
         // public, those values are hidden too, so the list is dropped.
@@ -72,6 +79,10 @@ impl ContentService {
         resolved
     }
 
+    /// # Errors
+    ///
+    /// Fails if the slug or locale is invalid, nothing matches or the repository fails.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub async fn public_record_by_slug(
         &self,
         record_type: &str,
@@ -199,6 +210,10 @@ impl ContentService {
 
     /// Every published record of a type, read page by page through the public query. Used where
     /// a complete list is the contract, such as the llms.txt index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn all_published(
         &self,
         record_type: &str,
@@ -231,6 +246,10 @@ impl ContentService {
     }
 
     /// Lists saved draft records (and their field paths) that reference `(target_type, target_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn referencing_records(
         &self,
         target_type: &str,
@@ -260,6 +279,9 @@ impl ContentService {
         Ok(results)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn preview(&self, id: &str) -> Result<Option<Record>, ApplicationError> {
         self.repository
             .read(id)
@@ -267,6 +289,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn public_record(&self, id: &str) -> Result<Option<Record>, ApplicationError> {
         self.repository
             .read_published(id)
@@ -274,6 +299,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn resolve_record(&self, record: Record) -> Result<ResolvedRecord, ApplicationError> {
         let publication = if self.uses_publication_fallback(&record) {
             self.publication(std::slice::from_ref(&record.id))
@@ -285,6 +313,7 @@ impl ContentService {
         Ok(self.resolve_with_publication(record, publication.as_ref()))
     }
 
+    /// Applies fallback values, SEO overrides and constants to a record snapshot.
     pub fn resolve_with_publication(
         &self,
         mut record: Record,
@@ -319,14 +348,13 @@ impl ContentService {
         let constants: BTreeMap<String, Value> = self
             .registry
             .get_type(&record.record_type)
-            .map(|definition| {
+            .map_or_default(|definition| {
                 definition
                     .constants
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         ResolvedRecord {
             record,
             derived_fields,
@@ -339,6 +367,9 @@ impl ContentService {
         }
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn preview_seo(
         &self,
         record_type: &str,
@@ -375,6 +406,10 @@ impl ContentService {
             .is_some_and(fallback::uses_first_publication)
     }
 
+    /// # Errors
+    ///
+    /// Fails if a referenced record cannot be read or a component cannot be rendered.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub async fn render_composition(
         &self,
         template_source: &str,
@@ -472,14 +507,13 @@ impl ContentService {
         let constants: BTreeMap<String, Value> = self
             .registry
             .get_type(&record.record_type)
-            .map(|definition| {
+            .map_or_default(|definition| {
                 definition
                     .constants
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         render_with_components(
             template_source,
             record,
@@ -490,6 +524,9 @@ impl ContentService {
         )
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn public_records(&self, record_type: &str) -> Result<Vec<Record>, ApplicationError> {
         self.repository
             .list_published(record_type, 50, 0)
@@ -497,6 +534,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn draft_records(
         &self,
         record_type: &str,
@@ -510,6 +550,10 @@ impl ContentService {
     }
 
     /// Every draft record of `record_type`, read page by page without a silent cap (`seder-4os.2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn all_draft_records(
         &self,
         record_type: &str,
@@ -519,6 +563,10 @@ impl ContentService {
 
     /// Aggregate editorial KPI counts per collection, computed in storage without scanning
     /// every record into memory (`seder-4os.3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn collection_dashboard_stats(
         &self,
         record_types: &[String],
@@ -532,6 +580,10 @@ impl ContentService {
 
     /// Most recently updated live records across `record_types`, optionally scoped to
     /// `created_by` and/or restricted to unpublished/changed drafts (`seder-4os.3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn recent_dashboard_records(
         &self,
         record_types: &[String],
@@ -546,6 +598,7 @@ impl ContentService {
     }
 
     /// The record's configured label, falling back to its ID.
+    #[must_use]
     pub fn record_label(&self, record: &Record) -> String {
         self.registry
             .get_type(&record.record_type)
@@ -555,6 +608,10 @@ impl ContentService {
 
     /// Draft records of `record_type` whose label contains `query`, ignoring
     /// case, or whose ID equals it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn record_options(
         &self,
         record_type: &str,
@@ -565,6 +622,9 @@ impl ContentService {
             .await
     }
 
+    /// # Errors
+    ///
+    /// Fails if the type is unknown or the repository fails.
     pub async fn filtered_record_options(
         &self,
         record_type: &str,
@@ -618,6 +678,10 @@ impl ContentService {
     /// Picker options for `role`: only records the role may read, with hidden
     /// fields stripped before labels and filters are evaluated, so neither the
     /// label nor a filter can reveal them.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the type is unknown or the repository fails.
     pub async fn readable_record_options(
         &self,
         record_type: &str,
@@ -645,6 +709,10 @@ impl ContentService {
     /// Media referenced anywhere in `data`, described by
     /// [`media::asset_json`] and keyed by record ID. Published mode only
     /// resolves published media; unavailable items are omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn referenced_media(
         &self,
         record_type: &str,
@@ -681,6 +749,10 @@ impl ContentService {
 
     /// Resolves published or draft media assets for a batch of records in a constant number
     /// of storage queries (ADR 0094, `seder-gri.7`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn referenced_media_batch(
         &self,
         records: &[(String, Value)],
@@ -747,6 +819,10 @@ impl ContentService {
     /// Labels for the records that `data` references, keyed by record ID, as `role` may see
     /// them: a target the role cannot read, or a label field it cannot read, is left out.
     /// Missing records are omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn readable_reference_labels(
         &self,
         record_type: &str,
@@ -775,6 +851,9 @@ impl ContentService {
         Ok(labels)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn query_published(
         &self,
         record_type: &str,
@@ -785,6 +864,7 @@ impl ContentService {
 
     /// `pushdown` lets a query that touches only plain fields be filtered, ordered and paged
     /// by storage. Tests pass `false` to compare that path with the in-memory one.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub(crate) async fn query_published_with(
         &self,
         record_type: &str,

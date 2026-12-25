@@ -14,6 +14,7 @@ use storage::Record;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Computes lowercase hex HMAC-SHA256 of `body` keyed by `secret` (ADR 0018).
+#[must_use]
 pub fn sign_payload(secret: &str, body: &[u8]) -> String {
     const BLOCK: usize = 64;
     let key = secret.as_bytes();
@@ -48,6 +49,7 @@ pub fn sign_payload(secret: &str, body: &[u8]) -> String {
 }
 
 /// Resolves a webhook `secret` field, expanding `${ENV_VAR}` syntax when present.
+#[must_use]
 pub fn resolve_secret(raw: Option<&str>) -> Option<String> {
     let raw = raw?.trim();
     if raw.is_empty() {
@@ -69,6 +71,10 @@ pub fn resolve_secret(raw: Option<&str>) -> Option<String> {
 
 /// Validates that every configured webhook and form `webhook_secret` resolves to a non-empty
 /// value (refusing unset `${ENV_VAR}` references as a startup configuration error).
+///
+/// # Errors
+///
+/// Returns a message naming a webhook whose signing secret is missing.
 pub fn validate_secrets(registry: &schema::Registry) -> Result<(), String> {
     for webhook in &registry.webhooks {
         if let Some(raw) = webhook.secret.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -88,8 +94,7 @@ pub fn validate_secrets(registry: &schema::Registry) -> Result<(), String> {
         {
             if resolve_secret(Some(raw)).is_none() {
                 return Err(format!(
-                    "form '{}' webhook_secret '{}' does not resolve to a non-empty value",
-                    form_key, raw
+                    "form '{form_key}' webhook_secret '{raw}' does not resolve to a non-empty value"
                 ));
             }
         }
@@ -112,7 +117,8 @@ fn generate_event_id() -> String {
 fn now_rfc3339() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs()) as i64;
+        .map_or(0, |d| d.as_secs())
+        .cast_signed();
     // Civil date conversion (Howard Hinnant's algorithm) without extra crates.
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400);
@@ -134,6 +140,7 @@ fn now_rfc3339() -> String {
 
 /// Builds the ADR 0018 JSON payload for a content lifecycle event, including a unique
 /// `event_id` and the record `revision` for receiver deduplication and ordering.
+#[must_use]
 pub fn build_payload(event: WebhookEvent, record: &Record) -> Value {
     let mut payload = json!({
         "event_id": generate_event_id(),
@@ -160,6 +167,7 @@ pub fn build_payload(event: WebhookEvent, record: &Record) -> Value {
 const DELIVERY_LEASE_SECS: i64 = 60;
 
 const BACKOFF_SECS: [i64; 5] = [1, 5, 25, 125, 625];
+#[expect(clippy::cast_possible_wrap, reason = "length of a five-element array")]
 const MAX_ATTEMPTS: i64 = BACKOFF_SECS.len() as i64 + 1;
 
 /// Delivered and failed deliveries are purged this long after their last update. Pending ones
@@ -173,6 +181,7 @@ pub const FORM_EMAIL_EVENT: &str = "form.email";
 
 /// The durable row for a form notification email. Its rows carry the notification
 /// instead of an endpoint, so the same queue and retry policy apply.
+#[must_use]
 pub fn form_email_delivery(
     form_key: &str,
     form: &schema::FormDefinition,
@@ -233,6 +242,7 @@ async fn send_form_email(body: &str) -> Result<(), String> {
 }
 
 /// The durable row for a form submission posted to an endpoint (unsigned helper).
+#[must_use]
 pub fn form_webhook_delivery(
     url: &str,
     form_key: &str,
@@ -243,6 +253,10 @@ pub fn form_webhook_delivery(
 
 /// The durable row for a form submission posted to an endpoint, signed with `webhook_secret`
 /// (literal or `${ENV_VAR}`) when configured.
+///
+/// # Errors
+///
+/// Returns a message if the payload cannot be built or a signing secret is missing.
 pub fn form_webhook_delivery_signed(
     url: &str,
     raw_secret: Option<&str>,
@@ -252,8 +266,7 @@ pub fn form_webhook_delivery_signed(
     let secret = match (raw_secret, resolve_secret(raw_secret)) {
         (Some(raw), None) if !raw.trim().is_empty() => {
             return Err(format!(
-                "form '{}' webhook_secret '{}' does not resolve to a non-empty value",
-                form_key, raw
+                "form '{form_key}' webhook_secret '{raw}' does not resolve to a non-empty value"
             ));
         }
         (_, resolved) => resolved,
@@ -308,6 +321,10 @@ fn build_form_webhook_delivery(
 /// Every delivery a form submission queues: its endpoint (signed when `webhook_secret` is
 /// configured) and its notification email (only when SMTP and recipients are configured).
 /// They are stored with the submission, in one transaction.
+///
+/// # Errors
+///
+/// Returns a message if the payload cannot be built or a signing secret is missing.
 pub fn form_submission_deliveries(
     form_key: &str,
     form: &schema::FormDefinition,
@@ -329,10 +346,12 @@ pub fn form_submission_deliveries(
     Ok(deliveries)
 }
 
+/// Current Unix time in seconds.
+#[must_use]
 pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+        .map_or(0, |d| d.as_secs().cast_signed())
 }
 
 fn deliver_once(
@@ -363,6 +382,7 @@ fn allow_private_targets() -> bool {
 /// Whether an address is one a delivery must not reach by default: loopback, private,
 /// link-local, shared (CGNAT), documentation, multicast and unspecified ranges, for IPv4
 /// and IPv6, including IPv4 mapped into IPv6.
+#[must_use]
 pub fn is_private_target(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
@@ -487,6 +507,10 @@ fn deliver_once_to(
 
 /// The durable rows for one event: one per matching webhook, signed at this point so
 /// the secret itself is not stored. Stored by the change that caused the event.
+///
+/// # Errors
+///
+/// Returns a message if the payload cannot be built or a signing secret is missing.
 pub fn deliveries(
     webhooks: &[WebhookDefinition],
     event: WebhookEvent,
@@ -548,6 +572,11 @@ pub fn deliveries(
 
 /// Attempts every due delivery once and records the outcome. Returns how many
 /// deliveries were attempted.
+///
+/// # Errors
+///
+/// Fails if deliveries cannot be read, claimed or updated in the repository.
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub async fn process_due(
     repository: &dyn storage::Repository,
     limit: i64,
@@ -636,7 +665,7 @@ pub async fn process_due(
                         "Webhook delivery exhausted retries and failed"
                     );
                 } else {
-                    let wait = BACKOFF_SECS[(delivery.attempts - 1) as usize];
+                    let wait = BACKOFF_SECS[usize::try_from(delivery.attempts - 1).unwrap_or(0)];
                     delivery.next_attempt_at = finished_at + wait;
                     crate::observability::record_webhook_delivery(
                         crate::observability::WebhookDeliveryOutcome::Retrying,

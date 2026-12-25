@@ -9,30 +9,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Outcome of a single outbound webhook delivery attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookDeliveryOutcome {
+    /// The receiver accepted the delivery.
     Delivered,
+    /// The delivery failed and will be retried.
     Retrying,
+    /// The delivery failed permanently.
     Failed,
 }
 
 /// Outcome of processing a due scheduled publication or expiry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduledPublicationOutcome {
+    /// A scheduled publication was carried out.
     Published,
+    /// A scheduled unpublication was carried out.
     Expired,
+    /// The scheduled action was refused.
     Rejected,
+    /// The scheduled action failed.
     Error,
 }
 
 /// Point-in-time snapshot of domain counters for metrics export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DomainMetricsSnapshot {
+    /// Webhook deliveries accepted.
     pub webhook_delivered: u64,
+    /// Webhook delivery attempts awaiting retry.
     pub webhook_retrying: u64,
+    /// Webhook deliveries that failed permanently.
     pub webhook_failed: u64,
+    /// Scheduled publications carried out.
     pub schedule_published: u64,
+    /// Scheduled unpublications carried out.
     pub schedule_expired: u64,
+    /// Scheduled actions refused.
     pub schedule_rejected: u64,
+    /// Scheduled actions that failed.
     pub schedule_error: u64,
+    /// Search queries served.
     pub search_queries: u64,
 }
 

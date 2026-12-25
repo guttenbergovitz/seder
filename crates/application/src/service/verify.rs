@@ -4,7 +4,10 @@
 //! relation references, media references, and the full-text search index
 //! against the active YAML schema without mutating storage.
 
-use crate::*;
+use crate::{
+    media_references, record_references, ApplicationError, ContentService, HashMap, Record,
+    RecordTranslation, SearchScope, Value, MEDIA_TYPE, TAXONOMY_PARENT,
+};
 use schema::localisation::LocalisationMode;
 use std::collections::{BTreeMap, BTreeSet};
 use storage::{ClaimScope, ClaimSource, StoredSlugClaim};
@@ -12,14 +15,20 @@ use storage::{ClaimScope, ClaimSource, StoredSlugClaim};
 /// Integrity domain checked by [`ContentService::verify_store`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VerificationCategory {
+    /// Records against the active schema.
     Schema,
+    /// Slug claims.
     Slugs,
+    /// Relation references.
     Relations,
+    /// Media references.
     Media,
+    /// The full-text search index.
     Search,
 }
 
 impl VerificationCategory {
+    /// Every category, in the order they are reported.
     pub const ALL: [Self; 5] = [
         Self::Schema,
         Self::Slugs,
@@ -28,6 +37,8 @@ impl VerificationCategory {
         Self::Search,
     ];
 
+    /// Stable identifier of the category.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Schema => "schema",
@@ -38,6 +49,8 @@ impl VerificationCategory {
         }
     }
 
+    /// Human-readable name of the category.
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Schema => "Schema and structure",
@@ -52,38 +65,53 @@ impl VerificationCategory {
 /// One integrity mismatch detected during store verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationIssue {
+    /// Area in which the issue was found.
     pub category: VerificationCategory,
+    /// Content type of the affected record.
     pub record_type: String,
+    /// Affected record, if the issue concerns one.
     pub record_id: Option<String>,
+    /// Field path within the record, if known.
     pub path: Option<String>,
+    /// Description of the problem.
     pub message: String,
 }
 
 /// Counts of entities inspected during one verification run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerificationSummary {
+    /// Draft records checked.
     pub records_checked: usize,
+    /// Published snapshots checked.
     pub published_checked: usize,
+    /// Translations checked.
     pub translations_checked: usize,
+    /// Slug claims checked.
     pub slug_claims_checked: usize,
+    /// Search entries checked.
     pub search_entries_checked: usize,
+    /// Number of issues found.
     pub issues_found: usize,
 }
 
 /// Complete outcome of [`ContentService::verify_store`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationReport {
+    /// Counts of what was checked.
     pub summary: VerificationSummary,
+    /// Problems found.
     pub issues: Vec<VerificationIssue>,
 }
 
 impl VerificationReport {
     /// Returns `true` when every check passed with zero issues.
+    #[must_use]
     pub fn is_ok(&self) -> bool {
         self.issues.is_empty()
     }
 
     /// Returns all issues belonging to one category.
+    #[must_use]
     pub fn issues_in(&self, category: VerificationCategory) -> Vec<&VerificationIssue> {
         self.issues
             .iter()
@@ -92,6 +120,7 @@ impl VerificationReport {
     }
 
     /// Serialises the report as structured JSON for CI and scripting (`--json`).
+    #[must_use]
     pub fn to_json(&self) -> Value {
         let issues: Vec<Value> = self
             .issues
@@ -134,6 +163,11 @@ struct LoadedSnapshot {
 impl ContentService {
     /// Verifies the entire store against the active schema without writing anything,
     /// reading from a single consistent read-only database snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if stored data cannot be read for verification.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub async fn verify_store(&self) -> Result<VerificationReport, ApplicationError> {
         let mut summary = VerificationSummary::default();
         let mut issues = Vec::new();
@@ -283,7 +317,7 @@ impl ContentService {
         }
 
         // 5. Compare expected vs actual slug claims and report `slug_claim_owners` anomalies.
-        self.verify_slug_claims_from_snapshot(
+        Self::verify_slug_claims_from_snapshot(
             &expected_claims,
             store.slug_claims,
             store.slug_claim_owner_anomalies,
@@ -292,7 +326,7 @@ impl ContentService {
         );
 
         // 6. Compare expected vs actual full-text search index rows from the same snapshot.
-        self.verify_search_index_from_snapshot(
+        Self::verify_search_index_from_snapshot(
             &expected_search,
             store.search_entries,
             &mut summary,
@@ -406,6 +440,7 @@ impl ContentService {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     fn verify_snapshot_schema_and_refs(
         &self,
         snapshot: &LoadedSnapshot,
@@ -735,7 +770,6 @@ impl ContentService {
     }
 
     fn verify_slug_claims_from_snapshot(
-        &self,
         expected_claims: &BTreeSet<StoredSlugClaim>,
         actual_vec: Vec<StoredSlugClaim>,
         owner_anomalies: Vec<String>,
@@ -821,7 +855,6 @@ impl ContentService {
     }
 
     fn verify_search_index_from_snapshot(
-        &self,
         expected_search: &BTreeMap<SearchKey, SearchValue>,
         actual_vec: Vec<storage::StoredSearchEntry>,
         summary: &mut VerificationSummary,

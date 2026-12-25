@@ -1,9 +1,10 @@
 //! Lightweight pure-Rust S3-compatible object storage client using AWS
 //! Signature Version 4 (`AWS4-HMAC-SHA256`) for Cloudflare R2, Hetzner Object
-//! Storage, Backblaze B2, Tigris, MinIO, and AWS S3 (ADR 0081 Pillar 3,
+//! Storage, Backblaze B2, Tigris, `MinIO`, and AWS S3 (ADR 0081 Pillar 3,
 //! `seder-aze.64`).
 
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::{
     env, io,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -12,12 +13,19 @@ use std::{
 /// Configuration for optional S3-compatible media storage (`MEDIA_S3_*`).
 #[derive(Clone)]
 pub struct S3Config {
+    /// Service endpoint URL.
     pub endpoint: String,
+    /// Bucket name.
     pub bucket: String,
+    /// Signing region.
     pub region: String,
+    /// Access key identifier.
     pub access_key_id: String,
+    /// Secret access key.
     pub secret_access_key: String,
+    /// Key prefix applied to every object.
     pub prefix: String,
+    /// Whether to address the bucket in the path rather than the host name.
     pub force_path_style: bool,
 }
 
@@ -36,6 +44,10 @@ impl std::fmt::Debug for S3Config {
 impl S3Config {
     /// Reads `MEDIA_S3_*` environment variables. Returns `Ok(None)` when
     /// `MEDIA_S3_BUCKET` is unset so local disk storage remains the default.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a bucket is configured but the other S3 settings are missing or invalid.
     pub fn from_env() -> Result<Option<Self>, String> {
         let Some(bucket) = env::var("MEDIA_S3_BUCKET")
             .ok()
@@ -67,8 +79,7 @@ impl S3Config {
             .unwrap_or_else(|| "auto".to_string());
         let prefix = env::var("MEDIA_S3_PREFIX")
             .ok()
-            .map(|v| v.trim().trim_matches('/').to_string())
-            .unwrap_or_default();
+            .map_or_default(|v| v.trim().trim_matches('/').to_string());
         let force_path_style = match env::var("MEDIA_S3_FORCE_PATH_STYLE") {
             Ok(raw) => parse_strict_bool("MEDIA_S3_FORCE_PATH_STYLE", &raw)?,
             Err(_) => true,
@@ -84,6 +95,9 @@ impl S3Config {
         }))
     }
 
+    /// # Errors
+    ///
+    /// Fails if the configured endpoint is not a valid URL with a host.
     pub fn object_url_and_path(&self, key: &str) -> Result<(String, String, String), io::Error> {
         let full_key = if self.prefix.is_empty() {
             key.trim_start_matches('/').to_string()
@@ -114,7 +128,8 @@ impl S3Config {
         }
     }
 
-    /// Computes AWS SigV4 headers (`authorization`, `x-amz-date`, `x-amz-content-sha256`).
+    /// Computes AWS `SigV4` headers (`authorization`, `x-amz-date`, `x-amz-content-sha256`).
+    #[must_use]
     pub fn sign_headers(
         &self,
         method: &str,
@@ -172,6 +187,9 @@ impl S3Config {
             .into()
     }
 
+    /// # Errors
+    ///
+    /// Fails if the endpoint is invalid, the request fails or S3 answers with an error status.
     pub fn put_object(&self, key: &str, bytes: &[u8], content_type: &str) -> io::Result<()> {
         let (url, host, canonical_uri) = self.object_url_and_path(key)?;
         let headers = self.sign_headers("PUT", &host, &canonical_uri, bytes, unix_now());
@@ -191,6 +209,9 @@ impl S3Config {
         }
     }
 
+    /// # Errors
+    ///
+    /// Fails if the endpoint is invalid, the request fails or S3 answers with an error status.
     pub fn get_object(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         let (url, host, canonical_uri) = self.object_url_and_path(key)?;
         let headers = self.sign_headers("GET", &host, &canonical_uri, &[], unix_now());
@@ -218,6 +239,9 @@ impl S3Config {
         Ok(Some(bytes))
     }
 
+    /// # Errors
+    ///
+    /// Fails if the endpoint is invalid, the request fails or S3 answers with an error status.
     pub fn delete_object(&self, key: &str) -> io::Result<()> {
         let (url, host, canonical_uri) = self.object_url_and_path(key)?;
         let headers = self.sign_headers("DELETE", &host, &canonical_uri, &[], unix_now());
@@ -241,13 +265,12 @@ impl S3Config {
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Converts Unix epoch seconds into `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` in UTC.
 fn format_amz_utc(secs: u64) -> (String, String) {
-    let days = (secs / 86_400) as i64;
+    let days = (secs / 86_400).cast_signed();
     let sod = secs % 86_400;
     let hour = sod / 3600;
     let min = (sod % 3600) / 60;
@@ -255,9 +278,9 @@ fn format_amz_utc(secs: u64) -> (String, String) {
     // Howard Hinnant's civil-from-days algorithm.
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+    let doe = (z - era * 146_097).cast_unsigned();
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
+    let y = yoe.cast_signed() + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
@@ -275,7 +298,7 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
-        out.push_str(&format!("{b:02x}"));
+        let _ = write!(out, "{b:02x}");
     }
     out
 }
@@ -322,7 +345,7 @@ fn encode_segment(raw: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             out.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
@@ -376,7 +399,7 @@ fn parse_strict_bool(name: &str, raw: &str) -> Result<bool, String> {
 }
 
 /// Accepts `https://host[:port][/path]`, or plain `http` only for a loopback host (a local
-/// MinIO, including IPv6 `[::1]`). Parsed via `url::Url` so empty hosts, embedded
+/// `MinIO`, including IPv6 `[::1]`). Parsed via `url::Url` so empty hosts, embedded
 /// credentials, queries, and fragments are strictly refused (`seder-k9s.8`).
 fn validate_endpoint(endpoint: &str) -> Result<(), String> {
     if endpoint

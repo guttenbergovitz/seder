@@ -4,26 +4,31 @@
 //! revision, which makes an earlier decision stale, so an approval never covers text
 //! that changed after it was given.
 
-use crate::*;
+use crate::{ApplicationError, ContentService, Record};
 use schema::{WebhookEvent, Workflow};
 use storage::{ReviewState, ReviewStatus};
 
 /// The reviewer's decision on a pending request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewDecision {
+    /// Approve the pending review.
     Approve,
+    /// Reject the pending review.
     Reject,
 }
 
 fn now_seconds() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs().to_string())
-        .unwrap_or_else(|_| "0".to_string())
+        .map_or_else(
+            |_| "0".to_string(),
+            |duration| duration.as_secs().to_string(),
+        )
 }
 
 impl ContentService {
     /// Whether an approval of this type also publishes the approved revision.
+    #[must_use]
     pub fn publishes_on_approve(&self, record_type: &str) -> bool {
         self.registry
             .get_type(record_type)
@@ -31,6 +36,7 @@ impl ContentService {
     }
 
     /// Whether the record's type requires review before publication.
+    #[must_use]
     pub fn requires_review(&self, record_type: &str) -> bool {
         self.registry
             .get_type(record_type)
@@ -40,6 +46,10 @@ impl ContentService {
 
     /// The review decision that applies to the record's current draft revision.
     /// Returns `None` when the decision was made for an earlier revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn current_review(
         &self,
         record: &Record,
@@ -54,6 +64,10 @@ impl ContentService {
 
     /// Fails unless the record's current revision is approved. Types without a
     /// workflow pass unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplicationError::ReviewRequired`] if approval is required and missing, or a repository error.
     pub async fn ensure_publishable(&self, record: &Record) -> Result<(), ApplicationError> {
         if !self.requires_review(&record.record_type) {
             return Ok(());
@@ -65,6 +79,10 @@ impl ContentService {
     }
 
     /// Sends the current draft to review. Idempotent for a revision already in review.
+    ///
+    /// # Errors
+    ///
+    /// Fails if review does not apply to the record, it is in the wrong state or the repository fails.
     pub async fn request_review(
         &self,
         id: &str,
@@ -116,6 +134,10 @@ impl ContentService {
 
     /// Approves or rejects the pending request. The author of the request cannot
     /// decide it. With `publish_on_approve`, an approval also publishes the revision.
+    ///
+    /// # Errors
+    ///
+    /// Fails if review does not apply to the record, it is in the wrong state or the repository fails.
     pub async fn decide_review(
         &self,
         id: &str,

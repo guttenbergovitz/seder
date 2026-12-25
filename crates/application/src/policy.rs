@@ -8,18 +8,27 @@ use storage::{AccessScope, Action, FieldAccess, Record, Role, RolePermission};
 /// Effective permission policy for a `(role, record_type)` pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypePolicy {
+    /// Which records may be created.
     pub create: AccessScope,
+    /// Which records may be read.
     pub read: AccessScope,
+    /// Which records may be updated.
     pub update: AccessScope,
+    /// Which records may be deleted.
     pub delete: AccessScope,
+    /// Which records may be published.
     pub publish: AccessScope,
+    /// Which records may be approved.
     pub approve: AccessScope,
+    /// Which records may be submitted for review.
     pub request_review: AccessScope,
+    /// Per-field access overrides.
     pub field_rules: BTreeMap<String, FieldAccess>,
 }
 
 impl TypePolicy {
     /// Unrestricted access granted to administrators.
+    #[must_use]
     pub fn full_access() -> Self {
         Self {
             create: AccessScope::All,
@@ -34,6 +43,7 @@ impl TypePolicy {
     }
 
     /// Deny-by-default policy for custom roles without an explicit grant.
+    #[must_use]
     pub fn deny_all() -> Self {
         Self {
             create: AccessScope::None,
@@ -47,6 +57,8 @@ impl TypePolicy {
         }
     }
 
+    /// Converts a stored role permission into a policy.
+    #[must_use]
     pub fn from_permission(permission: RolePermission) -> Self {
         Self {
             create: permission.create_scope,
@@ -61,6 +73,7 @@ impl TypePolicy {
     }
 
     /// Fallback policy from `contenttypes.yaml` per-type `permissions` and ADR 0017 role defaults.
+    #[must_use]
     pub fn from_fallback(
         role: &Role,
         yaml_permissions: Option<&schema::CollectionPermissions>,
@@ -90,6 +103,8 @@ impl TypePolicy {
         }
     }
 
+    /// Record scope granted for `action`.
+    #[must_use]
     pub fn scope_for(&self, action: Action) -> AccessScope {
         match action {
             Action::Create => self.create,
@@ -103,6 +118,7 @@ impl TypePolicy {
     }
 
     /// Returns whether `actor_id` may perform `action` on a record owned by `record_owner`.
+    #[must_use]
     pub fn allows_record(
         &self,
         action: Action,
@@ -119,6 +135,8 @@ impl TypePolicy {
         }
     }
 
+    /// Access level for `field`; editable unless a rule says otherwise.
+    #[must_use]
     pub fn field_access(&self, field: &str) -> FieldAccess {
         self.field_rules
             .get(field)
@@ -126,6 +144,8 @@ impl TypePolicy {
             .unwrap_or(FieldAccess::Editable)
     }
 
+    /// Returns whether any field is restricted.
+    #[must_use]
     pub fn has_field_restrictions(&self) -> bool {
         self.field_rules
             .values()
@@ -133,6 +153,7 @@ impl TypePolicy {
     }
 
     /// Strips any `Hidden` top-level fields from a record data JSON object.
+    #[must_use]
     pub fn filter_read_data(&self, data: &Value) -> Value {
         if !self.has_field_restrictions() {
             return data.clone();
@@ -150,6 +171,7 @@ impl TypePolicy {
     }
 
     /// Strips any `Hidden` top-level fields from a `Record`.
+    #[must_use]
     pub fn filter_read_record(&self, mut record: Record) -> Record {
         if self.has_field_restrictions() {
             record.data = self.filter_read_data(&record.data);
@@ -159,6 +181,10 @@ impl TypePolicy {
 
     /// Checks whether an API write (`REST`, `GraphQL`, `MCP`) attempts to set or modify
     /// any field marked `ReadOnly` or `Hidden`. Returns the list of offending field names.
+    ///
+    /// # Errors
+    ///
+    /// Returns the names of fields the policy does not allow the caller to write.
     pub fn check_write_data(
         &self,
         incoming: &Value,
@@ -194,6 +220,7 @@ impl TypePolicy {
     }
 
     /// Whether the role may set `field` through a write.
+    #[must_use]
     pub fn is_field_writable(&self, field: &str) -> bool {
         self.field_rules
             .get(field)
@@ -201,6 +228,7 @@ impl TypePolicy {
     }
 
     /// Drops the `ReadOnly` and `Hidden` fields from `data`, for data copied from another record.
+    #[must_use]
     pub fn without_unwritable_fields(&self, data: &Value) -> Value {
         let Some(obj) = data.as_object() else {
             return data.clone();
@@ -245,6 +273,7 @@ impl TypePolicy {
 /// Applies a partial update: keys the client sends replace the stored values,
 /// keys it omits keep them. An explicit `null` clears the value. Editor forms
 /// send every field and keep replace semantics; API writes use this merge.
+#[must_use]
 pub fn merge_record_data(existing: &Value, incoming: &Value) -> Value {
     match (existing, incoming) {
         (Value::Object(current), Value::Object(changes)) => {

@@ -4,11 +4,12 @@
 //! translation reads, content-sync bundle apply) so `crates/api` never reaches for the raw
 //! `Repository` facade.
 
-use crate::*;
+use crate::{ApplicationError, ContentService, RecordTranslation, SearchScope};
 
 impl ContentService {
     /// Narrow access to persisted user accounts, sessions, tokens, OIDC links, TOTP, and
     /// password resets without exposing content mutation storage primitives.
+    #[must_use]
     pub fn identity(&self) -> &dyn storage::IdentityRepository {
         self.repository.as_ref()
     }
@@ -19,6 +20,10 @@ impl ContentService {
     }
 
     /// Persists operator-configured AI assistant settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn save_ai_settings(
         &self,
         settings: &crate::ai::AiSettings,
@@ -27,6 +32,10 @@ impl ContentService {
     }
 
     /// Reads a workspace metadata entry by key (e.g. MCP mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn metadata(&self, key: &str) -> Result<Option<String>, ApplicationError> {
         self.repository
             .get_metadata(key)
@@ -35,6 +44,10 @@ impl ContentService {
     }
 
     /// Persists a workspace metadata entry by key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn set_metadata(&self, key: &str, value: &str) -> Result<(), ApplicationError> {
         self.repository
             .set_metadata(key, value)
@@ -43,6 +56,10 @@ impl ContentService {
     }
 
     /// Atomically claims a REST idempotency key before executing a mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn claim_idempotency_key(
         &self,
         scope_key: &str,
@@ -56,6 +73,10 @@ impl ContentService {
     }
 
     /// Releases an uncommitted in-progress idempotency claim when a mutation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn release_idempotency_key(
         &self,
         scope_key: &str,
@@ -68,6 +89,10 @@ impl ContentService {
     }
 
     /// Upgrades a committed idempotency key with the final rendered HTTP response envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn complete_idempotency_key(
         &self,
         scope_key: &str,
@@ -82,6 +107,10 @@ impl ContentService {
     }
 
     /// Purges completed idempotency keys older than `older_than_unix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn purge_expired_idempotency_keys(
         &self,
         older_than_unix: i64,
@@ -93,6 +122,10 @@ impl ContentService {
     }
 
     /// Purges expired browser sessions (`expires_at <= expires_before`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn purge_expired_sessions(
         &self,
         expires_before: i64,
@@ -104,6 +137,10 @@ impl ContentService {
     }
 
     /// Purges revoked API tokens older than `revoked_before` (active tokens are untouched).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn purge_revoked_api_tokens(
         &self,
         revoked_before: i64,
@@ -115,6 +152,10 @@ impl ContentService {
     }
 
     /// Purges audit events older than `before_unix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn purge_audit_events(&self, before_unix: i64) -> Result<usize, ApplicationError> {
         self.repository
             .purge_audit_events(before_unix)
@@ -123,6 +164,10 @@ impl ContentService {
     }
 
     /// Fetches a single translation row for `(record_id, locale)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn get_translation(
         &self,
         record_id: &str,
@@ -135,6 +180,10 @@ impl ContentService {
     }
 
     /// Lists every persisted translation row for `record_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn list_translations(
         &self,
         record_id: &str,
@@ -146,6 +195,10 @@ impl ContentService {
     }
 
     /// Deletes full-text search index rows for `record_id` (used after bundle prunes).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn delete_search_document(
         &self,
         record_id: &str,
@@ -159,6 +212,10 @@ impl ContentService {
     }
 
     /// Applies a validated content import bundle atomically in a single transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn apply_content_bundle(
         &self,
         records: &[storage::ImportBundleRecord],

@@ -1,10 +1,18 @@
 //! Audit trail and form submission persistence.
 
-use crate::*;
+use crate::{
+    publication_clock, ApplicationError, AuditEvent, ContentService, FormSubmission, StorageError,
+    Value,
+};
+use std::fmt::Write as _;
 
 impl ContentService {
     /// Builds an [`AuditEvent`] with a fresh collision-resistant ID suitable for passing
     /// into a transactional `*_audited` mutation.
+    ///
+    /// # Errors
+    ///
+    /// Fails if secure random bytes cannot be obtained.
     pub fn build_audit_event(
         &self,
         actor_id: Option<&str>,
@@ -22,7 +30,10 @@ impl ContentService {
             )))
         })?;
         let now = publication_clock().unwrap_or(0);
-        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let suffix = random.iter().fold(String::new(), |mut suffix, byte| {
+            let _ = write!(suffix, "{byte:02x}");
+            suffix
+        });
         let id = format!("{now:010}-{suffix}");
         Ok(AuditEvent {
             id,
@@ -70,6 +81,10 @@ impl ContentService {
     /// Lists recent audit events in reverse chronological order.
     /// Most recent webhook and form-notification deliveries, newest first, for the
     /// administrator's delivery history (ADR 0091).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn list_webhook_deliveries(
         &self,
         limit: i64,
@@ -80,6 +95,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn list_audit_events(
         &self,
         limit: usize,
@@ -93,6 +111,10 @@ impl ContentService {
 
     /// Stores a submission and the deliveries it queues (endpoint, notification email)
     /// in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn create_form_submission(
         &self,
         submission: &FormSubmission,
@@ -104,6 +126,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn list_form_submissions(
         &self,
         form_key: &str,
@@ -117,6 +142,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn count_form_submissions(
         &self,
         form_key: &str,
@@ -128,6 +156,10 @@ impl ContentService {
     }
 
     /// Sets a submission's status. Only a submission of `form_key` is changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn set_form_submission_status(
         &self,
         form_key: &str,
@@ -141,6 +173,10 @@ impl ContentService {
     }
 
     /// Deletes a submission. Only a submission of `form_key` is deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn delete_form_submission(
         &self,
         form_key: &str,

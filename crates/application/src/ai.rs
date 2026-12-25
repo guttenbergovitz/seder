@@ -13,18 +13,26 @@ use serde_json::{json, Map, Value};
 use std::{env, time::Duration};
 use storage::Repository;
 
+/// Metadata key under which the assistant settings are stored.
 pub const AI_SETTINGS_METADATA_KEY: &str = "ai_assistant_config";
 
+/// Model provider backing the editorial assistant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AiProvider {
+    /// The assistant is switched off.
     #[default]
     Disabled,
+    /// An endpoint speaking the `OpenAI` chat API.
     OpenAiCompatible,
+    /// The Anthropic Messages API.
     Anthropic,
+    /// The Google Gemini API.
     Gemini,
 }
 
 impl AiProvider {
+    /// Parses a stored or submitted provider name.
+    #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "disabled" | "off" | "none" => Some(Self::Disabled),
@@ -37,6 +45,8 @@ impl AiProvider {
         }
     }
 
+    /// Stable identifier used in storage and forms.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
@@ -46,6 +56,8 @@ impl AiProvider {
         }
     }
 
+    /// Human-readable name for the settings UI.
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Disabled => "Disabled",
@@ -55,6 +67,8 @@ impl AiProvider {
         }
     }
 
+    /// Endpoint used when none is configured.
+    #[must_use]
     pub fn default_endpoint(self) -> &'static str {
         match self {
             Self::Disabled => "",
@@ -64,6 +78,8 @@ impl AiProvider {
         }
     }
 
+    /// Model suggested when none is configured.
+    #[must_use]
     pub fn default_model(self) -> &'static str {
         match self {
             Self::Disabled => "",
@@ -74,11 +90,16 @@ impl AiProvider {
     }
 }
 
+/// Assistant configuration as edited in Settings.
 #[derive(Clone, Default)]
 pub struct AiSettings {
+    /// Selected provider.
     pub provider: AiProvider,
+    /// Endpoint override; blank selects the provider default.
     pub endpoint: String,
+    /// Model identifier sent to the provider.
     pub model: String,
+    /// Secret API key.
     pub api_key: String,
 }
 
@@ -94,10 +115,14 @@ impl std::fmt::Debug for AiSettings {
 }
 
 impl AiSettings {
+    /// Returns whether a provider and a model are both configured.
+    #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.provider != AiProvider::Disabled && !self.model.trim().is_empty()
     }
 
+    /// The configured endpoint without trailing slashes, or the provider default.
+    #[must_use]
     pub fn effective_endpoint(&self) -> String {
         let trimmed = self.endpoint.trim().trim_end_matches('/');
         if trimmed.is_empty() {
@@ -108,6 +133,7 @@ impl AiSettings {
     }
 
     /// Masked key preview for Settings UI; never exposes the raw secret.
+    #[must_use]
     pub fn masked_key(&self) -> Option<String> {
         let key = self.api_key.trim();
         if key.is_empty() {
@@ -123,6 +149,8 @@ impl AiSettings {
         }
     }
 
+    /// Serialises the settings for storage, including the raw API key.
+    #[must_use]
     pub fn to_json_string(&self) -> String {
         json!({
             "provider": self.provider.as_str(),
@@ -133,6 +161,7 @@ impl AiSettings {
         .to_string()
     }
 
+    /// Reads stored settings; `None` when the text is not valid JSON.
     pub fn from_json_str(raw: &str) -> Option<Self> {
         let val: Value = serde_json::from_str(raw).ok()?;
         let provider = val["provider"]
@@ -150,6 +179,7 @@ impl AiSettings {
 
 /// Optional infrastructure-level override from `AI_PROVIDER` (+ `AI_ENDPOINT`,
 /// `AI_MODEL`, `AI_API_KEY`).
+#[must_use]
 pub fn env_override() -> Option<AiSettings> {
     let raw = env::var("AI_PROVIDER").ok()?;
     let provider = AiProvider::parse(&raw)?;
@@ -182,6 +212,9 @@ pub async fn current_settings(repo: &dyn Repository) -> (AiSettings, bool) {
     (stored, false)
 }
 
+/// # Errors
+///
+/// Returns an error if the repository fails.
 pub async fn save_settings(
     repo: &dyn Repository,
     settings: &AiSettings,
@@ -215,9 +248,7 @@ pub fn build_schema_prompt(type_key: &str, def: &RecordType, allowed_fields: &[&
             } => format!(
                 "- {key}: text{}{}",
                 if *required { " (required)" } else { "" },
-                max_length
-                    .map(|n| format!(" (max {n} chars)"))
-                    .unwrap_or_default()
+                max_length.map_or_default(|n| format!(" (max {n} chars)"))
             ),
             Field::Textarea {
                 required,
@@ -226,9 +257,7 @@ pub fn build_schema_prompt(type_key: &str, def: &RecordType, allowed_fields: &[&
             } => format!(
                 "- {key}: textarea{}{}",
                 if *required { " (required)" } else { "" },
-                max_length
-                    .map(|n| format!(" (max {n} chars)"))
-                    .unwrap_or_default()
+                max_length.map_or_default(|n| format!(" (max {n} chars)"))
             ),
             Field::Slug { required, .. } => format!(
                 "- {key}: slug (lowercase hyphenated ASCII){}",
@@ -268,6 +297,10 @@ pub fn build_schema_prompt(type_key: &str, def: &RecordType, allowed_fields: &[&
 
 /// Calls the configured BYOK AI provider and returns sanitised, schema-aligned
 /// draft fields (never persisting or publishing them).
+///
+/// # Errors
+///
+/// Returns a message if the assistant is disabled, the prompt is empty, the provider call fails or its reply cannot be used.
 pub fn generate_draft_fields(
     settings: &AiSettings,
     type_key: &str,
@@ -308,6 +341,10 @@ pub const MAX_PROMPT_CHARS: usize = 8_000;
 /// Checks an AI base URL: https, or plain http to this machine only (for example a local
 /// Ollama), with a host and no user information. Returns the host, which decides whether a
 /// stored key may be sent there.
+///
+/// # Errors
+///
+/// Returns a message if the value is not an acceptable provider base URL.
 pub fn checked_endpoint(raw: &str) -> Result<String, String> {
     let uri: ureq::http::Uri = raw
         .parse()
@@ -330,6 +367,7 @@ pub fn checked_endpoint(raw: &str) -> Result<String, String> {
 }
 
 /// Host of the endpoint a provider would use for `endpoint`, or `None` if it is not valid.
+#[must_use]
 pub fn endpoint_host(provider: AiProvider, endpoint: &str) -> Option<String> {
     let trimmed = endpoint.trim().trim_end_matches('/');
     let base = if trimmed.is_empty() {
@@ -486,6 +524,10 @@ fn call_gemini(
 }
 
 /// Extracts a JSON object from raw model output, tolerating fenced code blocks.
+///
+/// # Errors
+///
+/// Returns a message if the text does not contain a JSON object.
 pub fn extract_json_object(raw: &str) -> Result<Map<String, Value>, String> {
     let trimmed = raw.trim();
     let candidate = if let Some(rest) = trimmed.strip_prefix("```") {
@@ -510,7 +552,7 @@ pub fn extract_json_object(raw: &str) -> Result<Map<String, Value>, String> {
 }
 
 /// Filters generated fields to allowed schema keys and converts plain-text
-/// `richtext` responses into valid ProseMirror `doc` JSON.
+/// `richtext` responses into valid `ProseMirror` `doc` JSON.
 pub fn normalise_generated_fields(
     def: &RecordType,
     allowed_fields: &[&str],
@@ -545,6 +587,7 @@ pub fn normalise_generated_fields(
     out
 }
 
+/// Converts plain text into a `ProseMirror` document, splitting paragraphs on blank lines.
 pub fn text_to_prosemirror_doc(text: &str) -> Value {
     let paragraphs: Vec<Value> = text
         .split("\n\n")

@@ -67,16 +67,23 @@ pub(super) fn inspect_with(bytes: &[u8], limits: Limits) -> Option<&'static str>
         }
         // Embedded OLE binaries and ActiveX controls (`seder-k9s.6`): refused by product policy
         // so uploaded Office attachments cannot carry embedded executable or OLE payloads.
-        if lower.contains("/embeddings/")
-            || lower.starts_with("embeddings/")
-            || lower.contains("/activex/")
-            || lower.starts_with("activex/")
-            || (lower.ends_with(".bin")
-                && (lower.contains("oleobject") || lower.contains("activex")))
-        {
+        #[expect(
+            clippy::case_sensitive_file_extension_comparisons,
+            reason = "`lower` is already lower-cased, and `_rels/.rels` has no `Path` extension"
+        )]
+        let (embedded, rels) = (
+            lower.contains("/embeddings/")
+                || lower.starts_with("embeddings/")
+                || lower.contains("/activex/")
+                || lower.starts_with("activex/")
+                || (lower.ends_with(".bin")
+                    && (lower.contains("oleobject") || lower.contains("activex"))),
+            lower.ends_with(".rels"),
+        );
+        if embedded {
             return None;
         }
-        if lower.ends_with(".rels") {
+        if rels {
             rels_parts.push(name.clone());
         }
         names.insert(name);

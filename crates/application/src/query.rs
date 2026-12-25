@@ -4,35 +4,55 @@ use serde_json::{Map, Value};
 
 /// Criteria shared by public content transports.
 pub struct PublishedQuery<'a> {
+    /// Legacy equality filter object.
     pub legacy_filter: Option<&'a Value>,
+    /// Predicates that must all match.
     pub predicates: &'a [Predicate],
+    /// Locale to resolve records in.
     pub locale: Option<&'a str>,
+    /// Restrict to records referencing this identifier.
     pub references_id: Option<&'a str>,
+    /// Sort order applied before paging.
     pub sort: Option<Sort<'a>>,
+    /// Maximum number of records to return.
     pub limit: usize,
+    /// Number of matching records to skip.
     pub offset: usize,
 }
 
+/// Sort field and direction.
 pub struct Sort<'a> {
+    /// Field to sort by.
     pub field: &'a str,
+    /// Sort direction.
     pub direction: Direction,
 }
 
+/// Order of sorted results.
 #[derive(Clone, Copy)]
 pub enum Direction {
+    /// Smallest first.
     Ascending,
+    /// Largest first.
     Descending,
 }
 
+/// One condition on a field value.
 pub struct Predicate {
+    /// Field to test.
     pub field: String,
+    /// Comparison to apply.
     pub operator: Operator,
+    /// Value to compare against.
     pub value: Value,
 }
 
+/// Comparison used by a predicate.
 #[derive(Clone, Copy)]
 pub enum Operator {
+    /// The field equals the value.
     Equal,
+    /// The field contains the value.
     Contains,
 }
 
@@ -159,9 +179,19 @@ fn json_numbers_equal(left: &serde_json::Number, right: &serde_json::Number) -> 
     }
     left.as_f64()
         .zip(right.as_f64())
-        .is_some_and(|(a, b)| a == b)
+        .is_some_and(|(a, b)| floats_identical(a, b))
 }
 
+#[expect(clippy::float_cmp, reason = "query equality is exact by design")]
+fn floats_identical(a: f64, b: f64) -> bool {
+    a == b
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "the range and fraction checks make both casts exact"
+)]
 fn i64_equals_f64(int: i64, float: f64) -> bool {
     if !float.is_finite() || float.fract() != 0.0 {
         return false;
@@ -172,6 +202,11 @@ fn i64_equals_f64(int: i64, float: f64) -> bool {
     (float as i64) == int
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the range and fraction checks make the cast exact"
+)]
 fn u64_equals_f64(uint: u64, float: f64) -> bool {
     if !float.is_finite()
         || float.fract() != 0.0
