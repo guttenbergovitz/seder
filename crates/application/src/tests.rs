@@ -5358,8 +5358,8 @@ collections:
     assert_eq!(dup.data["slug"], "linear-article-500-2");
 }
 
-/// Whole-type reads take several storage pages: none may be skipped or repeated, on the
-/// pushed-down path and on the in-memory one that localised types take.
+/// Whole-type reads take several storage pages: none may be skipped or repeated, for a plain
+/// type and a localised one.
 #[tokio::test]
 async fn whole_type_reads_cover_every_page() {
     let registry = Arc::new(
@@ -5431,5 +5431,122 @@ collections:
             .map(|resolved| resolved.record.id)
             .collect();
         assert_eq!(listed, ids, "{kind}");
+    }
+}
+
+/// Storage pages a localised type only where that equals resolving the whole type first.
+#[tokio::test]
+async fn localised_pages_from_storage_match_resolving_the_whole_type() {
+    use crate::query::{Direction, Operator, Predicate, PublishedQuery, Sort};
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r"
+locales:
+  default: en
+  supported: [en, pl]
+  fallbacks: {pl: [en]}
+collections:
+  fields:
+    name: Fields
+    singular_name: Field
+    localisation: {mode: fields, public_fallback: chain}
+    fields:
+      title: {type: text, localized: true}
+      rank: {type: integer}
+  document:
+    name: Document
+    singular_name: Document
+    localisation: {mode: document, public_fallback: chain}
+    fields:
+      title: {type: text}
+      rank: {type: integer}
+",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(Arc::clone(&registry), repository);
+    for kind in ["fields", "document"] {
+        for index in 0..30_i64 {
+            // Every seventh base has no title; every fifth record stays unpublished.
+            let mut data = json!({"rank": index % 4});
+            if index % 7 != 0 {
+                data["title"] = json!(format!("T{}", index % 6));
+            }
+            let id = service.create_draft(kind, data).await.unwrap().id;
+            if index % 5 != 4 {
+                assert!(service.publish(&id).await.unwrap());
+            }
+            if index % 3 == 0 {
+                let mut translation = json!({"title": format!("P{}", index % 6)});
+                if kind == "document" {
+                    translation["rank"] = json!(index % 4);
+                }
+                service
+                    .save_translation(&id, "pl", translation)
+                    .await
+                    .unwrap();
+                assert!(service.publish_translation(&id, "pl").await.unwrap());
+            }
+        }
+    }
+    let equals = |field: &str, value: Value| Predicate {
+        field: field.to_string(),
+        operator: Operator::Equal,
+        value,
+    };
+    let filters = [
+        vec![],
+        vec![equals("rank", json!(2))],
+        vec![equals("title", json!("T1"))],
+    ];
+    let sorts = [None, Some("rank"), Some("title")];
+    for kind in ["fields", "document"] {
+        let definition = registry.get_type(kind).unwrap();
+        for locale in [None, Some("en"), Some("pl")] {
+            for (filter, predicates) in filters.iter().enumerate() {
+                for sort in sorts {
+                    for (limit, offset) in [(100, 0), (4, 3), (0, 0)] {
+                        let query = || PublishedQuery {
+                            legacy_filter: None,
+                            predicates,
+                            locale,
+                            references_id: None,
+                            sort: sort.map(|field| Sort {
+                                field,
+                                direction: Direction::Descending,
+                            }),
+                            limit,
+                            offset,
+                        };
+                        let case =
+                            format!("{kind} {locale:?} filter {filter} {sort:?} {limit} {offset}");
+                        let paged = service
+                            .query_published_with(kind, query(), true)
+                            .await
+                            .unwrap();
+                        let resolved = service
+                            .query_published_with(kind, query(), false)
+                            .await
+                            .unwrap();
+                        assert_eq!(format!("{paged:?}"), format!("{resolved:?}"), "{case}");
+
+                        let by_storage = service
+                            .localised_page_from_storage(definition, kind, &query(), None, limit)
+                            .await
+                            .unwrap()
+                            .is_some();
+                        let touches_title =
+                            sort == Some("title") || predicates.iter().any(|p| p.field == "title");
+                        let expected = locale != Some("pl") || (kind == "fields" && !touches_title);
+                        assert_eq!(by_storage, expected, "{case}");
+                    }
+                }
+            }
+        }
     }
 }
