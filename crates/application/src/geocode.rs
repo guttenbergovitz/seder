@@ -7,20 +7,28 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Public Photon instance used when no other endpoint is configured.
 pub const DEFAULT_PHOTON_URL: &str = "https://photon.komoot.io";
-const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const CACHE_TTL: Duration = Duration::from_mins(15);
 const MAX_CACHE_ENTRIES: usize = 500;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// One place returned by a geocoding search.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeocodeResult {
+    /// Latitude in decimal degrees.
     pub lat: f64,
+    /// Longitude in decimal degrees.
     pub lng: f64,
+    /// Short name of the place.
     pub label: String,
+    /// Formatted postal address.
     pub address: String,
 }
 
 impl GeocodeResult {
+    /// JSON representation of the place.
+    #[must_use]
     pub fn to_json(&self) -> Value {
         serde_json::json!({
             "lat": self.lat,
@@ -70,6 +78,10 @@ fn cache_put(key: String, results: Vec<GeocodeResult>) {
 }
 
 /// Forward-geocodes a free-text query via Photon (`PHOTON_URL` or `photon.komoot.io`).
+///
+/// # Errors
+///
+/// Returns a message if the input is out of range or the geocoding service fails or returns an unusable reply.
 pub async fn forward_geocode(base_url: &str, query: &str) -> Result<Vec<GeocodeResult>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() || trimmed.len() > 200 {
@@ -91,6 +103,10 @@ pub async fn forward_geocode(base_url: &str, query: &str) -> Result<Vec<GeocodeR
 }
 
 /// Reverse-geocodes `(lat, lng)` via Photon (`PHOTON_URL` or `photon.komoot.io`).
+///
+/// # Errors
+///
+/// Returns a message if the input is out of range or the geocoding service fails or returns an unusable reply.
 pub async fn reverse_geocode(
     base_url: &str,
     lat: f64,
@@ -143,7 +159,7 @@ async fn fetch_photon(url: String) -> Result<Vec<GeocodeResult>, String> {
     .map_err(|error| format!("geocoder task failed: {error}"))?
 }
 
-/// Parses a Photon GeoJSON FeatureCollection into bounded `GeocodeResult` items.
+/// Parses a Photon `GeoJSON` `FeatureCollection` into bounded `GeocodeResult` items.
 pub fn parse_photon_features(body: &Value) -> Vec<GeocodeResult> {
     let Some(features) = body.get("features").and_then(Value::as_array) else {
         return Vec::new();

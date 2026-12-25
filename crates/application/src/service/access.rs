@@ -1,6 +1,9 @@
 //! Policy resolution, role management and record-level access checks.
 
-use crate::*;
+use crate::{
+    Action, ApplicationError, ContentService, Record, Role, RoleDefinition, RolePermission,
+    TypePolicy,
+};
 
 impl ContentService {
     /// Resolves the effective permission policy for `(role, record_type)`, checking persisted
@@ -58,6 +61,9 @@ impl ContentService {
             .allows_record(action, actor_id, record.created_by.as_deref())
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn list_roles(&self) -> Result<Vec<RoleDefinition>, ApplicationError> {
         self.repository
             .list_roles()
@@ -65,6 +71,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn get_role(&self, slug: &str) -> Result<Option<RoleDefinition>, ApplicationError> {
         self.repository
             .get_role(slug)
@@ -72,6 +81,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn upsert_role(
         &self,
         role: RoleDefinition,
@@ -82,6 +94,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn delete_role(&self, slug: &str) -> Result<bool, ApplicationError> {
         self.repository
             .delete_role(slug)
@@ -89,6 +104,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn list_role_permissions(
         &self,
         role_slug: &str,
@@ -99,6 +117,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn upsert_role_permission(
         &self,
         permission: RolePermission,
@@ -109,6 +130,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn delete_role_permission(
         &self,
         role_slug: &str,

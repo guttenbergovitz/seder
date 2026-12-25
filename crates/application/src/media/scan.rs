@@ -1,4 +1,4 @@
-//! Malware scanning of uploads through a ClamAV `clamd` daemon (ADR 0086).
+//! Malware scanning of uploads through a `ClamAV` `clamd` daemon (ADR 0086).
 //!
 //! Uploads are scanned before anything is stored. A scanner that cannot be
 //! reached, or that answers with anything unexpected, refuses the upload.
@@ -35,6 +35,10 @@ pub enum ScanError {
 
 impl Scanner {
     /// Parses `clamd://host:port`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the scanner setting is malformed.
     pub fn parse(value: &str) -> Result<Self, String> {
         const SHAPE: &str = "MEDIA_SCAN must look like clamd://host:port";
         let address = value.trim().strip_prefix("clamd://").ok_or(SHAPE)?;
@@ -48,6 +52,10 @@ impl Scanner {
     }
 
     /// Scans the whole payload. `Ok` means the scanner found nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file is infected or the scanner cannot be reached.
     pub async fn scan(&self, bytes: &[u8]) -> Result<(), ScanError> {
         timeout(SCAN_TIMEOUT, self.exchange(bytes))
             .await

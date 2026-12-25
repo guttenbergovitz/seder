@@ -1,9 +1,16 @@
 //! Media upload, variant rendering and original delivery.
 
-use crate::*;
+use crate::{
+    media, record_write_error, upload_error, ApplicationError, ContentService, MediaKind,
+    MediaOriginal, MediaOriginalHandle, Record, SearchScope, StorageError, MEDIA_TYPE,
+};
 
 impl ContentService {
     /// Stores an uploaded original and publishes its media record (ADR 0049).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file is empty, too large, of an unsupported type or rejected by the scanner, or if storing the file or record fails.
     pub async fn upload_media(
         &self,
         filename: &str,
@@ -13,6 +20,10 @@ impl ContentService {
     }
 
     /// Stores an upload in a logical folder (ADR 0086 follow-up).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file is empty, too large, of an unsupported type or rejected by the scanner, or if storing the file or record fails.
     pub async fn upload_media_in(
         &self,
         folder: Option<&str>,
@@ -25,6 +36,10 @@ impl ContentService {
 
     /// Stores an upload. With `images_only`, a file that is not an image is refused before
     /// anything is stored: no record and no original, not even a trashed one.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file is empty, too large, of an unsupported type or rejected by the scanner, or if storing the file or record fails.
     pub async fn upload_media_checked(
         &self,
         folder: Option<&str>,
@@ -138,6 +153,10 @@ impl ContentService {
     /// A preset derivative of a media record's image, through Murklet
     /// (ADR 0052). `None` when the record, preset or format does not exist;
     /// with `published_only`, also while the record is unpublished.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record cannot be read or the image cannot be processed.
     pub async fn media_variant(
         &self,
         id: &str,
@@ -176,6 +195,10 @@ impl ContentService {
 
     /// The stored original for a media record; with `published_only`, only
     /// while the record is published.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record lookup or reading the original fails.
     pub async fn media_original(
         &self,
         id: &str,
@@ -214,6 +237,10 @@ impl ContentService {
 
     /// Metadata and local path for streaming a media original with `ETag` and
     /// `Range` support without loading the file into memory.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record lookup or reading the original fails.
     pub async fn media_original_handle(
         &self,
         id: &str,

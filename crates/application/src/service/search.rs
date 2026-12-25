@@ -1,6 +1,9 @@
 //! Full-text indexing and search (ADR 0019).
 
-use crate::*;
+use crate::{
+    ApplicationError, ContentService, Error, HashMap, Record, RecordTranslation, Registry,
+    Repository, SearchPage, SearchResult, SearchScope, StorageError, Value, MAX_SEARCH_OFFSET,
+};
 
 pub(crate) fn base_search_locale_for<'a>(registry: &'a Registry, record: &'a Record) -> &'a str {
     let Some(locales) = registry.locales.as_ref() else {
@@ -37,6 +40,7 @@ fn strip_public_hidden(registry: &Registry, record_type: &str, mut data: Value) 
 ///
 /// Used by schema migrations to stage `MigrationRewrite::ReplaceSearch` entries so search
 /// updates commit or roll back inside the same transaction as the data rewrite.
+#[must_use]
 pub fn expected_search_entries_for_record(
     registry: &Registry,
     draft: &Record,
@@ -113,15 +117,15 @@ pub fn expected_search_entries_for_record(
                 t_pub.clone()
             };
             let pub_effective = strip_public_hidden(registry, &draft.record_type, pub_effective);
-            let (tp_title, tp_body) =
+            let (localised_title, localised_body) =
                 schema::search::extract_searchable_document(definition, &pub_effective);
             entries.push(storage::StoredSearchEntry {
                 record_id: draft.id.clone(),
                 record_type: draft.record_type.clone(),
                 scope: SearchScope::Published,
                 locale: translation.locale.clone(),
-                title: tp_title,
-                body: tp_body,
+                title: localised_title,
+                body: localised_body,
             });
         }
     }
@@ -130,6 +134,10 @@ pub fn expected_search_entries_for_record(
 
 /// Rebuilds the search index rows for one migrated live record, its published snapshot,
 /// and all of its translations using the same projection as [`ContentService::reindex_search`].
+///
+/// # Errors
+///
+/// Fails if the search document cannot be stored.
 pub async fn reindex_migrated_record(
     repository: &dyn Repository,
     registry: &Registry,
@@ -323,6 +331,11 @@ impl ContentService {
 
     /// Rebuilds the full-text search index for all existing drafts, published snapshots,
     /// and persisted locale translations (`record_translations`).
+    ///
+    /// # Errors
+    ///
+    /// Fails if records cannot be read or the index cannot be rewritten.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     pub async fn reindex_search(&self) -> Result<usize, ApplicationError> {
         // Best effort: every live row is indexed, orphaned rows are purged, and failures are
         // reported together at the end.
@@ -493,6 +506,10 @@ impl ContentService {
 
     /// Executes full-text search (or prefix autocomplete when `prefix` is true),
     /// optionally scoped to a `record_type` and/or `locale` (ADR 0019).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn search(
         &self,
         query: &str,
@@ -515,6 +532,9 @@ impl ContentService {
         clippy::too_many_arguments,
         reason = "search filters are distinct query inputs"
     )]
+    /// # Errors
+    ///
+    /// Fails if the query is invalid or the search backend fails.
     pub async fn search_page(
         &self,
         query: &str,

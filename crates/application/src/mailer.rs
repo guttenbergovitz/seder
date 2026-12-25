@@ -8,24 +8,37 @@ use lettre::{
 use minijinja::Environment;
 use schema::FormDefinition;
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::time::Duration;
 use storage::FormSubmission;
 
+/// Transport security used for SMTP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmtpTlsMode {
+    /// Upgrade a plain connection with `STARTTLS`.
     StartTls,
+    /// TLS from the first byte.
     Tls,
+    /// No transport security.
     None,
 }
 
+/// SMTP connection settings.
 #[derive(Clone)]
 pub struct SmtpConfig {
+    /// Server host name.
     pub host: String,
+    /// Server port.
     pub port: u16,
+    /// Login name, if the server requires authentication.
     pub username: Option<String>,
+    /// Login password.
     pub password: Option<String>,
+    /// Sender address.
     pub from: String,
+    /// Recipients used when a form names none.
     pub default_to: Vec<String>,
+    /// Transport security mode.
     pub tls: SmtpTlsMode,
 }
 
@@ -45,6 +58,8 @@ impl std::fmt::Debug for SmtpConfig {
 }
 
 impl SmtpConfig {
+    /// Reads `SMTP_*` variables; `None` when `SMTP_HOST` is unset or blank.
+    #[must_use]
     pub fn from_env() -> Option<Self> {
         let host = std::env::var("SMTP_HOST")
             .ok()
@@ -66,16 +81,13 @@ impl SmtpConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "Seder <noreply@localhost>".to_string());
-        let default_to = std::env::var("SMTP_DEFAULT_TO")
-            .ok()
-            .map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let default_to = std::env::var("SMTP_DEFAULT_TO").ok().map_or_default(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        });
         let tls = match std::env::var("SMTP_TLS")
             .ok()
             .map(|v| v.trim().to_ascii_lowercase())
@@ -97,6 +109,7 @@ impl SmtpConfig {
     }
 }
 
+/// Sends form notifications over SMTP when configured.
 #[derive(Clone, Default)]
 pub struct Mailer {
     config: Option<SmtpConfig>,
@@ -110,26 +123,35 @@ impl std::fmt::Debug for Mailer {
     }
 }
 
+/// A notification ready to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedNotification {
+    /// Subject line.
     pub subject: String,
+    /// Reply-To address taken from the submission.
     pub reply_to: Option<String>,
+    /// Plain-text body.
     pub body: String,
 }
 
 impl Mailer {
+    /// Builds a mailer from the environment.
+    #[must_use]
     pub fn from_env() -> Self {
         Self {
             config: SmtpConfig::from_env(),
         }
     }
 
+    /// Returns whether SMTP is configured.
+    #[must_use]
     pub fn is_configured(&self) -> bool {
         self.config.is_some()
     }
 
     /// True when SMTP is configured and the form has at least one notification recipient
     /// (either on the form definition or via `SMTP_TO`). Avoids enqueueing dead email rows.
+    #[must_use]
     pub fn has_recipients_for(&self, form: &FormDefinition) -> bool {
         let Some(cfg) = &self.config else {
             return false;
@@ -137,13 +159,16 @@ impl Mailer {
         form.notify.as_ref().is_some_and(|n| !n.to.is_empty()) || !cfg.default_to.is_empty()
     }
 
+    /// `host:port` of the configured server, for diagnostics.
+    #[must_use]
     pub fn host_summary(&self) -> Option<String> {
         self.config
             .as_ref()
             .map(|cfg| format!("{}:{}", cfg.host, cfg.port))
     }
 
-    /// Renders subject, optional Reply-To, and plain-text body using MiniJinja.
+    /// Renders subject, optional Reply-To, and plain-text body using `MiniJinja`.
+    #[must_use]
     pub fn render_notification(
         form_key: &str,
         form: &FormDefinition,
@@ -178,7 +203,7 @@ impl Mailer {
         if let Some(obj) = submission.data.as_object() {
             for field_name in form.fields.keys() {
                 if let Some(val) = obj.get(field_name) {
-                    body.push_str(&format!("{field_name}: {}\n", format_plain_value(val)));
+                    let _ = writeln!(body, "{field_name}: {}", format_plain_value(val));
                 }
             }
         }
@@ -190,6 +215,10 @@ impl Mailer {
     }
 
     /// Sends an SMTP notification when SMTP is configured and recipients exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if an address is invalid, the email cannot be built or delivery fails.
     pub async fn send_form_notification(
         &self,
         form_key: &str,
@@ -203,8 +232,10 @@ impl Mailer {
             .notify
             .as_ref()
             .filter(|n| !n.to.is_empty())
-            .map(|n| n.to.iter().map(String::as_str).collect())
-            .unwrap_or_else(|| cfg.default_to.iter().map(String::as_str).collect());
+            .map_or_else(
+                || cfg.default_to.iter().map(String::as_str).collect(),
+                |n| n.to.iter().map(String::as_str).collect(),
+            );
         if recipients.is_empty() {
             return Ok(false);
         }
@@ -240,6 +271,10 @@ impl Mailer {
     }
 
     /// Sends a plain-text message to one recipient, such as a password reset link (ADR 0087).
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if an address is invalid, the email cannot be built or delivery fails.
     pub async fn send_text(&self, to: &str, subject: &str, body: String) -> Result<bool, String> {
         let Some(cfg) = &self.config else {
             return Ok(false);
@@ -289,6 +324,10 @@ impl Mailer {
 }
 
 /// Posts a JSON webhook notification for a form submission.
+///
+/// # Errors
+///
+/// Returns a message if the request fails or the receiver rejects it.
 pub async fn send_form_webhook(
     url: &str,
     form_key: &str,
@@ -362,7 +401,7 @@ fn format_plain_value(value: &Value) -> String {
             .collect::<Vec<_>>()
             .join(", "),
         Value::Null => String::new(),
-        other => other.to_string(),
+        Value::Object(_) => value.to_string(),
     }
 }
 

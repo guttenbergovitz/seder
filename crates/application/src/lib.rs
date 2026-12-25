@@ -1,11 +1,19 @@
+//! Application use cases for Seder: content workflows, media, delivery and integrations.
+
+// Production code only: ADR 0092 excludes `cfg(test)` code from the ratchet.
+#![cfg_attr(not(test), deny(missing_docs, clippy::pedantic))]
+
+/// AI editorial assistant settings and provider calls.
 pub mod ai;
 pub mod embed;
 pub mod geocode;
+/// Document and field localisation, with locale fallback.
 pub mod localisation;
 pub mod mailer;
 pub mod media;
 pub mod observability;
 pub mod policy;
+/// Published-content query types and value comparison.
 pub mod query;
 pub mod s3;
 pub mod webhooks;
@@ -45,19 +53,28 @@ pub const MAX_SEARCH_OFFSET: usize = 1000;
 /// One page of search results and whether another page follows.
 #[derive(Debug, Clone)]
 pub struct SearchPage {
+    /// Hits on this page, best match first.
     pub results: Vec<SearchResult>,
+    /// Whether another page follows.
     pub has_next: bool,
 }
 
 /// Enriched full-text search hit returned by `ContentService::search` (ADR 0019).
 #[derive(Debug, Clone)]
 pub struct SearchResult {
+    /// Record identifier.
     pub id: String,
+    /// Content type key.
     pub record_type: String,
+    /// Locale of the matched edition, if localised.
     pub locale: Option<String>,
+    /// Display title of the record.
     pub title: String,
+    /// Public slug, if the type has one.
     pub slug: Option<String>,
+    /// Relevance score reported by the search backend.
     pub rank: f64,
+    /// Highlighted excerpt around the match.
     pub snippet: Option<String>,
 }
 use storage::{
@@ -65,20 +82,39 @@ use storage::{
     Record, RelationReference, Repository, StorageError, UpdateRecord, UpdateRecordCommand,
 };
 
+/// Failure of a content use case.
 #[derive(Debug)]
 pub enum ApplicationError {
+    /// The record data failed schema validation.
     Validation(Vec<FieldError>),
+    /// The draft changed before it could be published.
     PublicationConflict,
-    RevisionConflict { expected: i64, actual: i64 },
+    /// Another editor saved the record since it was loaded.
+    RevisionConflict {
+        /// Revision the caller expected.
+        expected: i64,
+        /// Revision currently stored.
+        actual: i64,
+    },
+    /// The draft or its schedule changed concurrently.
     ScheduleConflict,
+    /// The requested schedule is not allowed.
     InvalidSchedule(&'static str),
+    /// The review action is not allowed.
     InvalidReview(&'static str),
+    /// An approved review is required before publication.
     ReviewRequired,
+    /// A relation points at a missing or unsuitable record.
     InvalidRelation(String),
+    /// The record cannot be removed while others reference it.
     RecordReferenced(InboundReference),
+    /// The published query is malformed.
     InvalidQuery(String),
+    /// The requested item does not exist.
     NotFound(String),
+    /// The idempotency claim expired or was taken over.
     IdempotencyFenced,
+    /// The persistence layer failed.
     Storage(StorageError),
 }
 
@@ -89,13 +125,14 @@ impl fmt::Display for ApplicationError {
             Self::PublicationConflict => formatter.write_str("The draft changed before it could be published. Review the current draft and try again."),
             Self::RevisionConflict { .. } => formatter.write_str("This record was modified by another editor while you were working. Reload and review the latest version before saving again."),
             Self::ScheduleConflict => formatter.write_str("The draft or its schedule changed. Review the current state and try again."),
-            Self::InvalidSchedule(message) => formatter.write_str(message),
-            Self::InvalidReview(message) => formatter.write_str(message),
             Self::ReviewRequired => formatter.write_str("This record needs an approved review before it can be published."),
-            Self::InvalidRelation(message) => formatter.write_str(message),
             Self::RecordReferenced(reference) => reference.fmt(formatter),
-            Self::InvalidQuery(message) => formatter.write_str(message),
-            Self::NotFound(message) => formatter.write_str(message),
+            Self::InvalidSchedule(message) | Self::InvalidReview(message) => {
+                formatter.write_str(message)
+            }
+            Self::InvalidRelation(message)
+            | Self::InvalidQuery(message)
+            | Self::NotFound(message) => formatter.write_str(message),
             Self::IdempotencyFenced => formatter.write_str("The idempotency claim expired or was superseded by another request."),
             Self::Storage(error) => write!(formatter, "storage operation failed: {error}"),
         }
@@ -104,6 +141,9 @@ impl fmt::Display for ApplicationError {
 
 impl Error for ApplicationError {}
 
+/// # Errors
+///
+/// Fails if the system clock is before the Unix epoch or the value does not fit in `i64`.
 pub fn publication_clock() -> Result<i64, Box<dyn Error + Send + Sync>> {
     Ok(i64::try_from(
         std::time::SystemTime::now()
@@ -115,6 +155,7 @@ pub fn publication_clock() -> Result<i64, Box<dyn Error + Send + Sync>> {
 /// Listener for publication changes, set once at startup.
 pub type ChangeNotifier = Arc<std::sync::OnceLock<Arc<dyn Fn(String) + Send + Sync>>>;
 
+/// Application service implementing the content use cases over a repository.
 pub struct ContentService {
     registry: Arc<Registry>,
     repository: Arc<dyn Repository>,
@@ -125,8 +166,11 @@ pub struct ContentService {
 
 /// A media original ready for delivery.
 pub struct MediaOriginal {
+    /// File contents.
     pub bytes: Vec<u8>,
+    /// Media type of the original.
     pub kind: MediaKind,
+    /// Download file name.
     pub filename: String,
 }
 
@@ -134,38 +178,56 @@ pub struct MediaOriginal {
 /// whole file into memory.
 #[derive(Debug, Clone)]
 pub struct MediaOriginalHandle {
+    /// Location of the original on disk.
     pub path: std::path::PathBuf,
+    /// Size in bytes.
     pub size: u64,
+    /// Entity tag for conditional requests.
     pub etag: String,
+    /// Media type of the original.
     pub kind: MediaKind,
+    /// Download file name.
     pub filename: String,
 }
 
 /// A stored snapshot with effective scalar values and their provenance.
 #[derive(Debug, Clone)]
 pub struct ResolvedRecord {
+    /// The stored record, with effective values applied.
     pub record: Record,
+    /// Fields whose values were derived by fallback rules.
     pub derived_fields: Vec<String>,
+    /// SEO fields that carry an explicit override.
     pub seo_overridden_fields: Vec<&'static str>,
+    /// Locale the caller asked for.
     pub requested_locale: Option<String>,
+    /// Locale actually served.
     pub resolved_locale: Option<String>,
+    /// Locale each field value came from.
     pub field_locales: BTreeMap<String, String>,
+    /// Other locale editions of the record.
     pub alternates: Vec<LocaleAlternate>,
+    /// Schema constants of the content type.
     pub constants: BTreeMap<String, Value>,
 }
 
 /// A record offered to an editor who is choosing a reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordOption {
+    /// Record identifier.
     pub id: String,
+    /// Human-readable label.
     pub label: String,
     /// The original's MIME type, for media records.
     pub mime: Option<String>,
 }
 
+/// Which snapshot of a record is being rendered.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RenderMode {
+    /// The editor's working draft.
     Draft,
+    /// The publicly visible snapshot.
     Published,
 }
 
@@ -304,6 +366,8 @@ fn record_write_error(error: StorageError) -> ApplicationError {
     }
 }
 
+/// Collects the relation references held by `data` according to the schema.
+#[must_use]
 pub fn record_references(
     registry: &Registry,
     record_type: &str,
@@ -370,12 +434,13 @@ fn collect_relation_references(
     references: &mut Vec<RelationReference>,
 ) {
     collect_references(field_path, field, value, &mut |reference, _| {
-        references.push(reference)
+        references.push(reference);
     });
 }
 
 /// Visits every reference in `value`. Media references carry the rule of the
 /// field that holds them; relations carry `None`.
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 fn collect_references(
     field_path: &str,
     field: &Field,
@@ -553,6 +618,9 @@ fn compare_json_values(
     }
 }
 
+/// # Errors
+///
+/// Fails if the record cannot be rendered with the theme templates.
 pub fn render_record(
     template_source: &str,
     record: &Record,

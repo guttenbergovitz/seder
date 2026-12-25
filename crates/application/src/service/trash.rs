@@ -1,15 +1,25 @@
 //! Soft delete, restore and purge of records (ADR 0083).
 
-use crate::*;
+use crate::{
+    record_references, record_write_error, ApplicationError, Arc, AuditEvent, ContentService,
+    MediaKind, Record, SearchScope, StorageError, MEDIA_TYPE,
+};
 
 impl ContentService {
     /// Moves a record to the Trash (ADR 0083). The record is unpublished, its
     /// schedule is cancelled and it disappears from every active read path
     /// until it is restored or permanently purged.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is still referenced, changed concurrently, or the repository fails.
     pub async fn delete_draft(&self, id: &str) -> Result<bool, ApplicationError> {
         self.delete_draft_by(id, None).await
     }
 
+    /// # Errors
+    ///
+    /// Fails if the record is still referenced, changed concurrently, or the repository fails.
     pub async fn delete_draft_by(
         &self,
         id: &str,
@@ -19,6 +29,10 @@ impl ContentService {
     }
 
     /// Moves a record to the Trash and persists `audit` in the same storage transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is still referenced, changed concurrently, or the repository fails.
     pub async fn delete_draft_audited(
         &self,
         id: &str,
@@ -55,6 +69,10 @@ impl ContentService {
     }
 
     /// Lists trashed records, most recently deleted first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn list_trash(
         &self,
         record_type: Option<&str>,
@@ -67,6 +85,9 @@ impl ContentService {
             .map_err(ApplicationError::Storage)
     }
 
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
     pub async fn read_trashed(
         &self,
         id: &str,
@@ -80,6 +101,10 @@ impl ContentService {
     /// Returns a trashed record to the active set as an unpublished draft.
     /// Restoring re-validates slug uniqueness and relation targets, so a slug
     /// or target taken in the meantime is reported instead of overwritten.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a relation or slug is no longer valid, or the repository fails.
     pub async fn restore_record(&self, id: &str) -> Result<Option<Record>, ApplicationError> {
         let Some(trashed) = self.read_trashed(id).await? else {
             return Ok(None);
@@ -119,6 +144,10 @@ impl ContentService {
 
     /// Permanently removes a trashed record, its revisions, translations and,
     /// for media items, the stored original and every derived variant.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is still referenced, or removing its files or rows fails.
     pub async fn purge_record(&self, id: &str) -> Result<bool, ApplicationError> {
         let media_kind = match (&self.media, self.read_trashed(id).await?) {
             (Some(_), Some(trashed)) if trashed.record.record_type == MEDIA_TYPE => {
@@ -154,6 +183,10 @@ impl ContentService {
 
     /// Permanently removes trashed records deleted at least `retention_days`
     /// before `now` (Unix seconds) and reports how many were purged.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is still referenced, or removing its files or rows fails.
     pub async fn purge_expired_trash(
         &self,
         now: i64,

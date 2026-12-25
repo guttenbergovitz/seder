@@ -1,5 +1,6 @@
 //! Local storage and content checks for uploaded media originals (ADR 0049).
 
+use std::fmt::Write as _;
 use std::{
     collections::HashMap,
     io,
@@ -19,7 +20,9 @@ pub use scan::{ScanError, Scanner};
 /// A file type the media library accepts, recognised from its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaKind {
+    /// MIME type served for the kind.
     pub mime: &'static str,
+    /// File extension used on disk.
     pub extension: &'static str,
 }
 
@@ -75,6 +78,8 @@ const KINDS: [MediaKind; 12] = [
 ];
 
 impl MediaKind {
+    /// Maps a MIME type to a supported media kind.
+    #[must_use]
     pub fn from_mime(mime: &str) -> Option<Self> {
         KINDS.into_iter().find(|kind| kind.mime == mime)
     }
@@ -108,6 +113,8 @@ impl MediaKind {
         Self::from_mime(mime)
     }
 
+    /// Returns whether the kind is a raster image.
+    #[must_use]
     pub fn is_raster(self) -> bool {
         self.mime.starts_with("image/") && self.mime != "image/svg+xml"
     }
@@ -193,6 +200,7 @@ fn is_svg(bytes: &[u8]) -> bool {
 /// Delivery description of a media record for themes and API clients:
 /// `id`, `url`, `title`, `alt`, `filename`, `mime`, `width`, `height` and
 /// `focal_x`/`focal_y` when set. Drafts point at the authenticated route.
+#[must_use]
 pub fn asset_json(
     id: &str,
     data: &serde_json::Value,
@@ -235,27 +243,28 @@ pub fn asset_json(
 pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
 
 /// Pixel dimensions read from the image header, when the format has them.
+#[must_use]
 pub fn dimensions(kind: MediaKind, bytes: &[u8]) -> Option<(u64, u64)> {
     if !kind.is_raster() {
         return None;
     }
-    let (width, height) = match imagesize::blob_size(bytes) {
-        Ok(size) => (size.width, size.height),
-        // imagesize misses some valid headers; the image crate reads the rest.
-        Err(_) => {
-            let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
-                .with_guessed_format()
-                .ok()?
-                .into_dimensions()
-                .ok()?;
-            (usize::try_from(width).ok()?, usize::try_from(height).ok()?)
-        }
+    // imagesize misses some valid headers; the image crate reads the rest.
+    let (width, height) = if let Ok(size) = imagesize::blob_size(bytes) {
+        (size.width, size.height)
+    } else {
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()?;
+        (usize::try_from(width).ok()?, usize::try_from(height).ok()?)
     };
     Some((u64::try_from(width).ok()?, u64::try_from(height).ok()?))
 }
 
 /// Keeps the last path component of a client file name without control
 /// characters, at most 255 characters long.
+#[must_use]
 pub fn clean_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = base
@@ -300,11 +309,15 @@ blur = "4.0"
 /// Editorial framing extracted from a `media` record (focal point + optional crop box).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Framing {
+    /// Focal point as fractions of width and height.
     pub focal_point: Option<(f64, f64)>,
+    /// Crop rectangle, if the editor set one.
     pub crop: Option<CropBox>,
 }
 
 impl Framing {
+    /// Reads framing from the fields of a `media` record.
+    #[must_use]
     pub fn from_data(data: &serde_json::Value) -> Self {
         let focal_point = match (data["focal_x"].as_f64(), data["focal_y"].as_f64()) {
             (None, None) => None,
@@ -320,14 +333,19 @@ impl Framing {
 /// Normalised non-destructive crop rectangle (`0.0..=1.0`, ADR 0080).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CropBox {
+    /// Left edge as a fraction of the width.
     pub x: f64,
+    /// Top edge as a fraction of the height.
     pub y: f64,
+    /// Width as a fraction of the image width.
     pub w: f64,
+    /// Height as a fraction of the image height.
     pub h: f64,
 }
 
 impl CropBox {
     /// Extracts a valid non-full crop rectangle from a media record's data.
+    #[must_use]
     pub fn from_data(data: &serde_json::Value) -> Option<Self> {
         let x = data.get("crop_x")?.as_f64()?.clamp(0.0, 1.0);
         let y = data.get("crop_y")?.as_f64()?.clamp(0.0, 1.0);
@@ -347,6 +365,7 @@ impl CropBox {
     }
 
     /// Remaps a full-image focal point into coordinates relative to this crop.
+    #[must_use]
     pub fn remap_focal(&self, fx: f64, fy: f64) -> (f64, f64) {
         (
             ((fx - self.x) / self.w).clamp(0.0, 1.0),
@@ -356,9 +375,19 @@ impl CropBox {
 
     /// Stable filename-safe tag rounded to thousandths (matching focal precision).
     fn cache_tag(&self) -> String {
-        let q = |v: f64| (v.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        let q = |v: f64| scaled(v.clamp(0.0, 1.0), 1000);
         format!("{}-{}-{}-{}", q(self.x), q(self.y), q(self.w), q(self.h))
     }
+}
+
+/// Scales a fraction of an image dimension to whole pixels.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "float-to-int casts saturate and callers clamp to the image bounds"
+)]
+fn scaled(fraction: f64, size: u32) -> u32 {
+    (fraction * f64::from(size)).round() as u32
 }
 
 /// Output formats a derivative URL may request, by file extension.
@@ -373,7 +402,7 @@ const VARIANT_FORMATS: [(&str, &str); 4] = [
 pub const DEFAULT_CROP_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// How often the background sweep prunes `originals/_crops/` when over budget.
-const CROP_SWEEP_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const CROP_SWEEP_INTERVAL: Duration = Duration::from_mins(30);
 
 /// Originals on the local filesystem under `root/originals/{id}.{ext}`,
 /// with derivatives from an embedded Murklet (ADR 0048, ADR 0052).
@@ -403,7 +432,7 @@ impl std::fmt::Debug for MediaStore {
             .field("root", &self.root)
             .field("max_bytes", &self.max_bytes)
             .field("presets", &self.preset_names())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -416,7 +445,7 @@ fn toml_string(value: &str) -> String {
             '"' => quoted.push_str("\\\""),
             '\\' => quoted.push_str("\\\\"),
             character if character.is_control() => {
-                quoted.push_str(&format!("\\u{:04X}", u32::from(character)));
+                let _ = write!(quoted, "\\u{:04X}", u32::from(character));
             }
             character => quoted.push(character),
         }
@@ -426,6 +455,7 @@ fn toml_string(value: &str) -> String {
 }
 
 impl MediaStore {
+    /// Creates a store under `root` accepting originals up to `max_bytes`.
     pub fn new(root: impl Into<PathBuf>, max_bytes: usize) -> Self {
         Self {
             root: root.into(),
@@ -441,6 +471,7 @@ impl MediaStore {
     }
 
     /// Sets the maximum total size in bytes retained under `originals/_crops/`.
+    #[must_use]
     pub fn with_crop_cache_max_bytes(mut self, max_bytes: u64) -> Self {
         self.crop_cache_max_bytes = max_bytes;
         self
@@ -452,6 +483,7 @@ impl MediaStore {
     }
 
     /// Scans every upload with a `clamd` daemon before it is stored (ADR 0086).
+    #[must_use]
     pub fn with_scanner(mut self, scanner: Scanner) -> Self {
         self.scanner = Some(scanner);
         self
@@ -459,6 +491,10 @@ impl MediaStore {
 
     /// Serves published documents from another origin, such as
     /// `https://files.example.org`. Images stay on the site's own origin.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the URL is not a usable public base.
     pub fn with_public_base(mut self, base: &str) -> Result<Self, String> {
         let base = base.trim();
         let valid = (base.starts_with("https://") || base.starts_with("http://"))
@@ -476,6 +512,8 @@ impl MediaStore {
         Ok(self)
     }
 
+    /// Base URL under which media is served publicly, if configured.
+    #[must_use]
     pub fn public_base(&self) -> Option<&str> {
         self.public_base.as_deref()
     }
@@ -485,7 +523,8 @@ impl MediaStore {
     }
 
     /// Attaches an optional S3-compatible object store (Cloudflare R2, Hetzner,
-    /// B2, MinIO, AWS S3) for durable stateless originals (ADR 0081 Pillar 3).
+    /// B2, `MinIO`, AWS S3) for durable stateless originals (ADR 0081 Pillar 3).
+    #[must_use]
     pub fn with_s3(mut self, s3: crate::s3::S3Config) -> Self {
         self.s3 = Some(s3);
         self
@@ -494,6 +533,10 @@ impl MediaStore {
     /// Enables image derivatives through an embedded Murklet. `presets` is
     /// TOML with `[presets.<name>]` tables, validated by Murklet. Variants
     /// are cached under `root/cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the originals directory, the presets or the derivative engine cannot be set up.
     pub fn with_derivatives(mut self, presets: &str) -> Result<Self, String> {
         std::fs::create_dir_all(self.root.join("originals"))
             .map_err(|error| format!("cannot create the media originals directory: {error}"))?;
@@ -516,6 +559,7 @@ impl MediaStore {
     }
 
     /// Configured preset names; empty when derivatives are off.
+    #[must_use]
     pub fn preset_names(&self) -> &[String] {
         self.derivatives
             .as_ref()
@@ -568,11 +612,12 @@ impl MediaStore {
         let mut query = format!("url={source_rel}&preset={preset}&f={format}");
         if let Some((x, y)) = effective_focal {
             // Murklet accepts at most three decimal places.
-            query.push_str(&format!(
+            let _ = write!(
+                query,
                 "&gravity=fp:{:.3}:{:.3}",
                 x.clamp(0.0, 1.0),
                 y.clamp(0.0, 1.0)
-            ));
+            );
         }
         Some(derivatives.murklet.load(&query, headers).await)
     }
@@ -601,21 +646,18 @@ impl MediaStore {
                     .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
             )
         };
-        let _guard = key_lock.lock().await;
+        let guard = key_lock.lock().await;
         // Re-check after acquiring the per-key lock: an earlier flight may have
         // written the cropped PNG while we waited.
         if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
-            drop(_guard);
+            drop(guard);
             self.release_crop_lock(&rel, &key_lock).await;
             return Some(rel);
         }
-        let src = match self.path(id, kind) {
-            Some(src) => src,
-            None => {
-                drop(_guard);
-                self.release_crop_lock(&rel, &key_lock).await;
-                return None;
-            }
+        let Some(src) = self.path(id, kind) else {
+            drop(guard);
+            self.release_crop_lock(&rel, &key_lock).await;
+            return None;
         };
         let decodes = Arc::clone(&self.crop_decodes);
         let cropped_ok = tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -638,21 +680,17 @@ impl MediaStore {
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(512 * 1024 * 1024);
             reader.limits(limits);
-            let decoded = reader.decode().map_err(|error| error.to_string())?;
-            let img_w = decoded.width();
-            let img_h = decoded.height();
+            let source = reader.decode().map_err(|error| error.to_string())?;
+            let img_w = source.width();
+            let img_h = source.height();
             if img_w == 0 || img_h == 0 {
                 return Err("empty image".to_string());
             }
-            let px = ((rect.x * f64::from(img_w)).round() as u32).min(img_w - 1);
-            let py = ((rect.y * f64::from(img_h)).round() as u32).min(img_h - 1);
-            let pw = ((rect.w * f64::from(img_w)).round() as u32)
-                .max(1)
-                .min(img_w - px);
-            let ph = ((rect.h * f64::from(img_h)).round() as u32)
-                .max(1)
-                .min(img_h - py);
-            let sub = decoded.crop_imm(px, py, pw, ph);
+            let px = scaled(rect.x, img_w).min(img_w - 1);
+            let py = scaled(rect.y, img_h).min(img_h - 1);
+            let pw = scaled(rect.w, img_w).max(1).min(img_w - px);
+            let ph = scaled(rect.h, img_h).max(1).min(img_h - py);
+            let sub = source.crop_imm(px, py, pw, ph);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             }
@@ -664,9 +702,8 @@ impl MediaStore {
             Ok(())
         })
         .await
-        .ok()
-        .is_some_and(|result| result.is_ok());
-        drop(_guard);
+        .is_ok_and(|result| result.is_ok());
+        drop(guard);
         self.release_crop_lock(&rel, &key_lock).await;
         cropped_ok.then_some(rel)
     }
@@ -684,6 +721,10 @@ impl MediaStore {
     /// Evicts oldest cropped source PNGs under `originals/_crops/` until the
     /// directory fits within `self.crop_cache_max_bytes`. Returns the total
     /// number of bytes reclaimed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the crop cache cannot be read or a file cannot be removed.
     pub async fn sweep_crop_cache(&self) -> io::Result<u64> {
         let dir = self.root.join("originals").join("_crops");
         let mut entries = match tokio::fs::read_dir(&dir).await {
@@ -697,7 +738,13 @@ impl MediaStore {
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            if !name.ends_with(".png") || name.ends_with(".partial.png") {
+            // Cache files are written by this store with lower-case extensions.
+            #[expect(
+                clippy::case_sensitive_file_extension_comparisons,
+                reason = "own names"
+            )]
+            let foreign = !name.ends_with(".png") || name.ends_with(".partial.png");
+            if foreign {
                 continue;
             }
             let Ok(meta) = entry.metadata().await else {
@@ -742,6 +789,10 @@ impl MediaStore {
     }
 
     /// Drops cached variants and cropped sources of an original.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a stored copy cannot be deleted.
     pub async fn purge(&self, id: &str, kind: MediaKind) -> Result<(), String> {
         self.remove_cropped_sources(id).await;
         let Some(derivatives) = &self.derivatives else {
@@ -781,6 +832,7 @@ impl MediaStore {
 
     /// Starts Murklet's cache eviction sweep (when configured) and a periodic
     /// sweep of `originals/_crops/` to enforce `crop_cache_max_bytes`.
+    #[must_use]
     pub fn spawn_eviction_sweep(&self) -> Option<tokio::task::JoinHandle<()>> {
         let murklet_sweep = self
             .derivatives
@@ -801,6 +853,8 @@ impl MediaStore {
         }))
     }
 
+    /// Largest accepted upload in bytes.
+    #[must_use]
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
     }
@@ -817,6 +871,10 @@ impl MediaStore {
     /// Writes through a temporary file and renames it, so a reader never
     /// sees a partial original. When S3 is configured, also uploads the
     /// durable copy to S3.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the identifier is invalid or writing the file or S3 object fails.
     pub async fn write(&self, id: &str, kind: MediaKind, bytes: &[u8]) -> io::Result<()> {
         let path = self.path(id, kind).ok_or_else(invalid_id)?;
         let directory = path.parent().unwrap_or(Path::new("."));
@@ -899,6 +957,10 @@ impl MediaStore {
 
     /// Resolves the local filesystem path and byte size of a stored original,
     /// hydrating it from S3 if needed, without reading its contents into RAM.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an invalid identifier, or a filesystem or S3 error other than a missing file.
     pub async fn locate(
         &self,
         id: &str,
@@ -920,6 +982,9 @@ impl MediaStore {
         }
     }
 
+    /// # Errors
+    ///
+    /// Fails on an invalid identifier, or a filesystem or S3 error other than a missing file.
     pub async fn read(
         &self,
         id: &str,
@@ -942,6 +1007,10 @@ impl MediaStore {
 
     /// Removes the original from S3 first. A failed S3 delete is returned, and the local copy
     /// is kept, so the caller can retry.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file exists but cannot be removed, or the S3 deletion fails.
     pub async fn remove(&self, id: &str, kind: MediaKind) -> io::Result<()> {
         if let Some(s3) = self.s3.clone() {
             let key = format!("originals/{id}.{}", kind.extension);
