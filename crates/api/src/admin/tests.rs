@@ -185,6 +185,46 @@ async fn media_uploads_are_checked_and_originals_follow_publication() {
         StatusCode::SEE_OTHER
     );
 
+    // Replacing the file (ADR 0098) changes the draft; the public file waits for publication.
+    assert!(edit.contains(&format!("action='/admin/media/{id}/replace'")));
+    let replacement = {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([200, 20, 20, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        bytes
+    };
+    let replace = |csrf: &str, name: &str, bytes: &[u8]| {
+        let (mut parts, body) = upload(csrf, name, bytes).into_parts();
+        parts.uri = format!("/admin/media/{id}/replace").parse().unwrap();
+        HttpRequest::from_parts(parts, body)
+    };
+    let (status, _, _) = send(&router, replace("wrong", "b.png", &replacement)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, _, page) = send(&router, replace(&csrf, "b.pdf", b"%PDF-1.7\n")).await;
+    assert!(String::from_utf8(page)
+        .unwrap()
+        .contains("of the same type (image/png)"));
+    let (status, headers, _) = send(&router, replace(&csrf, "b.png", &replacement)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers[header::LOCATION],
+        format!("/admin/records/{id}/edit?notice=saved").as_str()
+    );
+    let original = format!("/media/{id}/original.png");
+    assert_eq!(send(&router, public(original.clone())).await.2, png);
+    let draft = send(&router, get(&format!("/admin/media/{id}/original"))).await;
+    assert_eq!(draft.2, replacement);
+    assert!(service.publish(&id).await.unwrap());
+    assert_eq!(send(&router, public(original)).await.2, replacement);
+
     let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
     let (_, headers, _) = send(&router, upload(&csrf, "x.svg", svg)).await;
     let svg_id = headers[header::LOCATION]
@@ -3449,6 +3489,7 @@ fn every_admin_route_is_declared_with_a_policy_decision() {
         "GET /records/{id}/consumer-preview",
         "POST /records/{record_type}/ai-draft",
         "POST /media/upload",
+        "POST /media/{id}/replace",
         "GET /settings/trash",
         "POST /settings/trash/{id}/restore",
         "POST /settings/trash/{id}/purge",
@@ -4903,6 +4944,12 @@ collections:
         (
             "POST",
             "/admin/media/upload".into(),
+            "multipart/form-data; boundary=seder-probe",
+            multipart.clone(),
+        ),
+        (
+            "POST",
+            format!("/admin/media/{live_id}/replace"),
             "multipart/form-data; boundary=seder-probe",
             multipart,
         ),

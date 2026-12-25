@@ -1,7 +1,7 @@
 //! Media library upload and original delivery (ADR 0049).
 
 use super::{
-    csrf_valid, editor_error_messages, internal_error,
+    actor_name, csrf_valid, editor_error_messages, editor_response, internal_error,
     ui::{button, escape_html, icon, ButtonVariant, Icon},
     AppState, AuthenticatedSession,
 };
@@ -253,6 +253,95 @@ pub(super) async fn admin_file(
         HeaderValue::from_static("private, no-store"),
     );
     response
+}
+
+/// Replaces the file of a media item with one of the same type (ADR 0098).
+pub(super) async fn replace(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(id): Path<String>,
+    mut multipart: Multipart,
+) -> Response {
+    let policy = state
+        .service
+        .resolve_policy(schema::MEDIA_TYPE, &session.role)
+        .await;
+    // Refused before the lookup, so a role without the grant cannot probe for records.
+    if policy.scope_for(application::Action::Update) == application::AccessScope::None {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let record = match state.service.preview(&id).await {
+        Ok(Some(record)) if record.record_type == schema::MEDIA_TYPE => record,
+        Ok(_) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    if !policy.allows_record(
+        application::Action::Update,
+        Some(&session.user_id),
+        record.created_by.as_deref(),
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (mut csrf, mut revision, mut file) = (None, None, None);
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(error) => return (error.status(), error.body_text()).into_response(),
+        };
+        let name = field.name().unwrap_or_default().to_string();
+        let filename = field.file_name().unwrap_or("upload").to_string();
+        let bytes = match field.bytes().await {
+            Ok(bytes) => bytes,
+            Err(error) => return (error.status(), error.body_text()).into_response(),
+        };
+        let text = || String::from_utf8_lossy(&bytes).into_owned();
+        match name.as_str() {
+            "csrf_token" => csrf = Some(text()),
+            "__expected_revision" => revision = text().parse().ok(),
+            "file" => file = Some((filename, bytes)),
+            _ => {}
+        }
+    }
+    if !csrf.is_some_and(|csrf| csrf_valid(&csrf, &session.csrf_token)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (filename, bytes) = file.unwrap_or_default();
+    let actor = actor_name(&state, &session).await;
+    let audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "update",
+        schema::MEDIA_TYPE,
+        &id,
+        serde_json::json!({ "file": filename }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
+    match state
+        .service
+        .replace_media_file(&id, &filename, &bytes, revision, &audit)
+        .await
+    {
+        Ok(_) => Redirect::to(&format!("/admin/records/{id}/edit?notice=saved")).into_response(),
+        Err(error) => {
+            let Some(messages) = editor_error_messages(&error) else {
+                return internal_error(error);
+            };
+            editor_response(
+                &state,
+                schema::MEDIA_TYPE,
+                Some(&record.data),
+                Some(&id),
+                &session.role,
+                &session.csrf_token,
+                &messages,
+                Some(&session.user_id),
+            )
+            .await
+        }
+    }
 }
 
 async fn file_response(
@@ -555,7 +644,14 @@ pub(super) fn thumbnail(record: &Record, has_thumb_preset: bool) -> String {
     }
 }
 
-pub(super) fn preview(id: &str, data: &Value, public_base: Option<&str>) -> String {
+/// The file panel of a media item. `replace` is the CSRF token and draft revision when the
+/// viewer may replace the file.
+pub(super) fn preview(
+    id: &str,
+    data: &Value,
+    public_base: Option<&str>,
+    replace: Option<(&str, Option<i64>)>,
+) -> String {
     let id_html = escape_html(id);
     let text = |key: &str| data[key].as_str().map_or_default(escape_html);
     let is_image = data["mime"]
@@ -593,10 +689,20 @@ pub(super) fn preview(id: &str, data: &Value, public_base: Option<&str>) -> Stri
     };
     let link = public_path(id, data, public_base)
         .map_or_default(|path| format!("<dt>Public URL</dt><dd><a href='{0}' target='_blank' rel='noopener'><code>{0}</code></a></dd>", escape_html(&path)));
-    let _ = write!(html, "<dl class='media-facts'><dt>File</dt><dd>{}</dd><dt>Type</dt><dd>{}</dd><dt>Size</dt><dd>{size}</dd>{dimensions}{link}</dl><p class='field-note'>The public URL works while this item is published.</p></section>",
+    let _ = write!(html, "<dl class='media-facts'><dt>File</dt><dd>{}</dd><dt>Type</dt><dd>{}</dd><dt>Size</dt><dd>{size}</dd>{dimensions}{link}</dl><p class='field-note'>The public URL works while this item is published.</p>",
         text("filename"),
         text("mime"),
     );
+    if let Some((csrf, revision)) = replace {
+        let revision = revision.map_or_else(String::new, |revision| {
+            format!("<input type='hidden' name='__expected_revision' value='{revision}'>")
+        });
+        let _ = write!(html, "<form class='ui-stack media-preview__replace' method='post' action='/admin/media/{id_html}/replace' enctype='multipart/form-data'><input type='hidden' name='csrf_token' value='{}'>{revision}<label class='ui-stack'>Replacement file<input type='file' name='file' required accept='{}'></label><p class='field-note'>Same file type only. The public file changes when you publish; then check the focal point and crop. Save other edits first.</p><div><button class='button button-secondary' type='submit'>Replace file</button></div></form>",
+            escape_html(csrf),
+            text("mime"),
+        );
+    }
+    html.push_str("</section>");
     html
 }
 

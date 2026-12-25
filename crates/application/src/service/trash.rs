@@ -149,19 +149,36 @@ impl ContentService {
     ///
     /// Fails if the record is still referenced, or removing its files or rows fails.
     pub async fn purge_record(&self, id: &str) -> Result<bool, ApplicationError> {
-        let media_kind = match (&self.media, self.read_trashed(id).await?) {
+        let media = match (&self.media, self.read_trashed(id).await?) {
             (Some(_), Some(trashed)) if trashed.record.record_type == MEDIA_TYPE => {
                 trashed.record.data["mime"]
                     .as_str()
                     .and_then(MediaKind::from_mime)
+                    .map(|kind| (kind, trashed.record.data))
             }
             _ => None,
         };
+        // Replacements are named by checksum, and only the history lists the earlier ones.
+        // Read it now: purging the record removes it.
+        let mut checksums: Vec<String> = Vec::new();
+        if let Some((_, data)) = &media {
+            checksums = self
+                .list_revisions(id)
+                .await?
+                .iter()
+                .map(|revision| &revision.data)
+                .chain([data])
+                .filter_map(|data| data["sha256"].as_str().map(str::to_string))
+                .collect();
+            checksums.sort_unstable();
+            checksums.dedup();
+        }
+        let media_kind = media.map(|(kind, _)| kind);
         // The stored original goes first. If S3 refuses the delete, the error is returned and
         // the record stays in the trash, so the purge can be retried.
         if let (Some(store), Some(kind)) = (&self.media, media_kind) {
             store
-                .remove(id, kind)
+                .remove(id, kind, &checksums)
                 .await
                 .map_err(|error| ApplicationError::Storage(StorageError::from(error)))?;
         }
@@ -174,7 +191,7 @@ impl ContentService {
             let _ = self.repository.delete_search_document(id, None, None).await;
         }
         if let (true, Some(store), Some(kind)) = (purged, &self.media, media_kind) {
-            if let Err(error) = store.purge(id, kind).await {
+            if let Err(error) = store.purge(id, kind, &checksums).await {
                 tracing::warn!(media_id = %id, error = %error, "Failed to purge media variants");
             }
         }

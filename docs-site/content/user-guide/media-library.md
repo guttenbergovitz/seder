@@ -12,6 +12,18 @@ Drag and drop files directly onto the dropzone at the top of the Media library, 
 
 Documents download when opened. Images show in place.
 
+## Replacing a file
+
+To correct a photo or a price list, open the media record, choose a **Replacement file** and select **Replace file**. The record, its public address and every place that uses it stay the same.
+
+- The new file must be the same type as the old one: a JPEG replaces a JPEG.
+- The replacement is a draft change. Visitors see the old file until you publish, and can keep seeing it for up to an hour afterwards because of caching.
+- **Discard changes**, or restoring an earlier revision, brings the earlier file back.
+- Title, alternative text, folder, focal point and crop are kept. Check the framing of the new image.
+- Save any other edits first; replacing does not save them.
+
+Earlier files stay on disk until the record is permanently deleted.
+
 ## Folders
 
 Uploads can be grouped in folders, for example `pages/covers`. A folder has up to three

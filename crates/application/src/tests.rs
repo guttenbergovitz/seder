@@ -5550,3 +5550,87 @@ collections:
         }
     }
 }
+
+/// A replacement is a draft change (ADR 0098): the published file stays until publication, and
+/// discarding or restoring brings the earlier file back with its facts.
+#[tokio::test]
+async fn a_replaced_media_file_follows_publication_and_history() {
+    let registry =
+        Arc::new(Registry::from_yaml(include_str!("../../../contenttypes.yaml")).unwrap());
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let root = std::env::temp_dir().join(format!("seder-replace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let service =
+        ContentService::new(registry, repository).with_media_store(MediaStore::new(&root, 64));
+    let (old, new): (&[u8], &[u8]) = (b"%PDF-1.7\nold", b"%PDF-1.7\nnewer");
+    let id = service.upload_media("prices.pdf", old).await.unwrap().id;
+    let bytes = |published| {
+        let service = &service;
+        let id = id.clone();
+        async move {
+            service
+                .media_original(&id, published)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes
+        }
+    };
+    let audit = service
+        .build_audit_event(None, "editor", "update", "media", &id, json!({}))
+        .unwrap();
+
+    let refused = service
+        .replace_media_file(&id, "prices.txt", b"plain text", None, &audit)
+        .await;
+    assert!(matches!(refused, Err(ApplicationError::Validation(_))));
+
+    let replaced = service
+        .replace_media_file(&id, "prices-2.pdf", new, None, &audit)
+        .await
+        .unwrap();
+    assert_eq!(replaced.data["filename"], "prices-2.pdf");
+    assert_eq!(replaced.data["bytes"], new.len());
+    assert_eq!(replaced.data["title"], "prices", "the title is kept");
+    assert_eq!(
+        (bytes(true).await, bytes(false).await),
+        (old.to_vec(), new.to_vec())
+    );
+
+    assert!(service.discard_changes(&id).await.unwrap());
+    assert_eq!(bytes(false).await, old);
+
+    let audit = service
+        .build_audit_event(None, "editor", "update", "media", &id, json!({}))
+        .unwrap();
+    service
+        .replace_media_file(&id, "prices-2.pdf", new, None, &audit)
+        .await
+        .unwrap();
+    assert!(service.publish(&id).await.unwrap());
+    assert_eq!(bytes(true).await, new);
+
+    let policy = service.resolve_policy("media", &crate::Role::Admin).await;
+    let restored = service.restore_revision(&id, 1, &policy).await.unwrap();
+    assert_eq!(restored.data["filename"], "prices.pdf");
+    assert_eq!(
+        (bytes(true).await, bytes(false).await),
+        (new.to_vec(), old.to_vec())
+    );
+
+    assert!(service
+        .trash_record(&id, None, Vec::new(), None)
+        .await
+        .unwrap());
+    assert!(service.purge_record(&id).await.unwrap());
+    let left: Vec<_> = std::fs::read_dir(root.join("originals"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "every version is removed: {left:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
