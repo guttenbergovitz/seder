@@ -4,7 +4,7 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
-## [Unreleased]
+## [0.57.2] - 2026-12-25
 
 ### Changed
 
@@ -16,6 +16,8 @@ to the product contract.
 - On first start the `idx_records_type` index is replaced by `idx_records_type_id` in both backends. On a large PostgreSQL table, building it blocks writes to `records` until it finishes.
 
 ## [0.57.1] - 2026-12-24
+
+Never tagged or published; these changes ship in 0.57.2.
 
 ### Changed
 

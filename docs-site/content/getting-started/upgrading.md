@@ -107,6 +107,18 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.57.2
+
+Patch release with no configuration, schema or API changes:
+
+- **Large content types:** reading a whole type (localised public lists, `llms.txt`, admin
+  record lists, search reindex, startup checks) no longer grows quadratically with the number
+  of records.
+- **Index change on first start:** `seder` replaces the `idx_records_type` index with
+  `idx_records_type_id` on `records(type, id)`. On a large PostgreSQL table, writes to
+  `records` wait until the new index is built.
+- Version 0.57.1 was never published as a release; its changes are part of this one.
+
 ## Upgrading to 0.57.0
 
 Minor release adding native incremental static site generator integrations (ADR 0097)
