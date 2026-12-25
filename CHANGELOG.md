@@ -4,7 +4,7 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
-## [Unreleased]
+## [0.57.4] - 2026-12-25
 
 ### Fixed
 - **Localised public lists (`seder-o9o`):** storage now pages lists in the default locale, and

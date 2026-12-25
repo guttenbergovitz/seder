@@ -107,6 +107,13 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.57.4
+
+Patch release with no configuration, schema, database or API changes. Public lists of
+localised content types are much faster in the default locale, and `fields` types also in
+other locales when filters and sort use no localised field. Query results are unchanged;
+no action is needed.
+
 ## Upgrading to 0.57.3
 
 Patch release with no configuration, schema, database or API changes. It updates
