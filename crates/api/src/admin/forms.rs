@@ -297,6 +297,7 @@ pub(super) fn parse_multiple_select(name: &str, fields: &HashMap<String, String>
     ))
 }
 
+#[expect(clippy::too_many_lines, reason = "one match arm per field kind")]
 pub(super) fn parse_field_input(
     name: &str,
     field: &Field,
@@ -307,8 +308,9 @@ pub(super) fn parse_field_input(
         return None;
     }
     match field {
-        Field::Text { .. } | Field::Textarea { .. } => Some(Value::String(value.to_string())),
-        Field::Slug { uses: Some(_), .. } => Some(Value::String(value.to_string())),
+        Field::Text { .. } | Field::Textarea { .. } | Field::Slug { uses: Some(_), .. } => {
+            Some(Value::String(value.to_string()))
+        }
         Field::Slug { .. } | Field::Date { .. } | Field::Email { .. } | Field::Url { .. } => {
             (!value.is_empty()).then(|| Value::String(value.to_string()))
         }
@@ -325,18 +327,15 @@ pub(super) fn parse_field_input(
         Field::Number { .. } => {
             if value.is_empty() {
                 None
+            } else if let Some(number) = value
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+            {
+                Some(Value::Number(number))
             } else {
-                match value
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(serde_json::Number::from_f64)
-                {
-                    Some(number) => Some(Value::Number(number)),
-                    None => {
-                        errors.push(format!("{name}: expected a finite number"));
-                        Some(Value::String(value.to_string()))
-                    }
-                }
+                errors.push(format!("{name}: expected a finite number"));
+                Some(Value::String(value.to_string()))
             }
         }
         Field::Select { .. } => (!value.is_empty()).then(|| Value::String(value.to_string())),
@@ -354,12 +353,11 @@ pub(super) fn parse_field_input(
             if value.is_empty() {
                 None
             } else if value.starts_with('{') {
-                match serde_json::from_str::<Value>(value) {
-                    Ok(value) => Some(value),
-                    Err(_) => {
-                        errors.push(format!("{name}: expected a video link"));
-                        Some(Value::String(value.to_string()))
-                    }
+                if let Ok(value) = serde_json::from_str::<Value>(value) {
+                    Some(value)
+                } else {
+                    errors.push(format!("{name}: expected a video link"));
+                    Some(Value::String(value.to_string()))
                 }
             } else {
                 // A bare link; the service turns it into a video value.
@@ -373,14 +371,11 @@ pub(super) fn parse_field_input(
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
                     None
+                } else if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    Some(parsed)
                 } else {
-                    match serde_json::from_str::<Value>(trimmed) {
-                        Ok(parsed) => Some(parsed),
-                        Err(_) => {
-                            errors.push(format!("{name}: expected valid JSON"));
-                            Some(Value::String(value.to_string()))
-                        }
-                    }
+                    errors.push(format!("{name}: expected valid JSON"));
+                    Some(Value::String(value.to_string()))
                 }
             }
         }
@@ -396,13 +391,14 @@ pub(super) fn parse_field_input(
         Field::Set { .. }
         | Field::Richtext { .. }
         | Field::Table(_)
-        | Field::Relation { multiple: true, .. } => match serde_json::from_str::<Value>(value) {
-            Ok(value) => Some(value),
-            Err(_) => {
+        | Field::Relation { multiple: true, .. } => {
+            if let Ok(value) = serde_json::from_str::<Value>(value) {
+                Some(value)
+            } else {
                 errors.push(format!("{name}: expected valid JSON"));
                 Some(Value::String(value.to_string()))
             }
-        },
+        }
         Field::Relation {
             multiple: false, ..
         } => (!value.trim().is_empty()).then(|| Value::String(value.to_string())),
@@ -426,24 +422,19 @@ fn parse_location_fields(
 ) -> Option<Value> {
     let lat_raw = form
         .get(&format!("{name}.lat"))
-        .map(|s| s.trim())
-        .unwrap_or_default();
+        .map_or_default(|s| s.trim());
     let lng_raw = form
         .get(&format!("{name}.lng"))
-        .map(|s| s.trim())
-        .unwrap_or_default();
+        .map_or_default(|s| s.trim());
     let label = form
         .get(&format!("{name}.label"))
-        .map(|s| s.trim())
-        .unwrap_or_default();
+        .map_or_default(|s| s.trim());
     let address = form
         .get(&format!("{name}.address"))
-        .map(|s| s.trim())
-        .unwrap_or_default();
+        .map_or_default(|s| s.trim());
     let map_url = form
         .get(&format!("{name}.map_url"))
-        .map(|s| s.trim())
-        .unwrap_or_default();
+        .map_or_default(|s| s.trim());
 
     if lat_raw.is_empty()
         && lng_raw.is_empty()

@@ -116,6 +116,7 @@ pub async fn save_mode(
 }
 
 /// Lists the tools exposed by the server for the given mode (for both MCP and Settings UI).
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub fn tool_catalogue(include_writes: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({
@@ -241,6 +242,7 @@ struct JsonRpcRequest {
     params: Value,
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
 fn rpc_ok(id: Option<Value>, result: Value) -> Response {
     Json(json!({
         "jsonrpc": "2.0",
@@ -282,6 +284,7 @@ fn optional_integer_arg(args: &Value, name: &str) -> Result<Option<i64>, String>
     }
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
 fn tool_result(payload: Value, is_error: bool) -> Value {
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
     json!({
@@ -338,6 +341,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<User, Box
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn handle_mcp(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,
@@ -569,6 +573,7 @@ async fn handle_mcp(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn dispatch_tool(
     state: &AppState,
     user: &User,
@@ -718,7 +723,7 @@ async fn dispatch_tool(
                 .unwrap_or_default()
                 .trim();
             let limit = match optional_integer_arg(&args, "limit") {
-                Ok(Some(n)) if (1..=50).contains(&n) => n as usize,
+                Ok(Some(n)) if (1..=50).contains(&n) => usize::try_from(n).unwrap_or(1),
                 Ok(None) => 20,
                 Ok(Some(_)) => {
                     return tool_result(
@@ -734,7 +739,34 @@ async fn dispatch_tool(
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
             let own_only = policy.scope_for(Action::Read) == application::AccessScope::Own;
-            if !q.is_empty() {
+            if q.is_empty() {
+                match state.service.draft_records(record_type, limit, 0).await {
+                    Ok(records) => {
+                        let items: Vec<Value> = records
+                            .into_iter()
+                            .filter(|rec| {
+                                policy.allows_record(
+                                    Action::Read,
+                                    Some(&user.id),
+                                    rec.created_by.as_deref(),
+                                )
+                            })
+                            .map(|rec| {
+                                let label = state.service.record_label(&rec);
+                                json!({
+                                    "id": rec.id,
+                                    "type": rec.record_type,
+                                    "label": label,
+                                    "revision": rec.revision,
+                                    "updated_at": rec.updated_at,
+                                })
+                            })
+                            .collect();
+                        tool_result(json!({ "items": items }), false)
+                    }
+                    Err(error) => tool_result(json!({ "error": error.to_string() }), true),
+                }
+            } else {
                 match state
                     .service
                     .search(
@@ -785,33 +817,6 @@ async fn dispatch_tool(
                                 break;
                             }
                         }
-                        tool_result(json!({ "items": items }), false)
-                    }
-                    Err(error) => tool_result(json!({ "error": error.to_string() }), true),
-                }
-            } else {
-                match state.service.draft_records(record_type, limit, 0).await {
-                    Ok(records) => {
-                        let items: Vec<Value> = records
-                            .into_iter()
-                            .filter(|rec| {
-                                policy.allows_record(
-                                    Action::Read,
-                                    Some(&user.id),
-                                    rec.created_by.as_deref(),
-                                )
-                            })
-                            .map(|rec| {
-                                let label = state.service.record_label(&rec);
-                                json!({
-                                    "id": rec.id,
-                                    "type": rec.record_type,
-                                    "label": label,
-                                    "revision": rec.revision,
-                                    "updated_at": rec.updated_at,
-                                })
-                            })
-                            .collect();
                         tool_result(json!({ "items": items }), false)
                     }
                     Err(error) => tool_result(json!({ "error": error.to_string() }), true),
@@ -1937,9 +1942,9 @@ fn redact_registry(value: &mut Value) {
         }
     }
     if let Some(hooks) = value.get_mut("webhooks").and_then(Value::as_array_mut) {
-        hooks
-            .iter_mut()
-            .for_each(|hook| keep_keys(hook, WEBHOOK_KEYS));
+        for hook in hooks {
+            keep_keys(hook, WEBHOOK_KEYS);
+        }
     }
 }
 

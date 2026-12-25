@@ -1,16 +1,17 @@
 //! Command palette search.
 
-use super::*;
+use super::{
+    editable_taxonomies, Action, AppState, AuthenticatedSession, Extension, HashMap, IntoResponse,
+    Json, Query, Response, MEDIA_TYPE,
+};
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn command_search(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let q = query
-        .get("q")
-        .map(|s| s.trim().to_lowercase())
-        .unwrap_or_default();
+    let q = query.get("q").map_or_default(|s| s.trim().to_lowercase());
     let matches_q = |text: &str| q.is_empty() || text.to_lowercase().contains(&q);
 
     let mut workspace_items = Vec::new();
@@ -104,61 +105,7 @@ pub(super) async fn command_search(
     }
 
     let mut record_items = Vec::new();
-    if !q.is_empty() {
-        if let Ok(hits) = state
-            .service
-            .search(&q, None, None, application::SearchScope::Draft, true, 12)
-            .await
-        {
-            for hit in hits {
-                let policy = state
-                    .service
-                    .resolve_policy(&hit.record_type, &session.role)
-                    .await;
-                if !policy.scope_for(Action::Read).allows_any() {
-                    continue;
-                }
-                if policy.scope_for(Action::Read) == application::AccessScope::Own {
-                    let allowed = state
-                        .service
-                        .preview(&hit.id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|rec| {
-                            policy.allows_record(
-                                Action::Read,
-                                Some(&session.user_id),
-                                rec.created_by.as_deref(),
-                            )
-                        });
-                    if !allowed {
-                        continue;
-                    }
-                }
-                let type_name = state
-                    .registry
-                    .get_type(&hit.record_type)
-                    .map(|def| def.name.as_str())
-                    .unwrap_or(&hit.record_type);
-                let (href, meta) = match &hit.locale {
-                    Some(loc) => (
-                        format!("/admin/records/{}/edit?locale={loc}", hit.id),
-                        format!("{type_name} · {loc}"),
-                    ),
-                    None => (
-                        format!("/admin/records/{}/edit", hit.id),
-                        type_name.to_string(),
-                    ),
-                };
-                record_items.push(serde_json::json!({
-                    "title": hit.title,
-                    "href": href,
-                    "meta": meta,
-                }));
-            }
-        }
-    } else {
+    if q.is_empty() {
         for (key, def) in &state.registry.collections {
             let policy = state.service.resolve_policy(key, &session.role).await;
             if !policy.scope_for(Action::Read).allows_any() {
@@ -187,6 +134,57 @@ pub(super) async fn command_search(
             if record_items.len() >= 12 {
                 break;
             }
+        }
+    } else if let Ok(hits) = state
+        .service
+        .search(&q, None, None, application::SearchScope::Draft, true, 12)
+        .await
+    {
+        for hit in hits {
+            let policy = state
+                .service
+                .resolve_policy(&hit.record_type, &session.role)
+                .await;
+            if !policy.scope_for(Action::Read).allows_any() {
+                continue;
+            }
+            if policy.scope_for(Action::Read) == application::AccessScope::Own {
+                let allowed = state
+                    .service
+                    .preview(&hit.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rec| {
+                        policy.allows_record(
+                            Action::Read,
+                            Some(&session.user_id),
+                            rec.created_by.as_deref(),
+                        )
+                    });
+                if !allowed {
+                    continue;
+                }
+            }
+            let type_name = state
+                .registry
+                .get_type(&hit.record_type)
+                .map_or(hit.record_type.as_str(), |def| def.name.as_str());
+            let (href, meta) = match &hit.locale {
+                Some(loc) => (
+                    format!("/admin/records/{}/edit?locale={loc}", hit.id),
+                    format!("{type_name} · {loc}"),
+                ),
+                None => (
+                    format!("/admin/records/{}/edit", hit.id),
+                    type_name.to_string(),
+                ),
+            };
+            record_items.push(serde_json::json!({
+                "title": hit.title,
+                "href": href,
+                "meta": meta,
+            }));
         }
     }
 

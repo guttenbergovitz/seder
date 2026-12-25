@@ -1,6 +1,15 @@
 //! Record list, singleton editor, drawers, create, edit and update.
 
-use super::*;
+use super::{
+    actor_name, admin_page, badge, csrf_valid, data_table, display_timestamp, drawer_form_response,
+    editable_taxonomy, editable_type, editor, editor_response, escape_html, format_field_error,
+    header, icon, internal_error, media, panel_start, record_data, render_template, schedule, ui,
+    validation_alert, Action, AppState, ApplicationError, AuthenticatedSession, BadgeTone,
+    Deserialize, Extension, Form, HashMap, HeaderValue, Html, Icon, IntoResponse, Json,
+    MutationForm, Path, PublicationStatus, Query, Redirect, Registry, RenderMode, Response, Role,
+    StatusCode, Value, MEDIA_TYPE,
+};
+use std::fmt::Write as _;
 
 pub(super) async fn singleton_editor(
     Extension(state): Extension<AppState>,
@@ -45,6 +54,7 @@ pub(super) async fn singleton_editor(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn record_list(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -89,7 +99,7 @@ pub(super) async fn record_list(
     };
 
     let is_media = record_type == MEDIA_TYPE;
-    let search_q = query.get("q").map(|s| s.trim()).unwrap_or_default();
+    let search_q = query.get("q").map_or_default(|s| s.trim());
     let status_filter = query
         .get("status")
         .map(|s| s.trim())
@@ -178,8 +188,7 @@ pub(super) async fn record_list(
             if status_filter != "all" {
                 let st = states
                     .get(&record.id)
-                    .map(|s| s.status)
-                    .unwrap_or(PublicationStatus::Draft);
+                    .map_or(PublicationStatus::Draft, |s| s.status);
                 let matches_status = match status_filter {
                     "published" => st == PublicationStatus::Published,
                     "changed" => st == PublicationStatus::Changed,
@@ -201,6 +210,10 @@ pub(super) async fn record_list(
         _ => filtered.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at)),
     }
 
+    #[expect(
+        clippy::items_after_statements,
+        reason = "declared next to its only use"
+    )]
     const PAGE_SIZE: usize = 25;
     let record_count = filtered.len();
     let total_pages = record_count.div_ceil(PAGE_SIZE).max(1);
@@ -264,15 +277,15 @@ pub(super) async fn record_list(
         content.push_str(&media::dropzone_form(&session.csrf_token));
         if !folders.is_empty() {
             content.push_str("<nav class='ui-row u-gap-small' aria-label='Media folders'>");
-            content.push_str(&format!(
+            let _ = write!(
+                content,
                 "<a class='button button-secondary' href='/admin/{record_type_html}'>All</a>"
-            ));
+            );
             for folder in &folders {
-                content.push_str(&format!(
-                    "<a class='button button-secondary' href='/admin/{record_type_html}?folder={}'>{}</a>",
+                let _ = write!(content, "<a class='button button-secondary' href='/admin/{record_type_html}?folder={}'>{}</a>",
                     escape_html(folder),
                     escape_html(folder)
-                ));
+                );
             }
             content.push_str("</nav>");
         }
@@ -326,8 +339,7 @@ pub(super) async fn record_list(
         } else {
             String::new()
         };
-        content.push_str(&format!(
-            "<form method='get' action='/admin/{record_type_html}' class='ui-filter-bar' role='search' aria-label='Filter {name}'>\
+        let _ = write!(content, "<form method='get' action='/admin/{record_type_html}' class='ui-filter-bar' role='search' aria-label='Filter {name}'>\
             <input class='ui-input ui-filter-bar__search' type='search' name='q' value='{}' placeholder='Search by title or ID…' aria-label='Search records'>\
             {kind_select}\
             <select class='ui-select ui-filter-bar__select' name='status' aria-label='Filter by status'>\
@@ -352,27 +364,24 @@ pub(super) async fn record_list(
             selected("updated_asc", sort_by),
             selected("title_asc", sort_by),
             selected("title_desc", sort_by),
-        ));
+        );
     }
 
     if total_unfiltered == 0 {
         if is_media {
-            content.push_str(&format!(
-                "<div class='empty-state'><span class='record-icon'>{}</span><h3>No media uploaded yet.</h3><p class='field-note'>Use the upload zone above to add images or documents.</p></div>",
+            let _ = write!(content, "<div class='empty-state'><span class='record-icon'>{}</span><h3>No media uploaded yet.</h3><p class='field-note'>Use the upload zone above to add images or documents.</p></div>",
                 icon(Icon::File),
-            ));
+            );
         } else {
-            content.push_str(&format!(
-                "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
+            let _ = write!(content, "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
                 icon(Icon::File),
                 icon(Icon::Plus)
-            ));
+            );
         }
     } else if page_items.is_empty() {
-        content.push_str(&format!(
-            "<div class='empty-state'><span class='record-icon'>{}</span><h3>No matching entries.</h3><a class='button button-secondary' href='/admin/{record_type_html}'>Clear filters</a></div>",
+        let _ = write!(content, "<div class='empty-state'><span class='record-icon'>{}</span><h3>No matching entries.</h3><a class='button button-secondary' href='/admin/{record_type_html}'>Clear filters</a></div>",
             icon(Icon::File),
-        ));
+        );
     } else if is_media && view_mode == "grid" {
         let has_thumb = state
             .service
@@ -403,8 +412,7 @@ pub(super) async fn record_list(
             };
             let schedule_badge = states
                 .get(&record.id)
-                .map(|state| schedule::badge(&state.schedule))
-                .unwrap_or_default();
+                .map_or_default(|state| schedule::badge(&state.schedule));
             let record_icon = if is_media {
                 media::thumbnail(
                     &record,
@@ -415,14 +423,12 @@ pub(super) async fn record_list(
             } else {
                 icon(Icon::File)
             };
-            rows.push_str(&format!(
-                "<tr><td><div class='record-title-cell'><input type='checkbox' name='ids' value='{id}' aria-label='Select {label_html}'><a class='record-title' href='/admin/records/{id}/edit'><span class='record-icon'>{record_icon}</span><span><strong>{label_html}</strong><small>{id}</small></span></a></div></td><td>{status_badge}{schedule_badge}</td><td><span class='record-date'>{}</span></td><td><div class='record-actions'><a class='icon-button' href='/admin/records/{id}/edit' aria-label='Edit {label_html}' title='Edit record'>{}</a></div></td></tr>",
+            let _ = write!(rows, "<tr><td><div class='record-title-cell'><input type='checkbox' name='ids' value='{id}' aria-label='Select {label_html}'><a class='record-title' href='/admin/records/{id}/edit'><span class='record-icon'>{record_icon}</span><span><strong>{label_html}</strong><small>{id}</small></span></a></div></td><td>{status_badge}{schedule_badge}</td><td><span class='record-date'>{}</span></td><td><div class='record-actions'><a class='icon-button' href='/admin/records/{id}/edit' aria-label='Edit {label_html}' title='Edit record'>{}</a></div></td></tr>",
                 escape_html(&display_timestamp(&record.updated_at)),
                 icon(Icon::Edit)
-            ));
+            );
         }
-        content.push_str(&format!(
-            "<form method='post' action='/admin/{record_type_html}/bulk' data-bulk-form>\
+        let _ = write!(content, "<form method='post' action='/admin/{record_type_html}/bulk' data-bulk-form>\
             <input type='hidden' name='csrf_token' value='{}'>\
             <div class='ui-bulk-bar' data-bulk-bar hidden>\
               <span class='badge badge--accent' data-bulk-count>0 selected</span>\
@@ -433,7 +439,7 @@ pub(super) async fn record_list(
               </div>\
             </div>",
             escape_html(&session.csrf_token),
-        ));
+        );
         content.push_str(&data_table(
             "record-table",
             &[
@@ -484,9 +490,8 @@ pub(super) async fn record_list(
         } else {
             String::from("<span class='button button-secondary' aria-disabled='true'>Next</span>")
         };
-        content.push_str(&format!(
-            "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
-        ));
+        let _ = write!(content, "<nav class='list-pagination' aria-label='Pagination'>{prev}<span class='field-note'>Page {current_page} of {total_pages}</span>{next}</nav>"
+        );
     }
     content.push_str("</section>");
     if is_media
@@ -550,6 +555,7 @@ pub(super) async fn drawer_new_record(
     .await
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn drawer_create_record(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -713,6 +719,7 @@ pub(super) async fn drawer_edit_record(
     .await
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn drawer_update_record(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -1000,8 +1007,7 @@ pub(super) async fn edit_record(
         let policy = state
             .registry
             .get_type(&record.record_type)
-            .map(schema::RecordType::localisation_policy)
-            .unwrap_or_default();
+            .map_or_default(schema::RecordType::localisation_policy);
         if policy.mode != schema::localisation::LocalisationMode::Shared {
             let active = match query.locale.as_deref() {
                 Some(loc) if locales.is_supported(loc) => loc.to_owned(),
@@ -1058,6 +1064,7 @@ pub(super) async fn edit_record(
     .await
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn update_record(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -1315,8 +1322,9 @@ pub(super) fn editor_error_messages(error: &ApplicationError) -> Option<Vec<Stri
             Some(errors.iter().map(format_field_error).collect())
         }
         ApplicationError::InvalidRelation(message) => Some(vec![message.clone()]),
-        ApplicationError::PublicationConflict => Some(vec![error.to_string()]),
-        ApplicationError::RevisionConflict { .. } => Some(vec![error.to_string()]),
+        ApplicationError::PublicationConflict | ApplicationError::RevisionConflict { .. } => {
+            Some(vec![error.to_string()])
+        }
         _ => None,
     }
 }

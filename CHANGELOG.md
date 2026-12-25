@@ -8,7 +8,7 @@ to the product contract.
 
 ### Changed
 
-- Enforced `missing_docs` and `clippy::pedantic` on production code in the `storage` and `application` crates (ADR 0092, `seder-ykn.7` to `seder-ykn.10`). No intended behaviour change.
+- Enforced `missing_docs` and `clippy::pedantic` on production code in the `storage`, `application` and `api` crates (ADR 0092, `seder-ykn.7` to `seder-ykn.12`). No intended behaviour change.
 
 ## [0.57.1] - 2026-12-24
 

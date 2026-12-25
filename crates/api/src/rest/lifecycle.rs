@@ -1,7 +1,13 @@
 //! Publish, unpublish, delete and revision handling.
 
-use super::*;
+use super::{
+    authenticate_type_policy, claim_idempotency, forbidden_ownership_response, header,
+    idempotency_hash, idempotency_scope, json, map_app_error, parse_idempotency_key, problem,
+    release_idempotency, serialize_json_string, Action, AppState, Extension, HeaderMap,
+    HeaderValue, IdempotencyGate, IntoResponse, Json, Path, Response, RestRecord, StatusCode,
+};
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn publish_content(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,
@@ -136,6 +142,7 @@ pub(super) async fn publish_content(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn unpublish_content(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,

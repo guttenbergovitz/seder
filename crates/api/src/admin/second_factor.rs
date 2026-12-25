@@ -4,9 +4,15 @@
 //! cookie instead of a session. The challenge completes with a six-digit code or a recovery
 //! code. Failed attempts share the sign-in rate limiter.
 
-use super::*;
+use super::{
+    alert, auth, csrf_valid, document, escape_html, header, internal_error, labelled_field,
+    session_cookie, theme_toggle, ui, AppState, AuthenticatedSession, ButtonVariant, Deserialize,
+    Extension, Form, HeaderMap, HeaderValue, Html, Icon, IntoResponse, LoginRateLimiter, Redirect,
+    Response, StatusCode,
+};
 use crate::totp;
 use std::error::Error;
+use std::fmt::Write as _;
 
 const CHALLENGE_COOKIE: &str = "seder_login_challenge";
 const CHALLENGE_TTL_SECS: i64 = 300;
@@ -261,49 +267,42 @@ pub(super) async fn account_box(state: &AppState, user: &storage::User, csrf: &s
         Err(error) => return ui::notice(&format!("Two-factor status is unavailable: {error}")),
     };
     let mut body = String::from("<div class='ui-box ui-stack'>");
-    match record.filter(|record| record.confirmed) {
-        Some(_) => {
-            body.push_str(&format!(
-                "<p class='field-note'>Two-factor sign-in is on. Sign-in asks for a code from your authenticator app.</p><form class='ui-stack' method='post' action='/account/totp/disable'><input type='hidden' name='csrf_token' value='{csrf}'>{}{}{}</form>",
+    if record.is_some_and(|record| record.confirmed) {
+        let _ = write!(body, "<p class='field-note'>Two-factor sign-in is on. Sign-in asks for a code from your authenticator app.</p><form class='ui-stack' method='post' action='/account/totp/disable'><input type='hidden' name='csrf_token' value='{csrf}'>{}{}{}</form>",
                 labelled_field("totp-disable-password", "Current password", "", ""),
                 labelled_field("totp-disable-code", "Current code or a recovery code", "", ""),
                 ui::button(ButtonVariant::Secondary, "Turn off two-factor", Some(Icon::Check), true, false)
-            ));
-        }
-        None => {
-            let Some(key) = state.totp_key else {
-                body.push_str("<p class='field-note'>Two-factor needs <code>TOTP_ENCRYPTION_KEY</code> on the server. Ask an administrator to set it.</p></div>");
-                return body;
-            };
-            let pending = state
-                .service
-                .identity()
-                .get_totp(&user.id)
-                .await
-                .ok()
-                .flatten();
-            if let Some(record) = pending {
-                match totp::open(&key, &record.secret) {
-                    Ok(secret) => {
-                        body.push_str(&format!(
-                            "<p class='field-note'>Add this account to your authenticator app, then enter a code to confirm.</p><p class='field-note'>Secret: <code>{}</code></p><p class='field-note'><code>{}</code></p><form class='ui-stack' method='post' action='/account/totp/confirm'><input type='hidden' name='csrf_token' value='{csrf}'>{}{}</form>",
+            );
+    } else {
+        let Some(key) = state.totp_key else {
+            body.push_str("<p class='field-note'>Two-factor needs <code>TOTP_ENCRYPTION_KEY</code> on the server. Ask an administrator to set it.</p></div>");
+            return body;
+        };
+        let pending = state
+            .service
+            .identity()
+            .get_totp(&user.id)
+            .await
+            .ok()
+            .flatten();
+        if let Some(record) = pending {
+            match totp::open(&key, &record.secret) {
+                Ok(secret) => {
+                    let _ = write!(body, "<p class='field-note'>Add this account to your authenticator app, then enter a code to confirm.</p><p class='field-note'>Secret: <code>{}</code></p><p class='field-note'><code>{}</code></p><form class='ui-stack' method='post' action='/account/totp/confirm'><input type='hidden' name='csrf_token' value='{csrf}'>{}{}</form>",
                             escape_html(&totp::encode_secret(&secret)),
                             escape_html(&totp::otpauth_uri("Seder", &user.username, &secret)),
                             labelled_field("totp-confirm-code", "Code from the app", "", ""),
                             ui::button(ButtonVariant::Primary, "Confirm", Some(Icon::Check), true, false)
-                        ));
-                    }
-                    Err(error) => body.push_str(&format!(
-                        "<p class='field-note'>{}</p>",
-                        escape_html(&error)
-                    )),
+                        );
+                }
+                Err(error) => {
+                    let _ = write!(body, "<p class='field-note'>{}</p>", escape_html(&error));
                 }
             }
-            body.push_str(&format!(
-                "<form method='post' action='/account/totp/setup'><input type='hidden' name='csrf_token' value='{csrf}'>{}</form>",
-                ui::button(ButtonVariant::Secondary, "Set up two-factor", Some(Icon::Key), true, false)
-            ));
         }
+        let _ = write!(body, "<form method='post' action='/account/totp/setup'><input type='hidden' name='csrf_token' value='{csrf}'>{}</form>",
+                ui::button(ButtonVariant::Secondary, "Set up two-factor", Some(Icon::Key), true, false)
+            );
     }
     body.push_str("</div>");
     body
@@ -471,12 +470,15 @@ mod flow_tests {
     use crate::admin::{auth_router, AppState};
     use crate::graphql::{MutationRoot, QueryRoot};
     use async_graphql::{EmptySubscription, Schema};
+    use axum::Router;
     use axum::{
         body::{to_bytes, Body},
         extract::connect_info::MockConnectInfo,
         http::Request as HttpRequest,
     };
+    use schema::Registry;
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     const KEY: [u8; 32] = [7; 32];

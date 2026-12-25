@@ -19,6 +19,10 @@ pub struct Peer(pub Option<SocketAddr>);
 impl<S: Send + Sync> FromRequestParts<S> for Peer {
     type Rejection = std::convert::Infallible;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the framework requires async here"
+    )]
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
         Ok(Peer(
             parts

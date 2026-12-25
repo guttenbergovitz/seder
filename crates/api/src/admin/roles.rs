@@ -17,6 +17,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 const ROLES_PATH: &str = "/admin/settings/roles";
 
@@ -208,8 +209,7 @@ pub(super) async fn save_permissions(
     let csrf = pairs
         .iter()
         .find(|(k, _)| k == "csrf_token")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or_default();
+        .map_or_default(|(_, v)| v.as_str());
     if !csrf_valid(csrf, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -229,8 +229,7 @@ pub(super) async fn save_permissions(
     let intent = pairs
         .iter()
         .find(|(k, _)| k == "intent")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("save");
+        .map_or("save", |(_, v)| v.as_str());
     if intent == "reset" {
         if let Err(error) = state
             .service
@@ -355,14 +354,14 @@ async fn render_roles_index(
             badge("Custom", BadgeTone::Success)
         };
         let assigned = user_counts.get(role.slug.as_str()).copied().unwrap_or(0);
-        rows.push_str(&format!(
-            "<tr><td><div class='ui-stack u-gap-none'><strong>{name}</strong><span class='field-note'><code>{slug}</code> · {desc}</span></div></td><td>{kind_badge}</td><td>{assigned}</td><td class='ui-table__cell--actions'><a class='button button-secondary button-small' href='{ROLES_PATH}/{slug}'>Configure permissions →</a></td></tr>"
-        ));
+        let _ = write!(rows, "<tr><td><div class='ui-stack u-gap-none'><strong>{name}</strong><span class='field-note'><code>{slug}</code> · {desc}</span></div></td><td>{kind_badge}</td><td>{assigned}</td><td class='ui-table__cell--actions'><a class='button button-secondary button-small' href='{ROLES_PATH}/{slug}'>Configure permissions →</a></td></tr>"
+        );
     }
-    content.push_str(&format!(
+    let _ = write!(
+        content,
         "<section class='ui-box ui-box--flush'>{}</section></div>",
         data_table("ui-table", &["Role", "Type", "Users", "Action"], &rows)
-    ));
+    );
 
     let add_role_body = format!(
         "<form class='ui-stack' method='post' action='{ROLES_PATH}/create'>\
@@ -404,15 +403,16 @@ async fn render_roles_index(
 fn scope_select(name: &str, label: &str, selected: AccessScope) -> String {
     let options = [AccessScope::All, AccessScope::Own, AccessScope::None]
         .into_iter()
-        .map(|scope| {
+        .fold(String::new(), |mut out, scope| {
             let sel = if scope == selected { " selected" } else { "" };
-            format!(
+            let _ = write!(
+                out,
                 "<option value='{}'{sel}>{}</option>",
                 scope.as_str(),
                 scope.label()
-            )
-        })
-        .collect::<String>();
+            );
+            out
+        });
     format!(
         "<label class='field'><span class='field-label'>{label}</span><select class='ui-input' name='{name}'>{options}</select></label>"
     )
@@ -425,11 +425,15 @@ fn field_access_select(field_name: &str, selected: FieldAccess) -> String {
         (FieldAccess::Hidden, "Hidden"),
     ]
     .into_iter()
-    .map(|(access, label)| {
+    .fold(String::new(), |mut out, (access, label)| {
         let sel = if access == selected { " selected" } else { "" };
-        format!("<option value='{}'{sel}>{label}</option>", access.as_str())
-    })
-    .collect::<String>();
+        let _ = write!(
+            out,
+            "<option value='{}'{sel}>{label}</option>",
+            access.as_str()
+        );
+        out
+    });
     format!(
         "<select class='ui-input' name='field__{}' aria-label='Access for {}'>{options}</select>",
         escape_html(field_name),
@@ -437,6 +441,7 @@ fn field_access_select(field_name: &str, selected: FieldAccess) -> String {
     )
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn render_role_detail(
     state: &AppState,
     session: &AuthenticatedSession,
@@ -459,13 +464,13 @@ async fn render_role_detail(
         .map(|p| (p.record_type.clone(), p))
         .collect();
 
-    let delete_action = if !role.is_system {
+    let delete_action = if role.is_system {
+        String::new()
+    } else {
         format!(
             "<form method='post' action='{ROLES_PATH}/{slug}/delete' data-confirm='Delete custom role \"{name}\"? This cannot be undone.'><input type='hidden' name='csrf_token' value='{csrf}'>{}</form>",
             action(ButtonVariant::Danger, "Delete role", Some(Icon::Trash), true, "", ""),
         )
-    } else {
-        String::new()
     };
 
     let mut content = format!(
@@ -503,12 +508,13 @@ async fn render_role_detail(
             let mut field_rows = String::new();
             for (field_name, field) in &definition.fields {
                 let current_access = effective.field_access(field_name);
-                field_rows.push_str(&format!(
+                let _ = write!(
+                    field_rows,
                     "<tr><td><strong>{}</strong></td><td><code>{}</code></td><td>{}</td></tr>",
                     escape_html(field_name),
                     escape_html(field.kind_name()),
                     field_access_select(field_name, current_access),
-                ));
+                );
             }
             let fields_table = if field_rows.is_empty() {
                 String::from("<p class='field-note'>This content type has no fields.</p>")
@@ -522,8 +528,7 @@ async fn render_role_detail(
                 ""
             };
 
-            content.push_str(&format!(
-                "<details class='ui-details' data-role-type='{type_html}' open>\
+            let _ = write!(content, "<details class='ui-details' data-role-type='{type_html}' open>\
                   <summary><span class='ui-cluster u-gap-small'><strong>{type_name}</strong><code>{type_html}</code>{status_badge}</span></summary>\
                   <form class='ui-stack role-matrix-form' method='post' action='{ROLES_PATH}/{slug}/permissions/{type_html}'>\
                     <input type='hidden' name='csrf_token' value='{csrf}'>\
@@ -555,7 +560,7 @@ async fn render_role_detail(
                 scope_select("request_review_scope", "Request review", effective.scope_for(Action::RequestReview)),
                 scope_select("approve_scope", "Approve", effective.scope_for(Action::Approve)),
                 action(ButtonVariant::Primary, "Save permissions", Some(Icon::Save), true, "", ""),
-            ));
+            );
         }
     }
     content.push_str("</div>");

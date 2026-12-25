@@ -83,6 +83,7 @@ pub struct ImportOptions {
     pub prune: bool,
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub async fn run_cli(
     repo: &dyn RoleRepository,
     registry: Option<&Registry>,
@@ -416,6 +417,7 @@ pub fn validate_bundle_against_registry(
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub async fn import_roles(
     repo: &dyn RoleRepository,
     registry: &Registry,
@@ -479,25 +481,23 @@ pub async fn import_roles(
         }
 
         for perm in &item.permissions {
-            let approve_scope = match perm.approve_scope {
-                Some(scope) => scope,
-                None => {
-                    warnings.push(format!(
-                        "role '{}' permission for '{}' omits approve_scope; defaulting to 'none'",
-                        item.slug, perm.record_type
-                    ));
-                    AccessScope::None
-                }
+            let approve_scope = if let Some(scope) = perm.approve_scope {
+                scope
+            } else {
+                warnings.push(format!(
+                    "role '{}' permission for '{}' omits approve_scope; defaulting to 'none'",
+                    item.slug, perm.record_type
+                ));
+                AccessScope::None
             };
-            let request_review_scope = match perm.request_review_scope {
-                Some(scope) => scope,
-                None => {
-                    warnings.push(format!(
+            let request_review_scope = if let Some(scope) = perm.request_review_scope {
+                scope
+            } else {
+                warnings.push(format!(
                         "role '{}' permission for '{}' omits request_review_scope; defaulting to 'none'",
                         item.slug, perm.record_type
                     ));
-                    AccessScope::None
-                }
+                AccessScope::None
             };
             bundle_perm_keys.insert((item.slug.clone(), perm.record_type.clone()));
             perms_to_upsert.push(RolePermission {
@@ -534,14 +534,14 @@ pub async fn import_roles(
             }
             continue;
         }
-        if !bundle_role_slugs.contains(slug) {
-            extra_roles.push(slug.clone());
-        } else {
+        if bundle_role_slugs.contains(slug) {
             for perm in perms {
                 if !bundle_perm_keys.contains(&(slug.clone(), perm.record_type.clone())) {
                     extra_permissions.push((slug.clone(), perm.record_type.clone()));
                 }
             }
+        } else {
+            extra_roles.push(slug.clone());
         }
     }
     extra_roles.sort();
@@ -590,10 +590,10 @@ fn is_valid_slug(slug: &str) -> bool {
 }
 
 fn unix_now_string() -> String {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs().to_string())
-        .unwrap_or_else(|_| "0".to_string())
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or_else(
+        |_| "0".to_string(),
+        |duration| duration.as_secs().to_string(),
+    )
 }
 
 #[cfg(test)]

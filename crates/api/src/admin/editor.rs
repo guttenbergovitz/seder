@@ -21,6 +21,7 @@ use schema::{
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 pub(super) struct EditorLocaleContext {
     pub(super) active_locale: String,
@@ -131,6 +132,7 @@ pub(super) async fn editor_response_with_schedule(
     clippy::too_many_arguments,
     reason = "editor page inputs are distinct request-scoped values"
 )]
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn editor_response_inner(
     state: &AppState,
     role: &Role,
@@ -161,9 +163,10 @@ async fn editor_response_inner(
                 let json = serde_json::to_string(&labels)
                     .unwrap_or_default()
                     .replace('<', "\\u003c");
-                datalists.push_str(&format!(
+                let _ = write!(
+                    datalists,
                     "<script type='application/json' data-reference-labels>{json}</script>"
-                ));
+                );
             }
             Ok(_) => {}
             Err(error) => return internal_error(error),
@@ -361,7 +364,7 @@ pub(super) fn collect_relation_targets<'a>(
                 for variant in blocks.values() {
                     match variant {
                         BlockVariant::Inline { fields } => {
-                            collect_relation_targets(fields, targets)
+                            collect_relation_targets(fields, targets);
                         }
                         BlockVariant::Reference { component } => {
                             let source = ReferenceSource::plain(component);
@@ -402,7 +405,7 @@ pub(super) async fn relation_datalists(
     let mut html = String::new();
     for (id, source) in targets {
         let target = super::picker_record_type(source.target);
-        html.push_str(&format!("<datalist id='{id}'>"));
+        let _ = write!(html, "<datalist id='{id}'>");
         let empty = Map::new();
         for option in state
             .service
@@ -416,11 +419,12 @@ pub(super) async fn relation_datalists(
             )
             .await?
         {
-            html.push_str(&format!(
+            let _ = write!(
+                html,
                 "<option value='{}'>{}</option>",
                 escape_html(&option.id),
                 escape_html(&option.label)
-            ));
+            );
         }
         html.push_str("</datalist>");
     }
@@ -471,6 +475,7 @@ pub(super) fn render_editor(
     clippy::too_many_arguments,
     reason = "editor page inputs are distinct request-scoped values"
 )]
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) fn render_editor_with_policy(
     registry: &Registry,
     role: &Role,
@@ -528,31 +533,27 @@ pub(super) fn render_editor_with_policy(
                 escape_html(id),
             ),
         );
-        content.push_str(&format!(
-            "{}<noscript><a class='button button-secondary' href='/admin/records/{}/preview'>Open draft page</a></noscript>",
+        let _ = write!(content, "{}<noscript><a class='button button-secondary' href='/admin/records/{}/preview'>Open draft page</a></noscript>",
             action(ButtonVariant::Secondary, "Preview", Some(Icon::Eye), false, "", " data-editor-preview data-open-dialog='api-preview' aria-haspopup='dialog' hidden"),
             escape_html(id),
-        ));
+        );
         if has_consumer_preview {
             let locale_qs = locale_ctx
                 .filter(|ctx| !ctx.is_default)
-                .map(|ctx| format!("?locale={}", escape_html(&ctx.active_locale)))
-                .unwrap_or_default();
-            content.push_str(&format!(
-                "<a class='button button-secondary' href='/admin/records/{}/consumer-preview{locale_qs}' target='_blank' rel='noopener'>{}<span>Live preview ↗</span></a>",
+                .map_or_default(|ctx| format!("?locale={}", escape_html(&ctx.active_locale)));
+            let _ = write!(content, "<a class='button button-secondary' href='/admin/records/{}/consumer-preview{locale_qs}' target='_blank' rel='noopener'>{}<span>Live preview ↗</span></a>",
                 escape_html(id),
                 icon(Icon::Eye),
-            ));
+            );
         }
         let can_duplicate = record_type != MEDIA_TYPE
             && !registry.singletons.contains_key(record_type)
             && policy.scope_for(application::Action::Create) != application::AccessScope::None;
         if can_duplicate {
-            content.push_str(&format!(
-                "<form method='post' action='/admin/records/{}/duplicate'><input type='hidden' name='csrf_token' value='{}'><button type='submit' class='button button-secondary'>Duplicate</button></form>",
+            let _ = write!(content, "<form method='post' action='/admin/records/{}/duplicate'><input type='hidden' name='csrf_token' value='{}'><button type='submit' class='button button-secondary'>Duplicate</button></form>",
                 escape_html(id),
                 escape_html(csrf_token),
-            ));
+            );
         }
     }
     if ai_enabled {
@@ -567,8 +568,7 @@ pub(super) fn render_editor_with_policy(
     }
     content.push_str("<button type='button' class='button button-secondary editor-rail-toggle' data-rail-toggle aria-expanded='true' aria-controls='editor-rail'><span data-rail-toggle-label>Hide publishing</span></button><a class='button button-secondary publish-jump' href='#publishing'>Publishing</a></div></div><div data-editor-notice role='status'></div>");
     if ai_enabled {
-        content.push_str(&format!(
-            "<dialog class='ui-dialog' data-dialog='ai-draft' aria-labelledby='ai-draft-title'>\
+        let _ = write!(content, "<dialog class='ui-dialog' data-dialog='ai-draft' aria-labelledby='ai-draft-title'>\
               <div class='ui-dialog__header'>\
                 <h2 id='ai-draft-title'>Draft with AI</h2>\
                 <button type='button' class='button button-secondary' data-close-dialog aria-label='Close'>Close</button>\
@@ -588,7 +588,7 @@ pub(super) fn render_editor_with_policy(
             </dialog>",
             escape_html(record_type),
             escape_html(csrf_token),
-        ));
+        );
     }
     if let (Some(id), Some(ctx)) = (record_id, locale_ctx) {
         if !ctx.completeness.is_empty() {
@@ -604,14 +604,14 @@ pub(super) fn render_editor_with_policy(
                         escape_html(&item.locale)
                     )
                 };
-                let (tone, status_label) = if !item.has_translation {
-                    (ui::BadgeTone::Neutral, "Missing")
-                } else {
+                let (tone, status_label) = if item.has_translation {
                     match item.publication_status {
                         PublicationStatus::Published => (ui::BadgeTone::Success, "Published"),
                         PublicationStatus::Changed => (ui::BadgeTone::Accent, "Changed"),
                         PublicationStatus::Draft => (ui::BadgeTone::Neutral, "Draft"),
                     }
+                } else {
+                    (ui::BadgeTone::Neutral, "Missing")
                 };
                 let variant = if is_active {
                     "button button-primary"
@@ -622,7 +622,8 @@ pub(super) fn render_editor_with_policy(
                     "{}/{}",
                     item.translated_fields, item.total_localisable_fields
                 );
-                content.push_str(&format!(
+                let _ = write!(
+                    content,
                     "<a class='{variant}' href='{href}'{}>{} {} <small>{progress}</small></a>",
                     if is_active {
                         " aria-current='page'"
@@ -631,18 +632,17 @@ pub(super) fn render_editor_with_policy(
                     },
                     escape_html(&item.locale),
                     ui::badge(status_label, tone),
-                ));
+                );
             }
             content.push_str("</nav>");
             if !ctx.is_default
                 && definition.localisation_policy().mode
                     == schema::localisation::LocalisationMode::Fields
             {
-                content.push_str(&format!(
-                    "<div class='ui-box locale-field-banner'><p class='field-note'>Editing <strong>{}</strong> translation overlay. Localised fields without a saved translation inherit from fallback; shared fields are edited in <strong>{}</strong>.</p></div>",
+                let _ = write!(content, "<div class='ui-box locale-field-banner'><p class='field-note'>Editing <strong>{}</strong> translation overlay. Localised fields without a saved translation inherit from fallback; shared fields are edited in <strong>{}</strong>.</p></div>",
                     escape_html(&ctx.active_locale),
                     escape_html(&ctx.default_locale),
-                ));
+                );
             }
         }
     }
@@ -665,12 +665,11 @@ pub(super) fn render_editor_with_policy(
     let revision_input = current_revision.map_or_else(String::new, |rev| {
         format!("<input type='hidden' name='__expected_revision' value='{rev}'>")
     });
-    content.push_str(&format!(
-        "<form method='post' action='{}' class='editor-grid' id='editor-form' data-editor-form{}><input type='hidden' name='csrf_token' value='{}'>{revision_input}",
+    let _ = write!(content, "<form method='post' action='{}' class='editor-grid' id='editor-form' data-editor-form{}><input type='hidden' name='csrf_token' value='{}'>{revision_input}",
         escape_html(&form_action),
         if errors.iter().any(|message| !message.starts_with("Schedule: ")) { " data-editor-invalid" } else { "" },
         escape_html(csrf_token),
-    ));
+    );
 
     let first = publication.and_then(|state| state.first_published_at.as_deref());
     let derived = schema::fallback::values(definition, data.unwrap_or(&Value::Null), first);
@@ -730,12 +729,11 @@ pub(super) fn render_editor_with_policy(
             .unwrap_or(0);
         content.push_str("<div class='form-card' data-tabs data-editor-tabs><div role='tablist' aria-label='Editor fields' class='ui-tabs' hidden>");
         for (index, (label, _)) in tabs.iter().enumerate() {
-            content.push_str(&format!(
-                "<button type='button' id='editor-tab-{index}' role='tab' aria-controls='editor-panel-{index}' aria-selected='{}' tabindex='{}'>{}</button>",
+            let _ = write!(content, "<button type='button' id='editor-tab-{index}' role='tab' aria-controls='editor-panel-{index}' aria-selected='{}' tabindex='{}'>{}</button>",
                 index == active,
                 if index == active { 0 } else { -1 },
                 escape_html(label),
-            ));
+            );
         }
         content.push_str("</div>");
     } else {
@@ -758,17 +756,15 @@ pub(super) fn render_editor_with_policy(
                         }
                         None => ui::badge("Untranslated", ui::BadgeTone::Neutral),
                     };
-                    out.push_str(&format!(
-                        "<div class='field-locale-wrapper'><div class='field-locale-badge'>{provenance}</div>"
-                    ));
+                    let _ = write!(out, "<div class='field-locale-wrapper'><div class='field-locale-badge'>{provenance}</div>"
+                    );
                 } else {
                     let shared_badge = ui::badge(
                         &format!("Shared ({})", ctx.default_locale),
                         ui::BadgeTone::Neutral,
                     );
-                    out.push_str(&format!(
-                        "<div class='field-locale-wrapper field--shared-locked'><div class='field-locale-badge'>{shared_badge}</div>"
-                    ));
+                    let _ = write!(out, "<div class='field-locale-wrapper field--shared-locked'><div class='field-locale-badge'>{shared_badge}</div>"
+                    );
                 }
                 close_wrapper = true;
             }
@@ -789,10 +785,9 @@ pub(super) fn render_editor_with_policy(
     };
 
     for (index, (label, fields)) in tabs.into_iter().enumerate() {
-        content.push_str(&format!(
-            "<section class='form-section' id='editor-panel-{index}'><h2 class='form-section-title' id='editor-heading-{index}'>{}</h2>",
+        let _ = write!(content, "<section class='form-section' id='editor-panel-{index}'><h2 class='form-section-title' id='editor-heading-{index}'>{}</h2>",
             escape_html(label),
-        ));
+        );
         if has_seo && label == "SEO" {
             let path = record_id.map(|id| schema::seo::public_path(record_type, id));
             let mut effective_data = data.cloned().unwrap_or_else(|| Value::Object(Map::new()));
@@ -816,6 +811,10 @@ pub(super) fn render_editor_with_policy(
                 );
             }
         }
+        #[expect(
+            clippy::items_after_statements,
+            reason = "declared next to its only use"
+        )]
         enum TabEntry<'a> {
             Field(&'a String, &'a Field),
             Section {
@@ -875,17 +874,15 @@ pub(super) fn render_editor_with_policy(
                     let title = escape_html(section_name);
                     if collapsible {
                         let open = if !collapsed || has_error { " open" } else { "" };
-                        content.push_str(&format!(
-                            "<details class='ui-details editor-section' data-editor-section{open}><summary>{title}</summary><div class='ui-stack editor-section__body'>"
-                        ));
+                        let _ = write!(content, "<details class='ui-details editor-section' data-editor-section{open}><summary>{title}</summary><div class='ui-stack editor-section__body'>"
+                        );
                         for (fname, field) in section_fields {
                             render_single_field(&mut content, fname, field);
                         }
                         content.push_str("</div></details>");
                     } else {
-                        content.push_str(&format!(
-                            "<fieldset class='editor-section-group'><legend class='editor-section-group__title'>{title}</legend><div class='ui-stack'>"
-                        ));
+                        let _ = write!(content, "<fieldset class='editor-section-group'><legend class='editor-section-group__title'>{title}</legend><div class='ui-stack'>"
+                        );
                         for (fname, field) in section_fields {
                             render_single_field(&mut content, fname, field);
                         }
@@ -949,12 +946,11 @@ pub(super) fn render_editor_with_policy(
                             let old_val = format_diff_value(rev.data.get(field_key));
                             let new_val =
                                 format_diff_value(active_data.and_then(|cur| cur.get(field_key)));
-                            diff_items.push_str(&format!(
-                                "<div class='ui-diff__item'><span class='ui-diff__field'>{}</span><p class='ui-diff__old'>- {}</p><p class='ui-diff__new'>+ {}</p></div>",
+                            let _ = write!(diff_items, "<div class='ui-diff__item'><span class='ui-diff__field'>{}</span><p class='ui-diff__old'>- {}</p><p class='ui-diff__new'>+ {}</p></div>",
                                 escape_html(field_key),
                                 escape_html(&old_val),
                                 escape_html(&new_val),
-                            ));
+                            );
                         }
                         format!(
                             "<details class='ui-details revision-diff-details'><summary>Differs in: {}</summary><div class='ui-diff'>{diff_items}</div></details>",
@@ -974,17 +970,15 @@ pub(super) fn render_editor_with_policy(
                     )
                 };
                 let saved_at = super::fields::display_timestamp(&rev.created_at);
-                rows.push_str(&format!(
-                    "<tr><td><div class='ui-cluster u-gap-small'><strong>#{}</strong>{badges}</div>{diff_note}</td><td class='ui-table__cell--mono'>{}</td><td class='ui-table__cell--actions'>{action_cell}</td></tr>",
+                let _ = write!(rows, "<tr><td><div class='ui-cluster u-gap-small'><strong>#{}</strong>{badges}</div>{diff_note}</td><td class='ui-table__cell--mono'>{}</td><td class='ui-table__cell--actions'>{action_cell}</td></tr>",
                     rev.revision,
                     escape_html(&saved_at),
-                ));
+                );
             }
-            content.push_str(&format!(
-                "<details class='ui-details revision-history'><summary><span>Revision history</span>{}</summary><div class='revision-history__body'>{}</div></details>",
+            let _ = write!(content, "<details class='ui-details revision-history'><summary><span>Revision history</span>{}</summary><div class='revision-history__body'>{}</div></details>",
                 ui::badge(&revisions.len().to_string(), ui::BadgeTone::Neutral),
                 ui::data_table("ui-table", &["Revision", "Saved", "Action"], &rows),
-            ));
+            );
         }
         if record_type == MEDIA_TYPE || registry.components.contains_key(record_type) {
             let body = if used_in.is_empty() {
@@ -997,19 +991,17 @@ pub(super) fn render_editor_with_policy(
                         .and_then(|def| schema::label::record_label(def, &ref_record.data))
                         .unwrap_or_else(|| ref_record.id.clone());
                     let type_badge = ui::badge(&ref_record.record_type, ui::BadgeTone::Neutral);
-                    ref_rows.push_str(&format!(
-                        "<tr><td><a class='ui-link' href='/admin/records/{}/edit'><strong>{}</strong></a></td><td>{type_badge}</td><td class='ui-table__cell--mono'><code>{}</code></td></tr>",
+                    let _ = write!(ref_rows, "<tr><td><a class='ui-link' href='/admin/records/{}/edit'><strong>{}</strong></a></td><td>{type_badge}</td><td class='ui-table__cell--mono'><code>{}</code></td></tr>",
                         escape_html(&ref_record.id),
                         escape_html(&label),
                         escape_html(field_path),
-                    ));
+                    );
                 }
                 ui::data_table("ui-table", &["Record", "Type", "Field"], &ref_rows)
             };
-            content.push_str(&format!(
-                "<details class='ui-details revision-history' open><summary><span>Used in</span>{}</summary><div class='revision-history__body'>{body}</div></details>",
+            let _ = write!(content, "<details class='ui-details revision-history' open><summary><span>Used in</span>{}</summary><div class='revision-history__body'>{body}</div></details>",
                 ui::badge(&used_in.len().to_string(), ui::BadgeTone::Neutral),
-            ));
+            );
         }
     }
     content.push_str(&dialogs);
@@ -1104,7 +1096,8 @@ pub(super) async fn drawer_form_response(
         let readonly = !policy.field_access(name).is_writable();
         render_editor_field_with_readonly(&mut html, name, field, value, None, errors, readonly);
     }
-    html.push_str(&format!(
+    let _ = write!(
+        html,
         "<div class='ui-cluster'>{}{}{}</div>",
         action(
             ButtonVariant::Secondary,
@@ -1130,7 +1123,7 @@ pub(super) async fn drawer_form_response(
             "",
             " data-close-dialog",
         ),
-    ));
+    );
     html.push_str(&datalists);
     html.push_str("</form>");
     (status, [(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()

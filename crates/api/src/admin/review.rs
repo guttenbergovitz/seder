@@ -3,7 +3,12 @@
 //! The server enforces every rule: scope, author-cannot-approve and revision binding.
 //! The panel only shows the controls the viewer's policy allows.
 
-use super::*;
+use super::{
+    csrf_valid, escape_html, internal_error, ui, Action, AppState, AuthenticatedSession, BadgeTone,
+    ButtonVariant, Deserialize, Extension, Form, Icon, IntoResponse, Path, Redirect, Response,
+    StatusCode,
+};
+use std::fmt::Write as _;
 
 use application::ReviewDecision;
 use application::TypePolicy;
@@ -35,9 +40,8 @@ pub(super) async fn review_view(
     if !state.service.requires_review(record_type) {
         return None;
     }
-    let record = match state.service.preview(id).await {
-        Ok(Some(record)) => record,
-        _ => return None,
+    let Ok(Some(record)) = state.service.preview(id).await else {
+        return None;
     };
     let review = state.service.current_review(&record).await.ok().flatten();
     let allowed = |action: Action| policy.scope_for(action).allows_any();
@@ -80,7 +84,7 @@ pub(super) fn render(view: &ReviewView) -> String {
         .as_ref()
         .and_then(|review| review.note.as_deref())
     {
-        html.push_str(&format!("<p class='field-note'>{}</p>", escape_html(note)));
+        let _ = write!(html, "<p class='field-note'>{}</p>", escape_html(note));
     }
     match status {
         None | Some(ReviewStatus::Rejected) if view.can_request => {

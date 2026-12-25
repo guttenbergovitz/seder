@@ -14,6 +14,7 @@ use axum::{
     Extension,
 };
 use serde_json::Value;
+use std::fmt::Write as _;
 use std::io::SeekFrom;
 use storage::Record;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -56,6 +57,7 @@ pub(super) fn card_meta(record: &Record) -> String {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn upload(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -290,8 +292,9 @@ async fn original_response(
         .await
     {
         Ok(Some(original)) => original,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(ApplicationError::NotFound(_)) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(None) | Err(ApplicationError::NotFound(_)) => {
+            return StatusCode::NOT_FOUND.into_response()
+        }
         Err(error) => return internal_error(error),
     };
     // The public path names the format, so a stale or guessed extension is not served.
@@ -301,6 +304,7 @@ async fn original_response(
     deliver(original, published_only, request_headers).await
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn deliver(
     original: MediaOriginalHandle,
     public: bool,
@@ -553,7 +557,7 @@ pub(super) fn thumbnail(record: &Record, has_thumb_preset: bool) -> String {
 
 pub(super) fn preview(id: &str, data: &Value, public_base: Option<&str>) -> String {
     let id_html = escape_html(id);
-    let text = |key: &str| data[key].as_str().map(escape_html).unwrap_or_default();
+    let text = |key: &str| data[key].as_str().map_or_default(escape_html);
     let is_image = data["mime"]
         .as_str()
         .is_some_and(|mime| mime.starts_with("image/"));
@@ -576,31 +580,29 @@ pub(super) fn preview(id: &str, data: &Value, public_base: Option<&str>) -> Stri
             ),
             _ => String::from("<span class='media-crop__rect' data-crop-rect hidden aria-hidden='true'></span>"),
         };
-        html.push_str(&format!(
-            "<div class='media-preview__tools' role='group' aria-label='Image framing mode'><button class='button button-secondary' type='button' data-media-mode='focal' aria-pressed='true'>Focal point</button><button class='button button-secondary' type='button' data-media-mode='crop' aria-pressed='false'>Crop box</button><button class='button button-secondary' type='button' data-crop-reset>Reset crop</button></div><div class='media-preview__frame'><button class='media-focal' type='button' data-focal-picker data-mode='focal' aria-label='Set the focal point or drag a crop box'><img src='/admin/media/{id_html}/original' alt='{}' draggable='false'>{crop_rect}<span class='media-focal__marker' data-focal-marker style='left:{:.1}%;top:{:.1}%' aria-hidden='true'></span></button></div><p class='field-note' data-media-mode-hint>Click the image to set the focal point, or switch to Crop box to drag a non-destructive master crop.</p>",
+        let _ = write!(html, "<div class='media-preview__tools' role='group' aria-label='Image framing mode'><button class='button button-secondary' type='button' data-media-mode='focal' aria-pressed='true'>Focal point</button><button class='button button-secondary' type='button' data-media-mode='crop' aria-pressed='false'>Crop box</button><button class='button button-secondary' type='button' data-crop-reset>Reset crop</button></div><div class='media-preview__frame'><button class='media-focal' type='button' data-focal-picker data-mode='focal' aria-label='Set the focal point or drag a crop box'><img src='/admin/media/{id_html}/original' alt='{}' draggable='false'>{crop_rect}<span class='media-focal__marker' data-focal-marker style='left:{:.1}%;top:{:.1}%' aria-hidden='true'></span></button></div><p class='field-note' data-media-mode-hint>Click the image to set the focal point, or switch to Crop box to drag a non-destructive master crop.</p>",
             text("alt"),
             x * 100.0,
             y * 100.0
-        ));
+        );
     }
-    let size = data["bytes"].as_u64().map(human_bytes).unwrap_or_default();
+    let size = data["bytes"].as_u64().map_or_default(human_bytes);
     let dimensions = match (data["width"].as_u64(), data["height"].as_u64()) {
         (Some(width), Some(height)) => format!("<dt>Dimensions</dt><dd>{width} × {height} px</dd>"),
         _ => String::new(),
     };
     let link = public_path(id, data, public_base)
-        .map(|path| format!("<dt>Public URL</dt><dd><a href='{0}' target='_blank' rel='noopener'><code>{0}</code></a></dd>", escape_html(&path)))
-        .unwrap_or_default();
-    html.push_str(&format!(
-        "<dl class='media-facts'><dt>File</dt><dd>{}</dd><dt>Type</dt><dd>{}</dd><dt>Size</dt><dd>{size}</dd>{dimensions}{link}</dl><p class='field-note'>The public URL works while this item is published.</p></section>",
+        .map_or_default(|path| format!("<dt>Public URL</dt><dd><a href='{0}' target='_blank' rel='noopener'><code>{0}</code></a></dd>", escape_html(&path)));
+    let _ = write!(html, "<dl class='media-facts'><dt>File</dt><dd>{}</dd><dt>Type</dt><dd>{}</dd><dt>Size</dt><dd>{size}</dd>{dimensions}{link}</dl><p class='field-note'>The public URL works while this item is published.</p></section>",
         text("filename"),
         text("mime"),
-    ));
+    );
     html
 }
 
 fn human_bytes(bytes: u64) -> String {
     // Display only; precision loss above 2^53 bytes is irrelevant here.
+    #[expect(clippy::cast_precision_loss, reason = "approximate value for display")]
     let value = bytes as f64;
     if bytes < 1024 {
         format!("{bytes} B")

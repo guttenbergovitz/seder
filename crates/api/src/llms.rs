@@ -15,6 +15,7 @@ use axum::{
 use schema::{Field, Registry, MEDIA_TYPE};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 
 pub fn router() -> Router {
     Router::new()
@@ -65,7 +66,7 @@ pub fn content_hash(body: &str) -> String {
     let mut hex = String::with_capacity(7 + digest.len() * 2);
     hex.push_str("sha256:");
     for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
+        let _ = write!(hex, "{byte:02x}");
     }
     hex
 }
@@ -317,7 +318,7 @@ pub async fn build_llms_index(state: &AppState) -> Result<String, String> {
         if records.is_empty() {
             continue;
         }
-        out.push_str(&format!("\n## {}\n\n", def.name));
+        let _ = write!(out, "\n## {}\n\n", def.name);
         for resolved in &records {
             let record = &resolved.record;
             let title = schema::label::record_label(def, &record.data)
@@ -340,8 +341,12 @@ pub async fn build_llms_index(state: &AppState) -> Result<String, String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             match excerpt {
-                Some(desc) => out.push_str(&format!("- [{title}]({path}): {desc}\n")),
-                None => out.push_str(&format!("- [{title}]({path})\n")),
+                Some(desc) => {
+                    let _ = writeln!(out, "- [{title}]({path}): {desc}");
+                }
+                None => {
+                    let _ = writeln!(out, "- [{title}]({path})");
+                }
             }
         }
     }

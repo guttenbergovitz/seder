@@ -13,6 +13,7 @@ use schema::{
 };
 use serde_json::Value;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 pub(super) fn render_editor_field(
     page: &mut String,
@@ -161,13 +162,13 @@ pub(super) fn render_readonly_field(
             escape_html(&serde_json::to_string_pretty(value).unwrap_or_default()),
         ),
     };
-    page.push_str(&format!(
-        "<div class='field field-readonly'><span class='field-label'>{}</span><{tag} class='readonly-value'{}>{text}</{tag}>{}</div>",
+    let _ = write!(page, "<div class='field field-readonly'><span class='field-label'>{}</span><{tag} class='readonly-value'{}>{text}</{tag}>{}</div>",
         control.label, control.feedback.attributes, control.feedback.markup,
-    ));
+    );
 }
 
 /// The Publishing panel's status and state-dependent actions (ADR 0043).
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) fn render_publish_panel(
     record_id: Option<&str>,
     publication: Option<&Publication>,
@@ -228,11 +229,12 @@ pub(super) fn render_publish_panel(
                 .into_iter()
                 .filter_map(|(label, time)| time.map(|time| (label, time)))
             {
-                html.push_str(&format!(
+                let _ = write!(
+                    html,
                     "<dt>{term}</dt><dd><time datetime='{}'>{}</time></dd>",
                     schema::value::rfc3339_from_unix(time).unwrap_or_default(),
                     display_timestamp(time)
-                ));
+                );
             }
             html.push_str("</dl>");
         }
@@ -308,6 +310,7 @@ pub(super) fn format_field_error(error: &schema::validate::FieldError) -> String
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) fn render_scalar_input(
     page: &mut String,
     input_name: &str,
@@ -326,14 +329,11 @@ pub(super) fn render_scalar_input(
         _ => None,
     };
     let current = current.or(default.as_ref().filter(|_| field.fallback().is_none()));
-    let text = current
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| value.to_string())
-        })
-        .unwrap_or_default();
+    let text = current.map_or_default(|value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string)
+    });
     let datetime = matches!(field, Field::Datetime { .. })
         .then(|| datetime_to_input(&text))
         .flatten();
@@ -367,32 +367,32 @@ pub(super) fn render_scalar_input(
             max_length, uses, ..
         } => {
             if let Some(max) = max_length {
-                attributes.push_str(&format!(" maxlength='{max}'"));
+                let _ = write!(attributes, " maxlength='{max}'");
             }
             if let Some(source) = uses {
-                attributes.push_str(&format!(" data-slug-source='{}'", escape_html(source)));
+                let _ = write!(attributes, " data-slug-source='{}'", escape_html(source));
             }
         }
         Field::Integer { min, max, .. } if input_type == "number" => {
             attributes.push_str(" step='1'");
             if let Some(min) = min {
-                attributes.push_str(&format!(" min='{min}'"));
+                let _ = write!(attributes, " min='{min}'");
             }
             if let Some(max) = max {
-                attributes.push_str(&format!(" max='{max}'"));
+                let _ = write!(attributes, " max='{max}'");
             }
         }
         Field::Number { min, max, .. } if input_type == "number" => {
             attributes.push_str(" step='any'");
             if let Some(min) = min {
-                attributes.push_str(&format!(" min='{min}'"));
+                let _ = write!(attributes, " min='{min}'");
             }
             if let Some(max) = max {
-                attributes.push_str(&format!(" max='{max}'"));
+                let _ = write!(attributes, " max='{max}'");
             }
         }
         Field::Datetime { .. } if input_type == "datetime-local" => {
-            attributes.push_str(" step='1'")
+            attributes.push_str(" step='1'");
         }
         // Text inputs preserve the spelling submitted to shared validation.
         Field::Email { .. } => attributes.push_str(" inputmode='email' autocomplete='email'"),
@@ -400,7 +400,7 @@ pub(super) fn render_scalar_input(
         _ => {}
     }
     if let Some(hint) = hint.filter(|_| matches!(input_type, "number" | "text")) {
-        attributes.push_str(&format!(" placeholder='{}'", escape_html(hint)));
+        let _ = write!(attributes, " placeholder='{}'", escape_html(hint));
     }
     let input = format!(
         "<input type='{input_type}' id='{input_name}' name='{input_name}' value='{}'{attributes}{feedback}>",
@@ -411,7 +411,8 @@ pub(super) fn render_scalar_input(
     } = field
     {
         // The script reveals the button once it has found the source field.
-        page.push_str(&format!(
+        let _ = write!(
+            page,
             "<span class='slug-input'>{input}{}</span>",
             action(
                 ButtonVariant::Secondary,
@@ -421,7 +422,7 @@ pub(super) fn render_scalar_input(
                 "",
                 " data-slug-generate hidden"
             ),
-        ));
+        );
     } else {
         page.push_str(&input);
     }
@@ -467,7 +468,7 @@ pub(super) fn render_collection_editor(
         // header row is visual only.
         page.push_str("<div class='collection-table-head' aria-hidden='true'>");
         for (name, field) in fields {
-            page.push_str(&format!("<span>{}</span>", display_label(name, field)));
+            let _ = write!(page, "<span>{}</span>", display_label(name, field));
         }
         page.push_str("<span></span></div>");
     }
@@ -517,18 +518,20 @@ pub(super) fn render_block_editor(
     }
     page.push_str("</ol><label class='field'><span class='field-label'>Block type</span><select data-block-picker>");
     for key in blocks.keys() {
-        page.push_str(&format!(
+        let _ = write!(
+            page,
             "<option value='{}'>{}</option>",
             escape_html(key),
             field_label(key)
-        ));
+        );
     }
     page.push_str("</select></label>");
     for (key, variant) in blocks {
-        page.push_str(&format!(
+        let _ = write!(
+            page,
             "<template data-block-template='{}'>",
             escape_html(key)
-        ));
+        );
         render_block_item(
             page,
             control.name,
@@ -571,10 +574,9 @@ pub(super) fn render_relation_editor(
         _ if required => "array",
         _ => "absent",
     };
-    page.push_str(&format!(
-        "</ol><input type='hidden' name='{}.__relations' value='{state}' data-relation-state><template>",
+    let _ = write!(page, "</ol><input type='hidden' name='{}.__relations' value='{state}' data-relation-state><template>",
         escape_html(control.name)
-    ));
+    );
     render_relation_item(page, control.name, "__INDEX__", source, "", &[]);
     page.push_str("</template>");
     end_ordered_editor(page, control, false, "Add reference");
@@ -630,12 +632,11 @@ pub(super) fn render_reference_input(
     let filter = source.filter_json().map_or_else(String::new, |json| {
         format!(" data-reference-filter='{}'", escape_html(&json))
     });
-    page.push_str(&format!(
-        "<span class='reference-picker' data-reference-picker data-reference-type='{}'{filter}><input type='text' id='{escaped_name}' name='{escaped_name}' value='{}' list='{}' autocomplete='off' data-reference-value{feedback}></span>",
+    let _ = write!(page, "<span class='reference-picker' data-reference-picker data-reference-type='{}'{filter}><input type='text' id='{escaped_name}' name='{escaped_name}' value='{}' list='{}' autocomplete='off' data-reference-value{feedback}></span>",
         escape_html(source.target),
         escape_html(id),
         source.datalist_id()
-    ));
+    );
 }
 
 pub(super) fn begin_ordered_editor(
@@ -653,10 +654,9 @@ pub(super) fn begin_ordered_editor(
     let grid_style = grid_style.unwrap_or_default();
     let input_name = escape_html(control.name);
     let limit = limit.map_or_else(String::new, |limit| format!(" data-limit='{limit}'"));
-    page.push_str(&format!(
-        "<fieldset class='collection-field{class}'{grid_style} data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'{}><legend><span class='field-label'>{}</span></legend>",
+    let _ = write!(page, "<fieldset class='collection-field{class}'{grid_style} data-collection data-field-name='{input_name}'{limit} data-next-index='{count}'{}><legend><span class='field-label'>{}</span></legend>",
         control.feedback.attributes, control.label,
-    ));
+    );
 }
 
 pub(super) fn end_ordered_editor(
@@ -712,11 +712,12 @@ pub(super) fn render_block_item(
         "Unknown block".to_string()
     };
     begin_ordered_item(page, &prefix, index, &format!(" · {label}"));
-    page.push_str(&format!(
+    let _ = write!(
+        page,
         "<input type='hidden' name='{}.__type' value='{}'>",
         escape_html(&prefix),
         escape_html(key)
-    ));
+    );
     match variant {
         Some(BlockVariant::Inline { fields }) => {
             let data = item.and_then(|item| item.get("data"));
@@ -745,16 +746,15 @@ pub(super) fn render_block_item(
 
 pub(super) fn begin_ordered_item(page: &mut String, prefix: &str, index: &str, label_suffix: &str) {
     let escaped_prefix = escape_html(prefix);
-    let item_label = index
-        .parse::<usize>()
-        .map(|index| format!("Item {}", index + 1))
-        .unwrap_or_else(|_| "New item".to_string());
-    page.push_str(&format!(
-        "<li class='collection-item' data-collection-item data-collection-index='{index}'><div class='collection-item-header'><strong><span data-collection-label>{item_label}</span>{label_suffix}</strong><div class='collection-controls'>{}{}{}</div></div><input type='hidden' name='{escaped_prefix}.__present' value='true'>",
+    let item_label = index.parse::<usize>().map_or_else(
+        |_| "New item".to_string(),
+        |index| format!("Item {}", index + 1),
+    );
+    let _ = write!(page, "<li class='collection-item' data-collection-item data-collection-index='{index}'><div class='collection-item-header'><strong><span data-collection-label>{item_label}</span>{label_suffix}</strong><div class='collection-controls'>{}{}{}</div></div><input type='hidden' name='{escaped_prefix}.__present' value='true'>",
         icon_action(Icon::ArrowUp, "Move item up", "", " data-collection-action='up'"),
         icon_action(Icon::ArrowDown, "Move item down", "", " data-collection-action='down'"),
         icon_action(Icon::Trash, "Remove item", " collection-remove", " data-collection-action='remove'"),
-    ));
+    );
 }
 
 pub(super) fn render_ordered_item_fields(
@@ -773,6 +773,7 @@ pub(super) fn render_ordered_item_fields(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) fn render_field_with_fallback(
     page: &mut String,
     control: &EditorField<'_>,
@@ -829,18 +830,16 @@ pub(super) fn render_field_with_fallback(
             } else {
                 format!("<pre class='ui-code'>{}</pre>", escape_html(&pretty))
             };
-            page.push_str(&format!(
-                "<div class='field'><span class='field-label'>{} <span class='badge'>API-managed</span></span>{display}</div>",
+            let _ = write!(page, "<div class='field'><span class='field-label'>{} <span class='badge'>API-managed</span></span>{display}</div>",
                 escape_html(control.label),
-            ));
+            );
         } else {
-            page.push_str(&format!(
-                "<label class='field'><span class='field-label'>{}</span><textarea class='ui-input' name='{}' rows='6'{}>{}</textarea></label>",
+            let _ = write!(page, "<label class='field'><span class='field-label'>{}</span><textarea class='ui-input' name='{}' rows='6'{}>{}</textarea></label>",
                 escape_html(control.label),
                 escape_html(control.name),
                 if json.required { " required" } else { "" },
                 escape_html(&pretty),
-            ));
+            );
         }
         return;
     }
@@ -848,13 +847,11 @@ pub(super) fn render_field_with_fallback(
         let lat = current
             .and_then(|v| v.get("lat"))
             .and_then(Value::as_f64)
-            .map(|n| n.to_string())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string());
         let lng = current
             .and_then(|v| v.get("lng"))
             .and_then(Value::as_f64)
-            .map(|n| n.to_string())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string());
         let label = current
             .and_then(|v| v.get("label"))
             .and_then(Value::as_str)
@@ -869,8 +866,7 @@ pub(super) fn render_field_with_fallback(
             .unwrap_or_default();
         let name = escape_html(control.name);
         let req = if field.is_required() { " required" } else { "" };
-        page.push_str(&format!(
-            "<fieldset class='ui-box ui-stack u-gap-small' data-location-field='{name}'><legend class='field-label'>{}</legend>\
+        let _ = write!(page, "<fieldset class='ui-box ui-stack u-gap-small' data-location-field='{name}'><legend class='field-label'>{}</legend>\
             <div class='location-field__search'>\
             <input class='ui-input' type='search' placeholder='Search address or place…' aria-label='Search place via Photon' data-location-query>\
             <button type='button' class='button button-secondary' data-location-search>Search address</button>\
@@ -892,7 +888,7 @@ pub(super) fn render_field_with_fallback(
             escape_html(label),
             escape_html(address),
             escape_html(map_url),
-        ));
+        );
         return;
     }
     if let Field::Table(table) = field {
@@ -949,17 +945,13 @@ pub(super) fn render_field_with_fallback(
                 .and_then(Value::as_str)
                 .or(default.as_deref().filter(|_| !inherits))
                 .unwrap_or_default();
-            let max_length = max_length
-                .map(|max| format!(" maxlength='{max}'"))
-                .unwrap_or_default();
+            let max_length = max_length.map_or_default(|max| format!(" maxlength='{max}'"));
             let placeholder = hint
                 .as_ref()
-                .map(|hint| format!(" placeholder='{}'", escape_html(hint)))
-                .unwrap_or_default();
-            page.push_str(&format!(
-                "<textarea id='{input_name}' name='{input_name}'{max_length}{placeholder}{feedback}>{}</textarea>",
+                .map_or_default(|hint| format!(" placeholder='{}'", escape_html(hint)));
+            let _ = write!(page, "<textarea id='{input_name}' name='{input_name}'{max_length}{placeholder}{feedback}>{}</textarea>",
                 escape_html(text)
-            ));
+            );
         }
         Field::Select {
             options,
@@ -985,18 +977,18 @@ pub(super) fn render_field_with_fallback(
             );
         }
         Field::Boolean { .. } if inherits => {
-            page.push_str(&format!(
-                "<select id='{input_name}' name='{input_name}'{feedback}><option value=''>Use fallback</option>"
-            ));
+            let _ = write!(page, "<select id='{input_name}' name='{input_name}'{feedback}><option value=''>Use fallback</option>"
+            );
             for (value, label) in [(true, "Yes"), (false, "No")] {
-                page.push_str(&format!(
+                let _ = write!(
+                    page,
                     "<option value='{value}'{}>{label}</option>",
                     if current.and_then(Value::as_bool) == Some(value) {
                         " selected"
                     } else {
                         ""
                     },
-                ));
+                );
             }
             page.push_str("</select>");
         }
@@ -1005,23 +997,19 @@ pub(super) fn render_field_with_fallback(
                 .and_then(Value::as_bool)
                 .or(*default)
                 .unwrap_or(false);
-            page.push_str(&format!(
-                "<input type='hidden' name='{input_name}_present' value='true'><input type='checkbox' id='{input_name}' name='{input_name}' value='true'{}{feedback}>",
+            let _ = write!(page, "<input type='hidden' name='{input_name}_present' value='true'><input type='checkbox' id='{input_name}' name='{input_name}' value='true'{}{feedback}>",
                 if checked { " checked" } else { "" }
-            ));
+            );
         }
         Field::Set { .. } => {
-            let text = current
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map_or_else(|| value.to_string(), str::to_owned)
-                })
-                .unwrap_or_default();
-            page.push_str(&format!(
-                "<textarea class='code-input' id='{input_name}' name='{input_name}'{feedback}>{}</textarea>",
+            let text = current.map_or_default(|value| {
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned)
+            });
+            let _ = write!(page, "<textarea class='code-input' id='{input_name}' name='{input_name}'{feedback}>{}</textarea>",
                 escape_html(&text)
-            ));
+            );
         }
         Field::Relation { to, filter, .. } => {
             let id = current.and_then(Value::as_str).unwrap_or_default();
@@ -1034,7 +1022,7 @@ pub(super) fn render_field_with_fallback(
             );
         }
         Field::Collection { .. } | Field::Block { .. } => {
-            page.push_str("Nested repeatable fields are not supported.")
+            page.push_str("Nested repeatable fields are not supported.");
         }
         _ => render_scalar_input(page, &input_name, field, current, hint.as_deref(), feedback),
     }
@@ -1047,10 +1035,11 @@ pub(super) fn render_field_with_fallback(
                 | Field::Datetime { .. },
         )
     }) {
-        page.push_str(&format!(
+        let _ = write!(
+            page,
             "<small class='field-note fallback-hint'>Fallback: {}</small>",
             escape_html(&hint)
-        ));
+        );
     }
     page.push_str(&control.feedback.markup);
     page.push_str("</div>");
@@ -1084,10 +1073,9 @@ pub(super) fn render_video_editor(
         " video-field",
         " data-video-field",
     ));
-    page.push_str(&format!(
-        "<textarea class='code-input' id='{id}' name='{name}' placeholder='https://www.youtube.com/watch?v=…'{}>{}</textarea><p class='field-note' data-video-fallback>YouTube, Vimeo or Dailymotion link.</p>",
+    let _ = write!(page, "<textarea class='code-input' id='{id}' name='{name}' placeholder='https://www.youtube.com/watch?v=…'{}>{}</textarea><p class='field-note' data-video-fallback>YouTube, Vimeo or Dailymotion link.</p>",
         control.feedback.attributes, escape_html(&text)
-    ));
+    );
     page.push_str(&control.feedback.markup);
     page.push_str("</div>");
 }
@@ -1119,6 +1107,7 @@ pub(super) const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
 pub(super) const RICH_TEXT_ASSET: &str =
     "<script type='module' src='/admin/assets/richtext.js?v=10'></script>";
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) fn render_rich_text_editor(
     page: &mut String,
     control: &EditorField<'_>,
@@ -1174,8 +1163,7 @@ pub(super) fn render_rich_text_editor(
     };
     let _ = write!(
         page,
-        "<div class='field'><span class='field-label' id='{label_id}'>{}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'{invalid}{table_mode}><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'>",
-        label
+        "<div class='field'><span class='field-label' id='{label_id}'>{label}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'{invalid}{table_mode}><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'>"
     );
     if table.is_none() {
         page.push_str("<select class='rich-style' data-rich-style aria-label='Text style'><option value='paragraph'>Paragraph</option><option value='2'>Heading 2</option><option value='3'>Heading 3</option><option value='4'>Heading 4</option></select>");
@@ -1307,7 +1295,7 @@ pub(super) fn render_rich_text_editor(
     let _ = write!(
         page,
         "<div class='rich-surface' id='{input_name}-surface' data-rich-surface></div><div class='rich-status' data-rich-status aria-live='polite'></div><textarea class='code-input' name='{input_name}' aria-labelledby='{label_id}'{feedback}>{}</textarea></div>",
-        escape_html(&current.map(|value| value.as_str().map_or_else(|| value.to_string(), str::to_owned)).unwrap_or_default())
+        escape_html(&current.map_or_default(|value| value.as_str().map_or_else(|| value.to_string(), str::to_owned)))
     );
     page.push_str(&control.feedback.markup);
     page.push_str("</div>");
@@ -1324,10 +1312,9 @@ pub(super) fn render_multiple_select(
     let input_name = escape_html(control.name);
     let label = control.label;
     let min = usize::from(required);
-    page.push_str(&format!(
-        "<fieldset class='collection-field' data-multiple-select{}><legend><span class='field-label'>{label}</span></legend><p class='field-note'>Choose {min} to {limit} options. Selected options are saved in list order.</p><ol class='collection-list'>",
+    let _ = write!(page, "<fieldset class='collection-field' data-multiple-select{}><legend><span class='field-label'>{label}</span></legend><p class='field-note'>Choose {min} to {limit} options. Selected options are saved in list order.</p><ol class='collection-list'>",
         control.feedback.attributes
-    ));
+    );
 
     let mut ordered = Vec::with_capacity(options.len());
     let mut seen = HashSet::new();
@@ -1348,17 +1335,17 @@ pub(super) fn render_multiple_select(
         } else {
             ""
         };
-        page.push_str(&format!(
-            "<li class='collection-item-header'><label class='ui-choice'><input type='checkbox' name='{input_name}.__choice.{index}' value='{}'{checked}> {}</label><div class='collection-controls' data-choice-controls>{}{}</div></li>",
+        let _ = write!(page, "<li class='collection-item-header'><label class='ui-choice'><input type='checkbox' name='{input_name}.__choice.{index}' value='{}'{checked}> {}</label><div class='collection-controls' data-choice-controls>{}{}</div></li>",
             escape_html(key), escape_html(label),
             icon_action(Icon::ArrowUp, &format!("Move {label} up"), "", " data-choice-move='up'"),
             icon_action(Icon::ArrowDown, &format!("Move {label} down"), "", " data-choice-move='down'"),
-        ));
+        );
     }
-    page.push_str(&format!(
+    let _ = write!(
+        page,
         "</ol><input type='hidden' name='{input_name}.__choices' value='true'>{}</fieldset>",
         control.feedback.markup,
-    ));
+    );
 }
 
 pub(super) fn render_select_input(
@@ -1376,18 +1363,21 @@ pub(super) fn render_select_input(
         .and_then(Value::as_str)
         .or(default)
         .unwrap_or_default();
-    page.push_str(&format!(
+    let _ = write!(
+        page,
         "<select id='{input_name}' name='{input_name}'{feedback}{}>",
         if required { " required" } else { "" }
-    ));
-    page.push_str(&format!(
+    );
+    let _ = write!(
+        page,
         "<option value=''{}{}>{empty_label}</option>",
         if selected.is_empty() { " selected" } else { "" },
         if required { " disabled hidden" } else { "" }
-    ));
+    );
     for (option_value, label) in options {
         let value = escape_html(option_value);
-        page.push_str(&format!(
+        let _ = write!(
+            page,
             "<option value='{value}'{}>{}</option>",
             if option_value == selected {
                 " selected"
@@ -1395,7 +1385,7 @@ pub(super) fn render_select_input(
                 ""
             },
             escape_html(label)
-        ));
+        );
     }
     page.push_str("</select>");
 }

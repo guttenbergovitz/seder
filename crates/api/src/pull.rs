@@ -310,6 +310,7 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
 }
 
 /// Runs an incremental pull against `config.base_url` using `/api/v1/manifest`.
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub async fn run_pull(config: &PullConfig) -> Result<PullSummary, BoxError> {
     install_ring_crypto_provider();
     let client = reqwest::Client::builder()
@@ -395,9 +396,7 @@ pub async fn run_pull(config: &PullConfig) -> Result<PullSummary, BoxError> {
     let manifest: ManifestDocument = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("invalid manifest JSON from {manifest_url}: {error}"))?;
 
-    let prev_entries = reusable_state
-        .map(|state| state.entries)
-        .unwrap_or_default();
+    let prev_entries = reusable_state.map_or_default(|state| state.entries);
 
     let matches_target = |item_type: &str| {
         config
@@ -675,8 +674,10 @@ fn render_ssg_markdown(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| item.slug.clone().unwrap_or_else(|| item.id.clone()));
+        .map_or_else(
+            || item.slug.clone().unwrap_or_else(|| item.id.clone()),
+            str::to_owned,
+        );
 
     let mut body_parts: Vec<String> = Vec::new();
     let mut frontmatter_fields: Map<String, Value> = Map::new();

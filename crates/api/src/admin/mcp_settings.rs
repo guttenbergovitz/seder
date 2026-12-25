@@ -16,6 +16,7 @@ use axum::{
     Extension,
 };
 use serde::Deserialize;
+use std::fmt::Write as _;
 
 pub(super) const MCP_SETTINGS_PATH: &str = "/admin/settings/mcp";
 
@@ -91,6 +92,7 @@ pub(super) async fn update(
     .await
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn render_page(
     state: &AppState,
     session: &AuthenticatedSession,
@@ -143,12 +145,11 @@ async fn render_page(
     for candidate in [McpMode::ReadOnly, McpMode::DraftWrite, McpMode::Disabled] {
         let checked = if candidate == mode { " checked" } else { "" };
         let disabled = if locked_by_env { " disabled" } else { "" };
-        radio_cards.push_str(&format!(
-            "<label class='ui-radio-card'><input type='radio' name='mode' value='{}'{checked}{disabled}><span class='ui-radio-card__body'><span class='ui-radio-card__title'>{}</span><span class='ui-radio-card__desc'>{}</span></span></label>",
+        let _ = write!(radio_cards, "<label class='ui-radio-card'><input type='radio' name='mode' value='{}'{checked}{disabled}><span class='ui-radio-card__body'><span class='ui-radio-card__title'>{}</span><span class='ui-radio-card__desc'>{}</span></span></label>",
             candidate.as_str(),
             candidate.label(),
             candidate.description(),
-        ));
+        );
     }
     radio_cards.push_str("</fieldset>");
     let env_note = if locked_by_env {
@@ -208,11 +209,10 @@ async fn render_page(
                 "validate_document" => badge("Dry-run validate", BadgeTone::Success),
                 _ => badge("Read", BadgeTone::Neutral),
             };
-            rows.push_str(&format!(
-                "<tr><td class='ui-table__cell--mono'><code>{}</code></td><td>{access_badge}</td><td>{}</td></tr>",
+            let _ = write!(rows, "<tr><td class='ui-table__cell--mono'><code>{}</code></td><td>{access_badge}</td><td>{}</td></tr>",
                 escape_html(name),
                 escape_html(desc),
-            ));
+            );
         }
         format!(
             "<div class='ui-box ui-box--flush'>{}</div>",

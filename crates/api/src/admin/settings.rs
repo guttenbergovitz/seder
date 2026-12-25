@@ -11,6 +11,7 @@ use axum::{
     Extension,
 };
 use serde::Deserialize;
+use std::fmt::Write as _;
 use std::{
     error::Error,
     fs::{self, OpenOptions},
@@ -33,9 +34,10 @@ pub struct Editor {
 
 impl Editor {
     pub fn new(path: PathBuf, repository: Arc<dyn Repository>) -> Self {
-        let known_files = crate::schema_files::load(&path, None)
-            .map(|schema| schema.files.into_iter().map(|(path, _)| path).collect())
-            .unwrap_or_else(|_| vec![path.clone()]);
+        let known_files = crate::schema_files::load(&path, None).map_or_else(
+            |_| vec![path.clone()],
+            |schema| schema.files.into_iter().map(|(path, _)| path).collect(),
+        );
         Self {
             path,
             repository,
@@ -46,26 +48,23 @@ impl Editor {
         &self,
         registry: &schema::Registry,
     ) -> Result<crate::schema_files::SchemaFiles, BoxError> {
-        match crate::schema_files::load(&self.path, None) {
-            Ok(files) => {
-                *self.known_files.lock().map_err(|error| error.to_string())? =
-                    files.files.iter().map(|(path, _)| path.clone()).collect();
-                Ok(files)
-            }
-            Err(_) => {
-                let paths = self.known_files.lock().map_err(|error| error.to_string())?;
-                let files = paths
-                    .iter()
-                    .map(|path| {
-                        let content = fs::read_to_string(path)?;
-                        Ok((path.clone(), content))
-                    })
-                    .collect::<Result<Vec<_>, std::io::Error>>()?;
-                Ok(crate::schema_files::SchemaFiles {
-                    registry: registry.clone(),
-                    files,
+        if let Ok(files) = crate::schema_files::load(&self.path, None) {
+            *self.known_files.lock().map_err(|error| error.to_string())? =
+                files.files.iter().map(|(path, _)| path.clone()).collect();
+            Ok(files)
+        } else {
+            let paths = self.known_files.lock().map_err(|error| error.to_string())?;
+            let files = paths
+                .iter()
+                .map(|path| {
+                    let content = fs::read_to_string(path)?;
+                    Ok((path.clone(), content))
                 })
-            }
+                .collect::<Result<Vec<_>, std::io::Error>>()?;
+            Ok(crate::schema_files::SchemaFiles {
+                registry: registry.clone(),
+                files,
+            })
         }
     }
 }
@@ -391,13 +390,15 @@ fn render(
     editor: Option<(&crate::schema_files::SchemaFiles, usize, &str, &str)>,
     notice: Option<(bool, &str)>,
 ) -> String {
+    use super::ui::{form_action, labelled_field, ButtonVariant};
     let mut content = "<div class='page-header'><div class='page-heading'><h1>Settings</h1></div></div><section class='ui-box ui-stack' aria-labelledby='schema-heading'><h2 id='schema-heading'>Content schema</h2>".to_owned();
     if let Some((success, message)) = notice {
         let role = if success { "status" } else { "alert" };
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             "<pre class='readonly-value' role='{role}'>{}</pre>",
             escape_html(message)
-        ));
+        );
     }
     if let Some((files, selected, yaml, version)) = editor {
         if files.files.len() > 1 {
@@ -406,7 +407,8 @@ fn render(
                 let name = path
                     .strip_prefix(files.files[0].0.parent().unwrap_or(Path::new("")))
                     .unwrap_or(path);
-                content.push_str(&format!(
+                let _ = write!(
+                    content,
                     "<a href='{SETTINGS_PATH}?file={index}'{}>{}</a>",
                     if index == selected {
                         " aria-current='page'"
@@ -414,24 +416,18 @@ fn render(
                         ""
                     },
                     escape_html(&name.to_string_lossy())
-                ));
+                );
             }
             content.push_str("</nav>");
         }
-        use super::ui::{form_action, labelled_field, ButtonVariant};
-        let filename = files
-            .files
-            .get(selected)
-            .map(|(path, _)| {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-            })
-            .unwrap_or_default();
-        content.push_str(&format!(
-            "<form class='ui-stack' method='post' action='{SETTINGS_PATH}'><input type='hidden' name='csrf_token' value='{}'><input type='hidden' name='version' value='{}'><input type='hidden' name='file' value='{selected}'>{}<textarea class='code-input' id='schema-yaml' name='yaml' rows='24' spellcheck='false'>\n{}</textarea></div><div class='ui-cluster'>",
+        let filename = files.files.get(selected).map_or_default(|(path, _)| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        });
+        let _ = write!(content, "<form class='ui-stack' method='post' action='{SETTINGS_PATH}'><input type='hidden' name='csrf_token' value='{}'><input type='hidden' name='version' value='{}'><input type='hidden' name='file' value='{selected}'>{}<textarea class='code-input' id='schema-yaml' name='yaml' rows='24' spellcheck='false'>\n{}</textarea></div><div class='ui-cluster'>",
             escape_html(&session.csrf_token), escape_html(version), labelled_field("schema-yaml", &escape_html(&filename), "", ""), escape_html(yaml),
-        ));
+        );
         // Only the Save button is primary. Named submitters select the action.
         for (intent, label, variant) in [
             ("check", "Check YAML", ButtonVariant::Secondary),

@@ -10,6 +10,7 @@ use aes_gcm::{
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
+use std::fmt::Write as _;
 
 use crate::auth;
 
@@ -79,7 +80,7 @@ pub fn encode_secret(secret: &[u8]) -> String {
 )]
 pub fn code_at(secret: &[u8], step: i64) -> String {
     let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
-    mac.update(&(step as u64).to_be_bytes());
+    mac.update(&step.cast_unsigned().to_be_bytes());
     let digest = mac.finalize().into_bytes();
     let offset = (digest[digest.len() - 1] & 0x0f) as usize;
     let binary = u32::from_be_bytes([
@@ -129,7 +130,7 @@ pub fn recovery_codes() -> Result<(Vec<String>, Vec<String>), String> {
 pub fn recovery_digest(code: &str) -> String {
     let normalized: String = code
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
+        .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_uppercase())
         .collect();
     auth::hash_token(&normalized)
@@ -137,7 +138,7 @@ pub fn recovery_digest(code: &str) -> String {
 
 /// True when the input looks like a recovery code rather than a six-digit TOTP code.
 pub fn looks_like_recovery(input: &str) -> bool {
-    input.contains('-') || input.chars().filter(|c| c.is_ascii_alphanumeric()).count() > 6
+    input.contains('-') || input.chars().filter(char::is_ascii_alphanumeric).count() > 6
 }
 
 fn constant_eq(left: &[u8], right: &[u8]) -> bool {
@@ -150,7 +151,10 @@ fn constant_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
 }
 
 fn unhex(value: &str) -> Result<Vec<u8>, String> {

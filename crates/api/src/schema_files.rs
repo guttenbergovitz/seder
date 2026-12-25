@@ -78,6 +78,7 @@ const MAX_IMPORT_DEPTH: usize = 64;
 /// Most files one schema may load in total, across every branch of its imports.
 const MAX_SCHEMA_FILES: usize = 512;
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 fn visit(
     path: &Path,
     root: &Path,

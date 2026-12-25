@@ -1,4 +1,4 @@
-//! Optional OpenID Connect single sign-on (ADR 0084).
+//! Optional `OpenID` Connect single sign-on (ADR 0084).
 //!
 //! Authorization Code flow with PKCE. The provider's discovery document and
 //! signing keys are fetched on every sign-in, so key rotation needs no restart.
@@ -85,7 +85,7 @@ impl OidcConfig {
         require_secure_url("OIDC_ISSUER_URL", &issuer_url)?;
         require_secure_url("OIDC_REDIRECT_URL", &redirect_url)?;
         let auto_provision = match get("OIDC_AUTO_PROVISION").as_deref() {
-            None | Some("") | Some("false") => false,
+            None | Some("" | "false") => false,
             Some("true") => true,
             Some(_) => return Err("OIDC_AUTO_PROVISION must be true or false".into()),
         };
@@ -283,10 +283,10 @@ impl OidcService {
             let claims = id_token
                 .claims(&verifier, &login.nonce)
                 .map_err(|error| OidcError::InvalidToken(error.to_string()))?;
-            let verified = claims.email_verified() == Some(true);
+            let email_verified = claims.email_verified() == Some(true);
             let email = claims
                 .email()
-                .filter(|_| verified)
+                .filter(|_| email_verified)
                 .map(|email| email.as_str().trim().to_ascii_lowercase());
             Ok(VerifiedIdentity {
                 issuer: claims.issuer().as_str().to_string(),

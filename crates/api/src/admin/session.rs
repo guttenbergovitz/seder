@@ -1,6 +1,11 @@
 //! Sign-in, sign-out, login rate limiting and the session guard.
 
-use super::*;
+use super::{
+    alert, auth, csrf_valid, document, header, internal_error, labelled_field, password_reset,
+    second_factor, session_cookie, theme_toggle, ui, AppState, Arc, AuthenticatedSession, Body,
+    ButtonVariant, Deserialize, Extension, Form, HeaderMap, HeaderValue, Html, Icon, IntoResponse,
+    MutationForm, Next, Redirect, Request, Response, State, StatusCode,
+};
 
 #[derive(Deserialize)]
 pub(super) struct LoginForm {
@@ -150,6 +155,7 @@ impl LoginRateLimiter {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) async fn login(
     Extension(state): Extension<AppState>,
     peer: crate::client_ip::Peer,

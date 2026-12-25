@@ -62,15 +62,27 @@ mod second_factor;
 mod session;
 mod webhook_history;
 
-use audit::*;
-use command::*;
-use home::*;
-use lookups::*;
-use public::*;
-use record_actions::*;
-use records::*;
-use session::*;
-use webhook_history::*;
+use audit::audit_log_page;
+use command::command_search;
+use home::{dashboard, health, ready, welcome_page};
+use lookups::{
+    editable_taxonomies, editable_taxonomy, editable_type, embed_lookup, location_geocode,
+    navigation_records, preview_seo, record_options, video_lookup,
+};
+use public::{consumer_preview_record, public_record, render_template};
+use record_actions::{
+    bulk_records, discard_record, duplicate_record, publish_record, restore_record_revision,
+    unpublish_record,
+};
+use records::{
+    create_record, drawer_create_record, drawer_edit_record, drawer_new_record,
+    drawer_update_record, edit_record, editor_error_messages, new_record, preview_record,
+    record_list, singleton_editor, update_record, EditLocaleQuery,
+};
+use session::{
+    login, login_page, logout, random_token, render_login, require_authentication, LoginRateLimiter,
+};
+use webhook_history::delivery_history_page;
 
 #[derive(Clone)]
 pub struct AdminCredentials {
@@ -308,6 +320,8 @@ pub fn auth_router(state: AppState, catalogue_enabled: bool) -> Router {
     router(state, runtime, catalogue_enabled)
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "callers hand over ownership")]
+#[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enabled: bool) -> Router {
     let login = Router::new()
         .route("/login", get(login_page).post(login))
@@ -497,8 +511,7 @@ async fn actor_name(state: &AppState, session: &AuthenticatedSession) -> String 
         .await
         .ok()
         .flatten()
-        .map(|user| user.username)
-        .unwrap_or_else(|| session.user_id.clone())
+        .map_or_else(|| session.user_id.clone(), |user| user.username)
 }
 
 fn internal_error(error: impl std::fmt::Display) -> Response {
