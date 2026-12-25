@@ -1,3 +1,4 @@
+use data_encoding::HEXLOWER;
 use indexmap::IndexMap;
 use schema::Registry;
 use serde::{Deserialize, Serialize};
@@ -44,7 +45,7 @@ impl SchemaFiles {
             digest.update((content.len() as u64).to_be_bytes());
             digest.update(content.as_bytes());
         }
-        format!("{:x}", digest.finalize())
+        HEXLOWER.encode(&digest.finalize())
     }
 }
 
@@ -349,5 +350,20 @@ mod tests {
             Err(error) => error.to_string(),
         };
         assert!(error.contains("larger"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn the_schema_version_is_stable_across_releases() {
+        let files = SchemaFiles {
+            registry: Registry::from_yaml("collections: {}\n").unwrap(),
+            files: vec![(
+                PathBuf::from("contenttypes.yaml"),
+                "collections: {}\n".to_string(),
+            )],
+        };
+        assert_eq!(
+            files.version(),
+            "d78987dfc980b499f32ebdb0b1d23fb784f57a3930a4b6331e2ad657b7027af7"
+        );
     }
 }

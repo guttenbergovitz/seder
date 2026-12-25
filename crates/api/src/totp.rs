@@ -39,7 +39,7 @@ pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<String, String> {
     getrandom::fill(&mut nonce).map_err(|error| error.to_string())?;
     let cipher = Aes256Gcm::new(key.into());
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .encrypt(&Nonce::from(nonce), plaintext)
         .map_err(|_| "could not encrypt the TOTP secret".to_string())?;
     Ok(format!("v1:{}:{}", hex(&nonce), hex(&ciphertext)))
 }
@@ -51,14 +51,13 @@ pub fn open(key: &[u8; 32], sealed: &str) -> Result<Vec<u8>, String> {
     else {
         return Err("unrecognised TOTP secret format".into());
     };
-    let nonce = unhex(nonce)?;
-    if nonce.len() != 12 {
-        return Err("invalid TOTP nonce".into());
-    }
+    let nonce: [u8; 12] = unhex(nonce)?
+        .try_into()
+        .map_err(|_| "invalid TOTP nonce".to_string())?;
     let ciphertext = unhex(ciphertext)?;
     let cipher = Aes256Gcm::new(key.into());
     cipher
-        .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
+        .decrypt(&Nonce::from(nonce), ciphertext.as_slice())
         .map_err(|_| "TOTP secret cannot be decrypted with this key".to_string())
 }
 
@@ -79,7 +78,7 @@ pub fn encode_secret(secret: &[u8]) -> String {
     reason = "HMAC accepts keys of any length, so construction cannot fail"
 )]
 pub fn code_at(secret: &[u8], step: i64) -> String {
-    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
+    let mut mac = Hmac::<Sha1>::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(&step.cast_unsigned().to_be_bytes());
     let digest = mac.finalize().into_bytes();
     let offset = (digest[digest.len() - 1] & 0x0f) as usize;
@@ -230,5 +229,12 @@ mod tests {
         assert_eq!(recovery_digest(&typed), digests[0]);
         assert!(looks_like_recovery(&shown[0]));
         assert!(!looks_like_recovery("123456"));
+    }
+
+    /// Secrets are stored sealed, so a library upgrade must still open what an earlier release wrote.
+    #[test]
+    fn opens_a_secret_sealed_by_an_earlier_release() {
+        let sealed = "v1:a29bab9ebefab7b0e8579047:24be38a79a61ce4128534790ec551f0c4bfda9d7eed1a551a5e955499de31774e88b29ca";
+        assert_eq!(open(&[7; 32], sealed).unwrap(), RFC_SECRET);
     }
 }

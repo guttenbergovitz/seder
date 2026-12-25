@@ -172,3 +172,17 @@ pub async fn authenticate_bearer_token(
         .await
         .map_err(Into::into)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sessions, API tokens and reset links are stored as these digests.
+    #[test]
+    fn stored_token_digests_are_stable_across_releases() {
+        assert_eq!(
+            hash_token("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
