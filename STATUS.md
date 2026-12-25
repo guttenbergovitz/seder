@@ -1,8 +1,8 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-24
+**Last assessed:** 2026-12-25
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.57.1
+**Release:** 0.57.2
 
 ## Verified implementation
 
@@ -136,17 +136,16 @@ component catalogue (`/design-system`).
   invalidation, plus the zero-dependency strict TypeScript Astro 5+ Content
   Layer loader (`integrations/astro/`).
 
-## Verification baseline (`v0.57.1`)
+## Verification baseline (`v0.57.2`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (611 passing tests across the workspace, 52 ignored
+  `cargo test --workspace --locked` (612 passing tests across the workspace, 53 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 37 pages,
-  0 orphans). Verified locally on macOS with live PostgreSQL (47 `storage` + 1 `application`
-  pushdown + 1 `api` `seder verify --json` = 49 passing PostgreSQL tests), Chromium
-  Playwright (40 passing browser tests), `tsc --strict --exactOptionalPropertyTypes`
-  verification of `seder codegen ts` output, and `@seder-cms/astro-loader` strict
-  TypeScript + `node --test` checks.
+  0 orphans). Verified locally on macOS with live PostgreSQL (48 `storage` + 1 `application`
+  pushdown + 1 `api` `seder verify --json` = 50 passing PostgreSQL tests). The Chromium
+  Playwright suite, the `tsc --strict --exactOptionalPropertyTypes` verification of
+  `seder codegen ts` output and the `@seder-cms/astro-loader` checks run in CI.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
   `#[allow]` remains. Each crate root also denies `missing_docs` and `clippy::pedantic`
@@ -165,7 +164,7 @@ component catalogue (`/design-system`).
   media & inline drawers, localisation, navigation & icon rail, root welcome
   page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
   `/design-system` catalogue across light and dark themes.
-- **PostgreSQL integration tests:** 49 PostgreSQL tests (47 in `crates/storage`,
+- **PostgreSQL integration tests:** 50 PostgreSQL tests (48 in `crates/storage`,
   1 query-pushdown parity test in `crates/application`, and 1 compiled `seder verify --json`
   test in `crates/api/tests/guarantees_matrix.rs`) run automatically against a live
   `postgres:16-alpine` service container in GitHub Actions (`.github/workflows/ci.yml`),
