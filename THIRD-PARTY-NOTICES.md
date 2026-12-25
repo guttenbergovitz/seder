@@ -19,12 +19,12 @@ npm packages (and their transitive ProseMirror dependencies, all MIT-licensed):
 
 | Package | Version | Licence |
 | --- | --- | --- |
-| `@tiptap/core` | `3.35.2` | `MIT` |
-| `@tiptap/extension-link` | `3.35.2` | `MIT` |
-| `@tiptap/extension-list` | `3.35.2` | `MIT` |
-| `@tiptap/extension-table` | `3.35.2` | `MIT` |
-| `@tiptap/pm` | `3.35.2` | `MIT` |
-| `@tiptap/starter-kit` | `3.35.2` | `MIT` |
+| `@tiptap/core` | `3.35.3` | `MIT` |
+| `@tiptap/extension-link` | `3.35.3` | `MIT` |
+| `@tiptap/extension-list` | `3.35.3` | `MIT` |
+| `@tiptap/extension-table` | `3.35.3` | `MIT` |
+| `@tiptap/pm` | `3.35.3` | `MIT` |
+| `@tiptap/starter-kit` | `3.35.3` | `MIT` |
 
 ## Rust dependencies (494 crates)
 
@@ -34,9 +34,9 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | Crate | Version | Licence | Source |
 | --- | --- | --- | --- |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | <https://github.com/oyvindln/adler2> |
-| `aead` | `0.5.2` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/traits> |
-| `aes` | `0.8.4` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/block-ciphers> |
-| `aes-gcm` | `0.10.3` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/AEADs> |
+| `aead` | `0.6.1` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/traits> |
+| `aes` | `0.9.4` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/block-ciphers> |
+| `aes-gcm` | `0.11.1` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/AEADs> |
 | `ahash` | `0.8.17` | `MIT OR Apache-2.0` | <https://github.com/tkaitchuck/ahash> |
 | `aho-corasick` | `1.1.4` | `Unlicense OR MIT` | <https://github.com/BurntSushi/aho-corasick> |
 | `allocator-api2` | `0.2.22` | `MIT OR Apache-2.0` | <https://github.com/zakarumych/allocator-api2> |
@@ -53,7 +53,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `async-graphql-parser` | `7.2.1` | `MIT OR Apache-2.0` | <https://github.com/async-graphql/async-graphql> |
 | `async-graphql-value` | `7.2.1` | `MIT OR Apache-2.0` | <https://github.com/async-graphql/async-graphql> |
 | `async-io` | `2.6.0` | `Apache-2.0 OR MIT` | <https://github.com/smol-rs/async-io> |
-| `async-trait` | `0.1.91` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/async-trait> |
+| `async-trait` | `0.1.92` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/async-trait> |
 | `asynk-strim` | `0.1.5` | `MIT OR Apache-2.0` | <https://github.com/aumetra/asynk-strim.git> |
 | `atomic-waker` | `1.1.2` | `Apache-2.0 OR MIT` | <https://github.com/smol-rs/atomic-waker> |
 | `autocfg` | `1.5.1` | `Apache-2.0 OR MIT` | <https://github.com/cuviper/autocfg> |
@@ -83,7 +83,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `cfg_aliases` | `0.2.2` | `MIT` | <https://github.com/katharostech/cfg_aliases> |
 | `chacha20` | `0.10.2` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/stream-ciphers> |
 | `chrono` | `0.4.46` | `MIT OR Apache-2.0` | <https://github.com/chronotope/chrono> |
-| `cipher` | `0.4.4` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/traits> |
+| `cipher` | `0.5.3` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/traits> |
 | `cmov` | `0.5.4` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/utils> |
 | `color_quant` | `1.1.0` | `MIT` | <https://github.com/image-rs/color_quant.git> |
 | `concurrent-queue` | `2.5.0` | `Apache-2.0 OR MIT` | <https://github.com/smol-rs/concurrent-queue> |
@@ -102,7 +102,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `crypto-bigint` | `0.7.12` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/crypto-bigint> |
 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/traits> |
 | `crypto-common` | `0.2.2` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/traits> |
-| `ctr` | `0.9.2` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/block-modes> |
+| `ctr` | `0.10.1` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/block-modes> |
 | `ctutils` | `0.4.9` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/utils> |
 | `curve25519-dalek` | `5.1.0` | `BSD-3-Clause` | <https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek> |
 | `curve25519-dalek-derive` | `0.1.1` | `MIT/Apache-2.0` | <https://github.com/dalek-cryptography/curve25519-dalek> |
@@ -115,7 +115,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `darling_macro` | `0.20.11` | `MIT` | <https://github.com/TedDriggs/darling> |
 | `darling_macro` | `0.23.0` | `MIT` | <https://github.com/TedDriggs/darling> |
 | `darling_macro` | `0.24.1` | `MIT` | <https://github.com/TedDriggs/darling> |
-| `data-encoding` | `2.11.0` | `MIT` | <https://github.com/ia0/data-encoding> |
+| `data-encoding` | `2.11.1` | `MIT` | <https://github.com/ia0/data-encoding> |
 | `der` | `0.7.10` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/formats/tree/master/der> |
 | `der` | `0.8.3` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/formats> |
 | `deranged` | `0.5.9` | `MIT OR Apache-2.0` | <https://github.com/jhpratt/deranged> |
@@ -168,7 +168,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `getrandom` | `0.2.17` | `MIT OR Apache-2.0` | <https://github.com/rust-random/getrandom> |
 | `getrandom` | `0.3.4` | `MIT OR Apache-2.0` | <https://github.com/rust-random/getrandom> |
 | `getrandom` | `0.4.3` | `MIT OR Apache-2.0` | <https://github.com/rust-random/getrandom> |
-| `ghash` | `0.5.1` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/universal-hashes> |
+| `ghash` | `0.6.0` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/universal-hashes> |
 | `gif` | `0.14.2` | `MIT OR Apache-2.0` | <https://github.com/image-rs/image-gif> |
 | `granit-parser` | `3.1.1` | `MIT OR Apache-2.0` | <https://github.com/bourumir-wyngs/granit-parser> |
 | `group` | `0.14.0` | `MIT/Apache-2.0` | <https://github.com/zkcrypto/group> |
@@ -208,9 +208,9 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `image-webp` | `0.2.5` | `MIT OR Apache-2.0` | <https://github.com/image-rs/image-webp> |
 | `imagesize` | `0.15.0` | `MIT` | <https://github.com/Roughsketch/imagesize> |
 | `indexmap` | `1.9.3` | `Apache-2.0 OR MIT` | <https://github.com/bluss/indexmap> |
-| `indexmap` | `2.14.0` | `Apache-2.0 OR MIT` | <https://github.com/indexmap-rs/indexmap> |
+| `indexmap` | `2.15.0` | `Apache-2.0 OR MIT` | <https://github.com/indexmap-rs/indexmap> |
 | `Inflector` | `0.11.4` | `BSD-2-Clause` | <https://github.com/whatisinternet/inflector> |
-| `inout` | `0.1.4` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/utils> |
+| `inout` | `0.2.6` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/utils> |
 | `ipnet` | `2.12.3` | `MIT OR Apache-2.0` | <https://github.com/krisprice/ipnet> |
 | `itertools` | `0.14.0` | `MIT OR Apache-2.0` | <https://github.com/rust-itertools/itertools> |
 | `itoa` | `1.0.18` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/itoa> |
@@ -274,7 +274,6 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `objc2-core-foundation` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | <https://github.com/madsmtm/objc2> |
 | `objc2-system-configuration` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | <https://github.com/madsmtm/objc2> |
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | <https://github.com/matklad/once_cell> |
-| `opaque-debug` | `0.3.1` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/utils> |
 | `openidconnect` | `4.1.0` | `MIT` | <https://github.com/ramosbugs/openidconnect-rs> |
 | `openssl-probe` | `0.2.2` | `MIT OR Apache-2.0` | <https://github.com/rustls/openssl-probe> |
 | `opentelemetry` | `0.33.1` | `Apache-2.0` | <https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry> |
@@ -306,7 +305,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `pkg-config` | `0.3.33` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/pkg-config-rs> |
 | `png` | `0.18.1` | `MIT OR Apache-2.0` | <https://github.com/image-rs/image-png> |
 | `polling` | `3.11.0` | `Apache-2.0 OR MIT` | <https://github.com/smol-rs/polling> |
-| `polyval` | `0.6.2` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/universal-hashes> |
+| `polyval` | `0.7.3` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/universal-hashes> |
 | `portable-atomic` | `1.15.0` | `Apache-2.0 OR MIT` | <https://github.com/taiki-e/portable-atomic> |
 | `portable-atomic-util` | `0.2.8` | `Apache-2.0 OR MIT` | <https://github.com/taiki-e/portable-atomic-util> |
 | `postgres-protocol` | `0.6.12` | `MIT OR Apache-2.0` | <https://github.com/rust-postgres/rust-postgres> |
@@ -379,6 +378,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `serde_with_macros` | `3.25.0` | `MIT OR Apache-2.0` | <https://github.com/jonasbb/serde_with/> |
 | `serdect` | `0.4.3` | `Apache-2.0 OR MIT` | <https://github.com/RustCrypto/formats> |
 | `sha1` | `0.10.7` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |
+| `sha1` | `0.11.0` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |
 | `sha2` | `0.11.0` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |
 | `sharded-slab` | `0.1.7` | `MIT` | <https://github.com/hawkw/sharded-slab> |
@@ -457,7 +457,7 @@ All crate licences are checked in CI against `deny.toml` via `cargo deny --locke
 | `unicode-normalization` | `0.1.25` | `MIT OR Apache-2.0` | <https://github.com/unicode-rs/unicode-normalization> |
 | `unicode-properties` | `0.1.4` | `MIT/Apache-2.0` | <https://github.com/unicode-rs/unicode-properties> |
 | `unicode-width` | `0.2.3` | `MIT OR Apache-2.0` | <https://github.com/unicode-rs/unicode-width> |
-| `universal-hash` | `0.5.1` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/traits> |
+| `universal-hash` | `0.6.1` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/traits> |
 | `untrusted` | `0.9.0` | `ISC` | <https://github.com/briansmith/untrusted> |
 | `ureq` | `2.12.1` | `MIT OR Apache-2.0` | <https://github.com/algesten/ureq> |
 | `ureq` | `3.6.0` | `MIT OR Apache-2.0` | <https://github.com/algesten/ureq> |

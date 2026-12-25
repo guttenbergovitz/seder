@@ -462,7 +462,7 @@ mod tests {
     /// Signs an HS256 ID token with `key`, the way an OIDC provider does for a shared client secret.
     fn sign(key: &str, claims: serde_json::Value) -> String {
         use base64::Engine as _;
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         let enc = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let header = enc(br#"{"alg":"HS256","typ":"JWT"}"#);
         let payload = enc(claims.to_string().as_bytes());

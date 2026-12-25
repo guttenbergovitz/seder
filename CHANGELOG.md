@@ -4,6 +4,15 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
+## [Unreleased]
+
+### Changed
+- **Dependencies (`seder-hic`):** updated `aes-gcm` 0.11, `sha1` 0.11, `sha2` 0.11, `hmac` 0.13,
+  `base64` 0.23, `indexmap` 2.15, `data-encoding` 2.11.1, `async-trait` 0.1.92, Tiptap 3.35.3,
+  Playwright 1.66.1 and the `checkout`, `setup-node` and `download-artifact` GitHub Actions.
+  Stored data is unaffected: tests pin the sealed TOTP secret, token digest and schema digest
+  formats written by earlier releases.
+
 ## [0.57.2] - 2026-12-25
 
 ### Changed

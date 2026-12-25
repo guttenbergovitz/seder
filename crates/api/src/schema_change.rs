@@ -1,5 +1,6 @@
 //! Startup check of `contenttypes.yaml` against stored content (ADR 0055).
 
+use data_encoding::HEXLOWER;
 use schema::{
     evolution::{self, Change, ChangeKind},
     Registry,
@@ -151,7 +152,7 @@ pub async fn roll_back(
 }
 
 fn sha256(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    HEXLOWER.encode(&Sha256::digest(text.as_bytes()))
 }
 
 /// Compares the registry with the stored schema and checks stored records.
@@ -925,6 +926,16 @@ taxonomies:
         assert!(
             !cleaned.contains("legacy-secret-on-refused-start"),
             "legacy secret must be purged even when startup is refused: {cleaned}"
+        );
+    }
+
+    /// The digest of the schema is stored: if it changed with a library upgrade, every
+    /// existing site would report a schema change on start.
+    #[test]
+    fn the_stored_schema_digest_is_lower_case_sha_256() {
+        assert_eq!(
+            sha256("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 }
