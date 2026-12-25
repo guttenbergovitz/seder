@@ -143,9 +143,8 @@ Slice 0 baseline is preserved in the [capability assessment](product/assessment.
 
 Open work is tracked in [Beads](guides/beads.md) as individual issues. Known operational
 boundaries: SSO sign-ins and personal API tokens bypass TOTP two-factor checks;
-multi-file migrations commit one transaction per file; locale-aware lists scan a type
-page by page without a separate translation-key index yet (slug lookups use indexed
-`slug_claims` prefilters).
+multi-file migrations commit one transaction per file; localised lists load the whole
+type before taking a page (`seder-o9o`; slug lookups use indexed `slug_claims` prefilters).
 
 All four pillars of [ADR 0081](adr/0081-frugal-cloud-git-s3-and-llm-native-cms.md)
 are implemented.

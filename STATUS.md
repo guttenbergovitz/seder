@@ -149,8 +149,8 @@ component catalogue (`/design-system`).
   TypeScript + `node --test` checks.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
-  `#[allow]` remains. `task lint:ratchet` reports `missing_docs` and pedantic debt (beads
-  epic `seder-ykn`). `crates/api/tests/architecture.rs` guards layering, storage parity,
+  `#[allow]` remains. Each crate root also denies `missing_docs` and `clippy::pedantic`
+  on production code (ADR 0092). `crates/api/tests/architecture.rs` guards layering, storage parity,
   and transactional `*_audited` enforcement across all API mutation surfaces;
   `crates/api/tests/guarantees_matrix.rs` verifies every guarantee row in
   `docs-site/content/developer-guide/guarantees.md`; `crates/api/tests/fault_injection.rs`
@@ -176,8 +176,7 @@ component catalogue (`/design-system`).
 
 All planned slices under **ADR 0081** (`seder-aze.62`–`seder-aze.65`) and every
 audit epic (`Epic 3`, `Epic 4`, `Epic 5`, `Epic 7`, `Epic 8`) are implemented.
-Check `bd ready` for any newly filed tasks or follow-up items (such as the
-documentation and pedantic lint ratchet under `seder-ykn`).
+Check `bd ready` for any newly filed tasks or follow-up items.
 
 Operational boundaries to keep in mind:
 
@@ -192,5 +191,6 @@ Operational boundaries to keep in mind:
   ordering and lease CAS; every retry carries the same `event_id` and
   `X-Seder-Delivery` header so receivers can deduplicate cleanly.
 - **Locale-aware listing:** slug lookups use indexed `slug_claims` prefilters,
-  while locale-filtered listings scan records page by page without a dedicated
-  translation-key index yet.
+  but every public list of a type with `fields` or `document` localisation (and of
+  a `shared` type when `?locale=` is given) loads and resolves the whole type before
+  taking a page, so its cost grows with the size of the type (`seder-o9o`).

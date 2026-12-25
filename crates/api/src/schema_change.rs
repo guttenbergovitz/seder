@@ -381,15 +381,11 @@ async fn plan(
     for record_type in types {
         let removed = registry.get_type(&record_type).is_none();
         for published in [false, true] {
-            let mut offset = 0;
+            let mut after = String::new();
             loop {
-                let records = if published {
-                    repository
-                        .list_published(&record_type, PAGE_SIZE, offset)
-                        .await?
-                } else {
-                    repository.list(&record_type, PAGE_SIZE, offset).await?
-                };
+                let records = repository
+                    .list_after(&record_type, published, &after, PAGE_SIZE)
+                    .await?;
                 for record in &records {
                     let label = format!(
                         "{} '{}' ({record_type})",
@@ -426,10 +422,10 @@ async fn plan(
                         }
                     }
                 }
-                if records.len() < PAGE_SIZE {
-                    break;
+                match records.last() {
+                    Some(last) if records.len() == PAGE_SIZE => after.clone_from(&last.id),
+                    _ => break,
                 }
-                offset += records.len();
             }
         }
     }

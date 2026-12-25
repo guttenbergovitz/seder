@@ -16,6 +16,18 @@ use crate::{CreateRecordCommand, PublishRecordCommand, StorageResult, UpdateReco
 use async_trait::async_trait;
 use std::fmt::Write as _;
 
+/// [`crate::ContentRepository::list_after`] over drafts.
+pub(super) const LIST_AFTER_SQL: &str =
+    "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by
+     FROM records
+     WHERE type = ?1 AND deleted_at IS NULL AND id > ?2 ORDER BY id LIMIT ?3";
+
+/// [`crate::ContentRepository::list_after`] over published snapshots.
+pub(super) const LIST_PUBLISHED_AFTER_SQL: &str = "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
+     FROM records r JOIN record_revisions v
+       ON v.record_id = r.id AND v.revision = r.published_revision
+     WHERE r.type = ?1 AND r.deleted_at IS NULL AND r.id > ?2 ORDER BY r.id LIMIT ?3";
+
 #[expect(
     clippy::too_many_lines,
     reason = "transactional SQLite record mutations keep checks and writes together"
@@ -1448,6 +1460,33 @@ impl crate::ContentRepository for SqliteRepository {
         })
         .await
         ?.map_err(Into::into)
+    }
+
+    async fn list_after(
+        &self,
+        record_type: &str,
+        published: bool,
+        after: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<Record>> {
+        let record_type = record_type.to_string();
+        let after = after.to_string();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = if published {
+            LIST_PUBLISHED_AFTER_SQL
+        } else {
+            LIST_AFTER_SQL
+        };
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut statement = conn.prepare(sql)?;
+            let rows = statement.query_map(params![record_type, after, limit], record_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await?
     }
 
     async fn replace_revision_references(

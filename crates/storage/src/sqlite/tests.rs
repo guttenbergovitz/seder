@@ -682,6 +682,33 @@ mod core_tests {
             .unwrap()
             .is_none());
     }
+
+    #[tokio::test]
+    async fn keyset_pages_cover_a_type() {
+        crate::parity_tests::verify_keyset_paging(&test_repo().await).await;
+    }
+
+    /// Without an index in id order every page sorts the whole type, and reading a type
+    /// page by page turns quadratic.
+    #[tokio::test]
+    async fn type_pages_read_the_index_in_order() {
+        let repo = test_repo().await;
+        let conn = repo.conn.lock().unwrap();
+        for sql in [
+            crate::sqlite::content::LIST_AFTER_SQL,
+            crate::sqlite::content::LIST_PUBLISHED_AFTER_SQL,
+        ] {
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan: Vec<String> = statement
+                .query_map(rusqlite::params!["pages", "", 500], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let plan = plan.join("; ");
+            assert!(plan.contains("idx_records_type_id"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+    }
 }
 
 #[cfg(test)]

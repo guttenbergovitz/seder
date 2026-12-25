@@ -10,6 +10,11 @@ to the product contract.
 
 - Enforced `missing_docs` and `clippy::pedantic` on production code in the `storage`, `application` and `api` crates (ADR 0092, `seder-ykn.7` to `seder-ykn.12`). No intended behaviour change.
 
+### Fixed
+
+- Reading a whole content type no longer grows quadratically with its size (`seder-auk`). Such reads (localised and other in-memory public lists, `llms.txt`, admin record lists, reference and option lookups, search reindex, slug backfill, content migrations and the schema check at startup) now page by the last id seen instead of an offset, and `records` is indexed on `(type, id)`. `llms.txt` also reads each type once instead of once per hundred records. A row removed while a type is being read no longer makes the read skip another one.
+- On first start the `idx_records_type` index is replaced by `idx_records_type_id` in both backends. On a large PostgreSQL table, building it blocks writes to `records` until it finishes.
+
 ## [0.57.1] - 2026-12-24
 
 ### Changed

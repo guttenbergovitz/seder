@@ -676,9 +676,10 @@ impl SqliteRepository {
             ensure_record_column(&conn, "base_id", "base_id TEXT")?;
             ensure_record_column(&conn, "created_by", "created_by TEXT")?;
 
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_records_type ON records(type)",
-                [],
+            // In id order, so a page of a type is read without sorting the whole type.
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_records_type_id ON records(type, id);
+                 DROP INDEX IF EXISTS idx_records_type;",
             )?;
 
             conn.execute(

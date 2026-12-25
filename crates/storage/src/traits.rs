@@ -404,6 +404,18 @@ pub trait ContentRepository: Send + Sync {
         offset: usize,
     ) -> StorageResult<Vec<Record>>;
 
+    /// Up to `limit` active records of `record_type` with ids after `after`, ordered by id:
+    /// drafts, or their published snapshots when `published` is set. Read a whole type by
+    /// starting with `""` and passing the last id seen. Unlike an offset, this stays linear
+    /// in the size of the type and skips no row when an earlier one is removed meanwhile.
+    async fn list_after(
+        &self,
+        record_type: &str,
+        published: bool,
+        after: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<Record>>;
+
     /// Replaces the relation references stored for one revision of a record, in one transaction.
     async fn replace_revision_references(
         &self,

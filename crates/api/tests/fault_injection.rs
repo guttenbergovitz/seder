@@ -325,6 +325,18 @@ impl ContentRepository for FaultyRepository {
         self.inner.list(record_type, limit, offset).await
     }
 
+    async fn list_after(
+        &self,
+        record_type: &str,
+        published: bool,
+        after: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<Record>> {
+        self.inner
+            .list_after(record_type, published, after, limit)
+            .await
+    }
+
     async fn replace_revision_references(
         &self,
         record_id: &str,
