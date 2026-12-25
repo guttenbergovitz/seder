@@ -107,6 +107,12 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.57.3
+
+Patch release with no configuration, schema, database or API changes. It updates
+dependencies, including the cryptography libraries. Stored TOTP secrets, sessions, API
+tokens and the recorded schema digest keep working; no action is needed.
+
 ## Upgrading to 0.57.2
 
 Patch release with no configuration, schema or API changes:
