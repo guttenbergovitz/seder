@@ -1,5 +1,8 @@
 //! Storage traits, domain data transfer types, SQLite and PostgreSQL backends for Seder.
 
+// Production code only: ADR 0092 excludes `cfg(test)` code from the ratchet.
+#![cfg_attr(not(test), deny(missing_docs, clippy::pedantic))]
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, error::Error, fmt};
