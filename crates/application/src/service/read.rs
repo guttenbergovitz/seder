@@ -20,17 +20,20 @@ impl ContentService {
         record_type: &str,
         published: bool,
     ) -> Result<Vec<Record>, ApplicationError> {
-        all_pages(PAGE_SIZE, |limit, offset| async move {
-            if published {
-                self.repository
-                    .list_published(record_type, limit, offset)
-                    .await
-            } else {
-                self.repository.list(record_type, limit, offset).await
+        let mut records: Vec<Record> = Vec::new();
+        loop {
+            let after = records.last().map_or("", |record| record.id.as_str());
+            let page = self
+                .repository
+                .list_after(record_type, published, after, PAGE_SIZE)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            let last = page.len() < PAGE_SIZE;
+            records.extend(page);
+            if last {
+                return Ok(records);
             }
-            .map_err(ApplicationError::Storage)
-        })
-        .await
+        }
     }
 
     /// Looks up a single published record by its primary top-level `slug` field
@@ -208,8 +211,9 @@ impl ContentService {
         Ok(None)
     }
 
-    /// Every published record of a type, read page by page through the public query. Used where
-    /// a complete list is the contract, such as the llms.txt index.
+    /// Every published record of a type, resolved as the public query does. Used where a
+    /// complete list is the contract, such as the llms.txt index. It reads the type once:
+    /// asking the query for page after page would load a localised type again each time.
     ///
     /// # Errors
     ///
@@ -218,31 +222,17 @@ impl ContentService {
         &self,
         record_type: &str,
     ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
-        let mut all = Vec::new();
-        let mut offset = 0;
-        loop {
-            let page = self
-                .query_published(
-                    record_type,
-                    crate::query::PublishedQuery {
-                        legacy_filter: None,
-                        predicates: &[],
-                        locale: None,
-                        references_id: None,
-                        sort: None,
-                        limit: MAX_PUBLISHED_FETCH,
-                        offset,
-                    },
-                )
-                .await?;
-            // The query reads up to one row past its limit, so a short page is the last one.
-            let last = page.len() < MAX_PUBLISHED_FETCH;
-            all.extend(page);
-            if last {
-                return Ok(all);
-            }
-            offset += MAX_PUBLISHED_FETCH;
-        }
+        let everything = crate::query::PublishedQuery {
+            legacy_filter: None,
+            predicates: &[],
+            locale: None,
+            references_id: None,
+            sort: None,
+            limit: usize::MAX,
+            offset: 0,
+        };
+        self.query_published_capped(record_type, everything, true, usize::MAX)
+            .await
     }
 
     /// Lists saved draft records (and their field paths) that reference `(target_type, target_id)`.
@@ -655,10 +645,17 @@ impl ContentService {
         keep: impl Fn(Record) -> Option<Record>,
     ) -> Result<Vec<RecordOption>, ApplicationError> {
         let mut options = Vec::new();
-        let mut offset = 0;
+        let mut after = String::new();
         while options.len() < limit {
-            let page = self.draft_records(record_type, PAGE_SIZE, offset).await?;
+            let page = self
+                .repository
+                .list_after(record_type, false, &after, PAGE_SIZE)
+                .await
+                .map_err(ApplicationError::Storage)?;
             let count = page.len();
+            if let Some(last) = page.last() {
+                after.clone_from(&last.id);
+            }
             let kept: Vec<Record> = page.into_iter().filter_map(&keep).collect();
             options.extend(option_list(
                 &kept,
@@ -670,7 +667,6 @@ impl ContentService {
             if count < PAGE_SIZE {
                 break;
             }
-            offset += count;
         }
         Ok(options)
     }
@@ -859,17 +855,31 @@ impl ContentService {
         record_type: &str,
         query: PublishedQuery<'_>,
     ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
-        self.query_published_with(record_type, query, true).await
+        self.query_published_capped(record_type, query, true, MAX_PUBLISHED_FETCH)
+            .await
     }
 
     /// `pushdown` lets a query that touches only plain fields be filtered, ordered and paged
     /// by storage. Tests pass `false` to compare that path with the in-memory one.
-    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
+    #[cfg(test)]
     pub(crate) async fn query_published_with(
         &self,
         record_type: &str,
         query: PublishedQuery<'_>,
         pushdown: bool,
+    ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
+        self.query_published_capped(record_type, query, pushdown, MAX_PUBLISHED_FETCH)
+            .await
+    }
+
+    /// The public query, returning at most `cap` records.
+    #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
+    async fn query_published_capped(
+        &self,
+        record_type: &str,
+        query: PublishedQuery<'_>,
+        pushdown: bool,
+        cap: usize,
     ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
         let definition = self.registry.get_type(record_type).ok_or_else(|| {
             ApplicationError::Validation(vec![FieldError {
@@ -917,7 +927,12 @@ impl ContentService {
             let references_to = target
                 .as_ref()
                 .map(|record| (record.record_type.clone(), record.id.clone()));
-            if let Some(select) = plain_select(definition, &query, legacy_filter, references_to) {
+            if let Some(mut select) = plain_select(definition, &query, legacy_filter, references_to)
+            {
+                // A zero limit means the query cannot match, so it stays.
+                if select.limit > 0 {
+                    select.limit = query.limit.min(cap);
+                }
                 let mut rows = self.published_from_storage(record_type, &select).await?;
                 if let Some((requested, default_locale)) = shared_locale_meta {
                     for resolved in &mut rows {
@@ -1037,9 +1052,7 @@ impl ContentService {
         Ok(records
             .into_iter()
             .skip(query.offset)
-            // The REST list asks for one row above its 100-row maximum to report `has_next`,
-            // so the cap here is one higher than that maximum.
-            .take(query.limit.min(MAX_PUBLISHED_FETCH))
+            .take(query.limit.min(cap))
             .collect())
     }
 }
@@ -1212,51 +1225,3 @@ fn option_list(
 
 /// Rows fetched per storage call when a whole type is read.
 const PAGE_SIZE: usize = 500;
-
-/// Collects every row by asking for pages until one comes back short.
-async fn all_pages<T, F, Fut>(page: usize, mut fetch: F) -> Result<Vec<T>, ApplicationError>
-where
-    F: FnMut(usize, usize) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<T>, ApplicationError>>,
-{
-    let mut rows = Vec::new();
-    let mut offset = 0;
-    loop {
-        let batch = fetch(page, offset).await?;
-        let count = batch.len();
-        rows.extend(batch);
-        if count < page {
-            return Ok(rows);
-        }
-        offset += count;
-    }
-}
-
-#[cfg(test)]
-mod paging_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pages_cover_every_row_past_the_old_cap() {
-        let data: Vec<usize> = (0..7).collect();
-        let rows = all_pages(3, |limit, offset| {
-            let slice: Vec<usize> = data.iter().skip(offset).take(limit).copied().collect();
-            async move { Ok::<_, ApplicationError>(slice) }
-        })
-        .await
-        .unwrap();
-        assert_eq!(rows, data);
-    }
-
-    #[tokio::test]
-    async fn exact_multiple_of_page_terminates() {
-        let data: Vec<usize> = (0..6).collect();
-        let rows = all_pages(3, |limit, offset| {
-            let slice: Vec<usize> = data.iter().skip(offset).take(limit).copied().collect();
-            async move { Ok::<_, ApplicationError>(slice) }
-        })
-        .await
-        .unwrap();
-        assert_eq!(rows.len(), 6);
-    }
-}

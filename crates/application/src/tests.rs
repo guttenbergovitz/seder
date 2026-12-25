@@ -5357,3 +5357,79 @@ collections:
         .unwrap();
     assert_eq!(dup.data["slug"], "linear-article-500-2");
 }
+
+/// Whole-type reads take several storage pages: none may be skipped or repeated, on the
+/// pushed-down path and on the in-memory one that localised types take.
+#[tokio::test]
+async fn whole_type_reads_cover_every_page() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r"
+locales:
+  default: en
+  supported: [en, pl]
+collections:
+  plain:
+    name: Plain
+    singular_name: Plain
+    fields:
+      title: {type: text}
+  localised:
+    name: Localised
+    singular_name: Localised
+    localisation: {mode: fields}
+    fields:
+      title: {type: text, localized: true}
+",
+        )
+        .unwrap(),
+    );
+    let repository = Arc::new(
+        storage::sqlite::SqliteRepository::connect(":memory:")
+            .await
+            .unwrap(),
+    );
+    let service = ContentService::new(
+        Arc::clone(&registry),
+        Arc::<storage::sqlite::SqliteRepository>::clone(&repository),
+    );
+    for kind in ["plain", "localised"] {
+        let record = storage::CreateRecord {
+            record_type: kind.to_string(),
+            data: json!({"title": "t"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        };
+        let mut ids = Vec::new();
+        for _ in 0..1001 {
+            let id = storage::ContentRepository::create(&*repository, &record)
+                .await
+                .unwrap()
+                .id;
+            assert!(storage::ContentRepository::publish(&*repository, &id)
+                .await
+                .unwrap());
+            ids.push(id);
+        }
+        ids.sort();
+        for published in [false, true] {
+            let read: Vec<_> = service
+                .all_records(kind, published)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|record| record.id)
+                .collect();
+            assert_eq!(read, ids, "{kind}, published: {published}");
+        }
+        let listed: Vec<_> = service
+            .all_published(kind)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|resolved| resolved.record.id)
+            .collect();
+        assert_eq!(listed, ids, "{kind}");
+    }
+}

@@ -17,6 +17,33 @@ use crate::{
 use async_trait::async_trait;
 use std::fmt::Write as _;
 
+/// [`crate::ContentRepository::list_after`] over drafts.
+const LIST_AFTER_SQL: &str = "SELECT id, type, data, created_at, updated_at, locale, base_id, revision, created_by
+     FROM records
+     WHERE type = $1 AND deleted_at IS NULL AND id COLLATE \"C\" > $2 ORDER BY id COLLATE \"C\" LIMIT $3";
+
+/// [`crate::ContentRepository::list_after`] over published snapshots.
+const LIST_PUBLISHED_AFTER_SQL: &str = "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
+     FROM records r JOIN record_revisions v
+       ON v.record_id = r.id AND v.revision = r.published_revision
+     WHERE r.type = $1 AND r.deleted_at IS NULL AND r.id COLLATE \"C\" > $2 ORDER BY r.id COLLATE \"C\" LIMIT $3";
+
+/// Maps the column order shared by the `list_after` queries.
+fn keyset_record(row: &tokio_postgres::Row) -> StorageResult<Record> {
+    let data: String = row.get(2);
+    Ok(Record {
+        id: row.get(0),
+        record_type: row.get(1),
+        data: serde_json::from_str(&data)?,
+        created_at: row.get(3),
+        updated_at: row.get(4),
+        locale: row.get(5),
+        base_id: row.get(6),
+        revision: row.get(7),
+        created_by: row.get(8),
+    })
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "transactional PostgreSQL record mutations keep checks and writes together"
@@ -1480,6 +1507,24 @@ impl crate::ContentRepository for PostgresRepository {
         }
 
         Ok(records)
+    }
+
+    async fn list_after(
+        &self,
+        record_type: &str,
+        published: bool,
+        after: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<Record>> {
+        let conn = self.pool.get().await?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = if published {
+            LIST_PUBLISHED_AFTER_SQL
+        } else {
+            LIST_AFTER_SQL
+        };
+        let rows = conn.query(sql, &[&record_type, &after, &limit]).await?;
+        rows.iter().map(keyset_record).collect()
     }
 
     async fn replace_revision_references(

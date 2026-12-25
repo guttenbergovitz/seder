@@ -739,10 +739,12 @@ impl PostgresRepository {
             )
             .await;
 
+        // In the collation every listing orders by, so a page of a type is read without
+        // sorting the whole type.
         client
-            .execute(
-                "CREATE INDEX IF NOT EXISTS idx_records_type ON records(type)",
-                &[],
+            .batch_execute(
+                "CREATE INDEX IF NOT EXISTS idx_records_type_id ON records(type, id COLLATE \"C\");
+                 DROP INDEX IF EXISTS idx_records_type;",
             )
             .await?;
 

@@ -4300,3 +4300,45 @@ pub(crate) async fn verify_epic5_storage_and_retention(repo: &dyn Repository) {
     assert_eq!(remaining_events.len(), 1);
     assert_eq!(remaining_events[0].id, "ev-new");
 }
+
+pub(crate) async fn verify_keyset_paging(repo: &dyn Repository) {
+    fn ids(records: &[Record]) -> Vec<String> {
+        records.iter().map(|record| record.id.clone()).collect()
+    }
+    let record = CreateRecord {
+        record_type: format!("keyset_{}", std::process::id()),
+        data: serde_json::json!({}),
+        locale: None,
+        base_id: None,
+        created_by: None,
+    };
+    let kind = record.record_type.as_str();
+    let mut all = Vec::new();
+    for _ in 0..5 {
+        all.push(repo.create(&record).await.unwrap().id);
+    }
+    all.sort();
+
+    let first = repo.list_after(kind, false, "", 2).await.unwrap();
+    assert_eq!(ids(&first), all[..2]);
+    // A row leaving a page already read must not shift the next one, as an offset would.
+    assert!(repo
+        .trash_checked(&all[0], None, None, Vec::new())
+        .await
+        .unwrap());
+    let rest = repo.list_after(kind, false, &all[1], 10).await.unwrap();
+    assert_eq!(ids(&rest), all[2..]);
+
+    assert!(repo
+        .list_after(kind, true, "", 10)
+        .await
+        .unwrap()
+        .is_empty());
+    for id in [&all[3], &all[1]] {
+        assert!(repo.publish(id).await.unwrap());
+    }
+    let published = repo.list_after(kind, true, "", 1).await.unwrap();
+    assert_eq!(ids(&published), [all[1].clone()]);
+    let published = repo.list_after(kind, true, &all[1], 10).await.unwrap();
+    assert_eq!(ids(&published), [all[3].clone()]);
+}

@@ -1119,11 +1119,15 @@ impl Staged {
             // Page through the whole type: a single capped read would leave every record past the
             // cap unmigrated while the migration is still recorded as applied. Trashed records
             // are migrated too, so a restore brings back data in the new shape.
-            let mut offset = 0;
+            let mut after = String::new();
             loop {
-                let page = repository.list(record_type, STAGE_PAGE, offset).await?;
+                let page = repository
+                    .list_after(record_type, false, &after, STAGE_PAGE)
+                    .await?;
                 let fetched = page.len();
-                offset += fetched;
+                if let Some(last) = page.last() {
+                    after.clone_from(&last.id);
+                }
                 for record in page {
                     stage_record(&mut staged, repository, record, false).await?;
                 }
