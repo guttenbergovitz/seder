@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-25
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.57.2
+**Release:** 0.57.3
 
 ## Verified implementation
 
@@ -136,16 +136,16 @@ component catalogue (`/design-system`).
   invalidation, plus the zero-dependency strict TypeScript Astro 5+ Content
   Layer loader (`integrations/astro/`).
 
-## Verification baseline (`v0.57.2`)
+## Verification baseline (`v0.57.3`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (612 passing tests across the workspace, 53 ignored
+  `cargo test --workspace --locked` (616 passing tests across the workspace, 53 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 37 pages,
-  0 orphans). Verified locally on macOS with live PostgreSQL (48 `storage` + 1 `application`
-  pushdown + 1 `api` `seder verify --json` = 50 passing PostgreSQL tests). The Chromium
-  Playwright suite, the `tsc --strict --exactOptionalPropertyTypes` verification of
-  `seder codegen ts` output and the `@seder-cms/astro-loader` checks run in CI.
+  0 orphans). Verified locally on macOS, including the Chromium Playwright suite. The
+  PostgreSQL tests (48 `storage` + 1 `application` pushdown + 1 `api` `seder verify --json`),
+  the container image smoke test, the `tsc --strict --exactOptionalPropertyTypes`
+  verification of `seder codegen ts` output and the `@seder-cms/astro-loader` checks run in CI.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
   `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` and `clone_on_ref_ptr`; no
   `#[allow]` remains. Each crate root also denies `missing_docs` and `clippy::pedantic`

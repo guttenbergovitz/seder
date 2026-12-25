@@ -4,7 +4,7 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
-## [Unreleased]
+## [0.57.3] - 2026-12-25
 
 ### Changed
 - **Dependencies (`seder-hic`):** updated `aes-gcm` 0.11, `sha1` 0.11, `sha2` 0.11, `hmac` 0.13,
