@@ -943,6 +943,16 @@ impl ContentService {
                 return Ok(rows);
             }
         }
+        // The reference index holds stored values, not the localised ones, so a reference
+        // filter on a localised type stays in memory.
+        if pushdown && uses_policy_localisation && target.is_none() {
+            if let Some(rows) = self
+                .localised_page_from_storage(definition, record_type, &query, legacy_filter, cap)
+                .await?
+            {
+                return Ok(rows);
+            }
+        }
         let mut records: Vec<ResolvedRecord> = if uses_policy_localisation {
             let all_records = self.all_records(record_type, false).await?;
             let ordered_ids: Vec<String> = all_records.into_iter().map(|r| r.id).collect();
@@ -1058,6 +1068,73 @@ impl ContentService {
 }
 
 impl ContentService {
+    /// A page of a localised type chosen by storage, so only its rows are resolved. `None` when
+    /// stored values cannot decide which records match or in what order, and the whole type has
+    /// to be resolved first.
+    pub(crate) async fn localised_page_from_storage(
+        &self,
+        definition: &schema::RecordType,
+        record_type: &str,
+        query: &PublishedQuery<'_>,
+        legacy_filter: Option<&Map<String, Value>>,
+        cap: usize,
+    ) -> Result<Option<Vec<ResolvedRecord>>, ApplicationError> {
+        let Some(locales) = self.registry.locales.as_ref() else {
+            return Ok(None);
+        };
+        let requested = query.locale.unwrap_or(&locales.default);
+        if !locales.is_supported(requested) {
+            return Err(ApplicationError::InvalidQuery(format!(
+                "unsupported locale '{requested}'"
+            )));
+        }
+        let policy = definition.localisation_policy();
+        // The default locale with nothing to fall back to reads every value as stored.
+        let as_stored = locales.candidate_locales(requested, policy.public_fallback)
+            == [locales.default.as_str()];
+        if !as_stored {
+            // A fields-mode type shows the same records in every locale and differs only in
+            // localised values. A document edition can exist without a published base.
+            let localised =
+                |name: &str| definition.fields.get(name).is_some_and(Field::is_localized);
+            if policy.mode != schema::localisation::LocalisationMode::Fields
+                || legacy_filter
+                    .into_iter()
+                    .flatten()
+                    .any(|(name, _)| localised(name))
+                || query.predicates.iter().any(|p| localised(&p.field))
+                || query
+                    .sort
+                    .as_ref()
+                    .is_some_and(|sort| localised(sort.field))
+            {
+                return Ok(None);
+            }
+        }
+        let Some(mut select) = plain_select(definition, query, legacy_filter, None) else {
+            return Ok(None);
+        };
+        // The locale picks values here; it does not filter the stored rows.
+        select.locale = None;
+        if select.limit > 0 {
+            select.limit = query.limit.min(cap);
+        }
+        let ids: Vec<String> = self
+            .repository
+            .list_published_matching(record_type, &select)
+            .await
+            .map_err(ApplicationError::Storage)?
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        let mut resolved = self
+            .public_record_views_localized_batch(&ids, query.locale)
+            .await?;
+        Ok(Some(
+            ids.iter().filter_map(|id| resolved.remove(id)).collect(),
+        ))
+    }
+
     /// Reads one page of published records already filtered, ordered and paged by storage,
     /// and resolves only those rows.
     async fn published_from_storage(

@@ -189,7 +189,10 @@ Operational boundaries to keep in mind:
 - **Webhook delivery:** at-least-once outbox delivery with per-record FIFO
   ordering and lease CAS; every retry carries the same `event_id` and
   `X-Seder-Delivery` header so receivers can deduplicate cleanly.
-- **Locale-aware listing:** slug lookups use indexed `slug_claims` prefilters,
-  but every public list of a type with `fields` or `document` localisation (and of
-  a `shared` type when `?locale=` is given) loads and resolves the whole type before
-  taking a page, so its cost grows with the size of the type (`seder-o9o`).
+- **Locale-aware listing:** slug lookups use indexed `slug_claims` prefilters, and
+  storage pages localised lists in the default locale, and `fields` lists in any
+  locale when filters and sort touch no localised field. Other lists load and resolve
+  the whole type before taking a page, so their cost grows with its size: `document`
+  types in another locale, filters or sorts on localised fields in another locale,
+  reference filters on localised types, and `shared` types given `?locale=`
+  (`seder-o9o`).

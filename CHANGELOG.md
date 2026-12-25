@@ -4,6 +4,14 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
+## [Unreleased]
+
+### Fixed
+- **Localised public lists (`seder-o9o`):** storage now pages lists in the default locale, and
+  `fields` lists in any locale when filters and sort touch no localised field, so only the
+  returned records are resolved. With 50,000 records on SQLite a ten-record page fell from
+  about 500 ms to under 1 ms. Results are unchanged.
+
 ## [0.57.3] - 2026-12-25
 
 ### Changed
