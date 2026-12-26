@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-26
+
 ### Added
 - **Replace a media file (`seder-jkz`, ADR 0098):** editors can replace the file of a media
   record with one of the same type. The record, references and public address are kept, the
