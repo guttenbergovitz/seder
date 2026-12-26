@@ -107,6 +107,18 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.58.0
+
+Minor release with no configuration, schema or database changes. Editors can now replace the
+file of a media record. Before upgrading, note:
+
+- **Originals changed outside Seder:** an original on local disk is served only while its
+  content matches the checksum recorded at upload. If you optimise or edit files in the media
+  directory, restore them from a backup, or upload the changed file through **Replace file**
+  after upgrading.
+- **Rolling back:** an older release serves the originally uploaded file for a record whose
+  file has been replaced.
+
 ## Upgrading to 0.57.4
 
 Patch release with no configuration, schema, database or API changes. Public lists of

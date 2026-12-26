@@ -1,8 +1,8 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-25
+**Last assessed:** 2026-12-26
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.57.4
+**Release:** 0.58.0
 
 ## Verified implementation
 
@@ -103,12 +103,13 @@ component catalogue (`/design-system`).
 
 ### Media, admin UX, and design system
 
-- **Media library (ADRs 0012, 0048–0052, 0067, 0080, 0081):** local uploads or
+- **Media library (ADRs 0012, 0048–0052, 0067, 0080, 0081, 0098):** local uploads or
   optional S3-compatible durable storage (`MEDIA_S3_*` via pure-Rust AWS SigV4
   for R2/Hetzner/B2/MinIO/AWS S3, URL-validated endpoints including IPv6
   loopback) with alt text, focal points, and non-destructive master crop boxes
   (single-flight crop generation and bounded crop cache via
-  `MEDIA_CROP_CACHE_MAX_BYTES`), streaming original delivery from disk with
+  `MEDIA_CROP_CACHE_MAX_BYTES`), replacement of a record's file by one of the same
+  type as a draft change, streaming original delivery from disk with
   strong SHA-256 `ETag` / `304 Not Modified` and `Range` (`206` / `416`),
   Office OOXML inspection rejecting macros, embedded OLE/ActiveX parts, and
   non-hyperlink external relationships, drag-and-drop gallery, inline
@@ -136,11 +137,11 @@ component catalogue (`/design-system`).
   invalidation, plus the zero-dependency strict TypeScript Astro 5+ Content
   Layer loader (`integrations/astro/`).
 
-## Verification baseline (`v0.57.4`)
+## Verification baseline (`v0.58.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (617 passing tests across the workspace, 53 ignored
+  `cargo test --workspace --locked` (618 passing tests across the workspace, 53 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 37 pages,
   0 orphans). Verified locally on macOS, including the Chromium Playwright suite. The
   PostgreSQL tests (48 `storage` + 1 `application` pushdown + 1 `api` `seder verify --json`),
