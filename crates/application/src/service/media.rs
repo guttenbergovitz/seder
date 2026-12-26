@@ -1,8 +1,9 @@
 //! Media upload, variant rendering and original delivery.
 
 use crate::{
-    media, record_write_error, upload_error, ApplicationError, ContentService, MediaKind,
-    MediaOriginal, MediaOriginalHandle, Record, SearchScope, StorageError, MEDIA_TYPE,
+    media, record_write_error, upload_error, ApplicationError, AuditEvent, ContentService,
+    MediaKind, MediaOriginal, MediaOriginalHandle, MediaStore, Record, SearchScope, StorageError,
+    MEDIA_TYPE,
 };
 
 impl ContentService {
@@ -53,6 +54,51 @@ impl ContentService {
                     .to_string(),
             ));
         }
+        let (store, kind) = self.check_upload(bytes, images_only).await?;
+        let facts = file_facts(filename, kind, bytes);
+        let filename = facts["filename"].as_str().unwrap_or_default();
+        let title = filename
+            .rsplit_once('.')
+            .map_or(filename, |(stem, _)| stem)
+            .trim();
+        let title = if title.is_empty() { filename } else { title };
+        let mut data = facts.clone();
+        data["title"] = title.into();
+        if let Some(folder) = folder {
+            data["folder"] = folder.into();
+        }
+        let record = self
+            .insert_draft(MEDIA_TYPE, data, None, None, None, None)
+            .await?;
+        if let Err(error) = store.write(&record.id, kind, bytes).await {
+            // Without its original the record is useless; remove it again.
+            let _ = self.repository.delete(&record.id).await;
+            return Err(ApplicationError::Storage(StorageError::from(error)));
+        }
+        let outbox = self.outbox(schema::WebhookEvent::RecordPublished, &record)?;
+        self.repository
+            .publish_record(storage::PublishRecordCommand {
+                id: &record.id,
+                expected_revision: Some(record.revision),
+                references: Vec::new(),
+                claims: None,
+                outbox,
+                require_approval: false,
+                audit: None,
+                idempotency: None,
+            })
+            .await
+            .map_err(record_write_error)?;
+        self.index_record(&record, SearchScope::Published).await;
+        Ok(record)
+    }
+
+    /// Every check a file passes before anything is stored.
+    async fn check_upload(
+        &self,
+        bytes: &[u8],
+        images_only: bool,
+    ) -> Result<(&MediaStore, MediaKind), ApplicationError> {
         let store = self.media.as_ref().ok_or_else(|| {
             upload_error("Media uploads are not configured on this server.".to_string())
         })?;
@@ -104,50 +150,47 @@ impl ContentService {
                 })
             })?;
         }
-        let filename = media::clean_filename(filename);
-        let title = filename
-            .rsplit_once('.')
-            .map_or(filename.as_str(), |(stem, _)| stem)
-            .trim();
-        let mut data = serde_json::json!({
-            "title": if title.is_empty() { filename.as_str() } else { title },
-            "filename": filename,
-            "mime": kind.mime,
-            "bytes": bytes.len(),
-        });
-        if let Some((width, height)) = media::dimensions(kind, bytes) {
-            data["width"] = width.into();
-            data["height"] = height.into();
+        Ok((store, kind))
+    }
+
+    /// Replaces the file of a media record with one of the same type (ADR 0098). Only the draft
+    /// changes: the published file stays until the record is published.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not a media item, the file is refused as for an upload or is of
+    /// another type, the revision is stale, or storing the file or record fails.
+    pub async fn replace_media_file(
+        &self,
+        id: &str,
+        filename: &str,
+        bytes: &[u8],
+        expected_revision: Option<i64>,
+        audit: &AuditEvent,
+    ) -> Result<Record, ApplicationError> {
+        let current = self
+            .preview(id)
+            .await?
+            .filter(|record| record.record_type == MEDIA_TYPE)
+            .ok_or_else(|| {
+                ApplicationError::NotFound(format!("media item '{id}' was not found"))
+            })?;
+        let (store, kind) = self.check_upload(bytes, false).await?;
+        // The public address ends in the extension, so another type would break links.
+        let stored = current.data["mime"].as_str().unwrap_or_default();
+        if stored != kind.mime {
+            return Err(upload_error(format!(
+                "Replace this file with one of the same type ({stored})."
+            )));
         }
-        if let Some(folder) = folder {
-            data["folder"] = folder.into();
-        }
-        // The checksum lets a later read refuse an original whose content has changed.
-        data["sha256"] = crate::s3::sha256_hex(bytes).into();
-        let record = self
-            .insert_draft(MEDIA_TYPE, data, None, None, None, None)
-            .await?;
-        if let Err(error) = store.write(&record.id, kind, bytes).await {
-            // Without its original the record is useless; remove it again.
-            let _ = self.repository.delete(&record.id).await;
-            return Err(ApplicationError::Storage(StorageError::from(error)));
-        }
-        let outbox = self.outbox(schema::WebhookEvent::RecordPublished, &record)?;
-        self.repository
-            .publish_record(storage::PublishRecordCommand {
-                id: &record.id,
-                expected_revision: Some(record.revision),
-                references: Vec::new(),
-                claims: None,
-                outbox,
-                require_approval: false,
-                audit: None,
-                idempotency: None,
-            })
+        // ponytail: a refused update (stale revision) leaves this file until the record is purged.
+        store
+            .write_version(id, kind, bytes)
             .await
-            .map_err(record_write_error)?;
-        self.index_record(&record, SearchScope::Published).await;
-        Ok(record)
+            .map_err(|error| ApplicationError::Storage(StorageError::from(error)))?;
+        let facts = file_facts(filename, kind, bytes);
+        self.update_draft_with_file(id, current.data, &facts, expected_revision, audit)
+            .await
     }
 
     /// A preset derivative of a media record's image, through Murklet
@@ -282,4 +325,20 @@ impl ContentService {
             Err(error) => Err(ApplicationError::Storage(StorageError::from(error))),
         }
     }
+}
+
+/// The fields only an upload sets (ADR 0049).
+fn file_facts(filename: &str, kind: MediaKind, bytes: &[u8]) -> serde_json::Value {
+    let mut facts = serde_json::json!({
+        "filename": media::clean_filename(filename),
+        "mime": kind.mime,
+        "bytes": bytes.len(),
+        // The checksum lets a later read refuse an original whose content has changed.
+        "sha256": crate::s3::sha256_hex(bytes),
+    });
+    if let Some((width, height)) = media::dimensions(kind, bytes) {
+        facts["width"] = width.into();
+        facts["height"] = height.into();
+    }
+    facts
 }

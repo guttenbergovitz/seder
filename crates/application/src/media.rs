@@ -595,19 +595,15 @@ impl MediaStore {
         {
             return None;
         }
-        if !self.ensure_local_original(id, kind, expected_sha256).await {
-            return None;
-        }
+        let source = self.local_original(id, kind, expected_sha256).await.ok()?;
+        let name = source.file_name()?.to_str()?.to_string();
         let (source_rel, effective_focal) = match framing.crop {
             Some(rect) => {
-                let rel = self.ensure_cropped_source(id, kind, rect).await?;
+                let rel = self.ensure_cropped_source(source, kind, rect).await?;
                 let remapped = framing.focal_point.map(|(fx, fy)| rect.remap_focal(fx, fy));
                 (rel, remapped)
             }
-            None => (
-                format!("originals/{id}.{}", kind.extension),
-                framing.focal_point,
-            ),
+            None => (format!("originals/{name}"), framing.focal_point),
         };
         let mut query = format!("url={source_rel}&preset={preset}&f={format}");
         if let Some((x, y)) = effective_focal {
@@ -628,12 +624,13 @@ impl MediaStore {
     /// single-flight lock so the source image is decoded only once.
     async fn ensure_cropped_source(
         &self,
-        id: &str,
+        src: PathBuf,
         kind: MediaKind,
         rect: CropBox,
     ) -> Option<String> {
         let tag = rect.cache_tag();
-        let rel = format!("originals/_crops/{id}-{tag}.png");
+        let stem = src.file_stem()?.to_str()?;
+        let rel = format!("originals/_crops/{stem}-{tag}.png");
         let dst = self.root.join(&rel);
         if tokio::fs::try_exists(&dst).await.unwrap_or(false) {
             return Some(rel);
@@ -654,11 +651,6 @@ impl MediaStore {
             self.release_crop_lock(&rel, &key_lock).await;
             return Some(rel);
         }
-        let Some(src) = self.path(id, kind) else {
-            drop(guard);
-            self.release_crop_lock(&rel, &key_lock).await;
-            return None;
-        };
         let decodes = Arc::clone(&self.crop_decodes);
         let cropped_ok = tokio::task::spawn_blocking(move || -> Result<(), String> {
             decodes.fetch_add(1, Ordering::SeqCst);
@@ -793,17 +785,25 @@ impl MediaStore {
     /// # Errors
     ///
     /// Returns a message if a stored copy cannot be deleted.
-    pub async fn purge(&self, id: &str, kind: MediaKind) -> Result<(), String> {
+    pub async fn purge(
+        &self,
+        id: &str,
+        kind: MediaKind,
+        checksums: &[String],
+    ) -> Result<(), String> {
         self.remove_cropped_sources(id).await;
         let Some(derivatives) = &self.derivatives else {
             return Ok(());
         };
-        derivatives
-            .murklet
-            .purge(&format!("originals/{id}.{}", kind.extension))
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        let versions = checksums.iter().map(|sha| format!("{id}-{sha}"));
+        for stem in std::iter::once(id.to_string()).chain(versions) {
+            derivatives
+                .murklet
+                .purge(&format!("originals/{stem}.{}", kind.extension))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     async fn remove_cropped_sources(&self, id: &str) {
@@ -877,20 +877,32 @@ impl MediaStore {
     /// Fails if the identifier is invalid or writing the file or S3 object fails.
     pub async fn write(&self, id: &str, kind: MediaKind, bytes: &[u8]) -> io::Result<()> {
         let path = self.path(id, kind).ok_or_else(invalid_id)?;
-        let directory = path.parent().unwrap_or(Path::new("."));
-        tokio::fs::create_dir_all(directory).await?;
-        let temporary = directory.join(format!(
-            ".{id}.{}.{}.partial",
-            kind.extension,
-            unique_suffix()
-        ));
-        tokio::fs::write(&temporary, bytes).await?;
-        if let Err(error) = tokio::fs::rename(&temporary, &path).await {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(error);
-        }
+        self.store(path, kind, bytes).await
+    }
+
+    /// Stores replacement content under its checksum, leaving earlier files in place, since
+    /// published and historical snapshots still name them (ADR 0098).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the identifier is invalid or writing the file or S3 object fails.
+    pub async fn write_version(&self, id: &str, kind: MediaKind, bytes: &[u8]) -> io::Result<()> {
+        let path = self
+            .path(id, kind)
+            .ok_or_else(invalid_id)?
+            .with_file_name(format!(
+                "{id}-{}.{}",
+                crate::s3::sha256_hex(bytes),
+                kind.extension
+            ));
+        self.store(path, kind, bytes).await
+    }
+
+    async fn store(&self, path: PathBuf, kind: MediaKind, bytes: &[u8]) -> io::Result<()> {
+        write_atomic(&path, bytes).await?;
         if let Some(s3) = self.s3.clone() {
-            let key = format!("originals/{id}.{}", kind.extension);
+            let name = path.file_name().and_then(|name| name.to_str());
+            let key = format!("originals/{}", name.ok_or_else(invalid_id)?);
             let payload = bytes.to_vec();
             let mime = kind.mime.to_string();
             tokio::task::spawn_blocking(move || s3.put_object(&key, &payload, &mime))
@@ -900,23 +912,66 @@ impl MediaStore {
         Ok(())
     }
 
-    async fn ensure_local_original(
+    /// The local file holding the content of `id` whose checksum is `sha256`, fetched from S3
+    /// if need be (ADR 0098). A replacement is stored as `{id}-{sha256}.{ext}`; an upload is
+    /// stored as `{id}.{ext}` and served for a checksum only after its content matches it, then
+    /// linked under the checksum name so it is read once.
+    async fn local_original(
         &self,
         id: &str,
         kind: MediaKind,
+        sha256: Option<&str>,
+    ) -> io::Result<PathBuf> {
+        let plain = self.path(id, kind).ok_or_else(invalid_id)?;
+        let Some(sha) = sha256.filter(|sha| is_sha256(sha)) else {
+            let key = format!("originals/{id}.{}", kind.extension);
+            if tokio::fs::try_exists(&plain).await? || self.hydrate(key, &plain, kind, None).await {
+                return Ok(plain);
+            }
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let name = format!("{id}-{sha}.{}", kind.extension);
+        let versioned = self.root.join("originals").join(&name);
+        if tokio::fs::try_exists(&versioned).await? {
+            return Ok(versioned);
+        }
+        match tokio::fs::read(&plain).await {
+            Ok(bytes) if crate::s3::sha256_hex(&bytes) == sha => {
+                // A link costs no space and keeps the file where an older release looks.
+                if tokio::fs::hard_link(&plain, &versioned).await.is_err()
+                    && !tokio::fs::try_exists(&versioned).await?
+                {
+                    write_atomic(&versioned, &bytes).await?;
+                }
+                return Ok(versioned);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        for key in [name, format!("{id}.{}", kind.extension)] {
+            let key = format!("originals/{key}");
+            if self.hydrate(key, &versioned, kind, Some(sha)).await {
+                return Ok(versioned);
+            }
+        }
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    /// Copies an S3 object to `path`. `false` when S3 is not configured, the object is missing,
+    /// or it is not the original that was stored.
+    async fn hydrate(
+        &self,
+        key: String,
+        path: &Path,
+        kind: MediaKind,
         expected_sha256: Option<&str>,
     ) -> bool {
-        let Some(path) = self.path(id, kind) else {
-            return false;
-        };
-        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            return true;
-        }
         let Some(s3) = self.s3.clone() else {
             return false;
         };
-        let key = format!("originals/{id}.{}", kind.extension);
-        let fetched = tokio::task::spawn_blocking(move || s3.get_object(&key))
+        let object = key.clone();
+        let fetched = tokio::task::spawn_blocking(move || s3.get_object(&object))
             .await
             .ok()
             .and_then(Result::ok)
@@ -929,30 +984,15 @@ impl MediaStore {
         if MediaKind::sniff(&bytes) != Some(kind) || bytes.len() > self.max_bytes {
             return false;
         }
-        // The record names the checksum of the original it was created with. Another image of
+        // The record names the checksum of the original it was stored with. Another image of
         // the same type under the same key is refused here, before anything is cached.
         if let Some(expected) = expected_sha256 {
             if crate::s3::sha256_hex(&bytes) != expected {
-                tracing::error!(media_id = %id, "Media original in S3 does not match its recorded checksum");
+                tracing::error!(key = %key, "Media original in S3 does not match its recorded checksum");
                 return false;
             }
         }
-        if let Some(parent) = path.parent() {
-            if tokio::fs::create_dir_all(parent).await.is_err() {
-                return false;
-            }
-        }
-        // A unique temporary name per call: concurrent requests for the same original
-        // must not write into each other's file.
-        let tmp = path.with_extension(format!("{}.hydrate.partial", unique_suffix()));
-        if tokio::fs::write(&tmp, &bytes).await.is_err() {
-            return false;
-        }
-        if tokio::fs::rename(&tmp, &path).await.is_ok() {
-            return true;
-        }
-        let _ = tokio::fs::remove_file(&tmp).await;
-        false
+        write_atomic(path, &bytes).await.is_ok()
     }
 
     /// Resolves the local filesystem path and byte size of a stored original,
@@ -967,19 +1007,9 @@ impl MediaStore {
         kind: MediaKind,
         expected_sha256: Option<&str>,
     ) -> io::Result<(PathBuf, u64)> {
-        let path = self.path(id, kind).ok_or_else(invalid_id)?;
-        match tokio::fs::metadata(&path).await {
-            Ok(meta) => Ok((path, meta.len())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && self.s3.is_some() => {
-                if self.ensure_local_original(id, kind, expected_sha256).await {
-                    let meta = tokio::fs::metadata(&path).await?;
-                    Ok((path, meta.len()))
-                } else {
-                    Err(error)
-                }
-            }
-            Err(error) => Err(error),
-        }
+        let path = self.local_original(id, kind, expected_sha256).await?;
+        let size = tokio::fs::metadata(&path).await?.len();
+        Ok((path, size))
     }
 
     /// # Errors
@@ -991,38 +1021,71 @@ impl MediaStore {
         kind: MediaKind,
         expected_sha256: Option<&str>,
     ) -> io::Result<Vec<u8>> {
-        let path = self.path(id, kind).ok_or_else(invalid_id)?;
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => Ok(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && self.s3.is_some() => {
-                if self.ensure_local_original(id, kind, expected_sha256).await {
-                    tokio::fs::read(&path).await
-                } else {
-                    Err(error)
-                }
-            }
-            Err(error) => Err(error),
-        }
+        tokio::fs::read(self.local_original(id, kind, expected_sha256).await?).await
     }
 
-    /// Removes the original from S3 first. A failed S3 delete is returned, and the local copy
-    /// is kept, so the caller can retry.
+    /// Removes every stored file of a record: the upload and the replacements named by
+    /// `checksums`. S3 goes first; a failed S3 delete is returned and the local copies are
+    /// kept, so the caller can retry.
     ///
     /// # Errors
     ///
-    /// Fails if the file exists but cannot be removed, or the S3 deletion fails.
-    pub async fn remove(&self, id: &str, kind: MediaKind) -> io::Result<()> {
+    /// Fails if a file exists but cannot be removed, or an S3 deletion fails.
+    pub async fn remove(&self, id: &str, kind: MediaKind, checksums: &[String]) -> io::Result<()> {
+        let plain = self.path(id, kind).ok_or_else(invalid_id)?;
         if let Some(s3) = self.s3.clone() {
-            let key = format!("originals/{id}.{}", kind.extension);
-            tokio::task::spawn_blocking(move || s3.delete_object(&key))
-                .await
-                .map_err(io::Error::other)??;
+            let mut keys = vec![format!("originals/{id}.{}", kind.extension)];
+            keys.extend(
+                checksums
+                    .iter()
+                    .filter(|sha| is_sha256(sha))
+                    .map(|sha| format!("originals/{id}-{sha}.{}", kind.extension)),
+            );
+            tokio::task::spawn_blocking(move || {
+                keys.iter().try_for_each(|key| s3.delete_object(key))
+            })
+            .await
+            .map_err(io::Error::other)??;
         }
-        match tokio::fs::remove_file(self.path(id, kind).ok_or_else(invalid_id)?).await {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
+        let prefix = format!("{id}-");
+        let mut files = vec![plain.clone()];
+        if let Some(mut entries) = match tokio::fs::read_dir(plain.with_file_name("")).await {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        } {
+            while let Some(entry) = entries.next_entry().await? {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    files.push(entry.path());
+                }
+            }
         }
+        for file in files {
+            match tokio::fs::remove_file(file).await {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+        Ok(())
     }
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Writes through a uniquely named temporary file, so a reader never sees a partial original
+/// and concurrent writers never share one.
+async fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let directory = path.parent().unwrap_or(Path::new("."));
+    tokio::fs::create_dir_all(directory).await?;
+    let temporary = directory.join(format!(".{}.partial", unique_suffix()));
+    tokio::fs::write(&temporary, bytes).await?;
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn invalid_id() -> io::Error {
@@ -1180,8 +1243,8 @@ mod tests {
         store.write("ab12", kind, b"data").await.unwrap();
         assert_eq!(store.read("ab12", kind, None).await.unwrap(), b"data");
         assert!(store.write("../x", kind, b"data").await.is_err());
-        store.remove("ab12", kind).await.unwrap();
-        store.remove("ab12", kind).await.unwrap();
+        store.remove("ab12", kind, &[]).await.unwrap();
+        store.remove("ab12", kind, &[]).await.unwrap();
         assert!(store.read("ab12", kind, None).await.is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1249,7 +1312,8 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             handles.push(tokio::spawn(async move {
                 barrier.wait().await;
-                store.ensure_cropped_source(id, kind, rect).await
+                let source = store.path(id, kind).unwrap();
+                store.ensure_cropped_source(source, kind, rect).await
             }));
         }
         for handle in handles {

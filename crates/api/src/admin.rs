@@ -391,6 +391,12 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
             )),
         )
         .route("/media/{id}/{file}", get(media::admin_file))
+        .route(
+            "/media/{id}/replace",
+            post(media::replace).layer(axum::extract::DefaultBodyLimit::max(
+                media::MAX_REQUEST_BYTES,
+            )),
+        )
         .route("/{record_type}/options", get(record_options))
         .route("/{record_type}/navigation", get(navigation_records))
         .route("/video-lookup", get(video_lookup))

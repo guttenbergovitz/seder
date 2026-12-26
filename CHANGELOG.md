@@ -4,6 +4,18 @@ All notable changes to Seder are documented here. This project follows
 Semantic Versioning while it is pre-1.0; minor releases may include changes
 to the product contract.
 
+## [Unreleased]
+
+### Added
+- **Replace a media file (`seder-jkz`, ADR 0098):** editors can replace the file of a media
+  record with one of the same type. The record, references and public address are kept, the
+  change reaches the public only on publication, and discarding or restoring a revision brings
+  the earlier file back.
+
+### Changed
+- An original stored on local disk is served only while its content matches the recorded
+  checksum. A file edited outside Seder is no longer served.
+
 ## [0.57.4] - 2026-12-25
 
 ### Fixed

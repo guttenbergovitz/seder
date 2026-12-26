@@ -647,7 +647,14 @@ pub(super) fn render_editor_with_policy(
         }
     }
     if let (MEDIA_TYPE, Some(id), Some(data)) = (record_type, record_id, data) {
-        content.push_str(&media::preview(id, data, public_base));
+        let may_replace =
+            policy.scope_for(application::Action::Update) != application::AccessScope::None;
+        content.push_str(&media::preview(
+            id,
+            data,
+            public_base,
+            may_replace.then_some((csrf_token, current_revision)),
+        ));
     }
     if !errors.is_empty() {
         let messages: Vec<_> = errors.iter().map(String::as_str).collect();

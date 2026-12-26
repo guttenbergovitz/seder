@@ -447,7 +447,7 @@ impl ContentService {
         data: Value,
         expected_revision: Option<i64>,
     ) -> Result<Record, ApplicationError> {
-        self.update_draft_inner(id, data, expected_revision, None)
+        self.update_draft_inner(id, data, expected_revision, None, None)
             .await
     }
 
@@ -464,7 +464,20 @@ impl ContentService {
         expected_revision: Option<i64>,
         audit: &AuditEvent,
     ) -> Result<Record, ApplicationError> {
-        self.update_draft_inner(id, data, expected_revision, Some(audit))
+        self.update_draft_inner(id, data, expected_revision, Some(audit), None)
+            .await
+    }
+
+    /// An audited update that also sets a media record's file fields from `file`.
+    pub(crate) async fn update_draft_with_file(
+        &self,
+        id: &str,
+        data: Value,
+        file: &Value,
+        expected_revision: Option<i64>,
+        audit: &AuditEvent,
+    ) -> Result<Record, ApplicationError> {
+        self.update_draft_inner(id, data, expected_revision, Some(audit), Some(file))
             .await
     }
 
@@ -474,6 +487,7 @@ impl ContentService {
         data: Value,
         expected_revision: Option<i64>,
         audit: Option<&AuditEvent>,
+        file: Option<&Value>,
     ) -> Result<Record, ApplicationError> {
         let current = self
             .repository
@@ -483,10 +497,12 @@ impl ContentService {
             .ok_or_else(|| ApplicationError::NotFound(format!("record '{id}' was not found")))?;
         let mut data = data;
         if current.record_type == MEDIA_TYPE {
-            // Only an upload sets the file facts; edits keep the stored ones.
+            // Only an upload sets the file facts: edits keep the stored ones, a replacement
+            // and a restored revision bring their own.
+            let file = file.unwrap_or(&current.data);
             if let Some(object) = data.as_object_mut() {
                 for field in MEDIA_FILE_FIELDS {
-                    match current.data.get(field) {
+                    match file.get(field) {
                         Some(value) => object.insert(field.to_string(), value.clone()),
                         None => object.remove(field),
                     };
@@ -622,7 +638,8 @@ impl ContentService {
             &snapshot.data,
             current.as_ref().map(|record| &record.data),
         );
-        self.update_draft_inner(id, data, None, audit).await
+        self.update_draft_inner(id, data, None, audit, Some(&snapshot.data))
+            .await
     }
 
     pub(crate) fn missing_slug_fields(&self, record_type: &str, data: &Value) -> Vec<String> {

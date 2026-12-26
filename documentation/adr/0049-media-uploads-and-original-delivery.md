@@ -55,7 +55,7 @@ original.
   with Murklet.
 - Public originals are cached for an hour, so unpublishing can take that
   long to reach clients and CDNs.
-- Replacing the file of an existing media record is not supported yet;
-  editors upload a new item.
+- Replacing the file of an existing media record was not supported at first;
+  [ADR 0098](0098-replace-a-media-file.md) adds it.
 - A failed file removal after deletion leaves an orphaned file, never a
   dangling reference.

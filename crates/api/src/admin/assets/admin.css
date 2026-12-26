@@ -2779,6 +2779,21 @@ html:not([data-choice-ordering]) [data-choice-controls] {
   margin: -12px 0 0;
 }
 
+/* A file input has a wide intrinsic size; let the form and its label shrink with the panel. */
+.media-preview__replace {
+  grid-column: 1 / -1;
+}
+
+.media-preview__replace,
+.media-preview__replace label {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.media-preview__replace input[type='file'] {
+  max-width: 100%;
+}
+
 .media-preview__frame {
   grid-row: 1;
   display: grid;
