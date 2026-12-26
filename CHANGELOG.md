@@ -6,6 +6,14 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+- **Container image and Linux ARM64 (`seder-72l`):** releases publish a multi-architecture
+  image to `ghcr.io/guttenbergovitz/seder` and an `aarch64-unknown-linux-gnu` archive, starting with the next release.
+
+### Fixed
+- The deployment guide gave the wrong default media directory for the container image; it is
+  `/data/data/media`.
+
 ## [0.58.0] - 2026-12-26
 
 ### Added

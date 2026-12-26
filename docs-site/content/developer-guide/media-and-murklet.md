@@ -10,7 +10,8 @@ Seder handles file uploads and responsive image variants inside the single `sede
 
 Every uploaded file is stored as a record in the built-in `media` collection alongside its binary payload on local disk:
 
-- **Original files** are written under `{MEDIA_PATH}/originals/{id}.{ext}` (defaulting to `./data/media`).
+- **Original files** are written under `{MEDIA_PATH}/originals/{id}.{ext}` (defaulting to `./data/media`). A [replacement file](@/user-guide/media-library.md#replacing-a-file) is written beside it as `{id}-{sha256}.{ext}`, so earlier revisions keep their file until the record is permanently deleted.
+- **Checksum:** an original is served only while its content matches the SHA-256 recorded on the record. A file changed outside Seder is not served.
 - **Content sniffing:** Seder inspects file magic bytes rather than trusting the client's `Content-Type` header or filename extension. Original client filenames are sanitised (path segments and control characters stripped, capped at 255 characters).
 - **Size limit:** uploads are bounded by `MEDIA_MAX_BYTES` (default `20971520` / 20 MiB, hard cap `104857600` / 100 MiB).
 - **Folders:** an optional logical `folder` on the record groups uploads. It is metadata only; the file is stored by ID.
@@ -172,7 +173,7 @@ MEDIA_PRESETS=./media-presets.toml seder
 ```
 
 {% notice() %}
-Murklet caches rendered derivatives on disk under `MEDIA_PATH` and serves them with HTTP cache headers, so each `(id, crop, focal_point, preset, format)` combination is processed once and reused across requests.
+Murklet caches rendered derivatives on disk under `MEDIA_PATH` and serves them with HTTP cache headers, so each `(id, crop, focal_point, preset, format)` combination of a source file is processed once and reused across requests.
 {% end %}
 
 ## Consuming media and blur-in loading

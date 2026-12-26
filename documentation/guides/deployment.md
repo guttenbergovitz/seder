@@ -36,14 +36,17 @@ Open `http://127.0.0.1:3000/admin` to sign in, create API bearer tokens under
 
 ## Docker
 
-Build the image from the repository root:
+Releases after 0.58.0 publish an x86_64 and ARM64 image. Pull it, or build the
+image from the repository root:
 
 ```sh
+docker pull ghcr.io/guttenbergovitz/seder:latest && docker tag ghcr.io/guttenbergovitz/seder:latest seder
+# or
 docker build -f docker/Dockerfile -t seder .
 ```
 
-The image sets `DATABASE_URL=/data/seder.db` and runs `/api` from `/`, so
-`MEDIA_PATH` defaults to `/data/media`. Keep `/data` on a volume:
+The image sets `DATABASE_URL=/data/seder.db` and runs `seder` in `/data`, so
+`MEDIA_PATH` defaults to `/data/data/media`. Keep `/data` on a volume:
 
 ```sh
 docker run -d --name seder --restart unless-stopped \

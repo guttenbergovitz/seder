@@ -221,6 +221,7 @@ Trade-off: musl slightly slower than glibc (~5-10%). Acceptable for CMS workload
 
 ## Non-goals
 
-- Multi-architecture builds (ARM64) deferred until demanded
+- Multi-architecture builds (ARM64) deferred until demanded (superseded on 2026-12-26:
+  releases carry a Linux ARM64 binary and publish an x86_64 and ARM64 image to `ghcr.io`)
 - Kubernetes manifests (simple deployments use docker-compose or managed platforms)
 - Local non-Docker development (possible but not documented; requires manual PostgreSQL install)
