@@ -516,14 +516,29 @@ impl ContentService {
         )
     }
 
+    /// The published record linked to `base_id` as its `locale` translation, if there is one.
+    ///
     /// # Errors
     ///
     /// Returns an error if the repository fails.
-    pub async fn public_records(&self, record_type: &str) -> Result<Vec<Record>, ApplicationError> {
-        self.repository
-            .list_published(record_type, 50, 0)
+    pub async fn linked_translation(
+        &self,
+        record_type: &str,
+        base_id: &str,
+        locale: &str,
+    ) -> Result<Option<Record>, ApplicationError> {
+        let select = storage::PublishedSelect {
+            base_id: Some(base_id.to_string()),
+            locale: Some(locale.to_string()),
+            limit: 1,
+            ..Default::default()
+        };
+        Ok(self
+            .repository
+            .list_published_matching(record_type, &select)
             .await
-            .map_err(ApplicationError::Storage)
+            .map_err(ApplicationError::Storage)?
+            .pop())
     }
 
     /// # Errors
@@ -1364,6 +1379,7 @@ pub(crate) fn plain_select(
         contains,
         ranges,
         locale: query.locale.map(str::to_string),
+        base_id: None,
         references_to,
         sort,
         limit: if matches_nothing {

@@ -3902,6 +3902,7 @@ pub(crate) async fn verify_search_tiebreaker_and_safe_numeric_sort(repo: &dyn Re
                 contains: Vec::new(),
                 ranges: Vec::new(),
                 locale: None,
+                base_id: None,
                 references_to: None,
                 sort: Some(PublishedSort {
                     field: "score".into(),
@@ -3922,6 +3923,34 @@ pub(crate) async fn verify_search_tiebreaker_and_safe_numeric_sort(repo: &dyn Re
         "2.5 must sort before 10 when ascending: {:?}",
         sorted.iter().map(|r| (&r.id, &r.data)).collect::<Vec<_>>()
     );
+
+    let translation = repo
+        .create(&CreateRecord {
+            record_type: "scores".into(),
+            data: json!({"score": 1}),
+            locale: Some("pl".into()),
+            base_id: Some(low.id.clone()),
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    assert!(repo.publish(&translation.id).await.unwrap());
+    for (base, expected) in [(&low.id, vec![translation.id.clone()]), (&high.id, vec![])] {
+        let linked = repo
+            .list_published_matching(
+                "scores",
+                &PublishedSelect {
+                    base_id: Some(base.clone()),
+                    locale: Some("pl".into()),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let ids: Vec<String> = linked.into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, expected);
+    }
 }
 
 /// Verifies `find_record_ids_by_slug_claim`, `collection_dashboard_stats` (>200 records),
@@ -4148,6 +4177,7 @@ pub(crate) async fn verify_epic5_storage_and_retention(repo: &dyn Repository) {
                 contains: Vec::new(),
                 ranges: Vec::new(),
                 locale: None,
+                base_id: None,
                 references_to: None,
                 sort: Some(PublishedSort {
                     field: "title".into(),
