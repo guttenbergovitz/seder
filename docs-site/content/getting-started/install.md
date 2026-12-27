@@ -26,7 +26,7 @@ latest tag from [GitHub Releases](https://github.com/guttenbergovitz/seder/relea
 and check it before you extract it:
 
 ```sh
-VERSION=v0.59.0
+VERSION=v0.60.0
 TARGET=aarch64-apple-darwin
 curl -LO "https://github.com/guttenbergovitz/seder/releases/download/${VERSION}/seder-${VERSION}-${TARGET}.tar.gz"
 curl -LO "https://github.com/guttenbergovitz/seder/releases/download/${VERSION}/SHA256SUMS"
