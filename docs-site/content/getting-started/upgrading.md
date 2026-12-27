@@ -107,6 +107,18 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.60.1
+
+Patch release with no configuration or schema changes; no action is needed.
+
+- **Faster start-up:** the server now answers requests while it rebuilds the search index in the
+  background. Before, a large site could take minutes to become reachable.
+- **SQLite search index:** it is recreated once after the upgrade. Until the rebuild ends, search
+  returns incomplete results. The log reports `Search index rebuilt` when it is done. Going back
+  to an earlier release needs no steps; the index is recreated again when you upgrade.
+- **GraphQL `getLocalizedDocument`:** a linked translation past the first 50 published records of
+  a type is now returned instead of the base record.
+
 ## Upgrading to 0.60.0
 
 Minor release with no configuration, schema or database changes; no action is needed.
