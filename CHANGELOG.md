@@ -12,6 +12,8 @@ to the product contract.
   `datetime`, `integer` and `number` fields.
 - **`not_before` (`seder-67i.2`, ADR 0099):** a `date` or `datetime` field can name an earlier
   field that it must not precede, such as an end and its start.
+- **Date precision (`seder-67i.3`, ADR 0099):** `precision: month` or `year` on a `date` field
+  records `YYYY-MM` or `YYYY`.
 - **Container image and Linux ARM64 (`seder-72l`):** releases publish a multi-architecture
   image to `ghcr.io/guttenbergovitz/seder` and an `aarch64-unknown-linux-gnu` archive, starting with the next release.
 

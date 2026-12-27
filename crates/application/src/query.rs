@@ -1,6 +1,6 @@
 use crate::ApplicationError;
 use schema::{
-    value::{is_valid_date, normalise_datetime},
+    value::{is_valid_date_to, normalise_datetime},
     Field, RecordType,
 };
 use serde_json::{Map, Value};
@@ -121,7 +121,9 @@ impl PublishedQuery<'_> {
                 ),
                 Operator::Compare(_) => (
                     match field {
-                        Field::Date { .. } => value.as_str().is_some_and(is_valid_date),
+                        Field::Date { precision, .. } => value
+                            .as_str()
+                            .is_some_and(|text| is_valid_date_to(text, *precision)),
                         Field::Datetime { .. } => value
                             .as_str()
                             .is_some_and(|text| normalise_datetime(text).is_some()),

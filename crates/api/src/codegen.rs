@@ -1,6 +1,6 @@
 //! `OpenAPI` 3.1 specification and strict TypeScript type codegen from `Registry` (ADR 0082).
 
-use schema::{BlockVariant, Field, FieldMap, JsonShape, RecordType, Registry};
+use schema::{BlockVariant, DatePrecision, Field, FieldMap, JsonShape, RecordType, Registry};
 use serde_json::{json, Map, Value};
 use std::fmt::Write as _;
 
@@ -63,7 +63,13 @@ fn field_to_openapi(field: &Field, registry: &Registry) -> Value {
             }
             Value::Object(obj)
         }
-        Field::Date { .. } => json!({ "type": "string", "format": "date" }),
+        Field::Date { precision, .. } => match precision {
+            DatePrecision::Day => json!({ "type": "string", "format": "date" }),
+            DatePrecision::Month => {
+                json!({ "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$" })
+            }
+            DatePrecision::Year => json!({ "type": "string", "pattern": "^\\d{4}$" }),
+        },
         Field::Datetime { .. } => json!({ "type": "string", "format": "date-time" }),
         Field::Email { .. } => json!({ "type": "string", "format": "email" }),
         Field::Url { .. } => json!({ "type": "string", "format": "uri" }),
@@ -1639,6 +1645,7 @@ pub fn generate_config_schema() -> Value {
             "searchable": { "type": "boolean" },
             "fallback": { "type": "string" },
             "not_before": { "type": "string" },
+            "precision": { "type": "string", "enum": ["day", "month", "year"] },
             "max_length": { "type": "integer", "minimum": 1 },
             "min": { "type": "number" },
             "max": { "type": "number" },

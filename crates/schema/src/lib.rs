@@ -723,6 +723,40 @@ pub struct RecordType {
     pub publish_on_approve: bool,
 }
 
+/// How much of a date a `date` field records.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatePrecision {
+    /// `YYYY-MM-DD`.
+    #[default]
+    Day,
+    /// `YYYY-MM`.
+    Month,
+    /// `YYYY`.
+    Year,
+}
+
+impl DatePrecision {
+    /// The form a value is written in.
+    #[must_use]
+    pub fn format(self) -> &'static str {
+        match self {
+            Self::Day => "YYYY-MM-DD",
+            Self::Month => "YYYY-MM",
+            Self::Year => "YYYY",
+        }
+    }
+
+    /// Serde passes a reference.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "signature required by serde"
+    )]
+    fn is_day(&self) -> bool {
+        *self == Self::Day
+    }
+}
+
 /// Editorial workflows a content type can opt into (ADR 0085).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -921,9 +955,12 @@ pub enum Field {
         /// Optional read-time fallback source field or pattern (ADR 0044).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<String>,
-        /// Optional default date (`YYYY-MM-DD`).
+        /// Optional default date, written to the field's precision.
         #[serde(default)]
         default: Option<String>,
+        /// How much of the date is recorded (ADR 0099).
+        #[serde(default, skip_serializing_if = "DatePrecision::is_day")]
+        precision: DatePrecision,
         /// Earlier field of the same kind whose value this one must not precede (ADR 0099).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         not_before: Option<String>,

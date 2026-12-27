@@ -3,8 +3,8 @@
 use crate::{
     label::{self, Part},
     validate::{validate_field, FieldError},
-    value::{normalise_datetime, rfc3339_from_unix},
-    Field, RecordType,
+    value::{is_valid_date, normalise_datetime, rfc3339_from_unix},
+    DatePrecision, Field, RecordType,
 };
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
@@ -270,9 +270,18 @@ pub fn values(
 
 fn convert(field: &Field, value: Value) -> Option<Value> {
     match (field, value) {
-        (Field::Date { .. }, Value::String(value)) if value.contains('T') => {
-            let datetime = normalise_datetime(&value)?;
-            Some(Value::String(datetime.split_once('T')?.0.to_string()))
+        (Field::Date { precision, .. }, Value::String(value))
+            if value.contains('T')
+                || (*precision != DatePrecision::Day && is_valid_date(&value)) =>
+        {
+            // Cut a date-time to its date, then the date to the field's precision.
+            let date = if value.contains('T') {
+                normalise_datetime(&value)?.split_once('T')?.0.to_string()
+            } else {
+                value
+            };
+            date.get(..precision.format().len())
+                .map(|date| Value::String(date.to_string()))
         }
         (Field::Datetime { .. }, Value::String(value)) => {
             normalise_datetime(&value).map(Value::String)

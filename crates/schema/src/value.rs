@@ -88,6 +88,17 @@ pub fn is_valid_date(input: &str) -> bool {
     Date::parse(input, &format).is_ok()
 }
 
+/// Returns whether `input` is a valid date written to `precision`.
+#[must_use]
+pub fn is_valid_date_to(input: &str, precision: crate::DatePrecision) -> bool {
+    let rest = match precision {
+        crate::DatePrecision::Day => "",
+        crate::DatePrecision::Month => "-01",
+        crate::DatePrecision::Year => "-01-01",
+    };
+    input.len() == precision.format().len() && is_valid_date(&format!("{input}{rest}"))
+}
+
 /// Returns whether `input` is a syntactically valid email address.
 #[must_use]
 pub fn is_valid_email(input: &str) -> bool {

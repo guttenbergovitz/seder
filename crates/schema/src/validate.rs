@@ -1,7 +1,7 @@
 //! Schema registry validation and runtime record/form payload validation.
 
 use crate::{
-    value::{is_valid_date, is_valid_email, is_valid_web_url, normalise_datetime, slugify},
+    value::{is_valid_date_to, is_valid_email, is_valid_web_url, normalise_datetime, slugify},
     BlockVariant, BlockVariants, Field, FieldMap, FieldOptions, Registry,
 };
 use serde::{Deserialize, Serialize};
@@ -548,14 +548,16 @@ fn validate_field_definition(
             }
             None
         }
-        Field::Date { default, .. } => {
+        Field::Date {
+            default, precision, ..
+        } => {
             if default
                 .as_deref()
-                .is_some_and(|default| !is_valid_date(default))
+                .is_some_and(|default| !is_valid_date_to(default, *precision))
             {
                 errors.push(FieldError {
                     path: path.to_string(),
-                    message: "date default must be a valid YYYY-MM-DD date".to_string(),
+                    message: format!("date default must be a valid {} date", precision.format()),
                 });
             }
             None
@@ -1054,6 +1056,11 @@ fn validate_order_rules(path: &str, fields: &FieldMap, errors: &mut Vec<FieldErr
             Some((earlier_index, _, earlier)) if earlier_index < index => {
                 if std::mem::discriminant(earlier) != std::mem::discriminant(field) {
                     Some("must name a field of the same kind")
+                } else if matches!(
+                    (earlier, field),
+                    (Field::Date { precision: a, .. }, Field::Date { precision: b, .. }) if a != b
+                ) {
+                    Some("must name a field of the same precision")
                 } else if field.is_localized() || earlier.is_localized() {
                     Some("cannot compare localised fields")
                 } else {
@@ -1080,23 +1087,27 @@ fn validate_order(
     errors: &mut Vec<FieldError>,
 ) {
     for (name, field) in fields {
-        let (earlier, instant): (_, fn(&str) -> Option<String>) = match field {
+        // A date has a precision; a date-time does not.
+        let (earlier, precision) = match field {
             Field::Date {
                 not_before: Some(earlier),
+                precision,
                 ..
-            } => (earlier, |text| {
-                is_valid_date(text).then(|| text.to_string())
-            }),
-            // Without the `Z`, the order of the normalised text is the order in time.
+            } => (earlier, Some(*precision)),
             Field::Datetime {
                 not_before: Some(earlier),
                 ..
-            } => (earlier, |text| {
-                normalise_datetime(text).map(|time| time.trim_end_matches('Z').to_string())
-            }),
+            } => (earlier, None),
             _ => continue,
         };
-        let read = |field: &str| object.get(field).and_then(Value::as_str).and_then(instant);
+        let read = |field: &str| {
+            let text = object.get(field)?.as_str()?;
+            match precision {
+                Some(precision) => is_valid_date_to(text, precision).then(|| text.to_string()),
+                // Without the `Z`, the order of the normalised text is the order in time.
+                None => normalise_datetime(text).map(|time| time.trim_end_matches('Z').to_string()),
+            }
+        };
         if let (Some(start), Some(end)) = (read(earlier), read(name)) {
             if end < start {
                 errors.push(FieldError {
@@ -1279,8 +1290,11 @@ pub(crate) fn validate_field(
                     });
                 }
             }
-            Field::Date { .. } => {
-                if !val.as_str().is_some_and(is_valid_date) {
+            Field::Date { precision, .. } => {
+                if !val
+                    .as_str()
+                    .is_some_and(|text| is_valid_date_to(text, *precision))
+                {
                     errors.push(FieldError {
                         path: path.to_string(),
                         message: "expected a valid YYYY-MM-DD date".to_string(),
@@ -1649,6 +1663,57 @@ collections:
             let errors = validate_registry(&registry).unwrap_err();
             assert!(
                 errors.iter().any(|e| e.path == "events.end.not_before"),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_date_is_written_to_the_precision_of_its_field() {
+        let registry = Registry::from_yaml(
+            r#"
+collections:
+  releases:
+    name: Releases
+    singular_name: Release
+    fields:
+      day: {type: date}
+      month: {type: date, precision: month, default: "2027-05"}
+      year: {type: date, precision: year}
+      until: {type: date, precision: year, not_before: year}
+"#,
+        )
+        .unwrap();
+        validate_registry(&registry).unwrap();
+        let check = |data| validate_record("releases", &data, &registry);
+        assert!(check(serde_json::json!({
+            "day": "2027-05-14", "month": "2027-12", "year": "2027", "until": "2027"
+        }))
+        .is_ok());
+        for (field, value) in [
+            ("day", "2027-05"),
+            ("month", "2027-13"),
+            ("month", "2027-05-14"),
+            ("year", "27"),
+            ("year", "2027-05"),
+        ] {
+            assert!(
+                check(serde_json::json!({ field: value })).is_err(),
+                "{field}={value}"
+            );
+        }
+        assert!(check(serde_json::json!({"year": "2028", "until": "2027"})).is_err());
+
+        for wrong in [
+            "month: {type: date, precision: month, default: \"2027-05-01\"}",
+            "month: {type: date, precision: month, not_before: day}",
+        ] {
+            let yaml = format!(
+                "collections:\n  a:\n    name: A\n    singular_name: A\n    fields:\n      \
+                 day: {{type: date}}\n      {wrong}\n"
+            );
+            assert!(
+                validate_registry(&Registry::from_yaml(&yaml).unwrap()).is_err(),
                 "{wrong}"
             );
         }
