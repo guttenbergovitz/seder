@@ -1,5 +1,10 @@
 //! Value parsing, normalisation and validation helpers for dates, datetimes, emails, URLs and slugs.
 
+use jiff::{
+    civil,
+    tz::{AmbiguousOffset, TimeZone},
+    Timestamp,
+};
 use time::{
     format_description::{self, well_known::Rfc3339},
     Date, OffsetDateTime, PrimitiveDateTime, UtcOffset,
@@ -97,6 +102,43 @@ pub fn is_valid_date_to(input: &str, precision: crate::DatePrecision) -> bool {
         crate::DatePrecision::Year => "-01-01",
     };
     input.len() == precision.format().len() && is_valid_date(&format!("{input}{rest}"))
+}
+
+/// Returns whether `name` is a time zone of the compiled-in database, such as `Europe/Warsaw`.
+#[must_use]
+pub fn is_time_zone(name: &str) -> bool {
+    TimeZone::get(name).is_ok()
+}
+
+/// Converts a `datetime-local` value in `zone` into a canonical UTC RFC 3339 string. A value
+/// with its own offset is taken as written. A time skipped by a clock change is refused, and a
+/// time that happens twice means the earlier instant.
+#[must_use]
+pub fn datetime_from_zone_input(input: &str, zone: &str) -> Option<String> {
+    if let Some(exact) = normalise_datetime(input) {
+        return Some(exact);
+    }
+    // The input format is checked as for UTC; the result then reads as a local time.
+    let local: civil::DateTime = datetime_from_input(input)?
+        .trim_end_matches('Z')
+        .parse()
+        .ok()?;
+    let instant = TimeZone::get(zone).ok()?.to_ambiguous_timestamp(local);
+    if matches!(instant.offset(), AmbiguousOffset::Gap { .. }) {
+        return None;
+    }
+    normalise_datetime(&instant.earlier().ok()?.to_string())
+}
+
+/// Converts an RFC 3339 timestamp into a `datetime-local` value in `zone`. Returns `None` when
+/// that local time would not read back as the same instant, as in the second pass through a
+/// repeated hour.
+#[must_use]
+pub fn datetime_to_zone_input(input: &str, zone: &str) -> Option<String> {
+    let canonical = normalise_datetime(input)?;
+    let instant: Timestamp = canonical.parse().ok()?;
+    let local = TimeZone::get(zone).ok()?.to_datetime(instant).to_string();
+    (datetime_from_zone_input(&local, zone)? == canonical).then_some(local)
 }
 
 /// Returns whether `input` is a syntactically valid email address.
@@ -209,6 +251,43 @@ pub fn datetime_from_input(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn datetime_values_follow_the_clock_changes_of_a_zone() {
+        let zone = "Europe/Warsaw";
+        let from = |local| datetime_from_zone_input(local, zone);
+        let to = |utc| datetime_to_zone_input(utc, zone);
+        // Winter is UTC+1, summer UTC+2.
+        assert_eq!(
+            from("2027-01-10T18:00").as_deref(),
+            Some("2027-01-10T17:00:00Z")
+        );
+        assert_eq!(
+            from("2027-07-10T18:00:00").as_deref(),
+            Some("2027-07-10T16:00:00Z")
+        );
+        assert_eq!(
+            to("2027-07-10T16:00:00Z").as_deref(),
+            Some("2027-07-10T18:00:00")
+        );
+        // 02:30 does not exist on 28 March and happens twice on 31 October 2027.
+        assert_eq!(from("2027-03-28T02:30"), None);
+        assert_eq!(
+            from("2027-10-31T02:30").as_deref(),
+            Some("2027-10-31T00:30:00Z")
+        );
+        assert_eq!(
+            to("2027-10-31T00:30:00Z").as_deref(),
+            Some("2027-10-31T02:30:00")
+        );
+        // The second 02:30 cannot be written as a local time; its offset form survives.
+        assert_eq!(to("2027-10-31T01:30:00Z"), None);
+        assert_eq!(
+            from("2027-10-31T01:30:00Z").as_deref(),
+            Some("2027-10-31T01:30:00Z")
+        );
+        assert!(is_time_zone(zone) && !is_time_zone("Europe/Atlantis"));
+    }
 
     #[test]
     fn datetime_values_convert_between_rfc3339_and_utc_form_controls() {

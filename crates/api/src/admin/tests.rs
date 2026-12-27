@@ -547,6 +547,41 @@ fn publishing_scalar_forms_parse_render_and_preserve_invalid_values() {
 }
 
 #[test]
+fn zoned_and_partial_dates_round_trip_through_the_editor() {
+    let registry = Registry::from_yaml(
+        "collections:\n  events:\n    name: Events\n    singular_name: Event\n    fields:\n      season: {type: date, precision: month}\n      year: {type: date, precision: year}\n      starts_at: {type: datetime, timezone: Europe/Warsaw}\n",
+    )
+    .unwrap();
+    let form = |starts_at: &str| {
+        HashMap::from([
+            ("season".to_string(), "2027-05".to_string()),
+            ("year".to_string(), "2027".to_string()),
+            ("starts_at".to_string(), starts_at.to_string()),
+        ])
+    };
+    let (data, errors) = record_data(&registry, "events", &form("2027-07-10T18:00"));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(data["starts_at"], "2027-07-10T16:00:00Z");
+
+    let page = render_editor(&registry, "events", Some(&data), None, "csrf", &[], "");
+    assert!(page.contains("type='month' id='season' name='season' value='2027-05'"));
+    assert!(page.contains("type='text' id='year' name='year' value='2027' inputmode='numeric'"));
+    assert!(page.contains("value='2027-07-10T18:00:00'"));
+    assert!(page.contains("(Europe/Warsaw)"));
+
+    // The second 02:30 of the night the clocks go back is shown with its offset, so that
+    // saving the form again does not move it an hour.
+    let (data, _) = record_data(&registry, "events", &form("2027-10-31T01:30:00Z"));
+    let page = render_editor(&registry, "events", Some(&data), None, "csrf", &[], "");
+    assert!(
+        page.contains("type='text' id='starts_at' name='starts_at' value='2027-10-31T01:30:00Z'")
+    );
+
+    let (_, errors) = record_data(&registry, "events", &form("2027-03-28T02:30"));
+    assert_eq!(errors.len(), 1, "a skipped local time is refused");
+}
+
+#[test]
 fn relation_forms_preserve_order_duplicates_and_optional_shapes() {
     let registry = Registry::from_yaml(
         r#"

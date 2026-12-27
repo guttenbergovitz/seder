@@ -1646,6 +1646,7 @@ pub fn generate_config_schema() -> Value {
             "fallback": { "type": "string" },
             "not_before": { "type": "string" },
             "precision": { "type": "string", "enum": ["day", "month", "year"] },
+            "timezone": { "type": "string" },
             "max_length": { "type": "integer", "minimum": 1 },
             "min": { "type": "number" },
             "max": { "type": "number" },

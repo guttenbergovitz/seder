@@ -8,7 +8,7 @@ use super::{
 use application::{Publication, PublicationStatus};
 use schema::{
     validate::{MAX_COLLECTION_ITEMS, MAX_SELECT_ITEMS},
-    value::{datetime_to_input, is_valid_date_to},
+    value::{datetime_to_input, datetime_to_zone_input, is_valid_date_to},
     BlockVariant, BlockVariants, DatePrecision, Field, FieldMap,
 };
 use serde_json::Value;
@@ -334,9 +334,14 @@ pub(super) fn render_scalar_input(
             .as_str()
             .map_or_else(|| value.to_string(), str::to_string)
     });
-    let datetime = matches!(field, Field::Datetime { .. })
-        .then(|| datetime_to_input(&text))
-        .flatten();
+    let datetime = match field {
+        Field::Datetime {
+            timezone: Some(zone),
+            ..
+        } => datetime_to_zone_input(&text, zone),
+        Field::Datetime { .. } => datetime_to_input(&text),
+        _ => None,
+    };
     let text = datetime.as_deref().unwrap_or(&text);
     // Native controls silently clear invalid values and datetimes finer than milliseconds.
     let input_type = match field {
@@ -938,10 +943,12 @@ pub(super) fn render_field_with_fallback(
     } else {
         ""
     };
-    let timezone = if matches!(field, Field::Datetime { .. }) {
-        " <small class='field-note'>(UTC)</small>"
-    } else {
-        ""
+    let timezone = match field {
+        Field::Datetime { timezone, .. } => format!(
+            " <small class='field-note'>({})</small>",
+            escape_html(timezone.as_deref().unwrap_or("UTC"))
+        ),
+        _ => String::new(),
     };
     page.push_str(&labelled_field(
         &input_name,

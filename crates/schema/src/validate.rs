@@ -1,7 +1,10 @@
 //! Schema registry validation and runtime record/form payload validation.
 
 use crate::{
-    value::{is_valid_date_to, is_valid_email, is_valid_web_url, normalise_datetime, slugify},
+    value::{
+        is_time_zone, is_valid_date_to, is_valid_email, is_valid_web_url, normalise_datetime,
+        slugify,
+    },
     BlockVariant, BlockVariants, Field, FieldMap, FieldOptions, Registry,
 };
 use serde::{Deserialize, Serialize};
@@ -562,7 +565,15 @@ fn validate_field_definition(
             }
             None
         }
-        Field::Datetime { default, .. } => {
+        Field::Datetime {
+            default, timezone, ..
+        } => {
+            if let Some(zone) = timezone.as_deref().filter(|zone| !is_time_zone(zone)) {
+                errors.push(FieldError {
+                    path: format!("{path}.timezone"),
+                    message: format!("unknown time zone '{zone}'"),
+                });
+            }
             if default
                 .as_deref()
                 .is_some_and(|default| normalise_datetime(default).is_none())

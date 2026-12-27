@@ -1,7 +1,7 @@
 use super::{editable_type, seo};
 use schema::{
-    value::datetime_from_input, BlockVariant, BlockVariants, Field, FieldMap, Registry,
-    MEDIA_FILE_FIELDS, MEDIA_TYPE,
+    value::{datetime_from_input, datetime_from_zone_input},
+    BlockVariant, BlockVariants, Field, FieldMap, Registry, MEDIA_FILE_FIELDS, MEDIA_TYPE,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -314,13 +314,23 @@ pub(super) fn parse_field_input(
         Field::Slug { .. } | Field::Date { .. } | Field::Email { .. } | Field::Url { .. } => {
             (!value.is_empty()).then(|| Value::String(value.to_string()))
         }
-        Field::Datetime { .. } => {
+        Field::Datetime { timezone, .. } => {
+            let datetime = match timezone {
+                Some(zone) => datetime_from_zone_input(value, zone),
+                None => datetime_from_input(value),
+            };
             if value.is_empty() {
                 None
-            } else if let Some(datetime) = datetime_from_input(value) {
+            } else if let Some(datetime) = datetime {
                 Some(Value::String(datetime))
             } else {
-                errors.push(format!("{name}: expected a valid UTC date and time"));
+                errors.push(match timezone {
+                    Some(zone) => format!(
+                        "{name}: expected a date and time that exists in {zone}; a clock \
+                         change skips some"
+                    ),
+                    None => format!("{name}: expected a valid UTC date and time"),
+                });
                 Some(Value::String(value.to_string()))
             }
         }

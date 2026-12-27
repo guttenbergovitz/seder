@@ -982,6 +982,10 @@ pub enum Field {
         /// Optional default RFC 3339 timestamp.
         #[serde(default)]
         default: Option<String>,
+        /// Time zone the editor reads and writes, such as `Europe/Warsaw`; values stay UTC
+        /// (ADR 0099).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
         /// Earlier field of the same kind whose value this one must not precede (ADR 0099).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         not_before: Option<String>,

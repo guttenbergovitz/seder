@@ -198,7 +198,17 @@ The same option works between two `datetime` fields.
 An instant in time, in UTC.
 
 Stored as an RFC 3339 string, for example `2026-12-16T14:30:00Z`. The editor uses UTC
-controls.
+controls unless the field sets `timezone`:
+
+```yaml
+starts_at: { type: datetime, timezone: Europe/Warsaw }
+```
+
+The editor then shows and accepts local time in that zone, including summer time, and the
+value is still stored and served in UTC. A time that a clock change skips is refused. A time
+that happens twice means the earlier one; an editor who needs the later one can enter it with
+an offset, such as `2027-10-31T01:30:00Z`. The zone rules are compiled into Seder, so they
+change only with an upgrade. Record lists, publication schedules and the APIs keep UTC.
 
 ## Choices
 
