@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.60.1] - 2026-12-27
+
 ### Changed
 - **Start-up no longer waits for the search index (`seder-ara.6`, ADR 0101):** the server
   listens first and rebuilds the index in the background.
