@@ -107,6 +107,20 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.59.0
+
+Minor release with no configuration or database changes. Existing content types and content
+work as before; no action is needed.
+
+- **Dates for events:** content types can now use range predicates, `not_before`, date
+  `precision` and a `timezone` on date-time fields, see
+  [Field types](@/developer-guide/field-types.md#date). Adding `not_before` or changing
+  `precision` is checked against stored records at start, and is refused while one breaks it.
+- **Rolling back:** an older release does not know these schema options and refuses a
+  `contenttypes.yaml` that uses them. Remove them before you go back.
+- **New downloads:** releases now also carry a Linux ARM64 archive and publish a container
+  image to `ghcr.io/guttenbergovitz/seder`.
+
 ## Upgrading to 0.58.0
 
 Minor release with no configuration, schema or database changes. Editors can now replace the

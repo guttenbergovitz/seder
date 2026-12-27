@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-27
+
 ### Added
 - **Range predicates (`seder-67i.1`, ADR 0099):** `gt`, `gte`, `lt` and `lte` in REST, and
   `GREATER_THAN`, `GREATER_OR_EQUAL`, `LESS_THAN` and `LESS_OR_EQUAL` in GraphQL, for `date`,
@@ -17,7 +19,7 @@ to the product contract.
 - **Time zones (`seder-67i.4`, ADR 0099):** `timezone` on a `datetime` field lets editors read
   and write local time, including summer time; values stay UTC.
 - **Container image and Linux ARM64 (`seder-72l`):** releases publish a multi-architecture
-  image to `ghcr.io/guttenbergovitz/seder` and an `aarch64-unknown-linux-gnu` archive, starting with the next release.
+  image to `ghcr.io/guttenbergovitz/seder` and an `aarch64-unknown-linux-gnu` archive.
 
 ### Fixed
 - The deployment guide gave the wrong default media directory for the container image; it is

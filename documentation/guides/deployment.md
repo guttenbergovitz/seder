@@ -36,7 +36,7 @@ Open `http://127.0.0.1:3000/admin` to sign in, create API bearer tokens under
 
 ## Docker
 
-Releases after 0.58.0 publish an x86_64 and ARM64 image. Pull it, or build the
+Each release from 0.59.0 publishes an x86_64 and ARM64 image. Pull it, or build the
 image from the repository root:
 
 ```sh
