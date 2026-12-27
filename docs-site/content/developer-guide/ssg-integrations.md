@@ -100,6 +100,16 @@ seder pull \
 Use `--dry-run --json` in pull requests or pre-build gates to inspect how many
 records will be fetched, kept unchanged, or removed without writing to disk.
 
+## Dates and events in front matter
+
+In both targets, the front matter `date` is when the record was created, not a date of your
+content. Your own `date` and `datetime` fields arrive as text under `extra` (Zola) or `params`
+(Hugo): `"2027-05-14"`, `"2027-05"` or `"2027"` according to the field's precision, and
+date-times in UTC, whatever `timezone` the editor uses. Convert to local time in the template.
+
+`seder pull` does not filter by date. Select upcoming events in the template, or query the API
+with [range predicates](@/developer-guide/rest-api.md#predicates).
+
 ## Incremental CI/CD workflow (GitHub Actions)
 
 Cache `--state` and `./content` between CI runs so every webhook-triggered rebuild

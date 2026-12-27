@@ -1039,6 +1039,28 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn partial_dates_stay_text_in_hugo_and_zola_front_matter() {
+        let item: ManifestItem =
+            serde_json::from_str(r#"{"id":"a","type":"events","revision":1,"content_hash":"h"}"#)
+                .unwrap();
+        let fields = serde_json::json!({"year": "2027", "season": "2027-05"});
+        let fields = fields.as_object().unwrap();
+        let hugo = render_hugo_page(&item, "T", None, None, fields, None, "").unwrap();
+        let params: serde_json::Value = serde_saphyr::from_str(
+            hugo.trim_start_matches("---\n")
+                .split("---")
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(params["params"]["year"], "2027", "{hugo}");
+        assert_eq!(params["params"]["season"], "2027-05", "{hugo}");
+        let zola = render_zola_page(&item, "T", None, None, fields, None, "");
+        assert!(zola.contains("year = \"2027\""), "{zola}");
+        assert!(zola.contains("season = \"2027-05\""), "{zola}");
+    }
+
+    #[test]
     fn url_validation_allows_https_and_loopback_http_only() {
         assert!(validate_base_url("https://cms.example.org/").is_ok());
         assert!(validate_base_url("http://127.0.0.1:3000").is_ok());
