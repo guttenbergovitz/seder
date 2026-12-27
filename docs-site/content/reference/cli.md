@@ -280,7 +280,7 @@ command needs access to the server's database and environment.
 
 ## `seder --version`
 
-Prints `seder` followed by the version, for example `seder 0.59.0`.
+Prints `seder` followed by the version, for example `seder 0.60.0`.
 
 ## Exit status
 

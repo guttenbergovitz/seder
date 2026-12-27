@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-27
+
 ### Added
 - **Totals in content lists (`seder-ary`, ADR 0100):** `?total=true` adds `meta.total` in REST,
   and `listDocumentsPage` has a `total` field in GraphQL. It is counted only when asked for.

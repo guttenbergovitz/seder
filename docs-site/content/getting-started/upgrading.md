@@ -107,6 +107,14 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.60.0
+
+Minor release with no configuration, schema or database changes; no action is needed.
+
+- **Totals in content lists:** `?total=true` adds `meta.total` to a REST list, and GraphQL
+  `listDocumentsPage` has a `total` field, see
+  [REST API](@/developer-guide/rest-api.md). Responses are unchanged unless you ask for it.
+
 ## Upgrading to 0.59.0
 
 Minor release with no configuration or database changes. Existing content types and content
