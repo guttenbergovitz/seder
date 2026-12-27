@@ -110,6 +110,10 @@ fn published_filter(
         let locale = bind(&mut args, locale.clone());
         let _ = write!(sql, " AND r.locale = {locale}");
     }
+    if let Some(base_id) = &select.base_id {
+        let base_id = bind(&mut args, base_id.clone());
+        let _ = write!(sql, " AND r.base_id = {base_id}");
+    }
     if let Some((target_type, target_id)) = &select.references_to {
         let target_type = bind(&mut args, target_type.clone());
         let target_id = bind(&mut args, target_id.clone());

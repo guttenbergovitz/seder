@@ -534,7 +534,7 @@ impl QueryRoot {
         Ok(resolved.map(Document::from))
     }
 
-    // ponytail: locale fallback query - finds translation or base
+    /// The published translation linked to `baseId` in `locale`, or else the base record.
     async fn get_localized_document(
         &self,
         ctx: &Context<'_>,
@@ -552,21 +552,11 @@ impl QueryRoot {
             None => return Ok(None),
         };
 
-        // Search for translation
-        let records = service
-            .public_records(&record_type)
+        let record = service
+            .linked_translation(&record_type, &base_id, &locale)
             .await
-            .map(|list| {
-                list.into_iter()
-                    .map(|r| service.public_record_view(r))
-                    .collect::<Vec<_>>()
-            })
-            .map_err(map_app_error)?;
-        let record = records
-            .into_iter()
-            .find(|record| {
-                record.base_id.as_ref() == Some(&base_id) && record.locale.as_ref() == Some(&locale)
-            })
+            .map_err(map_app_error)?
+            .map(|found| service.public_record_view(found))
             .or(base);
         match record {
             Some(record) => {

@@ -1881,9 +1881,9 @@ collections:
     assert!(!by_slug.record.data.to_string().contains(SECRET), "by slug");
 
     // Listing.
-    let listed = service.public_records("articles").await.unwrap();
-    for record in listed {
-        let record = service.public_record_view(record);
+    let listed = service.all_published("articles").await.unwrap();
+    for resolved in listed {
+        let record = service.public_record_view(resolved.record);
         assert!(!record.data.to_string().contains(SECRET), "list");
     }
 

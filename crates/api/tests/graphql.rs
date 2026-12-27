@@ -1536,6 +1536,51 @@ async fn test_graphql_filter_and_sort() {
 }
 
 #[tokio::test]
+async fn localized_document_is_found_past_the_first_page_of_a_type() {
+    let schema = create_test_schema().await;
+    let create = |args: String| {
+        let schema = &schema;
+        async move {
+            let mutation = format!(
+                r#"mutation {{ createDocument(publish: true, type: "articles", {args}) {{ id }} }}"#
+            );
+            let response = schema.execute(Request::new(mutation)).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            response.data.into_json().unwrap()["createDocument"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    // Ids follow creation order or are random; sixty bases, each translated, leave no
+    // arrangement in which every translation is among the first fifty records.
+    let mut bases = Vec::new();
+    for n in 0..60 {
+        bases.push(create(format!(r#"data: {{title: "Base {n}"}}"#)).await);
+    }
+    for (n, base) in bases.iter().enumerate() {
+        create(format!(
+            r#"data: {{title: "PL {n}"}}, locale: "pl", baseId: "{base}""#
+        ))
+        .await;
+    }
+    for (n, base) in bases.iter().enumerate() {
+        let query =
+            format!(r#"{{ getLocalizedDocument(baseId: "{base}", locale: "pl") {{ data }} }}"#);
+        let data = schema
+            .execute(Request::new(query))
+            .await
+            .data
+            .into_json()
+            .unwrap();
+        assert_eq!(
+            data["getLocalizedDocument"]["data"]["title"],
+            format!("PL {n}")
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_graphql_localization() {
     let schema = create_test_schema().await;
 

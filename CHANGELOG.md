@@ -6,6 +6,11 @@ to the product contract.
 
 ## [Unreleased]
 
+### Fixed
+- **GraphQL `getLocalizedDocument` (`seder-ara.1`):** a linked translation is now found however
+  many records the type has. It was looked for among the first 50 published records, and the
+  base record was returned past that.
+
 ## [0.60.0] - 2026-12-27
 
 ### Added

@@ -66,6 +66,10 @@ fn published_filter(
         sql.push_str(" AND r.locale = ?");
         args.push(Sql::Text(locale.clone()));
     }
+    if let Some(base_id) = &select.base_id {
+        sql.push_str(" AND r.base_id = ?");
+        args.push(Sql::Text(base_id.clone()));
+    }
     if let Some((target_type, target_id)) = &select.references_to {
         sql.push_str(
             " AND EXISTS (SELECT 1 FROM record_revision_references ref

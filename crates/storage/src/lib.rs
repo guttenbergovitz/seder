@@ -87,6 +87,8 @@ pub struct PublishedSelect {
     pub ranges: Vec<(String, Comparison, Value)>,
     /// Locale the record must have, compared with the record's locale column.
     pub locale: Option<String>,
+    /// The record this one must be a linked translation of.
+    pub base_id: Option<String>,
     /// `(target type, target id)`: the published revision must hold a relation to it.
     pub references_to: Option<(String, String)>,
     /// Optional sort field and direction applied before paging.
