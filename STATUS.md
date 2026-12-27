@@ -1,8 +1,8 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-26
+**Last assessed:** 2026-12-27
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.58.0
+**Release:** 0.59.0
 
 ## Verified implementation
 
@@ -140,11 +140,11 @@ component catalogue (`/design-system`).
   invalidation, plus the zero-dependency strict TypeScript Astro 5+ Content
   Layer loader (`integrations/astro/`).
 
-## Verification baseline (`v0.58.0`)
+## Verification baseline (`v0.59.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (618 passing tests across the workspace, 53 ignored
+  `cargo test --workspace --locked` (623 passing tests across the workspace, 53 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 37 pages,
   0 orphans). Verified locally on macOS, including the Chromium Playwright suite. The
   PostgreSQL tests (48 `storage` + 1 `application` pushdown + 1 `api` `seder verify --json`),
