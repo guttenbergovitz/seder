@@ -924,6 +924,9 @@ pub enum Field {
         /// Optional default date (`YYYY-MM-DD`).
         #[serde(default)]
         default: Option<String>,
+        /// Earlier field of the same kind whose value this one must not precede (ADR 0099).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_before: Option<String>,
     },
     /// RFC 3339 date-time normalised to UTC.
     Datetime {
@@ -942,6 +945,9 @@ pub enum Field {
         /// Optional default RFC 3339 timestamp.
         #[serde(default)]
         default: Option<String>,
+        /// Earlier field of the same kind whose value this one must not precede (ADR 0099).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_before: Option<String>,
     },
     /// Syntactically validated email address field.
     Email {

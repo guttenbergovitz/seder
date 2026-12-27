@@ -1638,6 +1638,7 @@ pub fn generate_config_schema() -> Value {
             "localized": { "type": "boolean" },
             "searchable": { "type": "boolean" },
             "fallback": { "type": "string" },
+            "not_before": { "type": "string" },
             "max_length": { "type": "integer", "minimum": 1 },
             "min": { "type": "number" },
             "max": { "type": "number" },

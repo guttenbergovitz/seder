@@ -10,6 +10,8 @@ to the product contract.
 - **Range predicates (`seder-67i.1`, ADR 0099):** `gt`, `gte`, `lt` and `lte` in REST, and
   `GREATER_THAN`, `GREATER_OR_EQUAL`, `LESS_THAN` and `LESS_OR_EQUAL` in GraphQL, for `date`,
   `datetime`, `integer` and `number` fields.
+- **`not_before` (`seder-67i.2`, ADR 0099):** a `date` or `datetime` field can name an earlier
+  field that it must not precede, such as an end and its start.
 - **Container image and Linux ARM64 (`seder-72l`):** releases publish a multi-architecture
   image to `ghcr.io/guttenbergovitz/seder` and an `aarch64-unknown-linux-gnu` archive, starting with the next release.
 

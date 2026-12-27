@@ -165,6 +165,17 @@ A calendar date.
 
 Stored as a string in `YYYY-MM-DD` form. The default must be a valid date in that form.
 
+For a period, use two fields and name the start on the end. `not_before` refuses an end before
+its start; either may be left empty.
+
+```yaml
+starts_on: { type: date, required: true }
+ends_on: { type: date, not_before: starts_on }
+```
+
+The named field must be declared earlier, be of the same type and neither may be localised.
+The same option works between two `datetime` fields.
+
 ### `datetime`
 
 An instant in time, in UTC.
