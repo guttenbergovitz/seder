@@ -53,12 +53,16 @@ Option A, with the SQLite scan removed.
 
 ## Consequences
 
-- Start-up no longer depends on the number of records.
+- Start-up no longer waits for the rebuild. Measured after the change on SQLite:
+  ready after 0.5 s with 10,000 records and 2.6 s with 50,000, the index rebuilt
+  3 s and 23 s later. Start-up still grows a little with the data, from other
+  checks and from the look for rows under a foreign `rowid` (about 0.25 s at
+  50,000).
 - While the rebuild runs, search answers from what the index holds. After an
   ordinary restart that is the whole index; after an upgrade that recreates it,
   results are incomplete until the rebuild ends.
 - A failed rebuild is logged, as today.
 - PostgreSQL still rewrites every row on each start, now while serving. Option B
   stays open if that load matters.
-- Deleting every row of one record, as trashing does, still scans the SQLite
-  index.
+- A delete that does not name record, scope and locale together, as trashing
+  and unpublishing do, still scans the SQLite index.

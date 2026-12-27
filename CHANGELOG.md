@@ -6,6 +6,15 @@ to the product contract.
 
 ## [Unreleased]
 
+### Changed
+- **Start-up no longer waits for the search index (`seder-ara.6`, ADR 0101):** the server
+  listens first and rebuilds the index in the background.
+
+### Fixed
+- **SQLite search indexing (`seder-ara.6`):** saving, publishing and rebuilding no longer scan
+  the whole index for each row. The index is recreated once on upgrade, so search results are
+  incomplete until that rebuild ends.
+
 ## [0.60.0] - 2026-12-27
 
 ### Added

@@ -10,6 +10,17 @@ use super::{
 use crate::StorageResult;
 use async_trait::async_trait;
 
+/// The `rowid`s of the search rows of every record.
+fn search_rowids(conn: &rusqlite::Connection) -> rusqlite::Result<HashMap<String, Vec<i64>>> {
+    let mut statement = conn.prepare("SELECT record_id, rowid FROM records_fts")?;
+    let mut rows = statement.query([])?;
+    let mut found: HashMap<String, Vec<i64>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        found.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    Ok(found)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "transactional SQLite migration, bundle import and verify snapshot routines run in a single transaction"
@@ -263,6 +274,7 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                 Vec<SlugClaim>,
                 Vec<SlugClaim>,
             )> = Vec::new();
+            let mut search_rows: Option<HashMap<String, Vec<i64>>> = None;
             for rewrite in &rewrites {
                 let written = match rewrite {
                     MigrationRewrite::TypeCount {
@@ -354,17 +366,33 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                         ok
                     }
                     MigrationRewrite::ReplaceSearch { record_id, entries } => {
-                        transaction.execute(
-                            "DELETE FROM records_fts WHERE record_id = ?1",
-                            params![record_id],
-                        )?;
+                        // One pass over the index finds every record's rows; a scan per
+                        // record would be quadratic (ADR 0101).
+                        if search_rows.is_none() {
+                            search_rows = Some(search_rowids(&transaction)?);
+                        }
+                        for rowid in search_rows
+                            .as_mut()
+                            .and_then(|rows| rows.remove(record_id))
+                            .unwrap_or_default()
+                        {
+                            transaction.execute(
+                                "DELETE FROM records_fts WHERE rowid = ?1",
+                                params![rowid],
+                            )?;
+                        }
                         for entry in entries {
                             let title_folded = crate::fold_search_text(&entry.title);
                             let body_folded = crate::fold_search_text(&entry.body);
                             transaction.execute(
-                                "INSERT INTO records_fts (record_id, record_type, scope, locale, title, body, title_folded, body_folded)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                "INSERT INTO records_fts (rowid, record_id, record_type, scope, locale, title, body, title_folded, body_folded)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                                 params![
+                                    super::search::search_rowid(
+                                        &entry.record_id,
+                                        entry.scope.as_str(),
+                                        &entry.locale,
+                                    ),
                                     &entry.record_id,
                                     &entry.record_type,
                                     entry.scope.as_str(),

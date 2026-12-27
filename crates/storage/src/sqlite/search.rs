@@ -5,6 +5,34 @@ use crate::StorageResult;
 use async_trait::async_trait;
 use std::fmt::Write as _;
 
+/// The `rowid` of one search row (ADR 0101). `records_fts` can find a row quickly only by
+/// `rowid`, so it is derived from the row's key: 64-bit FNV-1a, which is stable across releases.
+pub(super) fn search_rowid(record_id: &str, scope: &str, locale: &str) -> i64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in [record_id, scope, locale]
+        .iter()
+        .flat_map(|part| part.bytes().chain([0]))
+    {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash >> 1).cast_signed()
+}
+
+/// Whether `records_fts` holds a row under any other `rowid`: written before ADR 0101, or by
+/// an older release after a rollback. Such a table is recreated and rebuilt.
+pub(super) fn has_foreign_search_rows(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare("SELECT rowid, record_id, scope, locale FROM records_fts")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let (record_id, scope, locale): (String, String, String) =
+            (row.get(1)?, row.get(2)?, row.get(3)?);
+        if row.get::<_, i64>(0)? != search_rowid(&record_id, &scope, &locale) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[async_trait]
 impl crate::SearchRepository for SqliteRepository {
     async fn upsert_search_document(
@@ -29,15 +57,14 @@ impl crate::SearchRepository for SqliteRepository {
             let mut conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let rowid = search_rowid(&id, &scope, &locale);
             let tx = conn.transaction()?;
+            tx.execute("DELETE FROM records_fts WHERE rowid = ?1", params![rowid])?;
             tx.execute(
-                "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2 AND locale = ?3",
-                params![&id, &scope, &locale],
-            )?;
-            tx.execute(
-                "INSERT INTO records_fts (record_id, record_type, scope, locale, title, body, title_folded, body_folded)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO records_fts (rowid, record_id, record_type, scope, locale, title, body, title_folded, body_folded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
+                    rowid,
                     &id,
                     &record_type,
                     &scope,
@@ -72,8 +99,8 @@ impl crate::SearchRepository for SqliteRepository {
             match (scope, locale) {
                 (Some(scope), Some(locale)) => {
                     conn.execute(
-                        "DELETE FROM records_fts WHERE record_id = ?1 AND scope = ?2 AND locale = ?3",
-                        params![&id, &scope, &locale],
+                        "DELETE FROM records_fts WHERE rowid = ?1",
+                        params![search_rowid(&id, &scope, &locale)],
                     )?;
                 }
                 (Some(scope), None) => {
@@ -94,8 +121,8 @@ impl crate::SearchRepository for SqliteRepository {
             }
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         })
-        .await
-        ?.map_err(Into::into)
+        .await?
+        .map_err(Into::into)
     }
 
     async fn search_documents(

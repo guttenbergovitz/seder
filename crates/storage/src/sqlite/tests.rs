@@ -1738,4 +1738,48 @@ mod restore_tests {
         assert_eq!(trashed[0].record.id, rec.id);
         assert!(repo.purge_trashed(&rec.id).await.unwrap());
     }
+
+    /// ADR 0101: a row is replaced by its derived `rowid`, and an index holding any other
+    /// `rowid` (written by an older release) is recreated on open.
+    #[tokio::test]
+    async fn search_rows_are_keyed_by_rowid_and_a_foreign_index_is_recreated() {
+        use crate::sqlite::SqliteRepository;
+        use crate::{SearchRepository, SearchScope};
+        let path = std::env::temp_dir().join(format!(
+            "seder-search-rowid-{}.db",
+            SqliteRepository::generate_id().unwrap()
+        ));
+        let path = path.to_str().unwrap();
+        let repo = SqliteRepository::connect(path).await.unwrap();
+        for title in ["First", "Second"] {
+            repo.upsert_search_document("a", "articles", SearchScope::Draft, "en", title, "")
+                .await
+                .unwrap();
+        }
+        let rows = repo.list_search_index_entries().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Second");
+        drop(repo);
+
+        // Reopening keeps rows written this way.
+        let repo = SqliteRepository::connect(path).await.unwrap();
+        assert_eq!(repo.list_search_index_entries().await.unwrap().len(), 1);
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO records_fts (record_id, record_type, scope, locale, title, body, title_folded, body_folded)
+                 VALUES ('b', 'articles', 'draft', 'en', 'Old', '', 'old', '')",
+                [],
+            )
+            .unwrap();
+        drop(repo);
+
+        let repo = SqliteRepository::connect(path).await.unwrap();
+        assert!(repo.list_search_index_entries().await.unwrap().is_empty());
+        drop(repo);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
 }

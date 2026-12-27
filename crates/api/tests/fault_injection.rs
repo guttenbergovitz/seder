@@ -40,6 +40,8 @@ struct FaultSwitches {
     fail_publish_record: AtomicBool,
     fail_apply_content_bundle: AtomicBool,
     fail_apply_migration: AtomicBool,
+    /// Writes one search row in the middle of the next rebuild, as a concurrent save would.
+    write_search_row_during_scan: AtomicBool,
     read_calls: AtomicUsize,
 }
 
@@ -342,6 +344,22 @@ impl ContentRepository for FaultyRepository {
         after: &str,
         limit: usize,
     ) -> StorageResult<Vec<Record>> {
+        if self
+            .switches
+            .write_search_row_during_scan
+            .swap(false, Ordering::SeqCst)
+        {
+            self.inner
+                .upsert_search_document(
+                    "written-meanwhile",
+                    record_type,
+                    SearchScope::Draft,
+                    "en",
+                    "Meanwhile",
+                    "",
+                )
+                .await?;
+        }
         self.inner
             .list_after(record_type, published, after, limit)
             .await
@@ -1889,5 +1907,32 @@ collections:
         total_reads <= 6,
         "100 localized records + media batch must issue O(1) storage read calls, got {total_reads}"
     );
+    Ok(())
+}
+
+/// ADR 0101: the rebuild runs while the server answers requests, so it prunes only rows that
+/// existed when it started, never one written while it was reading.
+#[tokio::test]
+async fn reindex_keeps_a_search_row_written_while_it_runs() -> Res {
+    let registry = Arc::new(Registry::from_yaml(test_schema_yaml())?);
+    let inner: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await?);
+    inner
+        .upsert_search_document("gone", "articles", SearchScope::Draft, "en", "Orphan", "")
+        .await?;
+    let (faulty, switches) = FaultyRepository::new(Arc::clone(&inner));
+    let service = ContentService::new(registry, faulty as Arc<dyn Repository>);
+
+    switches
+        .write_search_row_during_scan
+        .store(true, Ordering::SeqCst);
+    service.reindex_search().await?;
+
+    let ids: Vec<String> = inner
+        .list_search_index_entries()
+        .await?
+        .into_iter()
+        .map(|entry| entry.record_id)
+        .collect();
+    assert_eq!(ids, ["written-meanwhile"]);
     Ok(())
 }
