@@ -451,6 +451,7 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                             { "name": "references_id", "in": "query", "schema": { "type": "string" } },
                             { "name": "filter", "in": "query", "schema": { "type": "string" } },
                             { "name": "predicates", "in": "query", "schema": { "type": "string" } },
+                            { "name": "total", "in": "query", "schema": { "type": "boolean", "default": false }, "description": "Also report meta.total, the number of matches." },
                             expand_param,
                         ],
                         "responses": {
@@ -477,7 +478,8 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                                                         "limit": { "type": "integer" },
                                                         "offset": { "type": "integer" },
                                                         "count": { "type": "integer" },
-                                                        "has_next": { "type": "boolean" }
+                                                        "has_next": { "type": "boolean" },
+                                                        "total": { "type": "integer" }
                                                     },
                                                     "required": ["limit", "offset", "count", "has_next"]
                                                 }
@@ -1345,7 +1347,7 @@ pub fn generate_typescript(registry: &Registry) -> String {
          }\n\n\
          export interface SederListResponse<TRecord> {\n\
          \x20\x20readonly items: readonly TRecord[];\n\
-         \x20\x20readonly meta: { readonly limit: number; readonly offset: number; readonly count: number; readonly has_next?: boolean };\n\
+         \x20\x20readonly meta: { readonly limit: number; readonly offset: number; readonly count: number; readonly has_next?: boolean; readonly total?: number };\n\
          }\n\n",
     );
 

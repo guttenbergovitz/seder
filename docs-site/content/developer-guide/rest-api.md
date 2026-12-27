@@ -108,6 +108,7 @@ Returns published records of one type. Drafts are never listed here.
 | `references_id` | unset | Only records that reference this record ID. |
 | `locale` | default locale | Locale to read. |
 | `expand` | unset | Relations to include, described in [Expansion](#expansion). |
+| `total` | `false` | `true` adds `meta.total`, the number of matches, described below. |
 
 ```sh
 curl "http://127.0.0.1:3000/api/v1/content/articles?limit=5&sort=-rank&filter=%7B%22featured%22%3Atrue%7D"
@@ -124,6 +125,16 @@ The response contains the items and a `meta` object:
 
 `count` is the number of items in this page, not the total. `has_next` is `true` when
 another page exists; page through a list with `offset`, and stop when it is `false`.
+
+To show a page count, or "37 events in May", add `total=true`. `meta.total` is then the number
+of records that match the filters and predicates, whatever `limit` and `offset`; with
+`draft=true`, the records you may read. Counting reads every match, so ask only when you show
+it. The page and the total are read separately, so a publication in between can make them
+differ for that one response.
+
+```sh
+curl "http://127.0.0.1:3000/api/v1/content/events?limit=10&total=true"
+```
 
 When more than one page exists (or `offset > 0`), paginated list endpoints
 (`GET /api/v1/content/{type}`, `GET /api/v1/search`, and `GET /api/v1/audit`) also

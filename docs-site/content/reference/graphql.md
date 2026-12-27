@@ -196,7 +196,8 @@ A request for an unknown field fails validation before any resolver runs.
 
 GraphQL introspection is available, and `seder codegen graphql --out ./schema.graphql`
 exports the deterministic GraphQL SDL offline for `graphql-codegen` and CI diffing.
-Use `listDocumentsPage` and `searchDocumentsPage` to receive `{ items, hasNext }`, and
-branch on `error.extensions.code` (`BAD_USER_INPUT`, `UNAUTHENTICATED`, `FORBIDDEN`,
+Use `listDocumentsPage` and `searchDocumentsPage` to receive `{ items, hasNext }`.
+`listDocumentsPage` also has `total`, the number of records that match the options whatever
+`limit` and `offset`; it is counted only when the query selects it. Branch on `error.extensions.code` (`BAD_USER_INPUT`, `UNAUTHENTICATED`, `FORBIDDEN`,
 `NOT_FOUND`, `CONFLICT`, `INTERNAL_SERVER_ERROR`). See the
 [CLI reference](@/reference/cli.md#seder-codegen).

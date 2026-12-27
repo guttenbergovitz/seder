@@ -380,6 +380,13 @@ pub trait ContentRepository: Send + Sync {
         offset: usize,
     ) -> StorageResult<Vec<Record>>;
 
+    /// How many published records of a type match `select`, whatever its order and page.
+    async fn count_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
+    ) -> StorageResult<usize>;
+
     /// The published records of a type that match `select`, in its order, one page of them.
     async fn list_published_matching(
         &self,

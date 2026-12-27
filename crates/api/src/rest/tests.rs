@@ -4330,6 +4330,21 @@ async fn list_pages_report_has_next_at_the_last_page() {
     .await;
     assert_eq!(last["items"].as_array().unwrap().len(), 1);
     assert_eq!(last["meta"]["has_next"], false);
+    assert!(last["meta"].get("total").is_none(), "only on request");
+
+    // ADR 0100: the total ignores limit and offset, also past the last page.
+    for query in ["limit=2&total=true", "limit=2&offset=50&total=true"] {
+        let (status, _, page) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/content/articles?{query}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["meta"]["total"], 3, "{query}");
+    }
 }
 
 /// A role that may read every draft but has no right to a hidden field gets no value of that

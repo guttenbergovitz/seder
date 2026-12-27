@@ -37,6 +37,7 @@ Query parameters:
 - `offset` — pagination offset (default `0`)
 - `locale` — filter by record locale
 - `sort` — field name for ascending order, or `-field` for descending order
+- `total` — `true` adds `meta.total`, the number of matches ([ADR 0100](../adr/0100-total-matches-on-request.md))
 - `references_id` — return published records referencing the given ID ([ADR 0059](../adr/0059-inverse-content-references.md))
 - `filter` — JSON equality object (for example `{"featured":true}`)
 - `predicates` — JSON array of typed predicates (`[{"field":"topics","operator":"contains","value":"<id>"}]`, [ADR 0058](../adr/0058-shared-typed-content-queries.md)); `gt`, `gte`, `lt` and `lte` bound date, datetime and number fields ([ADR 0099](../adr/0099-dates-for-events.md))

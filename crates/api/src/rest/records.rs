@@ -123,6 +123,9 @@ pub(super) struct ListQuery {
     pub(super) filter: Option<String>,
     pub(super) predicates: Option<String>,
     pub(super) expand: Option<String>,
+    /// Also report how many records match, in `meta.total` (ADR 0100).
+    #[serde(default)]
+    pub(super) total: bool,
 }
 
 #[derive(Deserialize)]
@@ -317,6 +320,7 @@ pub(super) async fn list_content(
                 resolved_drafts.push(resolved);
             }
         }
+        let total = query.total.then_some(resolved_drafts.len());
         let sliced: Vec<_> = resolved_drafts
             .into_iter()
             .skip(offset)
@@ -354,16 +358,7 @@ pub(super) async fn list_content(
             )
             .await;
         }
-        let count = items.len();
-        let body = match serialize_json_vec(&json!({
-            "items": items,
-            "meta": {
-                "limit": limit,
-                "offset": offset,
-                "count": count,
-                "has_next": has_next
-            }
-        })) {
+        let body = match serialize_json_vec(&list_body(&items, limit, offset, has_next, total)) {
             Ok(body) => body,
             Err(response) => return *response,
         };
@@ -387,6 +382,23 @@ pub(super) async fn list_content(
         budget.mark(&mut response);
         return with_private_draft_headers(response, &etag);
     }
+    let total = if query.total {
+        let matching = PublishedQuery {
+            legacy_filter: filter_value.as_ref(),
+            predicates: &predicates,
+            locale: query.locale.as_deref(),
+            references_id: query.references_id.as_deref(),
+            sort: None,
+            limit,
+            offset,
+        };
+        match state.service.count_published(&record_type, matching).await {
+            Ok(total) => Some(total),
+            Err(error) => return map_app_error(error),
+        }
+    } else {
+        None
+    };
     match state
         .service
         .query_published(
@@ -423,17 +435,9 @@ pub(super) async fn list_content(
                 )
                 .await;
             }
-            let count = items.len();
             let cache_control = public_cache_control(&state, Some(&record_type));
-            let body = match serialize_json_vec(&json!({
-                "items": items,
-                "meta": {
-                    "limit": limit,
-                    "offset": offset,
-                    "count": count,
-                    "has_next": has_next
-                }
-            })) {
+            let body = match serialize_json_vec(&list_body(&items, limit, offset, has_next, total))
+            {
                 Ok(body) => body,
                 Err(response) => return *response,
             };
@@ -460,6 +464,29 @@ pub(super) async fn list_content(
         }
         Err(error) => map_app_error(error),
     }
+}
+
+/// The body of a content list. `total` appears only when the request asked for it.
+fn list_body(
+    items: &[RestRecord],
+    limit: usize,
+    offset: usize,
+    has_next: bool,
+    total: Option<usize>,
+) -> Value {
+    let mut body = json!({
+        "items": items,
+        "meta": {
+            "limit": limit,
+            "offset": offset,
+            "count": items.len(),
+            "has_next": has_next
+        }
+    });
+    if let Some(total) = total {
+        body["meta"]["total"] = total.into();
+    }
+    body
 }
 
 #[derive(Default, Deserialize)]

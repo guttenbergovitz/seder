@@ -3407,6 +3407,19 @@ async fn graphql_pages_report_has_next_and_resolve_batched_assets_and_timestamps
         .into_json()
         .unwrap();
     assert_eq!(page1["listDocumentsPage"]["hasNext"], true);
+    let counted = schema
+        .execute(
+            r#"{
+                listDocumentsPage(type: "articles", options: { limit: 2, offset: 2 }) { total }
+            }"#,
+        )
+        .await
+        .into_result()
+        .unwrap()
+        .data
+        .into_json()
+        .unwrap();
+    assert_eq!(counted["listDocumentsPage"]["total"], 3);
     let items = page1["listDocumentsPage"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert!(items[0]["firstPublishedAt"].is_string());

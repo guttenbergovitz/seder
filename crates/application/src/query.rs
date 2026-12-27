@@ -62,12 +62,12 @@ pub enum Operator {
     Compare(Comparison),
 }
 
-impl PublishedQuery<'_> {
+impl<'a> PublishedQuery<'a> {
     pub(crate) fn validate(
         &self,
         record_type: &str,
         definition: &RecordType,
-    ) -> Result<Option<&Map<String, Value>>, ApplicationError> {
+    ) -> Result<Option<&'a Map<String, Value>>, ApplicationError> {
         let accepts_field = |field: &str| {
             definition.fields.contains_key(field)
                 || field == "seo" && definition.seo_preset().is_some()
