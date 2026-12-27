@@ -39,7 +39,7 @@ Query parameters:
 - `sort` — field name for ascending order, or `-field` for descending order
 - `references_id` — return published records referencing the given ID ([ADR 0059](../adr/0059-inverse-content-references.md))
 - `filter` — JSON equality object (for example `{"featured":true}`)
-- `predicates` — JSON array of typed predicates (`[{"field":"topics","operator":"contains","value":"<id>"}]`, [ADR 0058](../adr/0058-shared-typed-content-queries.md))
+- `predicates` — JSON array of typed predicates (`[{"field":"topics","operator":"contains","value":"<id>"}]`, [ADR 0058](../adr/0058-shared-typed-content-queries.md)); `gt`, `gte`, `lt` and `lte` bound date, datetime and number fields ([ADR 0099](../adr/0099-dates-for-events.md))
 
 Response (`200 OK`):
 

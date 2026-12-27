@@ -1,6 +1,10 @@
 use crate::ApplicationError;
-use schema::{Field, RecordType};
+use schema::{
+    value::{is_valid_date_to, normalise_datetime},
+    Field, RecordType,
+};
 use serde_json::{Map, Value};
+pub use storage::Comparison;
 
 /// Criteria shared by public content transports.
 pub struct PublishedQuery<'a> {
@@ -54,6 +58,8 @@ pub enum Operator {
     Equal,
     /// The field contains the value.
     Contains,
+    /// The number, date or time is on one side of the value.
+    Compare(Comparison),
 }
 
 impl PublishedQuery<'_> {
@@ -113,6 +119,22 @@ impl PublishedQuery<'_> {
                         },
                     "CONTAINS requires a string and a multi-value reference or select field",
                 ),
+                Operator::Compare(_) => (
+                    match field {
+                        Field::Date { precision, .. } => value
+                            .as_str()
+                            .is_some_and(|text| is_valid_date_to(text, *precision)),
+                        Field::Datetime { .. } => value
+                            .as_str()
+                            .is_some_and(|text| normalise_datetime(text).is_some()),
+                        Field::Integer { .. } | Field::Number { .. } => {
+                            schema::validate::scalar_value(field, value)
+                        }
+                        _ => false,
+                    },
+                    "GREATER_THAN, GREATER_OR_EQUAL, LESS_THAN and LESS_OR_EQUAL require a date, \
+                     datetime or number field and a value of its type",
+                ),
             };
             if !valid {
                 return Err(ApplicationError::InvalidQuery(format!(
@@ -133,7 +155,33 @@ impl Predicate {
             Operator::Contains => actual
                 .and_then(Value::as_array)
                 .is_some_and(|values| values.iter().any(|item| json_scalar_eq(item, &self.value))),
+            Operator::Compare(comparison) => compare(actual, &range_bound(&self.value))
+                .is_some_and(|ordering| comparison.accepts(ordering)),
         }
+    }
+}
+
+/// A range bound as stored values are compared: a time in UTC without its `Z`, so that the
+/// order of the text is the order in time (`…00` sorts before `…00.5`).
+pub(crate) fn range_bound(value: &Value) -> Value {
+    value.as_str().and_then(normalise_datetime).map_or_else(
+        || value.clone(),
+        |time| Value::String(time.trim_end_matches('Z').to_string()),
+    )
+}
+
+/// Orders a stored number, date or time against a [`range_bound`]. A missing or `null` value
+/// has no order, so it is in no range.
+fn compare(actual: Option<&Value>, bound: &Value) -> Option<std::cmp::Ordering> {
+    match (actual?, bound) {
+        (Value::String(actual), Value::String(bound)) => {
+            Some(actual.trim_end_matches('Z').cmp(bound.as_str()))
+        }
+        (Value::Number(actual), Value::Number(bound)) => match (actual.as_i64(), bound.as_i64()) {
+            (Some(actual), Some(bound)) => Some(actual.cmp(&bound)),
+            _ => actual.as_f64()?.partial_cmp(&bound.as_f64()?),
+        },
+        _ => None,
     }
 }
 

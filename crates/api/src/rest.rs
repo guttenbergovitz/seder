@@ -2,7 +2,7 @@
 
 use crate::{admin::AppState, auth};
 use application::{
-    query::{Direction, Operator, Predicate, PublishedQuery, Sort},
+    query::{Comparison, Direction, Operator, Predicate, PublishedQuery, Sort},
     Action, ApplicationError, ResolvedRecord, User,
 };
 use axum::{

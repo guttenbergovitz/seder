@@ -165,12 +165,50 @@ A calendar date.
 
 Stored as a string in `YYYY-MM-DD` form. The default must be a valid date in that form.
 
+Set `precision` to record only a month or a year:
+
+| `precision` | Stored as | Editor control |
+| --- | --- | --- |
+| `day` (default) | `2027-05-14` | Date picker |
+| `month` | `2027-05` | Month picker; a text box in browsers without one, such as Safari and Firefox on desktop |
+| `year` | `2027` | Text box for four digits |
+
+```yaml
+season: { type: date, precision: month }
+```
+
+A value must have exactly the form of its field, also in range predicates and in content files,
+where a year needs quotes (`"2027"`). Changing the precision of a field that has values needs a
+migration.
+
+For a period, use two fields and name the start on the end. `not_before` refuses an end before
+its start; either may be left empty.
+
+```yaml
+starts_on: { type: date, required: true }
+ends_on: { type: date, not_before: starts_on }
+```
+
+The named field must be declared earlier, be of the same type and precision, and neither may be
+localised.
+The same option works between two `datetime` fields.
+
 ### `datetime`
 
 An instant in time, in UTC.
 
 Stored as an RFC 3339 string, for example `2026-12-16T14:30:00Z`. The editor uses UTC
-controls.
+controls unless the field sets `timezone`:
+
+```yaml
+starts_at: { type: datetime, timezone: Europe/Warsaw }
+```
+
+The editor then shows and accepts local time in that zone, including summer time, and the
+value is still stored and served in UTC. A time that a clock change skips is refused. A time
+that happens twice means the earlier one; an editor who needs the later one can enter it with
+an offset, such as `2027-10-31T01:30:00Z`. The zone rules are compiled into Seder, so they
+change only with an upgrade. Record lists, publication schedules and the APIs keep UTC.
 
 ## Choices
 
@@ -424,7 +462,7 @@ rejected. With `write: api`, saving from the editor keeps the stored value uncha
 | `table` | table object | |
 | `integer`, `number` | number | |
 | `boolean` | boolean | |
-| `date` | `YYYY-MM-DD` string | |
+| `date` | `YYYY-MM-DD`, `YYYY-MM` or `YYYY` string | |
 | `datetime` | RFC 3339 UTC string | |
 | `select` | key string | array of key strings |
 | `set` | object | |

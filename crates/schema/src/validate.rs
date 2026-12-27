@@ -1,7 +1,10 @@
 //! Schema registry validation and runtime record/form payload validation.
 
 use crate::{
-    value::{is_valid_date, is_valid_email, is_valid_web_url, normalise_datetime, slugify},
+    value::{
+        is_time_zone, is_valid_date_to, is_valid_email, is_valid_web_url, normalise_datetime,
+        slugify,
+    },
     BlockVariant, BlockVariants, Field, FieldMap, FieldOptions, Registry,
 };
 use serde::{Deserialize, Serialize};
@@ -209,6 +212,7 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
                 });
             }
         }
+        validate_order_rules(record_type, &definition.fields, &mut errors);
         for (field_name, field) in &definition.fields {
             validate_field_definition(
                 registry,
@@ -271,6 +275,7 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
                 }
             }
         }
+        validate_order_rules(&format!("forms.{form_key}"), &form.fields, &mut errors);
         for (field_name, field_def) in &form.fields {
             validate_field_definition(
                 registry,
@@ -546,19 +551,29 @@ fn validate_field_definition(
             }
             None
         }
-        Field::Date { default, .. } => {
+        Field::Date {
+            default, precision, ..
+        } => {
             if default
                 .as_deref()
-                .is_some_and(|default| !is_valid_date(default))
+                .is_some_and(|default| !is_valid_date_to(default, *precision))
             {
                 errors.push(FieldError {
                     path: path.to_string(),
-                    message: "date default must be a valid YYYY-MM-DD date".to_string(),
+                    message: format!("date default must be a valid {} date", precision.format()),
                 });
             }
             None
         }
-        Field::Datetime { default, .. } => {
+        Field::Datetime {
+            default, timezone, ..
+        } => {
+            if let Some(zone) = timezone.as_deref().filter(|zone| !is_time_zone(zone)) {
+                errors.push(FieldError {
+                    path: format!("{path}.timezone"),
+                    message: format!("unknown time zone '{zone}'"),
+                });
+            }
             if default
                 .as_deref()
                 .is_some_and(|default| normalise_datetime(default).is_none())
@@ -703,6 +718,7 @@ fn validate_field_definition(
             for (key, variant) in blocks {
                 match variant {
                     BlockVariant::Inline { fields } => {
+                        validate_order_rules(&format!("{path}.blocks.{key}"), fields, errors);
                         for (name, field) in fields {
                             validate_field_definition(
                                 registry,
@@ -853,6 +869,7 @@ fn validate_field_definition(
     };
 
     if let Some((fields, collection)) = nested_fields {
+        validate_order_rules(path, fields, errors);
         for (nested_name, nested_field) in fields {
             validate_field_definition(
                 registry,
@@ -951,6 +968,7 @@ pub fn validate_record(
         let value = obj.get(field_name);
         validate_field(field_name, field_def, value, &mut errors);
     }
+    validate_order("", obj, &record_type.fields, &mut errors);
 
     if errors.is_empty() {
         Ok(())
@@ -988,6 +1006,7 @@ pub fn validate_form_submission(
         let value = obj.get(field_name);
         validate_field(field_name, field_def, value, &mut errors);
     }
+    validate_order("", obj, &form.fields, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -1034,6 +1053,83 @@ fn validate_multiple_select(
     }
 }
 
+/// Checks each `not_before` rule between the fields of one object: it names an earlier field of
+/// the same kind, and neither of the two is localised.
+fn validate_order_rules(path: &str, fields: &FieldMap, errors: &mut Vec<FieldError>) {
+    for (index, (name, field)) in fields.iter().enumerate() {
+        let (Field::Date { not_before, .. } | Field::Datetime { not_before, .. }) = field else {
+            continue;
+        };
+        let Some(earlier_name) = not_before else {
+            continue;
+        };
+        let problem = match fields.get_full(earlier_name) {
+            Some((earlier_index, _, earlier)) if earlier_index < index => {
+                if std::mem::discriminant(earlier) != std::mem::discriminant(field) {
+                    Some("must name a field of the same kind")
+                } else if matches!(
+                    (earlier, field),
+                    (Field::Date { precision: a, .. }, Field::Date { precision: b, .. }) if a != b
+                ) {
+                    Some("must name a field of the same precision")
+                } else if field.is_localized() || earlier.is_localized() {
+                    Some("cannot compare localised fields")
+                } else {
+                    None
+                }
+            }
+            _ => Some("must name a field declared before this one"),
+        };
+        if let Some(message) = problem {
+            errors.push(FieldError {
+                path: format!("{path}.{name}.not_before"),
+                message: format!("not_before {message}"),
+            });
+        }
+    }
+}
+
+/// Refuses a value that precedes the one named by `not_before`. Either may be absent; a value
+/// that is not a date or time is reported by its own field.
+fn validate_order(
+    prefix: &str,
+    object: &Map<String, Value>,
+    fields: &FieldMap,
+    errors: &mut Vec<FieldError>,
+) {
+    for (name, field) in fields {
+        // A date has a precision; a date-time does not.
+        let (earlier, precision) = match field {
+            Field::Date {
+                not_before: Some(earlier),
+                precision,
+                ..
+            } => (earlier, Some(*precision)),
+            Field::Datetime {
+                not_before: Some(earlier),
+                ..
+            } => (earlier, None),
+            _ => continue,
+        };
+        let read = |field: &str| {
+            let text = object.get(field)?.as_str()?;
+            match precision {
+                Some(precision) => is_valid_date_to(text, precision).then(|| text.to_string()),
+                // Without the `Z`, the order of the normalised text is the order in time.
+                None => normalise_datetime(text).map(|time| time.trim_end_matches('Z').to_string()),
+            }
+        };
+        if let (Some(start), Some(end)) = (read(earlier), read(name)) {
+            if end < start {
+                errors.push(FieldError {
+                    path: format!("{prefix}{name}"),
+                    message: format!("must not be before {earlier}"),
+                });
+            }
+        }
+    }
+}
+
 fn validate_object_fields(
     path: &str,
     object: &Map<String, Value>,
@@ -1049,6 +1145,7 @@ fn validate_object_fields(
     for (name, field) in fields {
         validate_field(&format!("{path}.{name}"), field, object.get(name), errors);
     }
+    validate_order(&format!("{path}."), object, fields, errors);
 }
 
 fn validate_blocks(
@@ -1204,8 +1301,11 @@ pub(crate) fn validate_field(
                     });
                 }
             }
-            Field::Date { .. } => {
-                if !val.as_str().is_some_and(is_valid_date) {
+            Field::Date { precision, .. } => {
+                if !val
+                    .as_str()
+                    .is_some_and(|text| is_valid_date_to(text, *precision))
+                {
                     errors.push(FieldError {
                         path: path.to_string(),
                         message: "expected a valid YYYY-MM-DD date".to_string(),
@@ -1515,6 +1615,119 @@ collections:
 
         let result = validate("articles", &data, &registry);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn an_end_must_not_precede_its_start() {
+        let registry = Registry::from_yaml(
+            r"
+collections:
+  events:
+    name: Events
+    singular_name: Event
+    fields:
+      starts_on: {type: date}
+      ends_on: {type: date, not_before: starts_on}
+      opens_at: {type: datetime}
+      closes_at: {type: datetime, not_before: opens_at}
+",
+        )
+        .unwrap();
+        validate_registry(&registry).unwrap();
+        let check = |data| validate_record("events", &data, &registry);
+        assert!(check(serde_json::json!({"starts_on": "2027-05-02"})).is_ok());
+        assert!(
+            check(serde_json::json!({"starts_on": "2027-05-02", "ends_on": "2027-05-02"})).is_ok()
+        );
+        // The same instant written with offsets, then half a second too early.
+        assert!(check(serde_json::json!({
+            "opens_at": "2027-05-02T12:00:00+02:00", "closes_at": "2027-05-02T10:00:00Z"
+        }))
+        .is_ok());
+        let errors = check(serde_json::json!({
+            "starts_on": "2027-05-02", "ends_on": "2027-05-01",
+            "opens_at": "2027-05-02T10:00:00.5Z", "closes_at": "2027-05-02T10:00:00Z"
+        }))
+        .unwrap_err();
+        let paths: Vec<_> = errors.iter().map(|error| error.path.as_str()).collect();
+        assert_eq!(paths, ["ends_on", "closes_at"]);
+
+        for wrong in [
+            "{type: date, not_before: later}",
+            "{type: date, not_before: title}",
+            "{type: datetime, not_before: day}",
+        ] {
+            let registry = Registry::from_yaml(&format!(
+                r"
+collections:
+  events:
+    name: Events
+    singular_name: Event
+    fields:
+      title: {{type: text}}
+      day: {{type: date}}
+      end: {wrong}
+      later: {{type: date}}
+"
+            ))
+            .unwrap();
+            let errors = validate_registry(&registry).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.path == "events.end.not_before"),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_date_is_written_to_the_precision_of_its_field() {
+        let registry = Registry::from_yaml(
+            r#"
+collections:
+  releases:
+    name: Releases
+    singular_name: Release
+    fields:
+      day: {type: date}
+      month: {type: date, precision: month, default: "2027-05"}
+      year: {type: date, precision: year}
+      until: {type: date, precision: year, not_before: year}
+"#,
+        )
+        .unwrap();
+        validate_registry(&registry).unwrap();
+        let check = |data| validate_record("releases", &data, &registry);
+        assert!(check(serde_json::json!({
+            "day": "2027-05-14", "month": "2027-12", "year": "2027", "until": "2027"
+        }))
+        .is_ok());
+        for (field, value) in [
+            ("day", "2027-05"),
+            ("month", "2027-13"),
+            ("month", "2027-05-14"),
+            ("year", "27"),
+            ("year", "2027-05"),
+        ] {
+            assert!(
+                check(serde_json::json!({ field: value })).is_err(),
+                "{field}={value}"
+            );
+        }
+        assert!(check(serde_json::json!({"year": "2028", "until": "2027"})).is_err());
+
+        for wrong in [
+            "month: {type: date, precision: month, default: \"2027-05-01\"}",
+            "month: {type: date, precision: month, not_before: day}",
+        ] {
+            let yaml = format!(
+                "collections:\n  a:\n    name: A\n    singular_name: A\n    fields:\n      \
+                 day: {{type: date}}\n      {wrong}\n"
+            );
+            assert!(
+                validate_registry(&Registry::from_yaml(&yaml).unwrap()).is_err(),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]

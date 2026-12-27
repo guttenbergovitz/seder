@@ -116,6 +116,9 @@ component catalogue (`/design-system`).
   upload/picker drawers in editors, and Murklet `0.10.0` derivatives (`thumb`,
   `card`, `large`, blurred `lqip`, and custom TOML presets including
   `grayscale`, `blur`, `dpr`, and `sharpen`).
+- **Dates for events (ADR 0099):** range predicates on date, datetime and number
+  fields, `not_before` between two dates, `month` and `year` precision, and a
+  per-field time zone in the editor. No recurrence or booking.
 - **Humanist admin workspace & design system (ADRs 0034, 0035):** self-hosted
   light/dark UI, resizable primary sidebar collapsing to a `68px` icon rail
   with floating hover tooltips, Sanity-style searchable/collapsible records

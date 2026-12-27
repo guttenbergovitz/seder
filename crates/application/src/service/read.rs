@@ -1,10 +1,11 @@
 //! Public, preview and resolved reads, options and published queries.
 
 use crate::{
-    compare_json_values, fallback, media, record_references, render_with_components, seo, Action,
-    ApplicationError, BTreeMap, BlockVariant, ContentService, Direction, Error, Field, FieldError,
-    HashMap, Map, MediaStore, Publication, PublishedQuery, Record, RecordOption, RenderMode,
-    ResolvedRecord, Role, Value, MAX_COLLECTION_ITEMS, MEDIA_TYPE,
+    compare_json_values, fallback, media, query::range_bound, record_references,
+    render_with_components, seo, Action, ApplicationError, BTreeMap, BlockVariant, ContentService,
+    Direction, Error, Field, FieldError, HashMap, Map, MediaStore, Publication, PublishedQuery,
+    Record, RecordOption, RenderMode, ResolvedRecord, Role, Value, MAX_COLLECTION_ITEMS,
+    MEDIA_TYPE,
 };
 
 /// Most rows one published query returns: the REST maximum of 100 plus one row to tell whether
@@ -1210,6 +1211,7 @@ pub(crate) fn plain_select(
         equals.push((field.clone(), value.clone()));
     }
     let mut contains = Vec::new();
+    let mut ranges = Vec::new();
     for predicate in query.predicates {
         let schema_field = definition.fields.get(&predicate.field)?;
         if hidden(&predicate.field) {
@@ -1228,6 +1230,13 @@ pub(crate) fn plain_select(
             }
             Operator::Contains => {
                 contains.push((predicate.field.clone(), predicate.value.clone()));
+            }
+            Operator::Compare(comparison) => {
+                ranges.push((
+                    predicate.field.clone(),
+                    comparison,
+                    range_bound(&predicate.value),
+                ));
             }
         }
     }
@@ -1260,6 +1269,7 @@ pub(crate) fn plain_select(
     Some(storage::PublishedSelect {
         equals,
         contains,
+        ranges,
         locale: query.locale.map(str::to_string),
         references_to,
         sort,

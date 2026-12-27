@@ -17,6 +17,17 @@ is not public until you publish it.
 Fill in the fields in the editor. The editor checks each value against the schema as you
 work, and reports the same messages the API would return on save. See [Field types](@/developer-guide/field-types.md).
 
+## Dates and times
+
+- A date field may ask for a whole date, a month (`2027-05`) or only a year. Where the browser
+  has no month picker, type the month in that form.
+- A date-time field shows its time zone beside the label. Enter local time in that zone; with
+  no zone shown it is **UTC**. A time skipped when the clocks go forward is refused.
+- When a field must not come before another, such as an end before its start, saving tells you
+  which one to correct.
+
+Record lists and publication schedules show UTC.
+
 ## Saving and publishing
 
 {{ screenshot(src="editor.png", alt="An article open in the editor, with the Publishing panel on the right showing Published status and the Schedule and Manage publication actions") }}

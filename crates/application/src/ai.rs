@@ -274,7 +274,7 @@ pub fn build_schema_prompt(type_key: &str, def: &RecordType, allowed_fields: &[&
                 format!("- {key}: number (min={min:?}, max={max:?})")
             }
             Field::Boolean { .. } => format!("- {key}: boolean (true/false)"),
-            Field::Date { .. } => format!("- {key}: date (YYYY-MM-DD)"),
+            Field::Date { precision, .. } => format!("- {key}: date ({})", precision.format()),
             Field::Datetime { .. } => format!("- {key}: datetime (RFC 3339 UTC)"),
             Field::Email { .. } => format!("- {key}: email"),
             Field::Url { .. } => format!("- {key}: https URL"),

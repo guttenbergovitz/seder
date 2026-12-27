@@ -8,8 +8,8 @@ use super::{
 use application::{Publication, PublicationStatus};
 use schema::{
     validate::{MAX_COLLECTION_ITEMS, MAX_SELECT_ITEMS},
-    value::{datetime_to_input, is_valid_date},
-    BlockVariant, BlockVariants, Field, FieldMap,
+    value::{datetime_to_input, datetime_to_zone_input, is_valid_date_to},
+    BlockVariant, BlockVariants, DatePrecision, Field, FieldMap,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -334,9 +334,14 @@ pub(super) fn render_scalar_input(
             .as_str()
             .map_or_else(|| value.to_string(), str::to_string)
     });
-    let datetime = matches!(field, Field::Datetime { .. })
-        .then(|| datetime_to_input(&text))
-        .flatten();
+    let datetime = match field {
+        Field::Datetime {
+            timezone: Some(zone),
+            ..
+        } => datetime_to_zone_input(&text, zone),
+        Field::Datetime { .. } => datetime_to_input(&text),
+        _ => None,
+    };
     let text = datetime.as_deref().unwrap_or(&text);
     // Native controls silently clear invalid values and datetimes finer than milliseconds.
     let input_type = match field {
@@ -344,10 +349,16 @@ pub(super) fn render_scalar_input(
         Field::Number { .. } if text.is_empty() || current.is_some_and(Value::is_number) => {
             "number"
         }
-        Field::Date { .. }
-            if text.is_empty() || (is_valid_date(text) && !text.starts_with("0000")) =>
+        Field::Date { precision, .. }
+            if text.is_empty()
+                || (is_valid_date_to(text, *precision) && !text.starts_with("0000")) =>
         {
-            "date"
+            match precision {
+                DatePrecision::Day => "date",
+                // Browsers without a month picker show a text box, held to the same form.
+                DatePrecision::Month => "month",
+                DatePrecision::Year => "text",
+            }
         }
         Field::Datetime { .. }
             if text.is_empty()
@@ -391,6 +402,14 @@ pub(super) fn render_scalar_input(
                 let _ = write!(attributes, " max='{max}'");
             }
         }
+        Field::Date {
+            precision: DatePrecision::Month,
+            ..
+        } => attributes.push_str(" pattern='\\d{4}-(0[1-9]|1[0-2])' placeholder='YYYY-MM'"),
+        Field::Date {
+            precision: DatePrecision::Year,
+            ..
+        } => attributes.push_str(" inputmode='numeric' pattern='\\d{4}' maxlength='4'"),
         Field::Datetime { .. } if input_type == "datetime-local" => {
             attributes.push_str(" step='1'");
         }
@@ -924,10 +943,12 @@ pub(super) fn render_field_with_fallback(
     } else {
         ""
     };
-    let timezone = if matches!(field, Field::Datetime { .. }) {
-        " <small class='field-note'>(UTC)</small>"
-    } else {
-        ""
+    let timezone = match field {
+        Field::Datetime { timezone, .. } => format!(
+            " <small class='field-note'>({})</small>",
+            escape_html(timezone.as_deref().unwrap_or("UTC"))
+        ),
+        _ => String::new(),
     };
     page.push_str(&labelled_field(
         &input_name,

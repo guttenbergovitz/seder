@@ -85,7 +85,9 @@ query ArticlesByCategory($term: JSON!) {
 `EQUAL` compares a scalar field with a JSON value of the field's type. For
 example, an integer compares with `50`, and a single reference compares
 with the target ID string. `CONTAINS` checks a string against the elements
-of an ordered multi-reference, media or select field. Unknown fields and
+of an ordered multi-reference, media or select field. `GREATER_THAN`,
+`GREATER_OR_EQUAL`, `LESS_THAN` and `LESS_OR_EQUAL` compare a date,
+datetime, integer or number field with a bound of its type ([ADR 0099](../adr/0099-dates-for-events.md)). Unknown fields and
 incompatible operands return query errors. The legacy JSON equality
 filter can be combined with the new predicates. All conditions must match.
 

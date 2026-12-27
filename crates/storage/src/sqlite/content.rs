@@ -1385,6 +1385,17 @@ impl crate::ContentRepository for SqliteRepository {
             args.push(sqlite_path(field)?);
             args.push(sqlite_scalar(value)?);
         }
+        for (field, comparison, value) in &select.ranges {
+            // Stored UTC times end in `Z`; without it the order of the text is the order in time.
+            let column = if value.is_string() {
+                "rtrim(json_extract(v.data, ?), 'Z')"
+            } else {
+                "json_extract(v.data, ?)"
+            };
+            let _ = write!(sql, " AND {column} {} ?", comparison.sql());
+            args.push(sqlite_path(field)?);
+            args.push(sqlite_scalar(value)?);
+        }
         if let Some(locale) = &select.locale {
             sql.push_str(" AND r.locale = ?");
             args.push(Sql::Text(locale.clone()));
