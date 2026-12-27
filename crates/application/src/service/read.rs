@@ -232,8 +232,9 @@ impl ContentService {
             limit: usize::MAX,
             offset: 0,
         };
-        self.query_published_capped(record_type, everything, true, usize::MAX)
+        self.query_published_capped(record_type, everything, true, usize::MAX, false)
             .await
+            .map(|(records, _)| records)
     }
 
     /// Lists saved draft records (and their field paths) that reference `(target_type, target_id)`.
@@ -856,8 +857,25 @@ impl ContentService {
         record_type: &str,
         query: PublishedQuery<'_>,
     ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
-        self.query_published_capped(record_type, query, true, MAX_PUBLISHED_FETCH)
+        self.query_published_capped(record_type, query, true, MAX_PUBLISHED_FETCH, false)
             .await
+            .map(|(page, _)| page)
+    }
+
+    /// How many records [`Self::query_published`] would return for `query` with no limit or
+    /// offset (ADR 0100).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors [`Self::query_published`] returns for the same query.
+    pub async fn count_published(
+        &self,
+        record_type: &str,
+        query: PublishedQuery<'_>,
+    ) -> Result<usize, ApplicationError> {
+        self.query_published_capped(record_type, query, true, MAX_PUBLISHED_FETCH, true)
+            .await
+            .map(|(_, total)| total)
     }
 
     /// `pushdown` lets a query that touches only plain fields be filtered, ordered and paged
@@ -869,11 +887,39 @@ impl ContentService {
         query: PublishedQuery<'_>,
         pushdown: bool,
     ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
-        self.query_published_capped(record_type, query, pushdown, MAX_PUBLISHED_FETCH)
+        self.query_published_capped(record_type, query, pushdown, MAX_PUBLISHED_FETCH, false)
             .await
+            .map(|(page, _)| page)
     }
 
-    /// The public query, returning at most `cap` records.
+    /// The number of records an unpaged query returns, past the public page cap.
+    #[cfg(test)]
+    pub(crate) async fn query_published_capped_for_test(
+        &self,
+        record_type: &str,
+        query: PublishedQuery<'_>,
+    ) -> usize {
+        self.query_published_capped(record_type, query, false, usize::MAX, false)
+            .await
+            .unwrap()
+            .0
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn count_published_with(
+        &self,
+        record_type: &str,
+        query: PublishedQuery<'_>,
+        pushdown: bool,
+    ) -> Result<usize, ApplicationError> {
+        self.query_published_capped(record_type, query, pushdown, MAX_PUBLISHED_FETCH, true)
+            .await
+            .map(|(_, total)| total)
+    }
+
+    /// The public query, returning at most `cap` records; or, when `counting`, no records and
+    /// the number that match.
     #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
     async fn query_published_capped(
         &self,
@@ -881,7 +927,8 @@ impl ContentService {
         query: PublishedQuery<'_>,
         pushdown: bool,
         cap: usize,
-    ) -> Result<Vec<ResolvedRecord>, ApplicationError> {
+        counting: bool,
+    ) -> Result<(Vec<ResolvedRecord>, usize), ApplicationError> {
         let definition = self.registry.get_type(record_type).ok_or_else(|| {
             ApplicationError::Validation(vec![FieldError {
                 path: String::new(),
@@ -889,10 +936,22 @@ impl ContentService {
             }])
         })?;
         let legacy_filter = query.validate(record_type, definition)?;
+        // Neither the page nor the order changes how many records match. A limit of one keeps a
+        // zero limit meaning only "cannot match" below.
+        let query = if counting {
+            PublishedQuery {
+                sort: None,
+                limit: 1,
+                offset: 0,
+                ..query
+            }
+        } else {
+            query
+        };
         let target = match query.references_id {
             Some(id) => match self.public_record(id).await? {
                 Some(record) => Some(record),
-                None => return Ok(Vec::new()),
+                None => return Ok((Vec::new(), 0)),
             },
             None => None,
         };
@@ -934,6 +993,9 @@ impl ContentService {
                 if select.limit > 0 {
                     select.limit = query.limit.min(cap);
                 }
+                if counting {
+                    return Ok((Vec::new(), self.count_selected(record_type, &select).await?));
+                }
                 let mut rows = self.published_from_storage(record_type, &select).await?;
                 if let Some((requested, default_locale)) = shared_locale_meta {
                     for resolved in &mut rows {
@@ -941,17 +1003,24 @@ impl ContentService {
                         resolved.resolved_locale = Some(default_locale.clone());
                     }
                 }
-                return Ok(rows);
+                return Ok((rows, 0));
             }
         }
         // The reference index holds stored values, not the localised ones, so a reference
         // filter on a localised type stays in memory.
         if pushdown && uses_policy_localisation && target.is_none() {
-            if let Some(rows) = self
-                .localised_page_from_storage(definition, record_type, &query, legacy_filter, cap)
+            if let Some(answer) = self
+                .localised_page_from_storage(
+                    definition,
+                    record_type,
+                    &query,
+                    legacy_filter,
+                    cap,
+                    counting,
+                )
                 .await?
             {
-                return Ok(rows);
+                return Ok(answer);
             }
         }
         let mut records: Vec<ResolvedRecord> = if uses_policy_localisation {
@@ -1042,6 +1111,9 @@ impl ContentService {
                 .iter()
                 .all(|predicate| predicate.matches(data))
         });
+        if counting {
+            return Ok((Vec::new(), records.len()));
+        }
         if let Some(sort) = query.sort {
             let integer = matches!(
                 definition.fields.get(sort.field),
@@ -1060,11 +1132,28 @@ impl ContentService {
         } else {
             records.sort_by(|left, right| left.record.id.cmp(&right.record.id));
         }
-        Ok(records
+        let page = records
             .into_iter()
             .skip(query.offset)
             .take(query.limit.min(cap))
-            .collect())
+            .collect();
+        Ok((page, 0))
+    }
+
+    /// The count of the records storage would page for `select`.
+    async fn count_selected(
+        &self,
+        record_type: &str,
+        select: &storage::PublishedSelect,
+    ) -> Result<usize, ApplicationError> {
+        // A zero limit marks a query that cannot match.
+        if select.limit == 0 {
+            return Ok(0);
+        }
+        self.repository
+            .count_published_matching(record_type, select)
+            .await
+            .map_err(ApplicationError::Storage)
     }
 }
 
@@ -1079,7 +1168,8 @@ impl ContentService {
         query: &PublishedQuery<'_>,
         legacy_filter: Option<&Map<String, Value>>,
         cap: usize,
-    ) -> Result<Option<Vec<ResolvedRecord>>, ApplicationError> {
+        counting: bool,
+    ) -> Result<Option<(Vec<ResolvedRecord>, usize)>, ApplicationError> {
         let Some(locales) = self.registry.locales.as_ref() else {
             return Ok(None);
         };
@@ -1120,6 +1210,10 @@ impl ContentService {
         if select.limit > 0 {
             select.limit = query.limit.min(cap);
         }
+        if counting {
+            let total = self.count_selected(record_type, &select).await?;
+            return Ok(Some((Vec::new(), total)));
+        }
         let ids: Vec<String> = self
             .repository
             .list_published_matching(record_type, &select)
@@ -1131,9 +1225,8 @@ impl ContentService {
         let mut resolved = self
             .public_record_views_localized_batch(&ids, query.locale)
             .await?;
-        Ok(Some(
-            ids.iter().filter_map(|id| resolved.remove(id)).collect(),
-        ))
+        let page = ids.iter().filter_map(|id| resolved.remove(id)).collect();
+        Ok(Some((page, 0)))
     }
 
     /// Reads one page of published records already filtered, ordered and paged by storage,

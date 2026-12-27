@@ -108,6 +108,8 @@ struct SearchDocumentPage {
 struct DocumentPage {
     items: Vec<Document>,
     has_next: bool,
+    /// How many records match, whatever `limit` and `offset`; counted when selected (ADR 0100).
+    total: Option<usize>,
 }
 
 async fn run_search_page(
@@ -162,13 +164,24 @@ async fn run_search_page(
     })
 }
 
+/// What a list query returns beside its items.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListShape {
+    /// A bare array.
+    Items,
+    /// A page with `hasNext`.
+    Page,
+    /// A page with `hasNext` and `total`.
+    PageWithTotal,
+}
+
 #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 async fn run_list_page(
     ctx: &Context<'_>,
     service: &ContentService,
     record_type: &str,
     options: Option<ListDocumentsOptions>,
-    fetch_extra_for_has_next: bool,
+    shape: ListShape,
     wants_pub: bool,
     wants_assets: bool,
 ) -> Result<DocumentPage> {
@@ -246,10 +259,29 @@ async fn run_list_page(
         .collect();
 
     let limit_usize = usize::try_from(limit).unwrap_or_default();
-    let query_limit = if fetch_extra_for_has_next {
-        limit_usize + 1
+    let total = if shape == ListShape::PageWithTotal {
+        let matching = PublishedQuery {
+            legacy_filter: filter_value.as_ref(),
+            predicates: &predicates,
+            locale: locale.as_deref(),
+            references_id: references_id.as_deref(),
+            sort: None,
+            limit: limit_usize,
+            offset: 0,
+        };
+        Some(
+            service
+                .count_published(record_type, matching)
+                .await
+                .map_err(map_app_error)?,
+        )
     } else {
+        None
+    };
+    let query_limit = if shape == ListShape::Items {
         limit_usize
+    } else {
+        limit_usize + 1
     };
     let mut records = service
         .query_published(
@@ -272,7 +304,7 @@ async fn run_list_page(
         })
         .map_err(map_app_error)?;
 
-    let has_next = fetch_extra_for_has_next && records.len() > limit_usize;
+    let has_next = shape != ListShape::Items && records.len() > limit_usize;
     records.truncate(limit_usize);
 
     let publications: Option<HashMap<String, application::Publication>> =
@@ -314,7 +346,11 @@ async fn run_list_page(
         items.push(doc);
     }
 
-    Ok(DocumentPage { items, has_next })
+    Ok(DocumentPage {
+        items,
+        has_next,
+        total,
+    })
 }
 
 #[Object]
@@ -567,7 +603,7 @@ impl QueryRoot {
             service,
             &record_type,
             options,
-            false,
+            ListShape::Items,
             wants_pub,
             wants_assets,
         )
@@ -591,12 +627,17 @@ impl QueryRoot {
             || items_look.field("lastPublishedAt").exists()
             || items_look.field("status").exists();
         let wants_assets = items_look.field("assets").exists();
+        let shape = if ctx.look_ahead().field("total").exists() {
+            ListShape::PageWithTotal
+        } else {
+            ListShape::Page
+        };
         run_list_page(
             ctx,
             service,
             &record_type,
             options,
-            true,
+            shape,
             wants_pub,
             wants_assets,
         )

@@ -28,6 +28,56 @@ pub(super) const LIST_PUBLISHED_AFTER_SQL: &str = "SELECT r.id, r.type, v.data, 
        ON v.record_id = r.id AND v.revision = r.published_revision
      WHERE r.type = ?1 AND r.deleted_at IS NULL AND r.id > ?2 ORDER BY r.id LIMIT ?3";
 
+/// The `FROM` and `WHERE` of the published records that match `select`, with their arguments.
+/// The page and its count share them.
+fn published_filter(
+    record_type: &str,
+    select: &PublishedSelect,
+) -> StorageResult<(String, Vec<rusqlite::types::Value>)> {
+    use rusqlite::types::Value as Sql;
+    let mut sql = String::from(
+        "FROM records r JOIN record_revisions v
+           ON v.record_id = r.id AND v.revision = r.published_revision
+         WHERE r.type = ? AND r.deleted_at IS NULL",
+    );
+    let mut args = vec![Sql::Text(record_type.to_string())];
+    for (field, value) in &select.equals {
+        sql.push_str(" AND json_extract(v.data, ?) = ?");
+        args.push(sqlite_path(field)?);
+        args.push(sqlite_scalar(value)?);
+    }
+    for (field, value) in &select.contains {
+        sql.push_str(" AND EXISTS (SELECT 1 FROM json_each(v.data, ?) WHERE json_each.value = ?)");
+        args.push(sqlite_path(field)?);
+        args.push(sqlite_scalar(value)?);
+    }
+    for (field, comparison, value) in &select.ranges {
+        // Stored UTC times end in `Z`; without it the order of the text is the order in time.
+        let column = if value.is_string() {
+            "rtrim(json_extract(v.data, ?), 'Z')"
+        } else {
+            "json_extract(v.data, ?)"
+        };
+        let _ = write!(sql, " AND {column} {} ?", comparison.sql());
+        args.push(sqlite_path(field)?);
+        args.push(sqlite_scalar(value)?);
+    }
+    if let Some(locale) = &select.locale {
+        sql.push_str(" AND r.locale = ?");
+        args.push(Sql::Text(locale.clone()));
+    }
+    if let Some((target_type, target_id)) = &select.references_to {
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM record_revision_references ref
+               WHERE ref.record_id = r.id AND ref.revision = r.published_revision
+                 AND ref.target_type = ? AND ref.target_id = ?)",
+        );
+        args.push(Sql::Text(target_type.clone()));
+        args.push(Sql::Text(target_id.clone()));
+    }
+    Ok((sql, args))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "transactional SQLite record mutations keep checks and writes together"
@@ -1360,55 +1410,38 @@ impl crate::ContentRepository for SqliteRepository {
         .await?
     }
 
+    async fn count_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
+    ) -> StorageResult<usize> {
+        let (filter, args) = published_filter(record_type, select)?;
+        let sql = format!("SELECT COUNT(*) {filter}");
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let count: i64 =
+                conn.query_row(&sql, rusqlite::params_from_iter(args.iter()), |row| {
+                    row.get(0)
+                })?;
+            Ok(usize::try_from(count)?)
+        })
+        .await?
+    }
+
     async fn list_published_matching(
         &self,
         record_type: &str,
         select: &PublishedSelect,
     ) -> StorageResult<Vec<Record>> {
         use rusqlite::types::Value as Sql;
-        let mut sql = String::from(
+        let (filter, mut args) = published_filter(record_type, select)?;
+        let mut sql = format!(
             "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
-             FROM records r JOIN record_revisions v
-               ON v.record_id = r.id AND v.revision = r.published_revision
-             WHERE r.type = ? AND r.deleted_at IS NULL",
+             {filter}"
         );
-        let mut args = vec![Sql::Text(record_type.to_string())];
-        for (field, value) in &select.equals {
-            sql.push_str(" AND json_extract(v.data, ?) = ?");
-            args.push(sqlite_path(field)?);
-            args.push(sqlite_scalar(value)?);
-        }
-        for (field, value) in &select.contains {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM json_each(v.data, ?) WHERE json_each.value = ?)",
-            );
-            args.push(sqlite_path(field)?);
-            args.push(sqlite_scalar(value)?);
-        }
-        for (field, comparison, value) in &select.ranges {
-            // Stored UTC times end in `Z`; without it the order of the text is the order in time.
-            let column = if value.is_string() {
-                "rtrim(json_extract(v.data, ?), 'Z')"
-            } else {
-                "json_extract(v.data, ?)"
-            };
-            let _ = write!(sql, " AND {column} {} ?", comparison.sql());
-            args.push(sqlite_path(field)?);
-            args.push(sqlite_scalar(value)?);
-        }
-        if let Some(locale) = &select.locale {
-            sql.push_str(" AND r.locale = ?");
-            args.push(Sql::Text(locale.clone()));
-        }
-        if let Some((target_type, target_id)) = &select.references_to {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM record_revision_references ref
-                   WHERE ref.record_id = r.id AND ref.revision = r.published_revision
-                     AND ref.target_type = ? AND ref.target_id = ?)",
-            );
-            args.push(Sql::Text(target_type.clone()));
-            args.push(Sql::Text(target_id.clone()));
-        }
         match &select.sort {
             None => sql.push_str(" ORDER BY r.id ASC"),
             Some(sort) => {

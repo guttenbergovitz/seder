@@ -44,6 +44,85 @@ fn keyset_record(row: &tokio_postgres::Row) -> StorageResult<Record> {
     })
 }
 
+/// One `PostgreSQL` query argument.
+type Arg = Box<dyn tokio_postgres::types::ToSql + Sync + Send>;
+
+/// Adds an argument and returns its placeholder.
+fn bind(
+    args: &mut Vec<Arg>,
+    value: impl tokio_postgres::types::ToSql + Sync + Send + 'static,
+) -> String {
+    args.push(Box::new(value));
+    format!("${}", args.len())
+}
+
+/// The `FROM` and `WHERE` of the published records that match `select`, with their arguments.
+/// The page and its count share them.
+fn published_filter(
+    record_type: &str,
+    select: &PublishedSelect,
+) -> StorageResult<(String, Vec<Arg>)> {
+    let mut args: Vec<Arg> = Vec::new();
+    let type_arg = bind(&mut args, record_type.to_string());
+    let mut sql = format!(
+        "FROM records r JOIN record_revisions v
+           ON v.record_id = r.id AND v.revision = r.published_revision
+         WHERE r.type = {type_arg} AND r.deleted_at IS NULL"
+    );
+    for (field, value) in &select.equals {
+        let key = bind(&mut args, field.clone());
+        let expected = bind(&mut args, pg_json(value)?);
+        let _ = write!(
+            sql,
+            " AND (v.data::jsonb -> {key}::text) = {expected}::text::jsonb"
+        );
+    }
+    for (field, value) in &select.contains {
+        let key = bind(&mut args, field.clone());
+        let expected = bind(&mut args, serde_json::json!([value]).to_string());
+        let _ = write!(
+            sql,
+            " AND (v.data::jsonb -> {key}::text) @> {expected}::text::jsonb"
+        );
+    }
+    for (field, comparison, value) in &select.ranges {
+        let key = bind(&mut args, field.clone());
+        let stored = format!("(v.data::jsonb ->> {key}::text)");
+        let operator = comparison.sql();
+        if let Some(bound) = value.as_str() {
+            let bound = bind(&mut args, bound.to_string());
+            // Stored UTC times end in `Z`; without it the order of the text is the order in
+            // time.
+            let _ = write!(
+                sql,
+                " AND rtrim({stored}, 'Z') COLLATE \"C\" {operator} {bound}::text"
+            );
+        } else {
+            let bound = bind(&mut args, value.to_string());
+            let _ = write!(
+                sql,
+                " AND CASE WHEN jsonb_typeof(v.data::jsonb -> {key}::text) = 'number' \
+                 THEN {stored}::numeric END {operator} {bound}::text::numeric"
+            );
+        }
+    }
+    if let Some(locale) = &select.locale {
+        let locale = bind(&mut args, locale.clone());
+        let _ = write!(sql, " AND r.locale = {locale}");
+    }
+    if let Some((target_type, target_id)) = &select.references_to {
+        let target_type = bind(&mut args, target_type.clone());
+        let target_id = bind(&mut args, target_id.clone());
+        let _ = write!(
+            sql,
+            " AND EXISTS (SELECT 1 FROM record_revision_references ref
+               WHERE ref.record_id = r.id AND ref.revision = r.published_revision
+                 AND ref.target_type = {target_type} AND ref.target_id = {target_id})"
+        );
+    }
+    Ok((sql, args))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "transactional PostgreSQL record mutations keep checks and writes together"
@@ -1375,78 +1454,33 @@ impl crate::ContentRepository for PostgresRepository {
             .collect()
     }
 
+    async fn count_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
+    ) -> StorageResult<usize> {
+        let (filter, args) = published_filter(record_type, select)?;
+        let conn = self.pool.get().await?;
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = args
+            .iter()
+            .map(|arg| &**arg as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let row = conn
+            .query_one(&format!("SELECT COUNT(*) {filter}"), &refs)
+            .await?;
+        Ok(usize::try_from(row.get::<_, i64>(0))?)
+    }
+
     async fn list_published_matching(
         &self,
         record_type: &str,
         select: &PublishedSelect,
     ) -> StorageResult<Vec<Record>> {
-        type Arg = Box<dyn tokio_postgres::types::ToSql + Sync + Send>;
-        fn bind(
-            args: &mut Vec<Arg>,
-            value: impl tokio_postgres::types::ToSql + Sync + Send + 'static,
-        ) -> String {
-            args.push(Box::new(value));
-            format!("${}", args.len())
-        }
-        let mut args: Vec<Arg> = Vec::new();
-        let type_arg = bind(&mut args, record_type.to_string());
+        let (filter, mut args) = published_filter(record_type, select)?;
         let mut sql = format!(
             "SELECT r.id, r.type, v.data, r.created_at, v.created_at, r.locale, r.base_id, v.revision, r.created_by
-             FROM records r JOIN record_revisions v
-               ON v.record_id = r.id AND v.revision = r.published_revision
-             WHERE r.type = {type_arg} AND r.deleted_at IS NULL"
+             {filter}"
         );
-        for (field, value) in &select.equals {
-            let key = bind(&mut args, field.clone());
-            let expected = bind(&mut args, pg_json(value)?);
-            let _ = write!(
-                sql,
-                " AND (v.data::jsonb -> {key}::text) = {expected}::text::jsonb"
-            );
-        }
-        for (field, value) in &select.contains {
-            let key = bind(&mut args, field.clone());
-            let expected = bind(&mut args, serde_json::json!([value]).to_string());
-            let _ = write!(
-                sql,
-                " AND (v.data::jsonb -> {key}::text) @> {expected}::text::jsonb"
-            );
-        }
-        for (field, comparison, value) in &select.ranges {
-            let key = bind(&mut args, field.clone());
-            let stored = format!("(v.data::jsonb ->> {key}::text)");
-            let operator = comparison.sql();
-            if let Some(bound) = value.as_str() {
-                let bound = bind(&mut args, bound.to_string());
-                // Stored UTC times end in `Z`; without it the order of the text is the order in
-                // time.
-                let _ = write!(
-                    sql,
-                    " AND rtrim({stored}, 'Z') COLLATE \"C\" {operator} {bound}::text"
-                );
-            } else {
-                let bound = bind(&mut args, value.to_string());
-                let _ = write!(
-                    sql,
-                    " AND CASE WHEN jsonb_typeof(v.data::jsonb -> {key}::text) = 'number' \
-                     THEN {stored}::numeric END {operator} {bound}::text::numeric"
-                );
-            }
-        }
-        if let Some(locale) = &select.locale {
-            let locale = bind(&mut args, locale.clone());
-            let _ = write!(sql, " AND r.locale = {locale}");
-        }
-        if let Some((target_type, target_id)) = &select.references_to {
-            let target_type = bind(&mut args, target_type.clone());
-            let target_id = bind(&mut args, target_id.clone());
-            let _ = write!(
-                sql,
-                " AND EXISTS (SELECT 1 FROM record_revision_references ref
-                   WHERE ref.record_id = r.id AND ref.revision = r.published_revision
-                     AND ref.target_type = {target_type} AND ref.target_id = {target_id})"
-            );
-        }
         match &select.sort {
             None => sql.push_str(" ORDER BY r.id COLLATE \"C\" ASC"),
             Some(sort) => {

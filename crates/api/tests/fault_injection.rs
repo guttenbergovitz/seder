@@ -298,6 +298,16 @@ impl ContentRepository for FaultyRepository {
         self.inner.list_published(record_type, limit, offset).await
     }
 
+    async fn count_published_matching(
+        &self,
+        record_type: &str,
+        select: &PublishedSelect,
+    ) -> StorageResult<usize> {
+        self.inner
+            .count_published_matching(record_type, select)
+            .await
+    }
+
     async fn list_published_matching(
         &self,
         record_type: &str,

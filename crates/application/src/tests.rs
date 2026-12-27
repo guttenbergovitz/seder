@@ -4175,6 +4175,23 @@ collections:
             .map(|r| (r.record.id, r.record.data))
             .collect();
         assert_eq!(pushed, in_memory, "case {number}: pages differ");
+        // Seeded records are far below the fetch cap, so one unpaged query counts them.
+        let unpaged = PublishedQuery {
+            limit: 1000,
+            offset: 0,
+            sort: None,
+            ..query()
+        };
+        let matches = service
+            .query_published_capped_for_test("items", unpaged)
+            .await;
+        for pushdown in [true, false] {
+            let total = service
+                .count_published_with("items", query(), pushdown)
+                .await
+                .unwrap();
+            assert_eq!(total, matches, "case {number}: pushdown={pushdown}");
+        }
         // A condition on a hidden field matches nothing by design, so only other cases must have rows.
         let hidden_condition = case.predicates.iter().any(|p| p.field == "secret");
         if case.pushable && !hidden_condition {
@@ -5638,7 +5655,14 @@ collections:
                         assert_eq!(format!("{paged:?}"), format!("{resolved:?}"), "{case}");
 
                         let by_storage = service
-                            .localised_page_from_storage(definition, kind, &query(), None, limit)
+                            .localised_page_from_storage(
+                                definition,
+                                kind,
+                                &query(),
+                                None,
+                                limit,
+                                false,
+                            )
                             .await
                             .unwrap()
                             .is_some();
@@ -5646,6 +5670,28 @@ collections:
                             sort == Some("title") || predicates.iter().any(|p| p.field == "title");
                         let expected = locale != Some("pl") || (kind == "fields" && !touches_title);
                         assert_eq!(by_storage, expected, "{case}");
+
+                        // The total is what the same query returns with no limit or offset.
+                        let unpaged = service
+                            .query_published_with(
+                                kind,
+                                PublishedQuery {
+                                    limit: 100,
+                                    offset: 0,
+                                    ..query()
+                                },
+                                false,
+                            )
+                            .await
+                            .unwrap()
+                            .len();
+                        for pushdown in [true, false] {
+                            let total = service
+                                .count_published_with(kind, query(), pushdown)
+                                .await
+                                .unwrap();
+                            assert_eq!(total, unpaged, "{case}: pushdown={pushdown}");
+                        }
                     }
                 }
             }
