@@ -890,7 +890,8 @@ impl SqliteRepository {
                     .collect::<Result<Vec<_>, _>>()?;
                 if !cols.is_empty()
                     && (!cols.iter().any(|c| c == "locale")
-                        || !cols.iter().any(|c| c == "title_folded"))
+                        || !cols.iter().any(|c| c == "title_folded")
+                        || search::has_foreign_search_rows(&conn)?)
                 {
                     conn.execute("DROP TABLE IF EXISTS records_fts", [])?;
                 }

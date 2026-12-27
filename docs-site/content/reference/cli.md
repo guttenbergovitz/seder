@@ -255,6 +255,9 @@ Nothing is republished and no webhook is sent. Use it when the log reports a sea
 failure or `seder verify` reports search drift. The command prints how many rows it wrote, and
 exits with an error that lists every row it could not write.
 
+The server also rebuilds the index at every start. It does so in the background: requests are
+answered meanwhile, and search uses what the index holds until the rebuild ends.
+
 ## `seder reset-admin`
 
 ```sh

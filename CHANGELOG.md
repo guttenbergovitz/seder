@@ -6,7 +6,14 @@ to the product contract.
 
 ## [Unreleased]
 
+### Changed
+- **Start-up no longer waits for the search index (`seder-ara.6`, ADR 0101):** the server
+  listens first and rebuilds the index in the background.
+
 ### Fixed
+- **SQLite search indexing (`seder-ara.6`):** saving, publishing and rebuilding no longer scan
+  the whole index for each row. The index is recreated once on upgrade, so search results are
+  incomplete until that rebuild ends.
 - **GraphQL `getLocalizedDocument` (`seder-ara.1`):** a linked translation is now found however
   many records the type has. It was looked for among the first 50 published records, and the
   base record was returned past that.

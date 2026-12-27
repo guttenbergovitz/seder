@@ -759,9 +759,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             );
         }
     }
-    if let Err(error) = service.reindex_search().await {
-        tracing::warn!(error = %error, "Search reindex at startup failed");
-    }
+    let indexer = Arc::clone(&service);
     // A form's inbox_roles names roles that live in the database, so a typo cannot be caught
     // when the schema loads. Warn at startup; the form then stays admin-only.
     match repository.list_roles().await {
@@ -1005,6 +1003,15 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
                 tracing::error!(error = %error, "Dedicated metrics listener stopped with error");
             }
         })
+    });
+
+    // The rebuild repairs the derived index. It runs while the server answers requests, so
+    // start-up does not grow with the number of records (ADR 0101).
+    tokio::spawn(async move {
+        match indexer.reindex_search().await {
+            Ok(rows) => tracing::info!(rows, "Search index rebuilt"),
+            Err(error) => tracing::warn!(error = %error, "Search reindex at startup failed"),
+        }
     });
 
     let serve_result = axum::serve(

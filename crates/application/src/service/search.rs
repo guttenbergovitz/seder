@@ -343,6 +343,9 @@ impl ContentService {
         let mut failures: Vec<String> = Vec::new();
         let mut valid_keys: std::collections::BTreeSet<(String, SearchScope, String)> =
             std::collections::BTreeSet::new();
+        // Only rows that exist now can be pruned. The server answers requests while this runs,
+        // and a row written meanwhile is not among the records read below (ADR 0101).
+        let existing = self.repository.list_search_index_entries().await;
         for (key, _) in self.registry.all_types() {
             let drafts = self.all_records(key, false).await?;
             let published = self.all_records(key, true).await?;
@@ -465,11 +468,7 @@ impl ContentService {
         }
         // Purge orphaned search rows left behind by trashed/deleted records or removed locales.
         if failures.is_empty() {
-            let existing = self
-                .repository
-                .list_search_index_entries()
-                .await
-                .map_err(ApplicationError::Storage)?;
+            let existing = existing.map_err(ApplicationError::Storage)?;
             for entry in existing {
                 if !valid_keys.contains(&(
                     entry.record_id.clone(),
