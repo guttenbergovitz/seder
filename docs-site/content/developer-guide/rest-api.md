@@ -142,6 +142,17 @@ Each predicate is an object with `field`, `operator` and `value`:
 | --- | --- | --- |
 | `eq` or `equal` | a scalar field (`text`, `slug`, `integer`, `number`, `boolean`, `date`, `datetime`, `select` with one value, `email`, `url`) | the stored value equals `value` |
 | `contains` | a `relation`, `file` or `image` field with `multiple: true`, or a `select` with `multiple: true` | the array contains `value` |
+| `gt`, `gte`, `lt`, `lte` | a `date`, `datetime`, `integer` or `number` field | the stored value is above, at least, below or at most `value` |
+
+A bound is written like a value of the field. Times compare as instants, so a bound may carry
+any UTC offset. A record with no value is in no range. All predicates must match, so events that
+overlap May are those that start before 1 June and end on or after 1 May:
+
+```sh
+curl -G "http://127.0.0.1:3000/api/v1/content/events" \
+  --data-urlencode 'predicates=[{"field":"starts_on","operator":"lt","value":"2027-06-01"},{"field":"ends_on","operator":"gte","value":"2027-05-01"}]' \
+  --data-urlencode 'sort=starts_on'
+```
 
 ```sh
 curl -G "http://127.0.0.1:3000/api/v1/content/articles" \
@@ -153,10 +164,12 @@ support, return `400` with the reason.
 
 ### Sorting and filtering
 
-Sorting and filtering run on the published records of the type, in memory. Pagination
-is applied after both. Two consequences follow:
+Sorting and filtering run on the published records of the type, and pagination is applied
+after both. The database does the work when the fields involved are public as stored. It runs
+in memory when they are hidden from the public or filled by a fallback, and for some localised
+lists. Two consequences follow:
 
-- Large collections are read in full before the page is cut. Keep types with very large
+- In memory, the whole type is read before the page is cut. Keep types with very large
   record counts behind an index or a dedicated endpoint.
 - `filter` compares the stored value exactly. It does not match inside arrays. Use
   `predicates` with `contains` for that.

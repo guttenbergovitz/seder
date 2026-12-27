@@ -1412,6 +1412,27 @@ impl crate::ContentRepository for PostgresRepository {
                 " AND (v.data::jsonb -> {key}::text) @> {expected}::text::jsonb"
             );
         }
+        for (field, comparison, value) in &select.ranges {
+            let key = bind(&mut args, field.clone());
+            let stored = format!("(v.data::jsonb ->> {key}::text)");
+            let operator = comparison.sql();
+            if let Some(bound) = value.as_str() {
+                let bound = bind(&mut args, bound.to_string());
+                // Stored UTC times end in `Z`; without it the order of the text is the order in
+                // time.
+                let _ = write!(
+                    sql,
+                    " AND rtrim({stored}, 'Z') COLLATE \"C\" {operator} {bound}::text"
+                );
+            } else {
+                let bound = bind(&mut args, value.to_string());
+                let _ = write!(
+                    sql,
+                    " AND CASE WHEN jsonb_typeof(v.data::jsonb -> {key}::text) = 'number' \
+                     THEN {stored}::numeric END {operator} {bound}::text::numeric"
+                );
+            }
+        }
         if let Some(locale) = &select.locale {
             let locale = bind(&mut args, locale.clone());
             let _ = write!(sql, " AND r.locale = {locale}");

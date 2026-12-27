@@ -3913,7 +3913,7 @@ async fn an_image_whose_header_cannot_be_read_is_refused_at_upload() {
 /// the same resolved data. Records are published and then edited in the draft, so the storage
 /// path must read the published revision. Hidden and fallback fields must keep the in-memory path.
 async fn assert_pushdown_matches_memory(repository: Arc<dyn storage::Repository>) {
-    use crate::query::{Direction, Operator, Predicate, PublishedQuery, Sort};
+    use crate::query::{Comparison, Direction, Operator, Predicate, PublishedQuery, Sort};
     let registry = Arc::new(
         Registry::from_yaml(
             r#"
@@ -3930,6 +3930,8 @@ collections:
       headline: {type: text}
       label: {type: text, fallback: headline}
       secret: {type: text}
+      day: {type: date}
+      at: {type: datetime}
     permissions:
       hidden_from_public: [secret]
 "#,
@@ -3955,6 +3957,15 @@ collections:
             "headline": format!("Headline {}", index % 7),
             "label": if index % 4 == 0 { "" } else { "Label" },
             "secret": format!("s{}", next() % 5),
+            "day": format!("2027-{:02}-{:02}", 1 + next() % 12, 1 + next() % 28),
+            // Whole and fractional seconds on the same instant, to pin their order.
+            "at": if index % 6 == 0 { Value::Null } else {
+                json!(format!(
+                    "2027-05-01T10:00:0{}{}Z",
+                    next() % 3,
+                    if next() % 2 == 0 { ".5" } else { "" }
+                ))
+            },
         });
         let draft = service.create_draft("items", data.clone()).await.unwrap();
         if index % 10 != 9 {
@@ -3981,6 +3992,19 @@ collections:
         operator: Operator::Equal,
         value,
     };
+    let range = |field: &str, comparison: Comparison, value: Value| Predicate {
+        field: field.to_string(),
+        operator: Operator::Compare(comparison),
+        value,
+    };
+    let ranged = |predicates: Vec<Predicate>| Case {
+        predicates,
+        legacy: None,
+        sort: Some(("day", Direction::Ascending)),
+        limit: 101,
+        offset: 0,
+        pushable: true,
+    };
     let cases = vec![
         Case {
             predicates: vec![],
@@ -3990,6 +4014,28 @@ collections:
             offset: 0,
             pushable: true,
         },
+        ranged(vec![
+            range("day", Comparison::GreaterOrEqual, json!("2027-05-01")),
+            range("day", Comparison::Less, json!("2027-06-01")),
+        ]),
+        ranged(vec![range(
+            "day",
+            Comparison::LessOrEqual,
+            json!("2027-03-15"),
+        )]),
+        // The bound carries an offset: 12:00:01+02:00 is 10:00:01Z.
+        ranged(vec![range(
+            "at",
+            Comparison::Greater,
+            json!("2027-05-01T12:00:01+02:00"),
+        )]),
+        ranged(vec![range(
+            "at",
+            Comparison::LessOrEqual,
+            json!("2027-05-01T10:00:00.5Z"),
+        )]),
+        ranged(vec![range("rank", Comparison::Greater, json!(30))]),
+        ranged(vec![range("score", Comparison::Less, json!(12.5))]),
         Case {
             predicates: vec![equal("title", json!("Title 3"))],
             legacy: None,
@@ -4138,6 +4184,62 @@ collections:
             );
         }
     }
+    // Both paths could agree on a wrong answer, so pin what a range returns.
+    let may = [
+        range("day", Comparison::GreaterOrEqual, json!("2027-05-01")),
+        range("day", Comparison::Less, json!("2027-06-01")),
+    ];
+    let after = [range(
+        "at",
+        Comparison::Greater,
+        json!("2027-05-01T10:00:01Z"),
+    )];
+    for (predicates, matches) in [
+        (
+            &may[..],
+            (|data: &Value| data["day"].as_str().unwrap().starts_with("2027-05"))
+                as fn(&Value) -> bool,
+        ),
+        (&after[..], |data: &Value| {
+            matches!(
+                data["at"].as_str(),
+                Some("2027-05-01T10:00:01.5Z" | "2027-05-01T10:00:02Z" | "2027-05-01T10:00:02.5Z")
+            )
+        }),
+    ] {
+        let found = service
+            .query_published_with(
+                "items",
+                PublishedQuery {
+                    legacy_filter: None,
+                    predicates,
+                    locale: None,
+                    references_id: None,
+                    sort: None,
+                    limit: 1000,
+                    offset: 0,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|r| matches(&r.record.data)));
+    }
+    let refused = PublishedQuery {
+        legacy_filter: None,
+        predicates: &[range("title", Comparison::Greater, json!("a"))],
+        locale: None,
+        references_id: None,
+        sort: None,
+        limit: 10,
+        offset: 0,
+    };
+    assert!(service
+        .query_published_with("items", refused, true)
+        .await
+        .is_err());
+
     // Drafts edited after publication are not public: the title only the draft has matches nothing.
     let draft_only = PublishedQuery {
         legacy_filter: None,

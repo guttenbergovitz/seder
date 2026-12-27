@@ -1,5 +1,5 @@
 use application::{
-    query::{Direction, Operator, Predicate, PublishedQuery, Sort},
+    query::{Comparison, Direction, Operator, Predicate, PublishedQuery, Sort},
     Action, ContentService, ResolvedRecord, Role,
 };
 use async_graphql::{
@@ -59,6 +59,10 @@ struct ListDocumentsOptions {
 enum PredicateOperator {
     Equal,
     Contains,
+    GreaterThan,
+    GreaterOrEqual,
+    LessThan,
+    LessOrEqual,
 }
 
 #[derive(InputObject)]
@@ -232,6 +236,10 @@ async fn run_list_page(
             operator: match input.operator {
                 PredicateOperator::Equal => Operator::Equal,
                 PredicateOperator::Contains => Operator::Contains,
+                PredicateOperator::GreaterThan => Operator::Compare(Comparison::Greater),
+                PredicateOperator::GreaterOrEqual => Operator::Compare(Comparison::GreaterOrEqual),
+                PredicateOperator::LessThan => Operator::Compare(Comparison::Less),
+                PredicateOperator::LessOrEqual => Operator::Compare(Comparison::LessOrEqual),
             },
             value: input.value,
         })

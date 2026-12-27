@@ -7,10 +7,10 @@ use super::{
     if_none_match_matches, json, known_collection_or_taxonomy, map_app_error,
     not_modified_response, pagination_link_header, parse_idempotency_key, problem,
     public_cache_control, public_record_response, release_idempotency, replayed_json_response,
-    serialize_json_string, serialize_json_vec, with_cache_headers, Action, AppState, Deserialize,
-    Direction, ExpandBudget, Extension, HeaderMap, HeaderValue, IdempotencyGate, IntoResponse,
-    Json, Operator, Path, Predicate, PublishedQuery, Query, ResolvedRecord, Response, Serialize,
-    Sort, StatusCode, Value,
+    serialize_json_string, serialize_json_vec, with_cache_headers, Action, AppState, Comparison,
+    Deserialize, Direction, ExpandBudget, Extension, HeaderMap, HeaderValue, IdempotencyGate,
+    IntoResponse, Json, Operator, Path, Predicate, PublishedQuery, Query, ResolvedRecord, Response,
+    Serialize, Sort, StatusCode, Value,
 };
 use std::fmt::Write as _;
 
@@ -201,6 +201,10 @@ pub(super) async fn list_content(
                     let operator = match input.operator.to_ascii_lowercase().as_str() {
                         "eq" | "equal" => Operator::Equal,
                         "contains" => Operator::Contains,
+                        "gt" => Operator::Compare(Comparison::Greater),
+                        "gte" => Operator::Compare(Comparison::GreaterOrEqual),
+                        "lt" => Operator::Compare(Comparison::Less),
+                        "lte" => Operator::Compare(Comparison::LessOrEqual),
                         other => {
                             return problem(
                                 StatusCode::BAD_REQUEST,

@@ -69,7 +69,8 @@ Pass `revision` and `version` back when you change the schedule. See
 `SortDirection` is `ASC` or `DESC`.
 
 `ContentPredicate` has `field: String!`, `operator: PredicateOperator!` and
-`value: JSON!`. `PredicateOperator` is `EQUAL` or `CONTAINS`. The operators match the
+`value: JSON!`. `PredicateOperator` is `EQUAL`,
+`CONTAINS`, `GREATER_THAN`, `GREATER_OR_EQUAL`, `LESS_THAN` or `LESS_OR_EQUAL`. The operators match the
 REST predicates described in [REST API: predicates](@/developer-guide/rest-api.md#predicates).
 
 ```graphql

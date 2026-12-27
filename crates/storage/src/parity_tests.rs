@@ -3900,6 +3900,7 @@ pub(crate) async fn verify_search_tiebreaker_and_safe_numeric_sort(repo: &dyn Re
             &PublishedSelect {
                 equals: Vec::new(),
                 contains: Vec::new(),
+                ranges: Vec::new(),
                 locale: None,
                 references_to: None,
                 sort: Some(PublishedSort {
@@ -4145,6 +4146,7 @@ pub(crate) async fn verify_epic5_storage_and_retention(repo: &dyn Repository) {
             &PublishedSelect {
                 equals: Vec::new(),
                 contains: Vec::new(),
+                ranges: Vec::new(),
                 locale: None,
                 references_to: None,
                 sort: Some(PublishedSort {

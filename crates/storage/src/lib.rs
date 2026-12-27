@@ -37,6 +37,42 @@ pub mod prelude {
     };
 }
 
+/// Order comparison of a stored number, date or time with a bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comparison {
+    /// The stored value is above the bound.
+    Greater,
+    /// The stored value is the bound or above it.
+    GreaterOrEqual,
+    /// The stored value is below the bound.
+    Less,
+    /// The stored value is the bound or below it.
+    LessOrEqual,
+}
+
+impl Comparison {
+    /// The SQL operator, the same in every supported engine.
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Self::Greater => ">",
+            Self::GreaterOrEqual => ">=",
+            Self::Less => "<",
+            Self::LessOrEqual => "<=",
+        }
+    }
+
+    /// Whether a stored value ordered this way against the bound matches.
+    #[must_use]
+    pub fn accepts(self, ordering: std::cmp::Ordering) -> bool {
+        match self {
+            Self::Greater => ordering.is_gt(),
+            Self::GreaterOrEqual => ordering.is_ge(),
+            Self::Less => ordering.is_lt(),
+            Self::LessOrEqual => ordering.is_le(),
+        }
+    }
+}
+
 /// Criteria a published list is filtered, ordered and paged by inside storage, so the
 /// application never loads a whole type to answer one page of it. Fields named here must be
 /// plain: stored as written, not filled by a fallback and not hidden from the public view.
@@ -46,6 +82,9 @@ pub struct PublishedSelect {
     pub equals: Vec<(String, Value)>,
     /// Strings a multi-value field must contain.
     pub contains: Vec<(String, Value)>,
+    /// Bounds a number, date or time field must satisfy. A string bound is a date, or a UTC
+    /// time without its `Z`; stored times are compared without theirs.
+    pub ranges: Vec<(String, Comparison, Value)>,
     /// Locale the record must have, compared with the record's locale column.
     pub locale: Option<String>,
     /// `(target type, target id)`: the published revision must hold a relation to it.
