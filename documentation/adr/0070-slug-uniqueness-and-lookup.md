@@ -1,6 +1,6 @@
 # ADR 0070: Slug uniqueness and content API lookup
 
-- **Status:** Accepted
+- **Status:** Accepted, extended by [ADR 0105](0105-former-slugs.md)
 - **Date:** 2026-12-14
 
 ## Context
