@@ -1,8 +1,8 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-27
+**Last assessed:** 2026-12-28
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.60.1
+**Release:** 0.61.0
 
 ## Verified implementation
 
@@ -29,7 +29,7 @@ component catalogue (`/design-system`).
   `location` with geocoding (ADR 0074), bounded `json`, and read-only
   `constants` (ADR 0073), plus opt-in `seo` preset (ADR 0045) and Mastodon
   oEmbed allowlist (ADR 0076).
-- **External sources (ADR 0102, unreleased):** items of a JSON API are copied into a
+- **External sources (ADR 0102):** items of a JSON API are copied into a
   collection on a schedule, with explicit mapping and announced withdrawals. Live search
   and OAuth 2 are not built.
 - **Schema safety & migrations:** semantic schema comparison and stored-data
@@ -143,14 +143,14 @@ component catalogue (`/design-system`).
   invalidation, plus the zero-dependency strict TypeScript Astro 5+ Content
   Layer loader (`integrations/astro/`).
 
-## Verification baseline (`v0.60.1`)
+## Verification baseline (`v0.61.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (626 passing tests across the workspace, 53 ignored
-  live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 37 pages,
+  `cargo test --workspace --locked` (639 passing tests across the workspace, 54 ignored
+  live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 38 pages,
   0 orphans). Verified locally on macOS, including the Chromium Playwright suite. The
-  PostgreSQL tests (48 `storage` + 1 `application` pushdown + 1 `api` `seder verify --json`),
+  PostgreSQL tests (49 `storage` + 2 `application` + 1 `api` `seder verify --json`),
   the container image smoke test, the `tsc --strict --exactOptionalPropertyTypes`
   verification of `seder codegen ts` output and the `@seder-cms/astro-loader` checks run in CI.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,

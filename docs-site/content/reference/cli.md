@@ -296,7 +296,7 @@ command needs access to the server's database and environment.
 
 ## `seder --version`
 
-Prints `seder` followed by the version, for example `seder 0.60.1`.
+Prints `seder` followed by the version, for example `seder 0.61.0`.
 
 ## Exit status
 

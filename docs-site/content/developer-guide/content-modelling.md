@@ -33,7 +33,7 @@ imports:
 ```
 
 Each imported file may contain the sections `collections`, `singletons`,
-`taxonomies`, `components` and `forms`, plus `webhooks` as a list. A key may appear
+`taxonomies`, `components`, `forms` and `sources`, plus `webhooks` as a list. A key may appear
 only once across all files. A duplicate fails startup with a message such as
 `Duplicate collections.articles in a.yaml and b.yaml`. Unknown top-level sections
 fail startup.
@@ -47,6 +47,7 @@ fail startup.
 | `components` | Reusable record types placed inside `block` fields. |
 | `forms` | Public submission schemas. See [Forms, e-mail and form webhooks](@/developer-guide/forms-and-mailer.md). |
 | `webhooks` | Outbound notifications for content events. See [Webhooks](@/developer-guide/webhooks.md). |
+| `sources` | Other systems whose items are copied into collections. See [External sources](@/developer-guide/external-sources.md). |
 
 The key `media` is reserved for the built-in media library. Declaring it fails
 startup.
@@ -358,6 +359,11 @@ reference.
 Top-level `webhooks:` declares outbound notifications for `record.published`,
 `record.unpublished` and `record.deleted`. See [Webhooks](@/developer-guide/webhooks.md).
 
+## External sources
+
+Top-level `sources:` declares JSON APIs whose items Seder copies into a collection on a
+schedule. See [External sources](@/developer-guide/external-sources.md).
+
 ## Validation rules
 
 Startup checks the whole schema, and reports every error together. Field options are
@@ -379,6 +385,7 @@ checked against their type, so a mistake in one field does not hide the others.
 | JSON | `max_bytes` is 1 to 65 536. `max_depth` is 1 to 8. |
 | Forms | `name` is not empty. `honeypot` must not collide with a field. `webhook_url` and `notify.to` must be valid. |
 | Webhooks | Unique names. HTTP or HTTPS URLs. At least one event. `types` is `"*"` or a non-empty list of declared types. |
+| Sources | The type is a declared collection with one source. Every mapped field exists, every required field and `id` are mapped, and credentials are `${NAME}` references. |
 
 ## Schema evolution
 

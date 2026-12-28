@@ -97,6 +97,9 @@ It acts as its owner. The form is `seder_` followed by 64 hexadecimal characters
 
 **Headless.** The content is served as data, and your application renders the pages.
 
+**External source.** Another system, such as a PIM, whose items Seder copies into a collection.
+See [External sources](@/developer-guide/external-sources.md).
+
 **Webhook.** An outbound HTTP notification for a content event or a form submission. See
 [Webhooks](@/developer-guide/webhooks.md).
 
