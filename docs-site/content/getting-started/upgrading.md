@@ -107,6 +107,19 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.64.0
+
+Minor release. No action is needed, and the database does not change.
+
+- **Navigation menus:** the new field type `menu` holds a
+  [navigation menu](@/developer-guide/navigation-menus.md). To go back to an earlier release,
+  remove the field from the schema first, because earlier releases refuse it.
+- **External sources:** `auth` accepts `type: oauth2`. See
+  [External sources](@/developer-guide/external-sources.md). Earlier releases refuse it too.
+- **GraphQL `getLocalizedDocument`:** it now returns translations published in the admin or over
+  REST. Before, it returned the default language for them. A frontend that worked around this can
+  drop the workaround.
+
 ## Upgrading to 0.63.0
 
 Minor release. The server behaves as before, and the database does not change.
