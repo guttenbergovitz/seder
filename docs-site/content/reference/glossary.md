@@ -20,7 +20,7 @@ are the terms. A taxonomy can be flat or hierarchical. See [Content modelling](@
 **Component.** A reusable record type that a `block` field can place. Declared under
 `components:`. See [Content modelling](@/developer-guide/content-modelling.md#components).
 
-**Field.** A typed value on a record. Seder has 22 field types. See [Field types](@/developer-guide/field-types.md).
+**Field.** A typed value on a record. Seder has 23 field types. See [Field types](@/developer-guide/field-types.md).
 
 **Collection field.** A field with `type: collection`. Its value is an ordered list of
 entries that share the same sub-fields, such as repeatable page sections.

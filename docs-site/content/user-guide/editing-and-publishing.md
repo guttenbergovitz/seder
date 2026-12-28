@@ -28,6 +28,25 @@ work, and reports the same messages the API would return on save. See [Field typ
 
 Record lists and publication schedules show UTC.
 
+## Menus
+
+A menu field shows its items as a tree, with a form for the selected item. **Add item** adds one
+at the end, and **Add item inside** adds one below the selected item. An item links to a record,
+to an address, or to nothing: then it is a heading for the items below it.
+
+- **Move up**, **Move down**, **Move in** and **Move out** change the place of the selected item
+  together with everything below it. In the tree, **Alt** with an arrow key does the same.
+- An item that links to a record may leave its label empty, and then shows the name of the record.
+  With items below it, it needs a label of its own.
+- A label in the default language is used in every language without a label of its own.
+- **Shown in** limits an item to some languages, or hides it in some. Everything below follows.
+- **Preview in** shows the menu as one language sees it. Items hidden there have a dashed border.
+
+An item is marked **Not published** when visitors do not see its record yet. The website leaves it
+out, or keeps it as a heading when it has other items below, until the record is published.
+
+A menu is a record like any other: the website changes when you publish it.
+
 ## Saving and publishing
 
 {{ screenshot(src="editor.png", alt="An article open in the editor, with the Publishing panel on the right showing Published status and the Schedule and Manage publication actions") }}

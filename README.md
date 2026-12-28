@@ -113,7 +113,7 @@ forms:
 
 The [content modelling guide](https://guttenbergovitz.github.io/seder/developer-guide/content-modelling/)
 covers every record kind and option, and the [field types reference](https://guttenbergovitz.github.io/seder/developer-guide/field-types/)
-covers all 22 field types.
+covers all 23 field types.
 
 ## Use the APIs
 

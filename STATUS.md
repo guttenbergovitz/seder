@@ -25,7 +25,7 @@ component catalogue (`/design-system`).
   `url`, single and multiple `select`, `set`, repeatable `collection` (list or
   grid display), typed `block` variants, structured ProseMirror `richtext`
   (library images, merged-cell tables, video/social/map embeds, cards of other
-  records under ADR 0103), `table`,
+  records under ADR 0103), `table`, navigation `menu` (ADR 0104),
   `relation` (ordered, filtered, deletion-protected), `file`, `image`, `video`,
   `location` with geocoding (ADR 0074), bounded `json`, and read-only
   `constants` (ADR 0073), plus opt-in `seo` preset (ADR 0045) and Mastodon

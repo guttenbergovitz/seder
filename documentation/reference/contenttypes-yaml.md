@@ -408,6 +408,13 @@ All field variants accept `required`, defaulting to `false`.
 | `table` | `cells: [text, link, image]?`, `header: none\|row\|column\|both?`, `max_rows: integer?`, `max_columns: integer?`, `caption: boolean?` | One rich text `table` node ([ADR 0053](../adr/0053-tables-in-rich-text-and-the-table-field.md)). `cells` defaults to `[text, link]` and must include `text`; `link` allows the link mark and `image` allows library images in cells. `header` defaults to `row`: the first row (`row`), first column (`column`), both, or no cells (`none`) are `tableHeader`. `max_rows` (1 to 100, default 100) and `max_columns` (1 to 20, default 20) bound the grid; `caption` (default `false`) allows `attrs.caption`. The admin edits it with the table editor; a table without text or images is saved as no value. |
 | `video` | none | A YouTube, Vimeo or Dailymotion video ([ADR 0056](../adr/0056-video-field-and-rich-text-embeds.md)): `{provider, url, id, hash?, title?, author?, thumbnail?, width?, height?, caption?}`. `url` must name the same video as `provider`, `id` and `hash` (unlisted Vimeo videos); `thumbnail` must be an HTTPS image from the provider; text is plain, `title` and `author` up to 300 characters and `caption` up to 500. Writes may send a bare link, which is stored as provider, ID and canonical link. Provider HTML and other keys are rejected. The admin looks up the title, author and thumbnail through oEmbed when a link is pasted; the default theme renders a thumbnail link that loads the player on click. |
 
+The `menu` type ([ADR 0104](../adr/0104-navigation-menus.md)) takes `records: [type]?` and
+`max_depth: integer?` (1 to 5, default 3). It is allowed only at the root of a record type and
+cannot be `localized`. Its value is a list of at most 200 items in total. An item has `label`
+(a text, or a map from language to text), `record: {type, id}` or `url`, `new_tab`,
+`locales: {only | except: [language]}` and `children`. `?expand=` on the field returns the
+finished tree of the requested language.
+
 Server-rendered themes can render a validated document with
 `{{ record.data.body | rich_text }}`. The filter escapes text and attributes
 and reports invalid documents as template errors. APIs return the JSON document.

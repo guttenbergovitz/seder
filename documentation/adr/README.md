@@ -34,7 +34,7 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0008 | Localisation model | Accepted |
 | 0009 | Versioning model | Accepted |
 | 0010 | Forms and submissions | Accepted |
-| 0011 | Navigation menus | Accepted |
+| 0011 | Navigation menus | Superseded by 0104 |
 | 0012 | Media library | Superseded in part by 0048 |
 | 0013 | Localisation storage: overlay documents | Accepted |
 | 0014 | Private storage for form uploads | Accepted |
@@ -127,3 +127,4 @@ ADRs describe decisions, not project progress. Track implementation status in
 | 0101 | [Rebuild the search index without delaying start-up](0101-search-index-without-delaying-startup.md) | Accepted | Listen first and rebuild in the background; SQLite rows replaced by derived rowid. |
 | 0102 | [External sources, copied or searched live](0102-external-sources.md) | Accepted | Sources declared in YAML with a mode, a frequency and a field map; items become ordinary records and content stores relations. |
 | 0103 | [Record cards in rich text](0103-record-cards-in-rich-text.md) | Accepted |
+| 0104 | [Navigation menus as one tree](0104-navigation-menus.md) | Accepted | A `menu` field holds the whole tree: links to records, own addresses and headings, with translated labels and exceptions for single languages. |

@@ -47,7 +47,7 @@ MiniJinja renders the public route from a prefetched record using HTML
 autoescaping. Template files are read from disk on each render, which permits
 manual reloads without a Cargo build. Rich text remains escaped.
 
-The forms support text, textarea, rich text, select, integer, boolean, set, relation,
+The forms support text, textarea, rich text, menu, select, integer, boolean, set, relation,
 repeatable collection, typed block, slug, date, datetime, number, email and URL fields. Collection
 entries have add, remove and move controls. A slug with a source receives a
 live suggestion until manually edited, and the server generates it when the
@@ -241,7 +241,10 @@ external content API; it is not called over local HTTP by the admin.
   block list is serialised into the record payload and validated
   server-side like any API write. Server re-renders field-level errors
   per block index.
-- **Menu tree editor** (ADR 0011): drag-and-drop via Alpine + SortableJS,
-  persisted as `parent`/`sortorder` writes through the API.
+- **Menu tree editor** (ADR 0104): the whole tree is one field value in a
+  textarea, saved with the record's form. `admin.js` shows it as a tree with a
+  form for the selected item and reuses the record picker. Without scripts, or
+  for a value that is not a menu, the textarea with JSON stays. After a refused
+  save the editor selects the first item named in the errors.
 - **Revision diff** (ADR 0009): computed server-side, rendered statically;
   no client complexity.

@@ -833,6 +833,10 @@ pub(super) fn render_field_with_fallback(
         render_rich_text_editor(page, control, field.is_required(), current, None, records);
         return;
     }
+    if let Field::Menu(menu) = field {
+        render_menu_editor(page, control, menu, current);
+        return;
+    }
     if matches!(field, Field::Video { .. }) {
         render_video_editor(page, control, field.is_required(), current);
         return;
@@ -1128,6 +1132,88 @@ pub(super) const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
 
 pub(super) const RICH_TEXT_ASSET: &str =
     "<script type='module' src='/admin/assets/richtext.js?v=11'></script>";
+
+/// A menu: a tree of items and a form for the selected one (ADR 0104). `admin.js` fills both;
+/// without it the stored value stays editable as JSON.
+fn render_menu_editor(
+    page: &mut String,
+    control: &EditorField<'_>,
+    menu: &schema::menu::MenuField,
+    current: Option<&Value>,
+) {
+    let name = escape_html(control.name);
+    let label = control.label;
+    let feedback = &control.feedback.attributes;
+    let required = if menu.required {
+        "<span class='required-mark' aria-label='required'>*</span>"
+    } else {
+        ""
+    };
+    let broken: Value = control
+        .errors
+        .iter()
+        .filter_map(|error| Some(editor_field_error(error)?.0))
+        .filter(|path| {
+            path.strip_prefix(control.name)
+                .is_some_and(|rest| rest.starts_with('['))
+        })
+        .collect();
+    let _ = write!(
+        page,
+        "<div class='field'><span class='field-label' id='{name}-label'>{label}{required}</span><div class='menu-editor' data-menu-editor data-menu-name='{name}' data-menu-depth='{}' data-menu-errors='{}' role='group' aria-labelledby='{name}-label'{feedback}><div class='menu-editor__ui' data-menu-ui hidden><div class='ui-cluster u-gap-small'>",
+        menu.max_depth,
+        escape_html(&broken.to_string()),
+    );
+    let button = |label: &str, attributes: &str| {
+        action(
+            ButtonVariant::Secondary,
+            label,
+            None,
+            false,
+            " button-small",
+            attributes,
+        )
+    };
+    page.push_str(&button("Add item", " data-menu-action='add'"));
+    page.push_str("<label class='menu-editor__preview' data-menu-preview hidden><span>Preview in</span><select class='ui-input'><option value=''>All languages</option></select></label></div><div class='menu-editor__columns'><div data-menu-tree></div><div class='ui-box ui-stack u-gap-small' data-menu-form role='group' aria-label='Selected item' hidden><div class='ui-cluster u-gap-small'>");
+    for (label, name) in [
+        ("Move up", "up"),
+        ("Move down", "down"),
+        ("Move in", "in"),
+        ("Move out", "out"),
+        ("Add item inside", "inside"),
+        ("Remove", "remove"),
+    ] {
+        page.push_str(&button(label, &format!(" data-menu-action='{name}'")));
+    }
+    page.push_str("</div><label class='field'><span class='field-label'>Links to</span><select class='ui-input' data-menu-kind>");
+    if !menu.records.is_empty() {
+        page.push_str("<option value='record'>A record</option>");
+    }
+    page.push_str("<option value='url'>An address</option><option value='heading'>Nothing, it is a heading</option></select></label>");
+    let single = if menu.records.len() == 1 {
+        " hidden"
+    } else {
+        ""
+    };
+    let _ = write!(
+        page,
+        "<div class='field' data-menu-for='record'><label class='field-label' for='{name}-record'>Record</label><div class='menu-editor__record'><select class='ui-input' data-menu-type aria-label='Record type'{single}>"
+    );
+    for record_type in &menu.records {
+        let record_type = escape_html(record_type);
+        let _ = write!(page, "<option value='{record_type}'>{record_type}</option>");
+    }
+    let _ = write!(
+        page,
+        "</select><span data-menu-record></span></div></div><label class='field' data-menu-for='url'><span class='field-label'>Address</span><input class='ui-input' type='text' inputmode='url' maxlength='2048' placeholder='https://example.com, /path, #section, mailto: or tel:' data-menu-url></label><label class='ui-choice' data-menu-link><input type='checkbox' data-menu-new-tab> Open in a new tab</label><div class='ui-stack u-gap-small' data-menu-labels></div><div class='ui-stack u-gap-small' data-menu-languages hidden><label class='field'><span class='field-label'>Shown in</span><select class='ui-input' data-menu-scope><option value=''>All languages</option><option value='only'>Only the chosen languages</option><option value='except'>All but the chosen languages</option></select></label><div class='ui-cluster u-gap-small' role='group' aria-label='Languages' data-menu-codes></div></div></div></div><p class='field-note' role='status' data-menu-status></p></div><textarea class='ui-input' name='{name}' rows='8' aria-labelledby='{name}-label' data-menu-value>{}</textarea></div>{}</div>",
+        escape_html(&current.filter(|value| !value.is_null()).map_or_default(|value| match value {
+            Value::String(text) => text.clone(),
+            value => value.to_string(),
+        })),
+        control.feedback.markup,
+    );
+}
 
 /// The panel that finds a record and places it as a card (ADR 0103). `richtext.js` replaces
 /// the type keys with their names and fills the results.

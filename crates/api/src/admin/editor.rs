@@ -334,7 +334,8 @@ impl<'a> ReferenceSource<'a> {
 }
 
 /// What the page's scripts need to show references by name: the label of every referenced
-/// record, and for rich text the details of record cards and the names of their types.
+/// record, and for rich text and menus the details of the records, the names of their types
+/// and the languages, the default one first.
 async fn reference_data(
     state: &AppState,
     record_type: &str,
@@ -381,19 +382,36 @@ async fn reference_data(
                 (id.clone(), details)
             })
             .collect();
+        let locales: Vec<Value> = state
+            .registry
+            .locales
+            .iter()
+            .flat_map(|locales| {
+                let others = locales
+                    .supported
+                    .iter()
+                    .filter(|code| **code != locales.default);
+                std::iter::once(&locales.default).chain(others).map(|code| {
+                    serde_json::json!({"code": code, "fallbacks": locales.fallback_chain(code)})
+                })
+            })
+            .collect();
         html.push_str(&script(
             "data-record-cards",
-            &serde_json::json!({"types": names, "records": records}),
+            &serde_json::json!({"types": names, "records": records, "locales": locales}),
         ));
     }
     Ok(html)
 }
 
-/// Record types that rich text anywhere in `fields` accepts as cards.
+/// Record types that rich text and menus anywhere in `fields` accept.
 fn collect_card_types<'a>(fields: &'a FieldMap, types: &mut BTreeSet<&'a str>) {
     for field in fields.values() {
         match field {
-            Field::Richtext { records, .. } => types.extend(records.iter().map(String::as_str)),
+            Field::Richtext { records, .. }
+            | Field::Menu(schema::menu::MenuField { records, .. }) => {
+                types.extend(records.iter().map(String::as_str));
+            }
             Field::Collection { fields, .. } => collect_card_types(fields, types),
             Field::Block { blocks, .. } => {
                 for variant in blocks.values() {

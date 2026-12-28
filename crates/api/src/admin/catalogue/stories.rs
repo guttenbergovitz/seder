@@ -111,6 +111,14 @@ fn atoms() -> Vec<Story> {
         story!("rich-text", "Rich text", "Edit structured text with a limited set of formatting.", "Shared renderer",
             field_markup("body", &Field::Richtext { required: false, localized: false, searchable: false, admin: None, records: vec!["articles".into()] }, Some(&json!({"type": "doc", "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Opening"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "Plain and "}, {"type": "text", "text": "bold", "marks": [{"type": "bold"}]}, {"type": "text", "text": " text."}]}]}))),
             DISABLED, REQUIRED),
+        story!("menu-field", "Menu field", "Edit a tree of links and headings, one item at a time.", "Shared renderer",
+            field_markup("items", &Field::Menu(schema::menu::MenuField {
+                required: false, admin: None, records: vec!["articles".into()], max_depth: 3,
+            }), Some(&json!([
+                {"label": "Timetable", "url": "/timetable"},
+                {"label": "Company", "children": [
+                    {"label": "Careers", "url": "https://jobs.example.com", "new_tab": true},
+                    {"label": "Contact", "url": "mailto:harbour@example.com"}]}])))),
         story!("table-field", "Table field", "Edit one table with the header, size and cell kinds the field allows.", "Shared renderer",
             field_markup("prices", &Field::Table(schema::TableField {
                 required: false, localized: false, admin: None,

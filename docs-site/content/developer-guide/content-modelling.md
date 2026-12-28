@@ -383,6 +383,7 @@ checked against their type, so a mistake in one field does not hide the others.
 | Assets | `limit` needs `multiple: true`. It is 1 to 100. |
 | Numbers | Bounds and defaults must be finite and consistent. |
 | JSON | `max_bytes` is 1 to 65 536. `max_depth` is 1 to 8. |
+| Menu | Only at record root. `max_depth` is 1 to 5. `records` names declared types, not `media`. |
 | Forms | `name` is not empty. `honeypot` must not collide with a field. `webhook_url` and `notify.to` must be valid. |
 | Webhooks | Unique names. HTTP or HTTPS URLs. At least one event. `types` is `"*"` or a non-empty list of declared types. |
 | Sources | The type is a declared collection with one source. Every mapped field exists, every required field and `id` are mapped, and credentials are `${NAME}` references. |

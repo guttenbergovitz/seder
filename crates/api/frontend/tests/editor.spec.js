@@ -730,6 +730,78 @@ test('places a record card in rich text and marks one that is not published', as
   await expect(blocks.getByRole('button', { name: 'Record', exact: true })).toHaveCount(0);
 });
 
+test('builds a menu from links, records and headings with the keyboard', async ({ page }) => {
+  await page.goto('/admin/reviewers/new');
+  await page.locator('input[name=name]').fill('Menu <Crew>');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  const reviewer = new URL(page.url()).pathname.split('/')[3];
+
+  await page.goto('/admin/main_menu/new');
+  const editor = page.locator('[data-menu-editor]');
+  const tree = editor.locator('[data-menu-tree]');
+  const form = editor.getByRole('group', { name: 'Selected item' });
+  const save = page.getByRole('button', { name: 'Save draft' });
+  await expect(editor.locator('textarea')).toBeHidden();
+  await expect(tree).toContainText('This menu has no items.');
+  await expect(form).toBeHidden();
+
+  await editor.getByRole('button', { name: 'Add item', exact: true }).click();
+  await form.getByLabel('Links to').selectOption('heading');
+  await form.getByLabel('Label (en)').fill('Company');
+  await form.getByLabel('Label (de)').fill('Firma');
+  await editor.getByRole('button', { name: 'Add item', exact: true }).click();
+  await form.getByLabel('Links to').selectOption('url');
+  await form.getByRole('textbox', { name: 'Address' }).fill('contact');
+  await form.getByLabel('Label (en)').fill('Contact');
+  await save.click();
+
+  // The server names the broken rule and the editor opens the item it is about.
+  await expect(editor.locator('..')).toContainText('a path such as /contact');
+  await expect(tree.locator('[aria-current]')).toContainText('Needs a correction');
+  await form.getByRole('textbox', { name: 'Address' }).fill('/contact');
+  await expect(tree).not.toContainText('Needs a correction');
+
+  await editor.getByRole('button', { name: 'Add item', exact: true }).click();
+  await form.getByLabel('Record type').selectOption({ label: 'Reviewer' });
+  const picker = form.getByRole('combobox', { name: 'Record', exact: true });
+  await picker.fill('menu');
+  await form.getByRole('option', { name: /Menu <Crew>/ }).click();
+  const chosen = tree.getByRole('button', { name: /Menu <Crew>/ });
+  await expect(chosen).toContainText('Reviewer · Not published');
+  await form.getByLabel('Shown in').selectOption('only');
+  await form.getByLabel('de', { exact: true }).check();
+
+  await chosen.press('Alt+ArrowUp');
+  await expect(chosen).toBeFocused();
+  await chosen.press('Alt+ArrowRight');
+  await expect(editor.getByRole('status')).toHaveText('Menu <Crew>: item 1 of 1 on level 2.');
+  await expect(chosen).toBeFocused();
+  await expect(form.getByRole('button', { name: 'Add item inside' })).toBeDisabled();
+  await expect(form.getByRole('button', { name: 'Move in' })).toBeDisabled();
+
+  await editor.getByLabel('Preview in').selectOption('de');
+  await expect(tree.getByRole('button', { name: /Firma/ })).toBeVisible();
+  await editor.getByLabel('Preview in').selectOption('en');
+  await expect(chosen).toContainText('Hidden in en');
+  await save.click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  expect(JSON.parse(await editor.locator('textarea').inputValue())).toEqual([
+    {
+      label: { en: 'Company', de: 'Firma' },
+      children: [{ record: { type: 'reviewers', id: reviewer }, locales: { only: ['de'] } }],
+    },
+    { label: 'Contact', url: '/contact' },
+  ]);
+
+  // After a reload the name and the note come from the page.
+  await expect(chosen).toContainText('Reviewer · Not published · Only de');
+  await tree.getByRole('button', { name: /Company/ }).click();
+  await form.getByRole('button', { name: 'Remove with 1 below' }).click();
+  await expect(tree.getByRole('button')).toHaveCount(1);
+  await expect(page.locator('[data-editor-dirty]')).toHaveText('Unsaved changes');
+});
+
 for (const [colorScheme, width] of [['light', 1440], ['dark', 390]]) {
   test(`edits and publishes a vocabulary term in the ${colorScheme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme });

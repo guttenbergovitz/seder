@@ -230,6 +230,10 @@ curl "http://127.0.0.1:3000/api/v1/content/articles/by-slug/harbour-notes?expand
 | Depth of a dotted path | 2 |
 | Target resolves per request, across all records in a list | 200 |
 
+For a `menu` field, `_expanded` holds the finished menu for the requested language, described in
+[Navigation menus](@/developer-guide/navigation-menus.md#the-finished-menu). The limit of 50 items
+does not apply to it, but every record in the menu counts towards the resolve budget.
+
 For a `richtext` field, `_expanded` holds a list of the records placed as
 [cards](@/developer-guide/rich-text-and-embeds.md#record-cards), each once.
 

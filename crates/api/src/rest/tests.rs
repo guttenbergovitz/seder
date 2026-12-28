@@ -4700,6 +4700,119 @@ collections:
 }
 
 #[tokio::test]
+async fn menus_expand_to_the_finished_tree_of_one_language() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r"
+locales: {default: en, supported: [en, de]}
+singletons:
+  main_menu:
+    name: Main menu
+    singular_name: Main menu
+    fields:
+      items: {type: menu, records: [pages], max_depth: 2}
+collections:
+  pages:
+    name: Pages
+    singular_name: Page
+    fields:
+      title: {type: text, required: true}
+      slug: {type: slug, uses: title}
+",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let mut pages = Vec::new();
+    for index in 0..60 {
+        let title = json!({ "title": format!("Page {index}") });
+        let page = service.create_draft("pages", title).await.unwrap();
+        service.publish(&page.id).await.unwrap();
+        pages.push(page.id);
+    }
+    let link = |id: &str| json!({"record": {"type": "pages", "id": id}});
+
+    for refused in [
+        json!([link("missing")]),
+        json!([{"label": "x", "url": "javascript:alert(1)"}]),
+        json!([{"label": {"fr": "x"}, "url": "/"}]),
+    ] {
+        let menu = json!({ "items": refused });
+        assert!(service.create_draft("main_menu", menu).await.is_err());
+    }
+    let mut items = vec![json!({
+        "label": {"en": "Offer", "de": "Angebot"},
+        "record": {"type": "pages", "id": pages[0]},
+        "children": [{"label": "Nur hier", "url": "/de", "locales": {"only": ["de"]}}]
+    })];
+    items.extend(pages[1..].iter().map(|id| link(id)));
+    let menu = service
+        .create_draft("main_menu", json!({ "items": items }))
+        .await
+        .unwrap();
+    service.publish(&menu.id).await.unwrap();
+
+    let read = |path: String| {
+        Request::builder()
+            .uri(format!("/api/v1/singletons/{path}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let german = || read("main_menu?expand=items&locale=de".to_string());
+    let (status, headers, found) = send_json(&app, german()).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(
+        found["data"]["items"],
+        json!(items),
+        "the value stays as stored"
+    );
+    let tree = found["_expanded"]["items"].as_array().unwrap();
+    assert_eq!(tree.len(), 60, "a menu is not cut like a list of relations");
+    assert_eq!(
+        tree[0],
+        json!({"kind": "record", "label": "Angebot",
+            "record": {"type": "pages", "id": pages[0], "slug": "page-0"},
+            "children": [{"kind": "url", "label": "Nur hier", "url": "/de", "children": []}]})
+    );
+    assert_eq!(tree[1]["label"], "Page 1");
+    let (_, _, english) = send_json(&app, read("main_menu?expand=items".to_string())).await;
+    assert_eq!(english["_expanded"]["items"][0]["label"], "Offer");
+    assert_eq!(english["_expanded"]["items"][0]["children"], json!([]));
+    let (status, _, _) = send_json(&app, read("main_menu?expand=items.title".to_string())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    assert!(service.delete_draft(&pages[0]).await.is_err());
+    service.unpublish(&pages[0]).await.unwrap();
+    service.unpublish(&pages[1]).await.unwrap();
+    let (_, later, found) = send_json(&app, german()).await;
+    assert_ne!(headers["etag"], later["etag"]);
+    let tree = found["_expanded"]["items"].as_array().unwrap();
+    assert_eq!(tree.len(), 59);
+    assert_eq!(tree[0]["kind"], "heading", "it still has an item below");
+    assert_eq!(tree[0]["label"], "Angebot");
+    let (_, _, english) = send_json(&app, read("main_menu?expand=items".to_string())).await;
+    assert_eq!(english["_expanded"]["items"][0]["label"], "Page 2");
+}
+
+#[tokio::test]
 async fn list_bounds_are_identical_over_rest_and_graphql() {
     let registry = Arc::new(
         Registry::from_yaml(
