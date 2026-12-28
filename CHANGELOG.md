@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-28
+
 ### Added
 - **External sources (`seder-k14`, ADR 0102):** a `sources` section copies the items of a PIM, a
   shop or any JSON API into a collection, on a schedule. Fields are mapped explicitly and
@@ -17,6 +19,7 @@ to the product contract.
 ### Fixed
 - **SQLite slug lookups:** finding a record by its slug read every slug of the type. It now uses the
   index, so saving a record and reading one by slug no longer slow down as a collection grows.
+- **Admin:** a collection's list no longer offers "New" to roles that may not create records.
 
 ## [0.60.1] - 2026-12-27
 

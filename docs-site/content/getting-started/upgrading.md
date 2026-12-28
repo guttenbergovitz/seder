@@ -107,6 +107,18 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.61.0
+
+Minor release. No action is needed, and nothing contacts another system unless you declare it.
+
+- **External sources:** a new optional `sources` section copies the items of a JSON API into a
+  collection. See [External sources](@/developer-guide/external-sources.md). The server adds two
+  tables on its first start. To go back to an earlier release, remove the `sources` section first,
+  because earlier releases refuse it.
+- **SQLite:** finding a record by its slug now uses the index, so large collections save and read
+  faster.
+- **Admin:** "New" no longer appears in a collection's list for roles that may not create records.
+
 ## Upgrading to 0.60.1
 
 Patch release with no configuration or schema changes; no action is needed.

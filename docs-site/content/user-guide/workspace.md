@@ -33,6 +33,7 @@ Settings contains the pages that change how Seder runs, and who may use it.
 | **Users & access** | Accounts, passwords and personal tokens. See [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md). |
 | **Roles & permissions** | Custom roles and the permission matrix per type. |
 | **Audit log** | Filterable record of sign-ins, changes and publication. |
+| **External sources** | The last run of each source, its errors and a button to run it. Shown when the schema declares a source. See [External sources](@/developer-guide/external-sources.md). |
 | **Trash** | Restore or purge deleted records. See [Trash and recovery](@/user-guide/trash.md). |
 | **Agent access (MCP)** | Sets the mode for AI agents. See [MCP agent server](@/developer-guide/mcp-agent-server.md). |
 | **AI assistant** | Configures the drafting assistant. |

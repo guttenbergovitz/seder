@@ -34,6 +34,9 @@ the way.
 - **Search built in.** Full-text search and autocomplete with SQLite FTS5 or
   PostgreSQL `tsvector`, diacritic-insensitive, across the APIs and the `⌘K`
   palette.
+- **External sources.** Copy products from a PIM, or items from any JSON API, into
+  a collection on a schedule. Fields are mapped explicitly, and an item that
+  leaves the source is unpublished with a notice, never silently.
 - **Forms.** Public submissions declared in YAML, validated on the server,
   protected by rate limiting and a honeypot, triaged in the Admin inbox, and
   forwarded by SMTP or webhook.
@@ -154,6 +157,7 @@ Useful commands:
 | `seder restore <file> [--force]` | Restore a verified SQLite backup over `DATABASE_URL` (stop the server first). |
 | `seder content export\|import [--dry-run] [--prune]` | Export deterministic content snapshots or import them in one transaction. |
 | `seder roles export\|import [--dry-run] [--prune]` | Export role snapshots atomically or promote custom roles in one transaction. |
+| `seder source preview\|sync <name>` | Try an external source without storing anything, or run it now. |
 | `seder codegen ts\|openapi` | Generate TypeScript types or an OpenAPI 3.1 document. |
 | `RECOVERY_PASSWORD=… seder reset-admin <user>` | Recover administrator access. |
 
