@@ -93,11 +93,30 @@ auth: { type: bearer, token: "${PIM_TOKEN}" }
 auth: { type: header, name: X-API-Key, value: "${PIM_KEY}" }
 auth: { type: query, name: api_key, value: "${PIM_KEY}" }
 auth: { type: basic, username: "${PIM_USER}", password: "${PIM_PASSWORD}" }
+auth:
+  type: oauth2
+  token_url: https://pim.example.com/oauth/token
+  client_id: "${PIM_CLIENT_ID}"
+  client_secret: "${PIM_CLIENT_SECRET}"
+  username: "${PIM_USER}"          # only if the server requires a user
+  password: "${PIM_PASSWORD}"
+  scope: products.read             # only if the server requires one
 ```
 
 Choose one. Credentials are always environment variables: a literal one is refused, because this
 file usually lives in version control. Restart Seder after changing them. Credentials are sent
 only over `https`, or over `http` to a private address, and only to the host in `url`.
+
+With `oauth2`, Seder gets an access token from `token_url`, which may be on another host. It uses
+the client credentials grant, or the password grant when you set `username` and `password`. The
+token stays in memory for one run. Seder gets a new one before it expires, and once if the source
+answers `401`. It identifies the client in the `Authorization` header, and tries again with
+`client_id` and `client_secret` in the form if the server refuses that. Sign-in that needs a
+person in a browser (the authorisation code grant) is not supported.
+
+If the run reports that the token address issued no token, look at the code after the status:
+`invalid_client` means a wrong client ID or secret, `invalid_grant` a wrong user name or password,
+and `invalid_scope` a wrong or missing `scope`.
 
 ## What a run does
 

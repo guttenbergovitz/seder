@@ -31,8 +31,8 @@ component catalogue (`/design-system`).
   `constants` (ADR 0073), plus opt-in `seo` preset (ADR 0045) and Mastodon
   oEmbed allowlist (ADR 0076).
 - **External sources (ADR 0102):** items of a JSON API are copied into a
-  collection on a schedule, with explicit mapping and announced withdrawals. Live search
-  and OAuth 2 are not built.
+  collection on a schedule, with explicit mapping and announced withdrawals. Sign-in by
+  bearer token, header, query, HTTP Basic or OAuth 2. Live search is not built.
 - **Schema safety & migrations:** semantic schema comparison and stored-data
   validation on startup and via `seder schema-plan` (ADR 0055), strictly
   read-only store inspection (`create_readonly_repository`: zero DDL, WAL

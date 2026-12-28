@@ -173,7 +173,7 @@ that is unique across all four maps.
 | `every` | Period such as `10m`, `24h` or `7d`; required. |
 | `map` | Seder field to path in an item; required, and must include `id`. |
 | `items`, `next` | Paths of the list and of the next page's address in a response. |
-| `auth` | `bearer`, `header`, `query` or `basic`, with `${NAME}` credentials only. |
+| `auth` | `bearer`, `header`, `query`, `basic` or `oauth2`, with `${NAME}` credentials only. `oauth2` takes `token_url`, `client_id`, `client_secret` and, if the server requires them, `username` with `password`, and `scope`. |
 | `notify` | Email addresses told about withdrawals and failures. |
 | `mode` | `sync`, the default and only mode. |
 

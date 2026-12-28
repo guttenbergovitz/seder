@@ -6,6 +6,12 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+- **OAuth 2 for external sources (`seder-0xl`, ADR 0102):** `auth: { type: oauth2, … }` gets an
+  access token with the client credentials grant, or with the password grant when a user name is
+  set, and renews it during a run. `scope` is optional. The token never reaches the logs, the
+  database or the browser.
+
 ## [0.63.0] - 2026-12-28
 
 ### Changed

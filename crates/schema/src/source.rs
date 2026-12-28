@@ -86,6 +86,25 @@ pub enum SourceAuth {
         /// Password.
         password: SecretRef,
     },
+    /// A token from an OAuth 2 server, by the client credentials grant, or by the
+    /// password grant when a user name is given.
+    OAuth2 {
+        /// Address that issues the tokens. May be on another host than the source.
+        token_url: String,
+        /// Client identifier.
+        client_id: SecretRef,
+        /// Client secret.
+        client_secret: SecretRef,
+        /// User name, for servers that require a user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<SecretRef>,
+        /// The user's password.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<SecretRef>,
+        /// Requested scope, for servers that require one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
 }
 
 /// Reference to an environment variable, written `${NAME}`. Validation refuses a literal.
@@ -121,6 +140,17 @@ impl SourceAuth {
             Self::Bearer { token } => vec![token],
             Self::Header { value, .. } | Self::Query { value, .. } => vec![value],
             Self::Basic { username, password } => vec![username, password],
+            Self::OAuth2 {
+                client_id,
+                client_secret,
+                username,
+                password,
+                ..
+            } => [client_id, client_secret]
+                .into_iter()
+                .chain(username)
+                .chain(password)
+                .collect(),
         }
     }
 }
@@ -258,6 +288,14 @@ const fn is_mappable(field: &Field) -> bool {
         )
 }
 
+const ADDRESS_RULE: &str = "must be an http or https address without credentials or a fragment";
+
+/// The part before the path may not carry a user name: it would bypass `auth`.
+fn is_plain_address(address: &str) -> bool {
+    let authority = address.split('/').nth(2).unwrap_or_default();
+    is_valid_web_url(address) && !authority.contains('@') && !address.contains('#')
+}
+
 /// Reports sources that cannot work with the declared content types.
 pub(crate) fn validate(registry: &Registry, errors: &mut Vec<FieldError>) {
     let mut receivers = HashSet::new();
@@ -275,13 +313,8 @@ pub(crate) fn validate(registry: &Registry, errors: &mut Vec<FieldError>) {
         {
             report("", "source names use a-z, 0-9, '-' and '_'".to_string());
         }
-        // The part before the path may not carry a user name: it would bypass `auth`.
-        let authority = source.url.split('/').nth(2).unwrap_or_default();
-        if !is_valid_web_url(&source.url) || authority.contains('@') || source.url.contains('#') {
-            report(
-                ".url",
-                "must be an http or https address without credentials or a fragment".to_string(),
-            );
+        if !is_plain_address(&source.url) {
+            report(".url", ADDRESS_RULE.to_string());
         }
         if !source.notify.iter().all(|address| is_valid_email(address)) {
             report(".notify", "must list email addresses".to_string());
@@ -292,6 +325,20 @@ pub(crate) fn validate(registry: &Registry, errors: &mut Vec<FieldError>) {
                     ".auth",
                     "credentials must name environment variables, such as ${PIM_TOKEN}".to_string(),
                 );
+            }
+            if let SourceAuth::OAuth2 {
+                token_url,
+                username,
+                password,
+                ..
+            } = auth
+            {
+                if !is_plain_address(token_url) {
+                    report(".auth.token_url", ADDRESS_RULE.to_string());
+                }
+                if username.is_some() != password.is_some() {
+                    report(".auth", "username and password belong together".to_string());
+                }
             }
         }
         let paths = source.items.iter().chain(&source.next);
@@ -486,5 +533,38 @@ mod tests {
         let error = registry(&auth("hunter2-literal")).unwrap_err();
         assert!(error.contains("environment variables"), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn checks_oauth2() {
+        let check = |url: &str, rest: &str| {
+            registry(&source(
+                &format!(
+                    "    auth: {{ type: oauth2, token_url: \"{url}\", client_id: \"${{ID}}\", client_secret: \"${{KEY}}\"{rest} }}\n"
+                ),
+                "{ id: sku, title: name }",
+            ))
+        };
+        let url = "https://login.example.com/token";
+        assert!(check(url, "").is_ok());
+        assert!(check(
+            url,
+            ", username: \"${USER}\", password: \"${PW}\", scope: read"
+        )
+        .is_ok());
+        for (url, rest, expected) in [
+            (url, ", username: \"${USER}\"", "belong together"),
+            (
+                url,
+                ", username: \"${USER}\", password: hunter2",
+                "environment",
+            ),
+            ("https://id:hunter2@login.example.com", "", "auth.token_url"),
+            ("login.example.com/token", "", "auth.token_url"),
+        ] {
+            let error = check(url, rest).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 }
