@@ -6,6 +6,21 @@ to the product contract.
 
 ## [Unreleased]
 
+### Changed
+- **Smaller release binaries (`seder-78g`):** the release archives are built with full link-time
+  optimisation. The macOS binary shrinks from 39 MB to 30 MB and is as fast as before.
+- **Shorter releases (`seder-78g`):** the container image now holds the binary from the Linux
+  archive, so it is not compiled a second time.
+
+### Removed
+- **Archive for Macs with an Intel processor (`seder-78g`):** releases no longer include
+  `x86_64-apple-darwin`. Use the container image there, or build from source. Archives of earlier
+  releases stay available.
+
+### Fixed
+- **Linux archive on Debian 12 (`seder-095`):** the binary needed glibc 2.39 and did not start on
+  Debian 12. It is now built there and needs glibc 2.36 or later.
+
 ## [0.62.0] - 2026-12-28
 
 ### Added
