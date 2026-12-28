@@ -107,6 +107,15 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.63.0
+
+Minor release. The server behaves as before, and the database does not change.
+
+- **Macs with an Intel processor:** there is no `x86_64-apple-darwin` archive any more. Use the
+  [container image](@/getting-started/install.md#container-image) or build from source.
+- **Debian 12:** the Linux archives of 0.62.0 and some earlier releases did not start there,
+  because they needed glibc 2.39. They now need glibc 2.36 or later.
+
 ## Upgrading to 0.62.0
 
 Minor release. No action is needed, and the database does not change.

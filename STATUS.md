@@ -2,7 +2,7 @@
 
 **Last assessed:** 2026-12-28
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.62.0
+**Release:** 0.63.0
 
 ## Verified implementation
 
@@ -144,7 +144,7 @@ component catalogue (`/design-system`).
   invalidation, plus the zero-dependency strict TypeScript Astro 5+ Content
   Layer loader (`integrations/astro/`).
 
-## Verification baseline (`v0.62.0`)
+## Verification baseline (`v0.63.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,

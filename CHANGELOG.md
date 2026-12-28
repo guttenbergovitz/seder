@@ -6,9 +6,12 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.63.0] - 2026-12-28
+
 ### Changed
 - **Smaller release binaries (`seder-78g`):** the release archives are built with full link-time
-  optimisation. The macOS binary shrinks from 39 MB to 30 MB and is as fast as before.
+  optimisation. The binaries are 19 to 25 per cent smaller, for example 30 MB instead of 39 MB on
+  macOS, and as fast as before.
 - **Shorter releases (`seder-78g`):** the container image now holds the binary from the Linux
   archive, so it is not compiled a second time.
 
