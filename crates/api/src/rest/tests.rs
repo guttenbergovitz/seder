@@ -4580,6 +4580,125 @@ async fn expand_refuses_unknown_non_relation_and_too_deep_specs() {
     assert_eq!(status, StatusCode::OK, "no expand is accepted: {body}");
 }
 
+/// ADR 0103: a card is a reference like any other, and public output follows the publication
+/// of the record behind it.
+#[tokio::test]
+async fn record_cards_expand_count_as_usage_and_follow_publication() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r"
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: {type: text, required: true}
+      body: {type: richtext, records: [starships]}
+      notes: {type: richtext}
+  starships:
+    name: Starships
+    singular_name: Starship
+    fields:
+      name: {type: text, required: true}
+",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        Arc::clone(&service),
+        registry,
+        gql,
+        None,
+        None,
+        PathBuf::new(),
+        false,
+    );
+    let app = auth_router(state, false);
+    let ship = |name: &str| json!({ "name": name });
+    let falcon = service
+        .create_draft("starships", ship("Falcon <YT>"))
+        .await
+        .unwrap();
+    let hidden = service
+        .create_draft("starships", ship("Secret"))
+        .await
+        .unwrap();
+    service.publish(&falcon.id).await.unwrap();
+    let card = |id: &str| json!({"type": "record", "attrs": {"type": "starships", "id": id}});
+    let body =
+        json!({"type": "doc", "content": [card(&falcon.id), card(&hidden.id), card(&falcon.id)]});
+
+    for refused in [
+        json!({"title": "A", "notes": body}),
+        json!({"title": "A", "body": {"type": "doc", "content": [card("missing")]}}),
+    ] {
+        assert!(service.create_draft("articles", refused).await.is_err());
+    }
+    let article = service
+        .create_draft("articles", json!({"title": "Ships", "body": body}))
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+
+    let read = |query: &str| {
+        Request::builder()
+            .uri(format!("/api/v1/content/articles{query}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _, found) = send_json(&app, read(&format!("/{}?expand=body", article.id))).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["data"]["body"], body, "the document stays as stored");
+    let expanded = found["_expanded"]["body"].as_array().unwrap();
+    assert_eq!(expanded.len(), 1, "once, and only published: {found}");
+    assert_eq!(expanded[0]["id"], falcon.id);
+    assert_eq!(expanded[0]["data"]["name"], "Falcon <YT>");
+    let (status, _, _) = send_json(&app, read(&format!("/{}?expand=body.name", article.id))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, _, used) = send_json(&app, read(&format!("?references_id={}", falcon.id))).await;
+    assert_eq!(used["items"][0]["id"], article.id, "{used}");
+    assert!(service.delete_draft(&falcon.id).await.is_err());
+
+    let page = |template: &'static str| {
+        let (service, article) = (Arc::clone(&service), article.id.clone());
+        async move {
+            let record = service.public_record(&article).await.unwrap().unwrap();
+            service
+                .render_composition(template, &record, application::RenderMode::Published)
+                .await
+                .unwrap()
+        }
+    };
+    let html = page("{{ record.data.body | rich_text }}").await;
+    assert_eq!(html.matches("Falcon &lt;YT&gt;</p>").count(), 2, "{html}");
+    assert!(!html.contains("Secret"), "{html}");
+    let markdown = |id: String| read(&format!("/{id}?format=markdown"));
+    let response = app
+        .clone()
+        .oneshot(markdown(article.id.clone()))
+        .await
+        .unwrap();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("**Falcon <YT>**"), "{text}");
+    assert!(!text.contains("Secret"), "{text}");
+
+    service.unpublish(&falcon.id).await.unwrap();
+    let (_, _, found) = send_json(&app, read(&format!("/{}?expand=body", article.id))).await;
+    assert_eq!(found["data"]["body"], body, "the card stays: {found}");
+    assert_eq!(found["_expanded"]["body"], json!([]));
+    assert_eq!(page("{{ record.data.body | rich_text }}").await, "");
+}
+
 #[tokio::test]
 async fn list_bounds_are_identical_over_rest_and_graphql() {
     let registry = Arc::new(

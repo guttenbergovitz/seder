@@ -62,7 +62,10 @@ pub(super) fn expand_specs_for(
         match (&spec.nested, field) {
             (
                 None,
-                schema::Field::Relation { .. } | schema::Field::Image(_) | schema::Field::File(_),
+                schema::Field::Relation { .. }
+                | schema::Field::Image(_)
+                | schema::Field::File(_)
+                | schema::Field::Richtext { .. },
             ) => {}
             (None, _) => return Err(format!("field '{}' cannot be expanded.", spec.field)),
             (Some(nested), schema::Field::Relation { to, .. }) => {
@@ -201,6 +204,10 @@ pub(super) async fn expand_rest_records_batch(
             };
             let bucket = match field_def {
                 schema::Field::Relation { .. } => &mut rel_ids_d1,
+                schema::Field::Richtext { .. } => {
+                    collect_target_ids(&card_ids(raw_val), &mut rel_ids_d1);
+                    continue;
+                }
                 schema::Field::Image(_) | schema::Field::File(_) => &mut media_ids_d1,
                 _ => continue,
             };
@@ -293,8 +300,13 @@ pub(super) async fn expand_rest_records_batch(
             let Some(field_def) = def.fields.get(*field_name) else {
                 continue;
             };
-            let Some(raw_val) = record.data.get(*field_name).cloned() else {
+            let Some(raw_val) = record.data.get(*field_name) else {
                 continue;
+            };
+            let raw_val = if matches!(field_def, schema::Field::Richtext { .. }) {
+                card_ids(raw_val)
+            } else {
+                raw_val.clone()
             };
             match raw_val {
                 Value::String(target_id) => {
@@ -365,6 +377,16 @@ pub(super) async fn expand_rest_records_batch(
     }
 }
 
+/// IDs of the records placed as cards in a rich text document, each once (ADR 0103).
+fn card_ids(document: &Value) -> Value {
+    let mut seen = std::collections::HashSet::new();
+    schema::rich_text::record_cards(document, "")
+        .into_iter()
+        .filter(|card| seen.insert(card.id.clone()))
+        .map(|card| Value::String(card.id))
+        .collect()
+}
+
 fn collect_target_ids(raw_val: &Value, out: &mut Vec<String>) {
     match raw_val {
         Value::String(id) => out.push(id.clone()),
@@ -397,6 +419,12 @@ fn lookup_expanded_target(
                 return None;
             }
             Some((RestRecord::from(resolved.clone()), false))
+        }
+        schema::Field::Richtext { records, .. } => {
+            let resolved = relations.get(target_id)?;
+            records
+                .contains(&resolved.record.record_type)
+                .then(|| (RestRecord::from(resolved.clone()), false))
         }
         schema::Field::Image(_) | schema::Field::File(_) => {
             let resolved = media.get(target_id)?;

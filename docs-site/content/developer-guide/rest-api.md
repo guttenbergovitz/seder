@@ -212,6 +212,8 @@ curl -H "Accept: text/markdown" "http://127.0.0.1:3000/api/v1/content/articles/b
 The Markdown view carries the record as YAML front matter and a deterministic body,
 with a SHA-256 content hash in `X-Seder-Content-Hash` and the revision in
 `X-Seder-Revision`. `Vary: Accept` is set so that caches keep the two forms apart.
+Rich text images appear with their `/media/…` address while they are published, also in
+a draft.
 
 ### Expansion
 
@@ -228,11 +230,14 @@ curl "http://127.0.0.1:3000/api/v1/content/articles/by-slug/harbour-notes?expand
 | Depth of a dotted path | 2 |
 | Target resolves per request, across all records in a list | 200 |
 
+For a `richtext` field, `_expanded` holds a list of the records placed as
+[cards](@/developer-guide/rich-text-and-embeds.md#record-cards), each once.
+
 Expansion is cycle-protected and resolves published targets only. Relations to
 drafts are not included.
 
-An unknown field, a field that is not a relation, media or file field (for dotted
-paths), a path deeper than two segments, or an empty segment is refused with `400`
+An unknown field, a field that is not a relation, media, file or `richtext` field (for
+dotted paths, not a relation), a path deeper than two segments, or an empty segment is refused with `400`
 `Invalid expand`. When the resolve budget runs out, the response is still `200`, with
 `x-expand-truncated: true` and the remaining relations left out of `_expanded`.
 

@@ -7,7 +7,7 @@ collections:
     fields:
       title: {type: text, required: true}
       summary: {type: textarea}
-      body: {type: richtext}
+      body: {type: richtext, records: [reviewers, guides]}
       related: {type: relation, to: articles}
       reviewer: {type: relation, to: reviewers, filter: {active: true}}
       flat_labels: {type: relation, to: flat_labels, admin: {tab: Classification, label: Primary label}}

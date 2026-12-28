@@ -496,6 +496,9 @@ impl ContentService {
         let assets = self
             .referenced_media(&record.record_type, &record.data, mode)
             .await?;
+        let card_labels = self
+            .card_labels(&record.data, record.locale.as_deref())
+            .await?;
         let constants: BTreeMap<String, Value> = self
             .registry
             .get_type(&record.record_type)
@@ -512,6 +515,7 @@ impl ContentService {
             &components,
             &unresolved,
             &assets,
+            &card_labels,
             &constants,
         )
     }
@@ -613,6 +617,25 @@ impl ContentService {
             .unwrap_or_else(|| record.id.clone())
     }
 
+    fn record_option(&self, record: &Record) -> RecordOption {
+        let text = |value: &Value| value.as_str().map(str::to_string);
+        let fields = self.registry.get_type(&record.record_type);
+        let image = fields
+            .into_iter()
+            .flat_map(|definition| &definition.fields)
+            .filter(|(_, field)| matches!(field, Field::Image(_)))
+            .filter_map(|(name, _)| record.data.get(name))
+            .find_map(|value| text(value.get(0).unwrap_or(value)));
+        RecordOption {
+            id: record.id.clone(),
+            label: self.record_label(record),
+            mime: (record.record_type == MEDIA_TYPE)
+                .then(|| text(&record.data["mime"]))
+                .flatten(),
+            image,
+        }
+    }
+
     /// Draft records of `record_type` whose label contains `query`, ignoring
     /// case, or whose ID equals it.
     ///
@@ -679,7 +702,7 @@ impl ContentService {
                 query,
                 limit - options.len(),
                 filter,
-                |r| self.record_label(r),
+                |r| self.record_option(r),
             ));
             if count < PAGE_SIZE {
                 break;
@@ -833,23 +856,23 @@ impl ContentService {
             .collect())
     }
 
-    /// Labels for the records that `data` references, keyed by record ID, as `role` may see
-    /// them: a target the role cannot read, or a label field it cannot read, is left out.
-    /// Missing records are omitted.
+    /// The records that `data` references, keyed by record ID, as `role` may see them: a
+    /// target the role cannot read, or a label field it cannot read, is left out. Missing
+    /// records are omitted.
     ///
     /// # Errors
     ///
     /// Returns an error if the repository fails.
-    pub async fn readable_reference_labels(
+    pub async fn readable_references(
         &self,
         record_type: &str,
         data: &Value,
         role: &Role,
         actor_id: Option<&str>,
-    ) -> Result<HashMap<String, String>, ApplicationError> {
-        let mut labels = HashMap::new();
+    ) -> Result<HashMap<String, RecordOption>, ApplicationError> {
+        let mut found = HashMap::new();
         for reference in record_references(&self.registry, record_type, data) {
-            if labels.contains_key(&reference.target_id) {
+            if found.contains_key(&reference.target_id) {
                 continue;
             }
             let Some(record) = self.preview(&reference.target_id).await? else {
@@ -863,15 +886,51 @@ impl ContentService {
             }
             let policy = self.resolve_policy(&record.record_type, role).await;
             let visible = policy.filter_read_record(record);
-            let mut label = self.record_label(&visible);
+            let mut option = self.record_option(&visible);
             let missing = self.missing_records(&visible.record_type).await?;
             if missing.is_some_and(|missing| missing.contains(&visible.id)) {
                 // First, so that a narrow field still shows it.
-                label = format!("Withdrawn: {label}");
+                option.label = format!("Withdrawn: {}", option.label);
             }
-            labels.insert(reference.target_id, label);
+            found.insert(reference.target_id, option);
         }
-        Ok(labels)
+        Ok(found)
+    }
+
+    /// Labels of the published records behind the record cards anywhere in `data`, keyed by
+    /// record ID (ADR 0103). Unpublished records are omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
+    pub async fn card_labels(
+        &self,
+        data: &Value,
+        locale: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, ApplicationError> {
+        fn collect(value: &Value, ids: &mut Vec<String>) {
+            match value {
+                Value::Object(_) if value["type"] == "doc" => {
+                    let cards = schema::rich_text::record_cards(value, "");
+                    ids.extend(cards.into_iter().map(|card| card.id));
+                }
+                Value::Object(object) => object.values().for_each(|value| collect(value, ids)),
+                Value::Array(items) => items.iter().for_each(|value| collect(value, ids)),
+                _ => {}
+            }
+        }
+        let mut ids = Vec::new();
+        collect(data, &mut ids);
+        let locale = locale.filter(|locale| {
+            let locales = self.registry.locales.as_ref();
+            locales.is_some_and(|locales| locales.is_supported(locale))
+        });
+        Ok(self
+            .public_record_views_localized_batch(&ids, locale)
+            .await?
+            .into_iter()
+            .map(|(id, view)| (id, self.record_label(&view.record)))
+            .collect())
     }
 
     /// # Errors
@@ -1406,7 +1465,7 @@ fn option_list(
     query: &str,
     limit: usize,
     filter: &Map<String, Value>,
-    label: impl Fn(&Record) -> String,
+    option: impl Fn(&Record) -> RecordOption,
 ) -> Vec<RecordOption> {
     records
         .iter()
@@ -1415,13 +1474,7 @@ fn option_list(
                 .iter()
                 .all(|(field, value)| record.data.get(field) == Some(value))
         })
-        .map(|record| RecordOption {
-            label: label(record),
-            id: record.id.clone(),
-            mime: (record.record_type == MEDIA_TYPE)
-                .then(|| record.data["mime"].as_str().map(str::to_string))
-                .flatten(),
-        })
+        .map(option)
         .filter(|option| {
             query.is_empty() || option.id == query || option.label.to_lowercase().contains(query)
         })

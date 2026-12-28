@@ -222,6 +222,8 @@ pub struct RecordOption {
     pub label: String,
     /// The original's MIME type, for media records.
     pub mime: Option<String>,
+    /// Media ID of the record's first `image` field, when it has one.
+    pub image: Option<String>,
 }
 
 /// Which snapshot of a record is being rendered.
@@ -492,6 +494,17 @@ fn collect_references(
                     }),
                 );
             }
+            for card in schema::rich_text::record_cards(value, field_path) {
+                references(
+                    RelationReference {
+                        path: card.path,
+                        target_type: card.record_type,
+                        target_id: card.id,
+                        filter: Map::new(),
+                    },
+                    None,
+                );
+            }
         }
         Field::Relation { .. } | Field::File(_) | Field::Image(_) => {
             let ids: Vec<(String, &str)> = if multiple {
@@ -634,6 +647,7 @@ pub fn render_record(
         &[],
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
     )
 }
 
@@ -643,6 +657,7 @@ fn render_with_components(
     block_components: &BTreeMap<&str, Vec<Option<Value>>>,
     unresolved_components: &[String],
     assets: &BTreeMap<String, Value>,
+    card_labels: &BTreeMap<String, String>,
     constants: &BTreeMap<String, Value>,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
     let mut environment = Environment::new();
@@ -651,25 +666,11 @@ fn render_with_components(
     });
     // Filters must own their data; the asset map is small per page.
     let images = Arc::new(assets.clone());
+    let labels = card_labels.clone();
     environment.add_filter(
         "rich_text",
         move |document: minijinja::value::ViaDeserialize<Value>| {
-            let resolve = |id: &str| {
-                let asset = images.get(id)?;
-                asset["mime"].as_str()?.starts_with("image/").then(|| {
-                    schema::rich_text::ImageSource {
-                        // The `large` variant when configured, else the original.
-                        url: asset["variants"]["large"]
-                            .as_str()
-                            .or_else(|| asset["url"].as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        alt: asset["alt"].as_str().map(str::to_string),
-                        width: asset["width"].as_u64(),
-                        height: asset["height"].as_u64(),
-                    }
-                })
-            };
+            let resolve = |id: &str| images.get(id).and_then(media::image_source);
             // A `table` field value is a bare table node (ADR 0053); its
             // stricter rules were enforced on write.
             if document.0.get("type").and_then(Value::as_str) == Some("table") {
@@ -680,7 +681,14 @@ fn render_with_components(
                     &resolve,
                 )
             } else {
-                schema::rich_text::render_html_with(&document.0, "rich text", &resolve)
+                schema::rich_text::render_html_with(
+                    &document.0,
+                    "rich text",
+                    schema::rich_text::Resolver {
+                        image: &resolve,
+                        record: &|id| labels.get(id).cloned(),
+                    },
+                )
             }
             .map(minijinja::value::Value::from_safe_string)
             .map_err(|error| {

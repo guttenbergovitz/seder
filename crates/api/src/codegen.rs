@@ -1306,6 +1306,10 @@ pub fn generate_typescript(registry: &Registry) -> String {
          \x20\x20readonly type: 'doc';\n\
          \x20\x20readonly content: readonly SederRichTextNode[];\n\
          }\n\n\
+         export interface SederRecordCard extends SederRichTextNode {\n\
+         \x20\x20readonly type: 'record';\n\
+         \x20\x20readonly attrs: { readonly type: string; readonly id: string };\n\
+         }\n\n\
          export interface SederLocationValue {\n\
          \x20\x20readonly lat: number;\n\
          \x20\x20readonly lng: number;\n\
@@ -1661,6 +1665,7 @@ pub fn generate_config_schema() -> Value {
             "multiple": { "type": "boolean" },
             "limit": { "type": "integer", "minimum": 1 },
             "to": { "type": "string" },
+            "records": { "type": "array", "items": { "type": "string", "minLength": 1 } },
             "filter": { "type": "object", "additionalProperties": true },
             "accept": { "type": "array", "items": { "type": "string" } },
             "folder": { "type": "string" },

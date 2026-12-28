@@ -95,7 +95,7 @@ pub(super) async fn public_record_response(
         // translation publish, a schema change or a hidden-field change alters the body
         // while the record's revision stays the same.
         let response = if is_markdown {
-            crate::llms::markdown_record_response(&state.content_registry, &resolved, true)
+            crate::llms::markdown_record_response(state, &resolved, true).await
         } else {
             (StatusCode::OK, Json(RestRecord::from(resolved))).into_response()
         };

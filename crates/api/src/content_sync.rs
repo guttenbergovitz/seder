@@ -546,7 +546,8 @@ pub async fn export_dir(
 
             if with_markdown {
                 if let Some(view) = item.public_view.as_ref() {
-                    let (md, _) = crate::llms::render_record_markdown(registry, view);
+                    let (md, _) =
+                        crate::llms::render_record_markdown(service, registry, view).await?;
                     let md_dest = type_dir.join(format!("{stem}.md"));
                     ensure_no_escaping_symlink(&root_canon, &md_dest)?;
                     atomic_write(&md_dest, &md, false)?;

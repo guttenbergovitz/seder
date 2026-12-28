@@ -4,7 +4,7 @@
 //! `seder-aze.62`).
 
 use crate::admin::AppState;
-use application::ResolvedRecord;
+use application::{ApplicationError, ContentService, RenderMode, ResolvedRecord};
 use axum::{
     extract::Extension,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -12,7 +12,7 @@ use axum::{
     routing::get,
     Router,
 };
-use schema::{Field, Registry, MEDIA_TYPE};
+use schema::{rich_text::Resolver, Field, Registry, MEDIA_TYPE};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -74,7 +74,17 @@ pub fn content_hash(body: &str) -> String {
 /// Renders one resolved record as deterministic Markdown with YAML frontmatter
 /// containing provenance (`id`, `type`, `slug`, `title`, `locale`, `revision`,
 /// `updated_at`, `published_at`, `content_hash`) and scalar metadata.
-pub fn render_record_markdown(registry: &Registry, resolved: &ResolvedRecord) -> (String, String) {
+///
+/// Only published images and record cards are included, also when the record is a draft.
+///
+/// # Errors
+///
+/// Returns an error if the referenced media cannot be read.
+pub async fn render_record_markdown(
+    service: &ContentService,
+    registry: &Registry,
+    resolved: &ResolvedRecord,
+) -> Result<(String, String), ApplicationError> {
     let record = &resolved.record;
     let def = registry.get_type(&record.record_type);
     let title = def
@@ -87,7 +97,25 @@ pub fn render_record_markdown(registry: &Registry, resolved: &ResolvedRecord) ->
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
 
-    let body = render_record_body(def, &title, &record.data);
+    let assets = service
+        .referenced_media_batch(
+            &[(record.record_type.clone(), record.data.clone())],
+            RenderMode::Published,
+        )
+        .await?
+        .pop()
+        .unwrap_or_default();
+    let images = |id: &str| assets.get(id).and_then(application::media::image_source);
+    let locale = resolved
+        .requested_locale
+        .as_deref()
+        .or(resolved.resolved_locale.as_deref());
+    let labels = service.card_labels(&record.data, locale).await?;
+    let resolve = Resolver {
+        image: &images,
+        record: &|id| labels.get(id).cloned(),
+    };
+    let body = render_record_body(def, &title, &record.data, resolve);
     let hash = content_hash(&body);
 
     let mut fm = Map::new();
@@ -137,10 +165,15 @@ pub fn render_record_markdown(registry: &Registry, resolved: &ResolvedRecord) ->
 
     let yaml = serde_saphyr::to_string(&Value::Object(fm)).unwrap_or_default();
     let doc = format!("---\n{yaml}---\n\n{body}\n");
-    (doc, hash)
+    Ok((doc, hash))
 }
 
-fn render_record_body(def: Option<&schema::RecordType>, title: &str, data: &Value) -> String {
+fn render_record_body(
+    def: Option<&schema::RecordType>,
+    title: &str,
+    data: &Value,
+    resolve: Resolver<'_>,
+) -> String {
     let mut sections = vec![format!("# {title}")];
     let Some(obj) = data.as_object() else {
         return sections.join("\n\n");
@@ -166,13 +199,13 @@ fn render_record_body(def: Option<&schema::RecordType>, title: &str, data: &Valu
         }
         match field {
             Field::Richtext { .. } => {
-                let md = schema::rich_text::render_markdown(val);
+                let md = schema::rich_text::render_markdown(val, resolve);
                 if !md.is_empty() {
                     sections.push(md);
                 }
             }
             Field::Table(_) => {
-                let md = schema::rich_text::render_markdown(val);
+                let md = schema::rich_text::render_markdown(val, resolve);
                 if !md.is_empty() {
                     sections.push(format!("## {}\n\n{md}", human_heading(key)));
                 }
@@ -181,7 +214,7 @@ fn render_record_body(def: Option<&schema::RecordType>, title: &str, data: &Valu
                 if let Some(blocks) = val.as_array() {
                     for block in blocks {
                         let b_data = block.get("data").unwrap_or(block);
-                        render_nested_block(b_data, &mut sections);
+                        render_nested_block(b_data, &mut sections, resolve);
                     }
                 }
             }
@@ -224,7 +257,7 @@ fn render_record_body(def: Option<&schema::RecordType>, title: &str, data: &Valu
     sections.join("\n\n")
 }
 
-fn render_nested_block(value: &Value, sections: &mut Vec<String>) {
+fn render_nested_block(value: &Value, sections: &mut Vec<String>, resolve: Resolver<'_>) {
     let Some(map) = value.as_object() else {
         return;
     };
@@ -242,7 +275,7 @@ fn render_nested_block(value: &Value, sections: &mut Vec<String>) {
             continue;
         }
         if v.get("type").and_then(Value::as_str) == Some("doc") {
-            let md = schema::rich_text::render_markdown(v);
+            let md = schema::rich_text::render_markdown(v, resolve);
             if !md.is_empty() {
                 sections.push(md);
             }
@@ -263,12 +296,19 @@ fn human_heading(key: &str) -> String {
 
 /// Builds a Markdown HTTP response with provenance headers (`X-Seder-Revision`,
 /// `X-Seder-Content-Hash`, `Vary: Accept`).
-pub fn markdown_record_response(
-    registry: &Registry,
+pub async fn markdown_record_response(
+    state: &AppState,
     resolved: &ResolvedRecord,
     is_public: bool,
 ) -> Response {
-    let (doc, hash) = render_record_markdown(registry, resolved);
+    let rendered = render_record_markdown(&state.service, &state.content_registry, resolved).await;
+    let (doc, hash) = match rendered {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            tracing::error!(record_id = %resolved.record.id, error = %error, "Markdown response failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error.").into_response();
+        }
+    };
     let mut response = (StatusCode::OK, doc).into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -389,8 +429,14 @@ async fn llms_full(Extension(state): Extension<AppState>) -> Response {
             }
         };
         for resolved in &records {
-            let (doc, _) = render_record_markdown(&state.content_registry, resolved);
-            docs.push(doc);
+            match render_record_markdown(&state.service, &state.content_registry, resolved).await {
+                Ok((doc, _)) => docs.push(doc),
+                Err(error) => {
+                    tracing::error!(record_type = %key, error = %error, "llms-full.txt failed to read media");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error.")
+                        .into_response();
+                }
+            }
         }
     }
     let body = if docs.is_empty() {
@@ -413,7 +459,7 @@ async fn llms_full(Extension(state): Extension<AppState>) -> Response {
 mod tests {
     use super::*;
     use crate::{admin, auth, build_schema};
-    use application::{ContentService, Role, User};
+    use application::{Role, User};
     use axum::{body::Body, http::Request};
     use serde_json::json;
     use std::{path::PathBuf, sync::Arc};
@@ -457,10 +503,14 @@ collections:
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
         let repo: Arc<dyn Repository> =
             Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
-        let service = Arc::new(ContentService::new(
-            Arc::clone(&registry),
-            Arc::clone(&repo),
-        ));
+        let media_dir = std::env::temp_dir().join(format!("seder-llms-{}", std::process::id()));
+        let service = Arc::new(
+            ContentService::new(Arc::clone(&registry), Arc::clone(&repo))
+                .with_media_store(application::media::MediaStore::new(&media_dir, 1024)),
+        );
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+        let shown = service.upload_media("shown.png", png).await.unwrap();
+        let hidden = service.upload_media("hidden.png", png).await.unwrap();
         let graphql = build_schema(Arc::clone(&registry), Arc::clone(&service));
         let state = admin::AppState::new(
             Arc::clone(&service),
@@ -505,7 +555,9 @@ collections:
                                 {"type": "text", "text": "Read the "},
                                 {"type": "text", "text": "canonical", "marks": [{"type": "bold"}]},
                                 {"type": "text", "text": " source."}
-                            ]}
+                            ]},
+                            {"type": "image", "attrs": {"media": shown.id, "alt": "Pier"}},
+                            {"type": "image", "attrs": {"media": hidden.id, "alt": "Secret"}}
                         ]
                     }
                 }),
@@ -513,6 +565,8 @@ collections:
             .await
             .unwrap();
         service.publish(&created.id).await.unwrap();
+        // Publishing the article also publishes its images; withdraw one again.
+        service.unpublish(&hidden.id).await.unwrap();
 
         // 1. /llms.txt lists the published article.
         let resp = app
@@ -562,6 +616,10 @@ collections:
         assert!(full_md.contains("content_hash: sha256:"));
         assert!(full_md.contains("## Overview"));
         assert!(full_md.contains("Read the **canonical** source."));
+        // The published image keeps its delivery address; the unpublished one stays private.
+        let image = format!("![Pier](/media/{}/original.png)", shown.id);
+        assert!(full_md.contains(&image), "{full_md}");
+        assert!(!full_md.contains("Secret"), "{full_md}");
 
         // 3. REST Accept: text/markdown returns Markdown with provenance headers.
         let resp = app
@@ -629,5 +687,6 @@ collections:
             .as_str()
             .unwrap()
             .contains("Read the **canonical** source."));
+        let _ = std::fs::remove_dir_all(&media_dir);
     }
 }

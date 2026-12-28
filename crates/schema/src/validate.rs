@@ -841,6 +841,22 @@ fn validate_field_definition(
             }
             None
         }
+        Field::Richtext { records, .. } => {
+            for (index, name) in records.iter().enumerate() {
+                let message = if name == crate::MEDIA_TYPE {
+                    "media items are placed as images, not as records".to_string()
+                } else if registry.get_type(name).is_none() {
+                    format!("unknown record type '{name}'")
+                } else {
+                    continue;
+                };
+                errors.push(FieldError {
+                    path: format!("{path}.records[{index}]"),
+                    message,
+                });
+            }
+            None
+        }
         Field::Relation { to, filter, .. } => {
             if to.trim().is_empty() || registry.get_type(to).is_none() {
                 errors.push(FieldError {
@@ -1257,8 +1273,8 @@ pub(crate) fn validate_field(
             }
         }
         Some(val) => match field {
-            Field::Richtext { .. } => {
-                if let Err(error) = crate::rich_text::validate(val, path) {
+            Field::Richtext { records, .. } => {
+                if let Err(error) = crate::rich_text::validate_field(val, path, records) {
                     errors.push(error);
                 }
             }

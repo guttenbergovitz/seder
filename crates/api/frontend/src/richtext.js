@@ -8,6 +8,7 @@ import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table
 const ALLOWED = {
   heading: ['level'], orderedList: ['start'], image: ['media', 'alt', 'caption'], table: ['caption'],
   tableCell: ['colspan', 'rowspan'], tableHeader: ['colspan', 'rowspan'],
+  record: ['type', 'id'],
   embed: ['provider', 'url', 'id', 'hash', 'title', 'author', 'thumbnail', 'width', 'height', 'text', 'caption'],
 };
 const SPANS = new Set(['colspan', 'rowspan']);
@@ -122,6 +123,49 @@ const SederEmbed = TiptapNode.create({
   },
 });
 
+// Names of the record types and details of the records on this page, by ID.
+const cards = { types: {}, records: {} };
+for (const script of document.querySelectorAll('[data-record-cards]')) {
+  const { types, records } = JSON.parse(script.textContent);
+  Object.assign(cards.types, types);
+  Object.assign(cards.records, records);
+}
+
+const recordNote = (type, record) => [
+  cards.types[type] ?? type,
+  record ? record.unpublished && 'Not published' : 'Unavailable',
+].filter(Boolean).join(' · ');
+
+// A record placed as a card (ADR 0103). It stores the type and ID only; the
+// label and thumbnail come from the page or from the search results.
+const SederRecord = TiptapNode.create({
+  name: 'record',
+  group: 'block',
+  atom: true,
+  selectable: true,
+  draggable: true,
+  addOptions() {
+    return { types: [] };
+  },
+  addAttributes() {
+    return { type: { default: null }, id: { default: null } };
+  },
+  parseHTML() {
+    return [{
+      tag: 'div[data-record-id]',
+      getAttrs: ({ dataset }) => this.options.types.includes(dataset.recordType)
+        && { type: dataset.recordType, id: dataset.recordId },
+    }];
+  },
+  renderHTML({ node }) {
+    const { type, id } = node.attrs;
+    const record = cards.records[id];
+    const text = ['div', {}, ['strong', {}, record?.label ?? id], ['span', {}, recordNote(type, record)]];
+    const card = record?.thumbnail ? [['img', { src: record.thumbnail, alt: '', loading: 'lazy' }], text] : [text];
+    return ['div', { class: 'video-card rich-embed', 'data-record-type': type, 'data-record-id': id }, ...card];
+  },
+});
+
 // Tables follow the prosemirror-tables model (ADR 0053). Cells hold
 // paragraphs and images only and may span rows and columns.
 const SederTable = Table.extend({
@@ -210,6 +254,83 @@ const COMMANDS = {
   redo: editor => editor.chain().focus().redo().run(),
 };
 
+// Connects the record panel and returns the function that opens it.
+function recordPanel(bar, editor) {
+  const part = name => bar.querySelector(`[data-rich-record-${name}]`);
+  const [type, search, results, apply, remove] = ['type', 'search', 'results', 'apply', 'remove'].map(part);
+  for (const option of type.options) option.textContent = cards.types[option.value] ?? option.value;
+  let chosen = null;
+  let request = 0;
+  const choose = id => {
+    chosen = id;
+    apply.disabled = !id;
+    for (const button of results.querySelectorAll('button')) {
+      button.setAttribute('aria-pressed', String(button.dataset.id === id));
+    }
+  };
+  const note = text => results.replaceChildren(Object.assign(document.createElement('p'), { className: 'field-note', textContent: text }));
+  const find = async () => {
+    const current = ++request;
+    choose(null);
+    let options = null;
+    try {
+      const response = await fetch(`/admin/${encodeURIComponent(type.value)}/options?q=${encodeURIComponent(search.value)}`,
+        { headers: { Accept: 'application/json' } });
+      if (response.ok) options = await response.json();
+    } catch {}
+    if (current !== request) return;
+    if (!options) { note('These records could not be loaded.'); return; }
+    if (!options.length) { note('No matching records.'); return; }
+    results.replaceChildren(...options.map(option => {
+      cards.records[option.id] = option;
+      const button = Object.assign(document.createElement('button'), { type: 'button', className: 'rich-record__option' });
+      button.dataset.id = option.id;
+      if (option.thumbnail) {
+        button.append(Object.assign(document.createElement('img'), { src: option.thumbnail, alt: '', loading: 'lazy' }));
+      }
+      button.append(Object.assign(document.createElement('span'), { textContent: option.label }));
+      if (option.unpublished) {
+        button.append(Object.assign(document.createElement('small'), { textContent: 'Not published' }));
+      }
+      button.addEventListener('click', () => choose(option.id));
+      return button;
+    }));
+    choose(editor.isActive('record') ? editor.getAttributes('record').id : null);
+  };
+  const close = () => { bar.hidden = true; editor.commands.focus(); };
+  let timer;
+  search.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(find, 150); });
+  type.addEventListener('change', find);
+  apply.addEventListener('click', () => {
+    if (!chosen) return;
+    const attrs = { type: type.value, id: chosen };
+    const chain = editor.chain().focus();
+    if (editor.isActive('record')) chain.updateAttributes('record', attrs).run();
+    else chain.insertContent({ type: 'record', attrs }).run();
+    bar.hidden = true;
+  });
+  remove.addEventListener('click', () => {
+    editor.chain().focus().deleteSelection().run();
+    bar.hidden = true;
+  });
+  part('cancel').addEventListener('click', close);
+  bar.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); close(); }
+    else if (event.key === 'Enter' && event.target === search) event.preventDefault();
+  });
+  return () => {
+    const editing = editor.isActive('record');
+    const current = editor.getAttributes('record').type;
+    if (editing && [...type.options].some(option => option.value === current)) type.value = current;
+    search.value = '';
+    remove.hidden = !editing;
+    apply.textContent = editing ? 'Replace record' : 'Insert record';
+    bar.hidden = false;
+    find();
+    search.focus();
+  };
+}
+
 const editors = new WeakMap();
 let nextEditor = 0;
 
@@ -226,6 +347,7 @@ function mount(root) {
     images: root.hasAttribute('data-table-images'),
     caption: root.hasAttribute('data-table-caption'),
   } : null;
+  const recordTypes = root.dataset.richRecords?.split(',') ?? [];
   const status = root.querySelector('[data-rich-status]');
   const linkBar = root.querySelector('[data-rich-link]');
   const linkInput = root.querySelector('[data-rich-link-input]');
@@ -308,7 +430,7 @@ function mount(root) {
       }),
       ...field ? [TableDocument] : [MoveBlock],
       ...!field || field.images ? [SederImage] : [],
-      ...field ? [] : [SederEmbed],
+      ...field ? [] : [SederEmbed, SederRecord.configure({ types: recordTypes })],
       SederTable.configure({ resizable: false, allowTableNodeSelection: false }),
       TableRow,
       TableHeader.extend({ content: cellContent }),
@@ -548,6 +670,10 @@ function mount(root) {
     if (event.key === 'Escape') { event.preventDefault(); closeEmbed(); }
   });
 
+  // Record panel: find a record of an allowed type and place it as a card.
+  const recordBar = root.querySelector('[data-rich-record]');
+  const openRecord = recordBar && recordPanel(recordBar, editor);
+
   editor.on('seder-link', openLink);
   root.querySelector('[data-rich-link-apply]').addEventListener('click', applyLink);
   root.querySelector('[data-rich-link-remove]').addEventListener('click', () => {
@@ -571,6 +697,7 @@ function mount(root) {
       if (button.dataset.richCommand === 'link') openLink();
       else if (button.dataset.richCommand === 'image') openImage();
       else if (button.dataset.richCommand === 'embed') openEmbed();
+      else if (button.dataset.richCommand === 'record') openRecord();
       else COMMANDS[button.dataset.richCommand](editor);
     });
   }

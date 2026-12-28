@@ -491,8 +491,19 @@ async fn handle_mcp(
                             );
                         }
                         resolved.record = policy.filter_read_record(resolved.record);
-                        let (text, content_hash) =
-                            crate::llms::render_record_markdown(&state.content_registry, &resolved);
+                        let rendered = crate::llms::render_record_markdown(
+                            &state.service,
+                            &state.content_registry,
+                            &resolved,
+                        )
+                        .await;
+                        let (text, content_hash) = match rendered {
+                            Ok(rendered) => rendered,
+                            Err(error) => {
+                                tracing::error!(%error, "MCP resource read failed");
+                                return rpc_error(request.id, -32603, "Internal error.");
+                            }
+                        };
                         rpc_ok(
                             request.id,
                             json!({
