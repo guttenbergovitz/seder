@@ -247,15 +247,21 @@ pub(super) async fn record_list(
             format!("Write, review and publish {name_lower} from one quiet workspace."),
         )
     };
+    let can_create = policy.scope_for(Action::Create).allows_any();
+    let new_link = if can_create {
+        format!(
+            "<a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a>",
+            icon(Icon::Plus)
+        )
+    } else {
+        String::new()
+    };
     let mut content = format!(
         "<div class='page-header'><div class='page-heading'><p class='eyebrow'>{kind}</p><h1>{name}</h1><p>{intro}</p></div><div class='page-actions'>{}</div></div>",
         if record_type == MEDIA_TYPE {
             media::upload_form(&session.csrf_token)
         } else {
-            format!(
-                "<a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a>",
-                icon(Icon::Plus)
-            )
+            new_link.clone()
         },
     );
     if let Some(message) = query
@@ -373,9 +379,8 @@ pub(super) async fn record_list(
                 icon(Icon::File),
             );
         } else {
-            let _ = write!(content, "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3><a class='button button-primary' href='/admin/{record_type_html}/new'>{} New {singular_name}</a></div>",
+            let _ = write!(content, "<div class='empty-state'><span class='record-icon'>{}</span><h3>Nothing here yet.</h3>{new_link}</div>",
                 icon(Icon::File),
-                icon(Icon::Plus)
             );
         }
     } else if page_items.is_empty() {

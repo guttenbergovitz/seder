@@ -4374,3 +4374,105 @@ pub(crate) async fn verify_keyset_paging(repo: &dyn Repository) {
     let published = repo.list_after(kind, true, &all[1], 10).await.unwrap();
     assert_eq!(ids(&published), [all[3].clone()]);
 }
+
+pub(crate) async fn verify_source_runs_and_updates(repo: &dyn Repository) {
+    let source = format!("fleet_{}", std::process::id());
+    let claim =
+        |owner: &'static str, now: i64| repo.claim_source_run(&source, owner, now, now + 60);
+    assert!(claim("a", 100).await.unwrap());
+    assert!(!claim("b", 159).await.unwrap(), "the lease is still held");
+    assert!(
+        claim("a", 150).await.unwrap(),
+        "the owner extends its lease"
+    );
+    assert_eq!(
+        repo.source_run(&source).await.unwrap().unwrap().started_at,
+        100
+    );
+    assert!(claim("b", 210).await.unwrap(), "an abandoned lease expires");
+    assert!(!repo
+        .finish_source_run(&source, "a", 215, "{}")
+        .await
+        .unwrap());
+    assert!(repo
+        .finish_source_run(&source, "b", 220, "{}")
+        .await
+        .unwrap());
+    let run = repo.source_run(&source).await.unwrap().unwrap();
+    assert_eq!((run.started_at, run.finished_at), (210, Some(220)));
+    assert!(
+        claim("a", 221).await.unwrap(),
+        "a finished run frees the source"
+    );
+
+    let record = repo
+        .create(&CreateRecord {
+            record_type: "ships".into(),
+            data: serde_json::json!({"title": "Old"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    let mut item = SourceItem {
+        external_id: "42".into(),
+        record_id: record.id.clone(),
+        missing_since: None,
+        withdrawn_revision: None,
+        acknowledged: true,
+    };
+    repo.save_source_item(&source, &item).await.unwrap();
+    item.missing_since = Some(5);
+    repo.save_source_item(&source, &item).await.unwrap();
+    assert_eq!(repo.source_items(&source).await.unwrap(), [item.clone()]);
+    item.acknowledged = false;
+    repo.save_source_item(&source, &item).await.unwrap();
+    assert_eq!(repo.missing_source_items(&source).await.unwrap(), [item]);
+    assert!(repo
+        .acknowledge_source_item(&source, &record.id)
+        .await
+        .unwrap());
+    assert!(!repo
+        .acknowledge_source_item(&source, &record.id)
+        .await
+        .unwrap());
+    let missing = repo.missing_source_items(&source).await.unwrap();
+    assert!(missing[0].acknowledged);
+
+    let version = |title: &str, note: Option<&str>| SourceVersion {
+        data: serde_json::json!({"title": title, "note": note}),
+        references: Vec::new(),
+        claims: Vec::new(),
+    };
+    let update = |expected_revision, next_revision| SourceUpdateCommand {
+        id: &record.id,
+        expected_revision,
+        next_revision,
+        live: Some(version("New", None)),
+        draft: Some(version("New", Some("unfinished"))),
+        outbox: Vec::new(),
+    };
+    repo.apply_source_update(update(1, 2)).await.unwrap();
+    let live = repo.read_published(&record.id).await.unwrap().unwrap();
+    let draft = repo.read(&record.id).await.unwrap().unwrap();
+    assert_eq!((live.revision, live.data["note"].as_str()), (2, None));
+    assert_eq!(
+        (draft.revision, draft.data["note"].as_str()),
+        (3, Some("unfinished"))
+    );
+    let stale = repo.apply_source_update(update(1, 2)).await.unwrap_err();
+    assert!(
+        matches!(stale, StorageError::RevisionConflict(_)),
+        "{stale}"
+    );
+
+    let live_only = SourceUpdateCommand {
+        draft: None,
+        ..update(3, 4)
+    };
+    repo.apply_source_update(live_only).await.unwrap();
+    let live = repo.read_published(&record.id).await.unwrap().unwrap();
+    let draft = repo.read(&record.id).await.unwrap().unwrap();
+    assert_eq!((live.revision, draft.revision), (4, 4));
+}

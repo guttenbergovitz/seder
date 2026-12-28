@@ -30,6 +30,9 @@ pub(super) async fn command_search(
         push_workspace("Users & access", "/admin/settings/users", "Settings");
         push_workspace("Audit log", "/admin/settings/audit", "Settings");
         push_workspace("Webhook deliveries", "/admin/settings/webhooks", "Settings");
+        if !state.registry.sources.is_empty() {
+            push_workspace("External sources", "/admin/settings/sources", "Settings");
+        }
         push_workspace("Trash", "/admin/settings/trash", "Settings");
         push_workspace("Agent access (MCP)", "/admin/settings/mcp", "Settings");
         push_workspace("AI assistant", "/admin/settings/ai", "Settings");

@@ -287,6 +287,7 @@ pub fn validate_registry(registry: &Registry) -> Result<(), Vec<FieldError>> {
             );
         }
     }
+    crate::source::validate(registry, &mut errors);
     let mut seen_webhooks = HashSet::new();
     for (index, webhook) in registry.webhooks.iter().enumerate() {
         let base = format!("webhooks[{index}]");

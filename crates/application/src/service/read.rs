@@ -711,10 +711,14 @@ impl ContentService {
         }
         let policy = self.resolve_policy(record_type, role).await;
         let query = query.trim().to_lowercase();
+        let missing = self.missing_records(record_type).await?;
         self.scan_options(record_type, &query, limit, filter, |record| {
-            policy
-                .allows_record(Action::Read, actor_id, record.created_by.as_deref())
-                .then(|| policy.filter_read_record(record))
+            let is_missing = missing
+                .as_ref()
+                .is_some_and(|missing| missing.contains(&record.id));
+            (!is_missing
+                && policy.allows_record(Action::Read, actor_id, record.created_by.as_deref()))
+            .then(|| policy.filter_read_record(record))
         })
         .await
     }
@@ -859,7 +863,13 @@ impl ContentService {
             }
             let policy = self.resolve_policy(&record.record_type, role).await;
             let visible = policy.filter_read_record(record);
-            labels.insert(reference.target_id, self.record_label(&visible));
+            let mut label = self.record_label(&visible);
+            let missing = self.missing_records(&visible.record_type).await?;
+            if missing.is_some_and(|missing| missing.contains(&visible.id)) {
+                // First, so that a narrow field still shows it.
+                label = format!("Withdrawn: {label}");
+            }
+            labels.insert(reference.target_id, label);
         }
         Ok(labels)
     }

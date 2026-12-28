@@ -10,6 +10,11 @@ impl ContentService {
     /// `role_permissions` first before falling back to `contenttypes.yaml` and ADR 0017 defaults
     /// (ADR 0078). Administrators always receive full access.
     pub async fn resolve_policy(&self, record_type: &str, role: &Role) -> TypePolicy {
+        let policy = self.role_policy(record_type, role).await;
+        self.restrict_to_source(record_type, policy)
+    }
+
+    async fn role_policy(&self, record_type: &str, role: &Role) -> TypePolicy {
         if role.is_admin() {
             return TypePolicy::full_access();
         }

@@ -60,6 +60,7 @@ mod records;
 mod review;
 mod second_factor;
 mod session;
+mod sources;
 mod webhook_history;
 
 use audit::audit_log_page;
@@ -438,6 +439,12 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         )
         .route("/settings/audit", get(audit_log_page))
         .route("/settings/webhooks", get(delivery_history_page))
+        .route("/settings/sources", get(sources::page))
+        .route("/settings/sources/{name}/sync", post(sources::sync))
+        .route(
+            "/settings/sources/{name}/dismiss/{id}",
+            post(sources::dismiss),
+        )
         .route("/settings/trash", get(trash::page))
         .route("/settings/trash/{id}/restore", post(trash::restore))
         .route("/settings/trash/{id}/purge", post(trash::purge))

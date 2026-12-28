@@ -35,6 +35,7 @@ mod rest;
 mod roles_cli;
 mod schema_change;
 mod schema_files;
+mod source_cli;
 mod telemetry;
 mod totp;
 use admin::{AdminCredentials, AppState};
@@ -60,6 +61,7 @@ const SUBCOMMANDS: &[&str] = &[
     "reset-admin",
     "reset-totp",
     "reindex-search",
+    "source",
 ];
 
 /// `MEDIA_MAX_BYTES`: one upload's byte cap, 1 byte to 100 MiB.
@@ -374,7 +376,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("--help" | "-h" | "help") => {
             println!(
                 "Seder CMS {}\n\n\
-Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run] [--backup <path>]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder verify [--json]             Verify stored records, slugs, relations, media and search index\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder pull --url <url> --target zola|hugo --out <dir>  Incrementally sync published content to Zola or Hugo Markdown files\n  seder codegen ts|openapi|json-schema|config-schema|graphql  Generate types, OpenAPI 3.1, JSON Schema 2020-12, or GraphQL SDL\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder restore <backup.db> [--force] Restore a verified backup over DATABASE_URL (stop the server first)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
+Usage:\n  seder                             Start the HTTP server\n  seder init [dir] [--force]        Scaffold a starter self-hosted project\n  seder migrate [--dir <d>] [--dry-run] [--backup <path>]  Run ordered YAML data migrations\n  seder schema-plan                 Dry-run schema changes against stored data\n  seder verify [--json]             Verify stored records, slugs, relations, media and search index\n  seder content export|import       Export or import canonical YAML/JSON content files\n  seder pull --url <url> --target zola|hugo --out <dir>  Incrementally sync published content to Zola or Hugo Markdown files\n  seder codegen ts|openapi|json-schema|config-schema|graphql  Generate types, OpenAPI 3.1, JSON Schema 2020-12, or GraphQL SDL\n  seder backup <out.db> [--force]   Create a consistent online SQLite backup (VACUUM INTO)\n  seder restore <backup.db> [--force] Restore a verified backup over DATABASE_URL (stop the server first)\n  seder roles export|import         Export or import custom roles and permissions (YAML/JSON)\n  seder reset-totp <username>      Turn off two-factor sign-in for an account.\n  seder reindex-search              Rebuild the search index without republishing\n  seder source preview|sync <name>  Try or run an external source\n  seder reset-admin <username>      Reset/promote an administrator (uses RECOVERY_PASSWORD)\n  seder --version                   Print version information",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -559,6 +561,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
     // fails loudly at startup instead of turning into an unsigned delivery or runtime error.
     if args.len() <= 1 {
         application::webhooks::validate_secrets(&registry)?;
+        application::sources::validate_secrets(&registry)?;
     }
     if args.get(1).map(String::as_str) == Some("roles") {
         roles_cli::run_cli(repository.as_ref(), Some(&registry), &args).await?;
@@ -735,6 +738,10 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
         println!("Reindexed {count} search rows.");
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("source") {
+        source_cli::run_cli(&service, &registry, &args[2..]).await?;
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("content") {
         content_sync::run_cli(&service, &registry, &args).await?;
         return Ok(());
@@ -882,6 +889,15 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
             if let Err(error) = result {
                 tracing::error!(error = %error, "Publication scheduler tick failed");
             }
+        }
+    });
+
+    // Its own task: reading a slow source must not delay scheduled publications.
+    let sources = Arc::clone(&runtime);
+    tokio::spawn(async move {
+        loop {
+            sources.run_sources().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
 

@@ -204,7 +204,7 @@ async fn editor_response_inner(
     }
     let mut used_in = Vec::new();
     if let Some(id) = record_id {
-        if record_type == MEDIA_TYPE || state.registry.components.contains_key(record_type) {
+        if shows_usage(&state.registry, record_type) {
             let referencing = state
                 .service
                 .referencing_records(record_type, id)
@@ -443,6 +443,22 @@ pub(super) struct EditorRecord<'a> {
     pub(super) review: Option<&'a super::review::ReviewView>,
 }
 
+/// Whether a record's page lists the drafts that use it. Items of a source are included, so
+/// that a notice about a withdrawn one leads to the places to correct.
+fn shows_usage(registry: &Registry, record_type: &str) -> bool {
+    record_type == MEDIA_TYPE
+        || registry.components.contains_key(record_type)
+        || source_of(registry, record_type).is_some()
+}
+
+fn source_of<'a>(registry: &'a Registry, record_type: &str) -> Option<&'a str> {
+    registry
+        .sources
+        .iter()
+        .find(|(_, source)| source.record_type == record_type)
+        .map(|(name, _)| name.as_str())
+}
+
 #[cfg(test)]
 pub(super) fn render_editor(
     registry: &Registry,
@@ -567,6 +583,11 @@ pub(super) fn render_editor_with_policy(
         ));
     }
     content.push_str("<button type='button' class='button button-secondary editor-rail-toggle' data-rail-toggle aria-expanded='true' aria-controls='editor-rail'><span data-rail-toggle-label>Hide publishing</span></button><a class='button button-secondary publish-jump' href='#publishing'>Publishing</a></div></div><div data-editor-notice role='status'></div>");
+    if let Some(source) = source_of(registry, record_type) {
+        content.push_str(&ui::notice(&format!(
+            "The source {source} fills this record. The fields it provides are read-only here; the others are yours."
+        )));
+    }
     if ai_enabled {
         let _ = write!(content, "<dialog class='ui-dialog' data-dialog='ai-draft' aria-labelledby='ai-draft-title'>\
               <div class='ui-dialog__header'>\
@@ -987,7 +1008,7 @@ pub(super) fn render_editor_with_policy(
                 ui::data_table("ui-table", &["Revision", "Saved", "Action"], &rows),
             );
         }
-        if record_type == MEDIA_TYPE || registry.components.contains_key(record_type) {
+        if shows_usage(registry, record_type) {
             let body = if used_in.is_empty() {
                 String::from("<p class='field-note'>Not referenced by any saved draft.</p>")
             } else {

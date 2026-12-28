@@ -1,0 +1,33 @@
+# Star Wars starships copied from the public swapi.dev API. See README.md.
+collections:
+  starships:
+    name: Starships
+    singular_name: Starship
+    fields:
+      title: { type: text, required: true }
+      slug: { type: slug, uses: title, required: true }
+      model: { type: text }
+      starship_class: { type: text }
+      # Not in `map`, so it belongs to the editors and no run touches it.
+      our_note: { type: textarea }
+
+  articles:
+    name: Articles
+    singular_name: Article
+    fields:
+      title: { type: text, required: true }
+      slug: { type: slug, uses: title, required: true }
+      ships: { type: relation, to: starships, multiple: true }
+
+sources:
+  swapi-starships:
+    type: starships
+    url: https://swapi.dev/api/starships/
+    every: 24h
+    items: results
+    next: next
+    map:
+      id: url
+      title: name
+      model: model
+      starship_class: starship_class

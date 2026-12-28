@@ -1749,6 +1749,7 @@ pub fn generate_config_schema() -> Value {
             }
         }
     });
+    let source_def = source_schema();
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://seder.cms/schemas/contenttypes-config.json",
@@ -1786,6 +1787,10 @@ pub fn generate_config_schema() -> Value {
             "webhooks": {
                 "type": "array",
                 "items": { "$ref": "#/$defs/WebhookDefinition" }
+            },
+            "sources": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/SourceDefinition" }
             }
         },
         "$defs": {
@@ -1800,7 +1805,64 @@ pub fn generate_config_schema() -> Value {
             "Field": field_def,
             "FormNotify": form_notify,
             "FormDefinition": form_def,
-            "WebhookDefinition": webhook_def
+            "WebhookDefinition": webhook_def,
+            "SourceDefinition": source_def
+        }
+    })
+}
+
+/// The `sources` section (ADR 0102).
+fn source_schema() -> Value {
+    let auth = |kind: &str, fields: &[&str]| {
+        let mut properties = serde_json::Map::new();
+        properties.insert("type".into(), json!({ "const": kind }));
+        for field in fields {
+            // Every other value is a credential, and a literal one is refused.
+            let schema = if *field == "name" {
+                json!({ "type": "string", "minLength": 1 })
+            } else {
+                json!({ "type": "string", "pattern": r"^\$\{[A-Za-z0-9_]+\}$" })
+            };
+            properties.insert((*field).into(), schema);
+        }
+        let required: Vec<&str> = std::iter::once("type")
+            .chain(fields.iter().copied())
+            .collect();
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": required,
+            "properties": properties
+        })
+    };
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "url", "every", "map"],
+        "properties": {
+            "type": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "format": "uri" },
+            "auth": {
+                "oneOf": [
+                    auth("bearer", &["token"]),
+                    auth("header", &["name", "value"]),
+                    auth("query", &["name", "value"]),
+                    auth("basic", &["username", "password"])
+                ]
+            },
+            "mode": { "enum": ["sync"] },
+            "every": { "type": "string", "pattern": "^[0-9]+[mhd]$" },
+            "items": { "type": "string" },
+            "next": { "type": "string" },
+            "map": {
+                "type": "object",
+                "required": ["id"],
+                "additionalProperties": { "type": "string" }
+            },
+            "notify": {
+                "type": "array",
+                "items": { "type": "string", "format": "email" }
+            }
         }
     })
 }
@@ -2233,6 +2295,19 @@ webhooks:
             validator.validate(&kitchen_json).is_ok(),
             "independent Draft 2020-12 config-schema must accept valid kitchen-sink YAML: {:?}",
             validator.validate(&kitchen_json)
+        );
+
+        // The external source example, with credentials the example does not need.
+        let example = include_str!("../../../examples/external-source/contenttypes.yaml");
+        let example = format!(
+            "{example}    auth: {{ type: basic, username: \"${{USER}}\", password: \"${{PASSWORD}}\" }}\n    notify: [ops@example.invalid]\n"
+        );
+        schema::validate::validate_registry(&Registry::from_yaml(&example).unwrap()).unwrap();
+        let doc: Value = serde_saphyr::from_str(&example).unwrap();
+        assert!(
+            validator.validate(&doc).is_ok(),
+            "{:?}",
+            validator.validate(&doc)
         );
 
         // Also validate the workspace root contenttypes.yaml if present.
