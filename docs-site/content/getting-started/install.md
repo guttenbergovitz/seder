@@ -9,7 +9,7 @@ run after you have the code or the binary.
 
 | Way | Good for | You need |
 | --- | --- | --- |
-| Release archive | Servers, and trying Seder out | Linux x86_64 or ARM64 with glibc, or macOS on Apple silicon or Intel. No Rust. |
+| Release archive | Servers, and trying Seder out | Linux x86_64 or ARM64 with glibc 2.36 or later, or macOS on Apple silicon. No Rust. |
 | Container image | Servers that run containers | Docker or another OCI runtime, x86_64 or ARM64 |
 | Docker Compose | Development with PostgreSQL | Docker and [Task](https://taskfile.dev) |
 | Build from source | Contributors, and other platforms | A Rust toolchain. The version is pinned in `rust-toolchain.toml`, and `rustup` installs it. |
@@ -18,8 +18,10 @@ run after you have the code or the binary.
 
 Each release on [GitHub](https://github.com/guttenbergovitz/seder/releases) has one archive per
 platform, a `.sha256` file for it, and a `SHA256SUMS` file for all of them. The targets are
-`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` and
-`x86_64-apple-darwin`.
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`.
+
+The Linux binaries run on Debian 12, Ubuntu 24.04 and later. Releases after 0.62.0 have no
+archive for Macs with an Intel processor. There, use the container image or build from source.
 
 Download the archive and its checksum for your platform (replace `VERSION` with the
 latest tag from [GitHub Releases](https://github.com/guttenbergovitz/seder/releases)),
