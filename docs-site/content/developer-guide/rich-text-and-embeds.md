@@ -1,6 +1,6 @@
 +++
 title = "Rich text, tables and embeds"
-description = "The exact document model for richtext fields: allowed nodes, marks and attributes, limits, tables, images and embeds, and how each appears in the editor and in API responses."
+description = "The exact document model for richtext fields: allowed nodes, marks and attributes, limits, tables, images, record cards and embeds, and how each appears in the editor and in API responses."
 weight = 4
 +++
 
@@ -50,6 +50,7 @@ A value is a JSON object with `"type": "doc"` and a `content` array of block nod
 | `listItem` | block nodes | none |
 | `image` | none | `media`, `alt`, `caption` (see [Images](#images)) |
 | `table` | `tableRow` nodes (see [Tables](#tables)) | `caption`, where the table allows one |
+| `record` | none | `type`, `id` (see [Record cards](#record-cards)) |
 | `embed` | none | see [Embeds](#embeds) |
 
 The validator restricts where each node may appear, and reports the path of the first
@@ -93,6 +94,7 @@ Inside table cells, links are allowed only when the table's `cells` option inclu
 | Link address | 2 048 characters |
 | Image alt text | 1 000 characters |
 | Image caption and table caption | 500 characters |
+| Record cards | 50 |
 | Table rows | 100, or the field's `max_rows` |
 | Table columns | 20, or the field's `max_columns` |
 
@@ -116,6 +118,60 @@ object described in [Media and Murklet](@/developer-guide/media-and-murklet.md#c
 
 In the editor, **Insert image** opens the image picker. Choose an existing image or
 upload one. **Update image** appears when the cursor is on an image.
+
+## Record cards
+
+A `record` node places another record between two paragraphs: a product, an author, an
+event, another article, or an item copied from an
+[external source](@/developer-guide/external-sources.md). The field lists the types it
+accepts. Without `records`, cards are refused.
+
+```yaml
+body:
+  type: richtext
+  records: [starships, authors]
+```
+
+The node stores a reference, not a copy, so a changed name appears in every article:
+
+```json
+{ "type": "record", "attrs": { "type": "starships", "id": "9f2c…" } }
+```
+
+A card may appear wherever an embed may, and not in table cells. The record must exist when
+the article is saved, and cannot be deleted while a card uses it. `references_id` finds the
+articles that use a record.
+
+Ask for the records together with the article:
+
+```sh
+curl "http://127.0.0.1:3000/api/v1/content/articles/by-slug/fast-ships?expand=body"
+```
+
+`_expanded.body` lists the published records, each once. Match a card to its record by `id`:
+
+```js
+const records = new Map((article._expanded?.body ?? []).map(record => [record.id, record]));
+
+function renderCard(node) {
+  const record = records.get(node.attrs.id);
+  return record ? productCard(record.data) : ''; // not published: show nothing
+}
+```
+
+A record that is unpublished or withdrawn is missing from `_expanded`, while its card stays
+in the document. Skip a card without a record. It returns when the record is published
+again. Cards inside an expanded record are not followed.
+
+Add `records` to a field only after your frontend handles the `record` node. The
+`rich_text` template filter writes the record's label in
+`<p data-record-type="…" data-record="…">`, and the Markdown output writes it in bold. Both
+leave out records that are not published, also in a draft preview.
+
+In the editor, **Record** opens a search over the accepted types. The card shows the label,
+the type, and a thumbnail when the type has an `image` field with a library image. It is
+marked when the record is not published or was withdrawn by its source. Names of records in
+cards are not added to the article's search text.
 
 ## Tables
 
@@ -187,7 +243,7 @@ The rich text toolbar offers:
 | Link | `Mod-K` | Set or remove a link on the selection. Enter applies. |
 | Bullet list, numbered list, quote | | Toggle the block. |
 | Table | | Insert a 3 by 3 table. |
-| Image, embed | | Insert or update the node. |
+| Image, record, embed | | Insert, replace or remove the node. **Record** appears when the field has `records`. |
 | Move block up or down | `Alt-↑`, `Alt-↓` | Reorder top-level blocks. |
 | Undo, redo | | History. |
 
@@ -196,6 +252,6 @@ Keyboard shortcuts for save and publish are listed in [Workspace](@/user-guide/w
 ## Responses
 
 REST and GraphQL return the document exactly as stored. A `richtext` field marked
-`searchable` contributes its flattened text to the full-text index. Image and
-embed references are returned as stored; resolve media through the asset objects that
-the record already includes.
+`searchable` contributes its flattened text to the full-text index. Image,
+record and embed references are returned as stored; `?expand=` adds the records, and you
+resolve media through the asset objects that the record already includes.

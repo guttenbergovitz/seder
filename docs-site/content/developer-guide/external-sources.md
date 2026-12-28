@@ -5,8 +5,9 @@ weight = 6
 +++
 
 A source copies the items of another system into a collection. Editors then use a product or a
-starship like any other record: they pick it in a relation field, and the API expands it with
-`?expand=`. The other system needs nothing but a JSON API that lists its items. Seder asks; it
+starship like any other record: they pick it in a relation field or place it as a
+[card in rich text](@/developer-guide/rich-text-and-embeds.md#record-cards), and the API expands
+it with `?expand=`. The other system needs nothing but a JSON API that lists its items. Seder asks; it
 does not wait to be told.
 
 ## Try it with Star Wars

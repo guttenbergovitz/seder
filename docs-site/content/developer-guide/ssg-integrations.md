@@ -82,6 +82,9 @@ What `seder pull --target zola` does:
 - Links rich text images to Seder with absolute addresses, such as
   `https://cms.example.org/media/<id>/original.png`. An image that is not published is
   left out with a warning.
+- Writes the `title` or `name` of each record card in bold. Name the rich text field in
+  `--expand` for this, such as `--expand body`; a card that is not expanded is left out
+  with a warning.
 - Creates a minimal `<out>/<type>/_index.md` if one does not already exist, never
   overwriting an operator-authored `_index.md`.
 - Tracks synced files in `--state` (`.seder-sync.json`) and deletes only previously

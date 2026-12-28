@@ -312,12 +312,13 @@ A `block` field can only sit at the root of a record type.
 ### `richtext`
 
 Structured rich text, edited in ProseMirror. It supports headings, lists, quotes,
-links, emphasis, images, tables and embeds. Its content is a validated document tree,
+links, emphasis, images, tables, cards of other records and embeds. Its content is a validated document tree,
 not HTML. See [Rich text, tables and embeds](@/developer-guide/rich-text-and-embeds.md)
 for the exact node and mark list.
 
 | Option | Meaning |
 | --- | --- |
+| `records` | Types whose records editors may place as [cards](@/developer-guide/rich-text-and-embeds.md#record-cards). Without it, cards are refused. |
 | `searchable` | Adds the flattened text to the search index. |
 | `required`, `localized`, `admin` | Common options. |
 

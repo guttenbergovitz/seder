@@ -84,7 +84,8 @@ card returns when the record is published again.
 **HTML and Markdown.** The `rich_text` template filter and the `llms` output
 write the record's label ([ADR 0042](0042-record-labels-and-reference-pickers.md)).
 `seder pull` has no access to labels, so it writes the `title` or `name` of an
-expanded record. It warns about each card it leaves out.
+expanded record. It warns about each card it leaves out. All of them show only
+published records, also in a draft preview.
 
 **Editor.** **Insert record** appears only when the field has `records`. The
 editor picks a type, if there are several, and searches with the picker used by

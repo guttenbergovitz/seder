@@ -24,7 +24,8 @@ component catalogue (`/design-system`).
   under ADR 0070), `date`, `datetime`, `number`, `integer`, `boolean`, `email`,
   `url`, single and multiple `select`, `set`, repeatable `collection` (list or
   grid display), typed `block` variants, structured ProseMirror `richtext`
-  (library images, merged-cell tables, video/social/map embeds), `table`,
+  (library images, merged-cell tables, video/social/map embeds, cards of other
+  records under ADR 0103), `table`,
   `relation` (ordered, filtered, deletion-protected), `file`, `image`, `video`,
   `location` with geocoding (ADR 0074), bounded `json`, and read-only
   `constants` (ADR 0073), plus opt-in `seo` preset (ADR 0045) and Mastodon
@@ -167,7 +168,7 @@ component catalogue (`/design-system`).
   `EmbarkStudios/cargo-deny-action` alongside weekly Dependabot updates
   (`.github/dependabot.yml`).
 - **Browser regression suite (`npm --prefix crates/api/frontend run test:browser`):**
-  40 Playwright tests in Chromium covering editorial workflows, rich text,
+  41 Playwright tests in Chromium covering editorial workflows, rich text,
   media & inline drawers, localisation, navigation & icon rail, root welcome
   page, accounts, MCP settings, Forms Inbox, Roles & permissions, and the
   `/design-system` catalogue across light and dark themes.

@@ -6,7 +6,19 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+- **Record cards in rich text (`seder-54i`, ADR 0103):** a `richtext` field with
+  `records: [starships, authors]` lets editors place any record of those types between two
+  paragraphs, including items copied from an external source. The card stores a reference, counts
+  as usage and protects the record from deletion. `?expand=body` returns the published records.
+  HTML, Markdown and `seder pull` show their names. Existing fields refuse cards until `records`
+  is set.
+- **Thumbnails in record pickers:** relation fields show a thumbnail for records whose type has an
+  `image` field.
+
 ### Fixed
+- **Rich text panels:** in a narrow column the image and embed panels no longer run out of the
+  editor.
 - **Images in Markdown (`seder-5dl`):** `format=markdown`, `llms-full.txt`, MCP resources,
   `seder pull` and the Markdown export left out every image in rich text. Published images now
   appear with their address, alternative text and caption. `seder pull` writes absolute addresses.

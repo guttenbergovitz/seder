@@ -185,6 +185,12 @@ Bluesky post, or Google Maps or OpenStreetMap link. `/admin/embed-lookup`
 adds oEmbed metadata for videos and posts and parses map links without a
 request; the editor shows a card, not the provider's player.
 
+A rich text field with `records` also has a record button. Its panel searches
+the accepted types through `/admin/{type}/options` and places a card that
+stores the type and ID. The page embeds the label, thumbnail and publication
+state of the cards already in the document, limited to what the user may read
+([ADR 0103](../adr/0103-record-cards-in-rich-text.md)).
+
 Video fields replace their JSON textarea with a link input. Pasting a
 YouTube, Vimeo or Dailymotion link calls `/admin/video-lookup`, which reads
 the provider's oEmbed endpoint (5 seconds, 64 KB, no redirects) and returns
