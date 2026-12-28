@@ -44,6 +44,10 @@ Queries never return drafts, even with a token. For draft content, use the REST 
 | `tableGrid` | `table: JSON!` | `[TableSlot!]!` |
 | `publicationSchedule` | `id: String!` | `PublicationSchedule` |
 
+`getLocalizedDocument` returns the published translation of a record, and the record in its default
+language when there is none. `getDocument` with `locale` follows the type's `public_fallback` instead,
+so it may return `null`.
+
 `publicationSchedule` returns the scheduled publish and unpublish times of a record, the
 revision and `version` the schedule applies to, and the last scheduling error, if any.
 Pass `revision` and `version` back when you change the schedule. See

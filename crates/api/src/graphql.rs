@@ -534,7 +534,8 @@ impl QueryRoot {
         Ok(resolved.map(Document::from))
     }
 
-    /// The published translation linked to `baseId` in `locale`, or else the base record.
+    /// The published translation of `baseId` in `locale`: a linked record, or a translation of the
+    /// record itself. Without one, the base record.
     async fn get_localized_document(
         &self,
         ctx: &Context<'_>,
@@ -547,17 +548,27 @@ impl QueryRoot {
             .await
             .map(|found| found.map(|r| service.public_record_view(r)))
             .map_err(map_app_error)?;
-        let record_type = match base.as_ref() {
-            Some(record) => record.record_type.clone(),
-            None => return Ok(None),
+        let linked = match base.as_ref() {
+            Some(record) => service
+                .linked_translation(&record.record_type, &base_id, &locale)
+                .await
+                .map_err(map_app_error)?
+                .map(|found| service.public_record_view(found)),
+            None => None,
         };
-
-        let record = service
-            .linked_translation(&record_type, &base_id, &locale)
-            .await
-            .map_err(map_app_error)?
-            .map(|found| service.public_record_view(found))
-            .or(base);
+        let locales = ctx.data::<Arc<Registry>>()?.locales.as_ref();
+        if let Some(locales) = locales.filter(|l| linked.is_none() && l.is_supported(&locale)) {
+            let own = service
+                .public_record_view_localized(&base_id, Some(&locale))
+                .await
+                .map_err(map_app_error)?
+                // Resolved to the default language, nothing is translated: the base serves it whole.
+                .filter(|own| own.resolved_locale.as_ref() != Some(&locales.default));
+            if let Some(own) = own {
+                return Ok(Some(own.into()));
+            }
+        }
+        let record = linked.or(base);
         match record {
             Some(record) => {
                 // Resolution can fill a hidden field from a visible fallback, so the
