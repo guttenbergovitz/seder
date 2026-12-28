@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.65.0] - 2026-12-29
+
 ### Added
 - **Former slugs (`seder-8x6`, ADR 0105):** a published slug that changes keeps leading to its
   record. `GET /api/v1/content/{type}/by-slug/{old}` answers `307` with the present address instead of
