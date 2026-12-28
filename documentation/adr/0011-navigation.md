@@ -1,6 +1,6 @@
 # 11. Navigation menus
 
-- Status: accepted
+- Status: superseded by [ADR 0104](0104-navigation-menus.md)
 - Date: 2026-07-22
 
 ## Context
