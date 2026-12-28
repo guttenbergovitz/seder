@@ -88,6 +88,18 @@ records in its collection.
 
 ### Authentication
 
+Each source has its own `auth`, so a PIM can use OAuth 2 while a shop uses an API key. Choose one
+method for each source:
+
+| `type` | Use it when the API expects |
+| --- | --- |
+| no `auth` | Nothing. The API is public. |
+| `bearer` | A fixed token in the `Authorization` header. |
+| `header` | A key in a header of its own, such as `X-API-Key`. |
+| `query` | A key in the address. The key ends up in the other server's logs, so use it only if the API accepts nothing else. |
+| `basic` | A user name and password (HTTP Basic). |
+| `oauth2` | A token that Seder must request and renew. Available in releases after 0.63.0. |
+
 ```yaml
 auth: { type: bearer, token: "${PIM_TOKEN}" }
 auth: { type: header, name: X-API-Key, value: "${PIM_KEY}" }
@@ -103,20 +115,24 @@ auth:
   scope: products.read             # only if the server requires one
 ```
 
-Choose one. Credentials are always environment variables: a literal one is refused, because this
-file usually lives in version control. Restart Seder after changing them. Credentials are sent
-only over `https`, or over `http` to a private address, and only to the host in `url`.
+Credentials are always environment variables: a literal one is refused, because this file usually
+lives in version control. Restart Seder after changing them. Credentials are sent only over
+`https`, or over `http` to a private address, and only to the host in `url`. With `oauth2`, the
+client's and the user's credentials go to `token_url`, and only the access token goes to `url`.
 
 With `oauth2`, Seder gets an access token from `token_url`, which may be on another host. It uses
 the client credentials grant, or the password grant when you set `username` and `password`. The
 token stays in memory for one run. Seder gets a new one before it expires, and once if the source
 answers `401`. It identifies the client in the `Authorization` header, and tries again with
-`client_id` and `client_secret` in the form if the server refuses that. Sign-in that needs a
-person in a browser (the authorisation code grant) is not supported.
+`client_id` and `client_secret` in the form if the server refuses that.
 
 If the run reports that the token address issued no token, look at the code after the status:
 `invalid_client` means a wrong client ID or secret, `invalid_grant` a wrong user name or password,
 and `invalid_scope` a wrong or missing `scope`.
+
+Seder does not support OAuth 2 sign-in that needs a person in a browser (the authorisation code
+grant), client certificates (mTLS), signed requests such as HMAC or AWS signatures, or two methods
+at once, such as a token together with an API key.
 
 ## What a run does
 
