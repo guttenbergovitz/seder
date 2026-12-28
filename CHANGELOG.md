@@ -6,6 +6,10 @@ to the product contract.
 
 ## [Unreleased]
 
+### Fixed
+- **SQLite slug lookups:** finding a record by its slug read every slug of the type. It now uses the
+  index, so saving a record and reading one by slug no longer slow down as a collection grows.
+
 ## [0.60.1] - 2026-12-27
 
 ### Changed
