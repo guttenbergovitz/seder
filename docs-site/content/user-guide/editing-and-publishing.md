@@ -65,6 +65,16 @@ publishes. The editor warns you before you leave a page with unsaved changes.
 A record is **Draft** when it has never been published, **Published** when the draft matches
 the published version, and **Changed** when the published version is older than the draft.
 
+## Changing a slug
+
+You can change the slug of a published record. After you publish, the earlier slug keeps leading to
+the same record, so existing links do not break. Whether visitors see the new address in their
+browser depends on your website.
+
+**Former slugs** below the editor lists the earlier slugs of the record. If one was a typing
+mistake, a person who may publish can remove it there. Another record may use a former slug: from
+then on it leads to that record.
+
 ## Scheduling
 
 Open **Publication schedule** in the publishing panel. Set **publish at**, **unpublish at**

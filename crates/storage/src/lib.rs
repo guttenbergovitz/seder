@@ -581,6 +581,16 @@ pub enum MigrationRewrite {
         /// Replacement search entries for draft and published scopes.
         entries: Vec<StoredSearchEntry>,
     },
+    /// Moves the former slugs of a renamed slug field to its new name (ADR 0105). Applied after
+    /// the slug claims of the migration, in the order given.
+    RenameFormerSlugs {
+        /// Content type key whose field is renamed.
+        record_type: String,
+        /// Field name before the migration.
+        from: String,
+        /// Field name after the migration.
+        to: String,
+    },
 }
 
 /// An append-only editorial or administrative audit event (ADR 0072).
@@ -804,6 +814,46 @@ pub struct StoredSlugClaim {
     pub source: ClaimSource,
     /// Owning record identifier.
     pub record_id: String,
+}
+
+/// A slug that a record had while published and no longer has (ADR 0105).
+///
+/// The database keeps these rows itself: triggers on `slug_claims` add one when a published
+/// claim goes away and remove it when any record publishes that slug again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormerSlug {
+    /// Content type key of the owning record.
+    pub record_type: String,
+    /// Base record or translation scope the slug belonged to.
+    pub scope: ClaimScope,
+    /// Locale tag (or empty string for shared records).
+    pub locale: String,
+    /// Schema name of the slug field.
+    pub field: String,
+    /// The former slug.
+    pub value: String,
+    /// Record the slug leads to.
+    pub record_id: String,
+    /// Slug the record now has published in the same scope, language and field, if any.
+    pub current: Option<String>,
+}
+
+/// Selects former slugs for [`ContentRepository::former_slugs`].
+#[derive(Debug, Clone, Copy)]
+pub enum FormerSlugQuery<'a> {
+    /// Every language in which `value` was a slug of a record of the type.
+    Value {
+        /// Content type key.
+        record_type: &'a str,
+        /// Schema name of the slug field.
+        field: &'a str,
+        /// The former slug.
+        value: &'a str,
+    },
+    /// Every former slug of a content type.
+    Type(&'a str),
+    /// Every former slug of one record.
+    Record(&'a str),
 }
 
 /// Raised when a slug claim is already held by another record. The write that

@@ -148,6 +148,13 @@ mod core_tests {
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn former_slugs_follow_published_claims() {
+        let repo = test_repo().await;
+        crate::parity_tests::verify_former_slugs(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn slug_claims_refuse_clashes_and_release_on_trash() {
         let repo = test_repo().await;
         crate::parity_tests::verify_slug_claims(&repo).await;

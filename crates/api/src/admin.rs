@@ -72,8 +72,8 @@ use lookups::{
 };
 use public::{consumer_preview_record, public_record, render_template};
 use record_actions::{
-    bulk_records, discard_record, duplicate_record, publish_record, restore_record_revision,
-    unpublish_record,
+    bulk_records, discard_record, duplicate_record, publish_record, remove_former_slug,
+    restore_record_revision, unpublish_record,
 };
 use records::{
     create_record, drawer_create_record, drawer_edit_record, drawer_new_record,
@@ -433,6 +433,10 @@ pub fn router(state: AppState, runtime: Arc<settings::Runtime>, catalogue_enable
         .route("/records/{id}/schedule", post(schedule::change))
         .route("/records/{id}/unpublish", post(unpublish_record))
         .route("/records/{id}/discard", post(discard_record))
+        .route(
+            "/records/{id}/former-slugs/remove",
+            post(remove_former_slug),
+        )
         .route(
             "/records/{id}/revisions/{revision}/restore",
             post(restore_record_revision),

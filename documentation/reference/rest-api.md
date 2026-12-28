@@ -82,7 +82,16 @@ Looks up a single published record by its primary top-level `slug` field
 ([ADR 0070](../adr/0070-slug-uniqueness-and-lookup.md)). Accepts an optional
 `?locale=` query parameter. Returns `200 OK`, `404 Not Found` if missing or
 unpublished, or `400 Bad Request` if the content type has no top-level `slug`
-field.
+field. A former slug of a public record answers `307 Temporary Redirect` to the
+present one ([ADR 0105](../adr/0105-former-slugs.md)).
+
+### List former slugs
+
+`GET /api/v1/redirects`
+
+Lists `{type, id, locale, from, to}` for every former slug that leads to a public
+record. Accepts `?type=`, `?locale=`, `?limit=` (1 to 100, default 100) and
+`?offset=`, and has an `ETag`.
 
 ### Read a singleton
 

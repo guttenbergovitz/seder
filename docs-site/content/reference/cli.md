@@ -100,7 +100,8 @@ writing anything, and checks five integrity categories:
   `PRAGMA foreign_key_check` errors.
 - **Slug claims:** compares `slug_claims` (and `slug_claim_owners` parity) against live
   records, published snapshots and translations (including retained draft translation
-  claims for trashed records), flagging missing, orphaned or duplicate claims.
+  claims for trashed records), flagging missing, orphaned or duplicate claims. A former slug
+  without a record is found by the foreign key check on SQLite, and refused by PostgreSQL.
 - **Relations:** confirms every relation target exists, is not trashed and matches the
   declared target type.
 - **Media references:** confirms every media reference points to a live media record that

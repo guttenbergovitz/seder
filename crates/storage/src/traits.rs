@@ -2,8 +2,8 @@
 
 use crate::{
     ApiToken, AppliedMigration, AuditEvent, ClaimScope, ClaimSource, CollectionDashboardStats,
-    CreateRecord, CreateRecordCommand, DuePublication, FormSubmission, HierarchyParent,
-    IdempotencyClaim, IdempotencyComplete, IdempotencyRecord, ImportBundleOutcome,
+    CreateRecord, CreateRecordCommand, DuePublication, FormSubmission, FormerSlug, FormerSlugQuery,
+    HierarchyParent, IdempotencyClaim, IdempotencyComplete, IdempotencyRecord, ImportBundleOutcome,
     ImportBundleRecord, MigrationRewrite, PasswordReset, Publication, PublishRecordCommand,
     PublishedManifestSnapshot, PublishedSelect, Record, RecordRevision, RecordTranslation,
     ReferenceInspector, RelationReference, ReviewState, RevisionRow, Role, RoleDefinition,
@@ -354,6 +354,18 @@ pub trait ContentRepository: Send + Sync {
         value: &str,
         source: ClaimSource,
     ) -> StorageResult<Vec<String>>;
+
+    /// Former slugs of records that are not in the trash, ordered by type, language and slug
+    /// (ADR 0105).
+    async fn former_slugs(&self, query: FormerSlugQuery<'_>) -> StorageResult<Vec<FormerSlug>>;
+
+    /// Removes one former slug and writes `audit` in the same transaction. Returns `false`, and
+    /// writes nothing, when the record no longer has it.
+    async fn forget_former_slug(
+        &self,
+        former: &FormerSlug,
+        audit: &AuditEvent,
+    ) -> StorageResult<bool>;
 
     /// Aggregate editorial counts per content type for live (non-trashed) records, optionally
     /// scoped to records created by `created_by`.

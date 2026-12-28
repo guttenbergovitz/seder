@@ -65,6 +65,13 @@ collections:
     workflow: approval
     fields:
       title: {type: text, required: true}
+  addresses:
+    name: Addresses
+    singular_name: Address
+    localisation: {mode: fields, fallback: default, public_fallback: default}
+    fields:
+      title: {type: text, required: true, localized: true}
+      slug: {type: slug, localized: true}
 taxonomies:
   topics:
     name: Topics

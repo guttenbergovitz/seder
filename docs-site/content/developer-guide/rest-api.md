@@ -193,7 +193,8 @@ lists. Two consequences follow:
 | `GET /api/v1/content/{type}/by-slug/{slug}` | The published record with this slug, in the requested locale. |
 | `GET /api/v1/singletons/{type}` | The published singleton. |
 
-All three accept `locale`, `expand`, `format` and `draft`.
+All three accept `locale`, `expand` and `format`. Reading by ID and reading a singleton also accept
+`draft`.
 
 | Parameter | Meaning |
 | --- | --- |
@@ -202,6 +203,56 @@ All three accept `locale`, `expand`, `format` and `draft`.
 
 A record that is not published returns `404`, unless `draft=true` is used with a
 token that can read it.
+
+### Former slugs
+
+When a record is published with another slug, or unpublished, Seder remembers the slug it had. A
+request for a former slug answers `307` with the present address in `Location`, and keeps the query
+parameters. `fetch` follows it, so an old link keeps working without any change in your site.
+
+Until your site redirects too, the page has two addresses. To send visitors to the present one:
+
+```js
+const response = await fetch(`${api}/content/pages/by-slug/${slug}`);
+const page = await response.json();
+if (response.redirected) return redirect(301, `/${page.data.slug}`);
+```
+
+A site that is built in advance reads all pairs at once:
+
+```http
+GET /api/v1/redirects?type=pages&locale=de
+```
+
+```json
+{
+  "items": [
+    {
+      "type": "pages",
+      "id": "c819efc284a77b319683362ef19fa3bb",
+      "locale": "de",
+      "from": "preise",
+      "to": "preisliste"
+    }
+  ],
+  "meta": { "limit": 100, "offset": 0, "count": 1, "has_next": false }
+}
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `type` | One content type. Without it, every type that can be read by slug. |
+| `locale` | The pairs that hold for requests in this language. Without it, each pair in its own language. |
+| `limit`, `offset` | Page size from 1 to 100, by default 100, and the number of pairs to skip. |
+
+- A slug in use always wins. When another record publishes a former slug, the slug leads to that
+  record.
+- A former slug works while its record is public in that language and still has a slug of its own
+  there. Otherwise it answers `404`, like an unknown one.
+- A former slug belongs to its language: a German one does not answer an English request.
+- Slugs that were only in a draft are not remembered. A slug field hidden from the public never
+  redirects and is not listed.
+- The `307` is temporary on purpose, because the slug may be used again.
 
 ### Markdown
 
@@ -554,7 +605,7 @@ Generate offline artefacts from the CLI with
 | GET | `/content/{type}/{id}` | public, token for drafts | Read by ID. |
 | PUT | `/content/{type}/{id}` | token | Update. |
 | DELETE | `/content/{type}/{id}` | token | Move to Trash. |
-| GET | `/content/{type}/by-slug/{slug}` | public, token for drafts | Read by slug. |
+| GET | `/content/{type}/by-slug/{slug}` | public | Read by slug. A former slug redirects. |
 | POST | `/content/{type}/{id}/publish` | token | Publish. |
 | POST | `/content/{type}/{id}/unpublish` | token | Unpublish. |
 | GET | `/content/{type}/{id}/schedule` | token | Read the publication schedule. |
@@ -578,4 +629,5 @@ Generate offline artefacts from the CLI with
 | GET | `/audit` | token | Audit log. |
 | GET | `/openapi.json` | public | OpenAPI 3.1 document. |
 | GET | `/schema.json` | public | Standalone JSON Schema Draft 2020-12 for content models and forms. |
+| GET | `/redirects` | public | Former slugs, each with the present one. |
 | GET | `/manifest` | public | Incremental build manifest with `content_hash`, `references`, and `304` ETag. |

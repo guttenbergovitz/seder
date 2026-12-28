@@ -4,8 +4,8 @@ use crate::{
     compare_json_values, fallback, media, query::range_bound, record_references,
     render_with_components, seo, Action, ApplicationError, BTreeMap, BlockVariant, ContentService,
     Direction, Error, Field, FieldError, HashMap, Map, MediaStore, Publication, PublishedQuery,
-    Record, RecordOption, RenderMode, ResolvedRecord, Role, Value, MAX_COLLECTION_ITEMS,
-    MEDIA_TYPE,
+    Record, RecordOption, RenderMode, ResolvedRecord, Role, SlugRedirect, Value,
+    MAX_COLLECTION_ITEMS, MEDIA_TYPE,
 };
 
 /// Most rows one published query returns: the REST maximum of 100 plus one row to tell whether
@@ -210,6 +210,204 @@ impl ContentService {
             return Ok(Some(resolved));
         }
         Ok(None)
+    }
+
+    /// The public record that `slug` used to lead to (ADR 0105), as
+    /// [`Self::public_record_by_slug`] returns it for the record's present slug. Ask for the
+    /// present slug first: a live slug always wins.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the slug or locale is invalid or the repository fails.
+    pub async fn public_record_by_former_slug(
+        &self,
+        record_type: &str,
+        slug: &str,
+        locale: Option<&str>,
+    ) -> Result<Option<ResolvedRecord>, ApplicationError> {
+        let Some(field) = self.public_slug_field(record_type) else {
+            return Ok(None);
+        };
+        let former = self
+            .repository
+            .former_slugs(storage::FormerSlugQuery::Value {
+                record_type,
+                field,
+                value: slug,
+            })
+            .await
+            .map_err(ApplicationError::Storage)?;
+        for entry in former {
+            let Some(current) = entry.current else {
+                continue;
+            };
+            // The lookup of the present slug decides about language, fallback and visibility.
+            let found = self
+                .public_record_by_slug(record_type, &current, locale)
+                .await?;
+            if let Some(resolved) = found.filter(|found| found.record.id == entry.record_id) {
+                return Ok(Some(resolved));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The slug field of a type, unless the type hides it from anonymous readers.
+    fn public_slug_field(&self, record_type: &str) -> Option<&str> {
+        let definition = self.registry.get_type(record_type)?;
+        let field = crate::localisation::primary_slug_field(definition)?;
+        let hidden = definition
+            .permissions
+            .as_ref()
+            .is_some_and(|p| p.hidden_from_public.iter().any(|name| name == field));
+        (!hidden).then_some(field)
+    }
+
+    /// Every former slug of `record_types` that leads to a public record, with its present slug
+    /// (ADR 0105). With `locale`, the pairs that hold for requests in that language; without,
+    /// each pair in the language it belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the locale is unknown or the repository fails.
+    pub async fn slug_redirects(
+        &self,
+        record_types: &[String],
+        locale: Option<&str>,
+    ) -> Result<Vec<SlugRedirect>, ApplicationError> {
+        let locales = self.registry.locales.as_ref();
+        if let (Some(locales), Some(locale)) = (locales, locale) {
+            if !locales.is_supported(locale) {
+                return Err(ApplicationError::InvalidQuery(format!(
+                    "unsupported locale '{locale}'"
+                )));
+            }
+        }
+        // Entries by the language their record is read in.
+        let mut entries: BTreeMap<Option<String>, Vec<storage::FormerSlug>> = BTreeMap::new();
+        for record_type in record_types {
+            let Some(field) = self.public_slug_field(record_type) else {
+                continue;
+            };
+            let former = self
+                .repository
+                .former_slugs(storage::FormerSlugQuery::Type(record_type))
+                .await
+                .map_err(ApplicationError::Storage)?;
+            for entry in former {
+                let read_in = locale
+                    .or(Some(entry.locale.as_str()).filter(|own| !own.is_empty()))
+                    .map(str::to_owned);
+                let known = match (locales, read_in.as_deref()) {
+                    (Some(locales), Some(read_in)) => locales.is_supported(read_in),
+                    _ => true,
+                };
+                if known && entry.field == field && entry.current.is_some() {
+                    entries.entry(read_in).or_default().push(entry);
+                }
+            }
+        }
+        let mut redirects = Vec::new();
+        for (read_in, entries) in entries {
+            let types: std::collections::BTreeSet<String> =
+                entries.iter().map(|e| e.record_type.clone()).collect();
+            let types: Vec<String> = types.into_iter().collect();
+            // ponytail: reads every published record of these types, as the manifest does. Read
+            // only the listed records if a site with a long history needs it faster.
+            let public = self
+                .published_manifest_snapshot(&types, read_in.as_deref())
+                .await?;
+            let mut slug_of = HashMap::new();
+            let mut live = std::collections::HashSet::new();
+            for resolved in &public {
+                let record = &resolved.record;
+                let slug = self
+                    .public_slug_field(&record.record_type)
+                    .and_then(|field| record.data.get(field))
+                    .and_then(Value::as_str);
+                if let Some(slug) = slug {
+                    slug_of.insert(record.id.as_str(), slug);
+                    live.insert((record.record_type.as_str(), slug));
+                }
+            }
+            for entry in entries {
+                let to = slug_of.get(entry.record_id.as_str()).copied();
+                if to.is_none()
+                    || to != entry.current.as_deref()
+                    || live.contains(&(entry.record_type.as_str(), entry.value.as_str()))
+                {
+                    continue;
+                }
+                redirects.push(SlugRedirect {
+                    record_type: entry.record_type,
+                    id: entry.record_id,
+                    locale: read_in
+                        .clone()
+                        .or_else(|| locales.map(|locales| locales.default.clone())),
+                    from: entry.value,
+                    to: entry.current.unwrap_or_default(),
+                });
+            }
+        }
+        redirects.sort();
+        redirects.dedup();
+        Ok(redirects)
+    }
+
+    /// Former slugs of one record, for its editor. A slug that the draft still has is left out:
+    /// it is the present one of a record that is not published.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
+    pub async fn record_former_slugs(
+        &self,
+        id: &str,
+    ) -> Result<Vec<storage::FormerSlug>, ApplicationError> {
+        let mut former = self
+            .repository
+            .former_slugs(storage::FormerSlugQuery::Record(id))
+            .await
+            .map_err(ApplicationError::Storage)?;
+        if former.is_empty() {
+            return Ok(former);
+        }
+        let draft = self.preview(id).await?;
+        let translations = self
+            .repository
+            .list_translations(id)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        former.retain(|entry| {
+            let data = match entry.scope {
+                storage::ClaimScope::Record => draft.as_ref().map(|record| &record.data),
+                storage::ClaimScope::Translation => translations
+                    .iter()
+                    .find(|translation| translation.locale == entry.locale)
+                    .map(|translation| &translation.data),
+            };
+            data.and_then(|data| data.get(&entry.field))
+                .and_then(Value::as_str)
+                != Some(entry.value.as_str())
+        });
+        Ok(former)
+    }
+
+    /// Removes one former slug of a record, with its audit event in the same transaction.
+    /// Returns `false` when the record does not have it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository fails.
+    pub async fn forget_former_slug_audited(
+        &self,
+        former: &storage::FormerSlug,
+        audit: &storage::AuditEvent,
+    ) -> Result<bool, ApplicationError> {
+        self.repository
+            .forget_former_slug(former, audit)
+            .await
+            .map_err(ApplicationError::Storage)
     }
 
     /// Every published record of a type, resolved as the public query does. Used where a

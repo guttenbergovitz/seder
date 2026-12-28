@@ -992,6 +992,7 @@ if (editorForm && publishPanel) {
     published: 'Published',
     unpublished: 'Unpublished. The draft is still available.',
     discarded: 'Draft restored to the published version.',
+    'former-slug-removed': 'Former slug removed.',
     scheduled: 'Publication schedule saved.',
     'schedule-cancelled': 'Publication schedule cancelled.',
     uploaded: 'File uploaded and published.',

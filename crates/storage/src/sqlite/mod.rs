@@ -1130,6 +1130,40 @@ impl SqliteRepository {
                  FROM slug_claims
                  ORDER BY CASE WHEN source = 'published' THEN 0 ELSE 1 END, record_id ASC;",
             )?;
+            // Former slugs (ADR 0105). Triggers see every way a published claim ends or starts.
+            // Created after the deduplication above, which must not add to the history.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS former_slugs (
+                    record_type TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    locale TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+                    PRIMARY KEY (record_type, scope, locale, field, value)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_former_slugs_lookup
+                    ON former_slugs (record_type, field, value);
+                 CREATE INDEX IF NOT EXISTS idx_former_slugs_record ON former_slugs (record_id);
+                 CREATE TRIGGER IF NOT EXISTS slug_claims_ad_former
+                 AFTER DELETE ON slug_claims
+                 WHEN OLD.source = 'published'
+                  AND EXISTS (SELECT 1 FROM records WHERE id = OLD.record_id)
+                 BEGIN
+                    INSERT INTO former_slugs (record_type, scope, locale, field, value, record_id)
+                    VALUES (OLD.record_type, OLD.scope, OLD.locale, OLD.field, OLD.value, OLD.record_id)
+                    ON CONFLICT (record_type, scope, locale, field, value)
+                    DO UPDATE SET record_id = excluded.record_id;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS slug_claims_ai_former
+                 AFTER INSERT ON slug_claims
+                 WHEN NEW.source = 'published'
+                 BEGIN
+                    DELETE FROM former_slugs
+                    WHERE record_type = NEW.record_type AND scope = NEW.scope AND locale = NEW.locale
+                      AND field = NEW.field AND value = NEW.value;
+                 END;",
+            )?;
 
             conn.execute_batch("COMMIT")?;
 

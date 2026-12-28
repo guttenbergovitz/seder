@@ -224,6 +224,7 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
             Vec<SlugClaim>,
             Vec<SlugClaim>,
         )> = Vec::new();
+        let mut slug_renames = Vec::new();
         for rewrite in rewrites {
             let written = match rewrite {
                 MigrationRewrite::TypeCount {
@@ -318,6 +319,14 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                     }
                     ok
                 }
+                MigrationRewrite::RenameFormerSlugs {
+                    record_type,
+                    from,
+                    to,
+                } => {
+                    slug_renames.push((record_type, from, to));
+                    true
+                }
                 MigrationRewrite::ReplaceSearch { record_id, entries } => {
                     transaction
                         .execute(
@@ -378,6 +387,34 @@ impl crate::MigrationAndMetaRepository for PostgresRepository {
                 published_claims,
             )
             .await?;
+        }
+        for (record_type, from, to) in &slug_renames {
+            // The unique key is the slug: an entry that is already under the new name is replaced.
+            transaction
+                .execute(
+                    "WITH moved AS (
+                        DELETE FROM former_slugs WHERE record_type = $1 AND field = $2 RETURNING *
+                     )
+                     INSERT INTO former_slugs (record_type, scope, locale, field, value, record_id)
+                     SELECT record_type, scope, locale, $3, value, record_id FROM moved
+                     ON CONFLICT (record_type, scope, locale, field, value)
+                     DO UPDATE SET record_id = EXCLUDED.record_id",
+                    &[record_type, from, to],
+                )
+                .await?;
+        }
+        if !slug_renames.is_empty() {
+            // Rewriting the claims under the new name left each current slug in the history.
+            transaction
+                .execute(
+                    "DELETE FROM former_slugs
+                 WHERE EXISTS (SELECT 1 FROM slug_claims c
+                   WHERE c.source = 'published' AND c.record_type = former_slugs.record_type
+                     AND c.scope = former_slugs.scope AND c.locale = former_slugs.locale
+                     AND c.field = former_slugs.field AND c.value = former_slugs.value)",
+                    &[],
+                )
+                .await?;
         }
         transaction
             .execute(

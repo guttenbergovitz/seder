@@ -1253,6 +1253,52 @@ impl PostgresRepository {
                 )
                 .await?;
         }
+        // Former slugs (ADR 0105). Triggers see every way a published claim ends or starts.
+        // Created after the deduplication above, which must not add to the history.
+        client
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS former_slugs (
+                    record_type TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    locale TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+                    PRIMARY KEY (record_type, scope, locale, field, value)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_former_slugs_lookup
+                    ON former_slugs (record_type, field, value);
+                 CREATE INDEX IF NOT EXISTS idx_former_slugs_record ON former_slugs (record_id);
+                 CREATE OR REPLACE FUNCTION seder_remember_former_slug() RETURNS TRIGGER AS $$
+                 BEGIN
+                    INSERT INTO former_slugs (record_type, scope, locale, field, value, record_id)
+                    SELECT OLD.record_type, OLD.scope, OLD.locale, OLD.field, OLD.value, OLD.record_id
+                    WHERE EXISTS (SELECT 1 FROM records WHERE id = OLD.record_id)
+                    ON CONFLICT (record_type, scope, locale, field, value)
+                    DO UPDATE SET record_id = EXCLUDED.record_id;
+                    RETURN NULL;
+                 END;
+                 $$ LANGUAGE plpgsql;
+                 CREATE OR REPLACE FUNCTION seder_forget_live_slug() RETURNS TRIGGER AS $$
+                 BEGIN
+                    DELETE FROM former_slugs
+                    WHERE record_type = NEW.record_type AND scope = NEW.scope AND locale = NEW.locale
+                      AND field = NEW.field AND value = NEW.value;
+                    RETURN NULL;
+                 END;
+                 $$ LANGUAGE plpgsql;
+                 DROP TRIGGER IF EXISTS slug_claims_ad_former ON slug_claims;
+                 CREATE TRIGGER slug_claims_ad_former
+                 AFTER DELETE ON slug_claims
+                 FOR EACH ROW WHEN (OLD.source = 'published')
+                 EXECUTE FUNCTION seder_remember_former_slug();
+                 DROP TRIGGER IF EXISTS slug_claims_ai_former ON slug_claims;
+                 CREATE TRIGGER slug_claims_ai_former
+                 AFTER INSERT ON slug_claims
+                 FOR EACH ROW WHEN (NEW.source = 'published')
+                 EXECUTE FUNCTION seder_forget_live_slug();",
+            )
+            .await?;
         let migration = client
             .query_opt(
                 "SELECT value FROM schema_metadata WHERE key = 'publication_migration_v1'",

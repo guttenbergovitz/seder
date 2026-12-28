@@ -210,6 +210,14 @@ async fn editor_response_inner(
             }
         }
     }
+    let mut former_slugs = Vec::new();
+    if let Some(id) = record_id {
+        former_slugs = match state.service.record_former_slugs(id).await {
+            Ok(former) => former,
+            Err(error) => return internal_error(error),
+        };
+        former_slugs.retain(|former| policy.field_access(&former.field).is_readable());
+    }
     let status = if errors.is_empty() {
         StatusCode::OK
     } else {
@@ -243,6 +251,7 @@ async fn editor_response_inner(
                 locale: locale_ctx.as_ref(),
                 has_consumer_preview,
                 used_in: &used_in,
+                former_slugs: &former_slugs,
                 review: review.as_ref(),
             }),
             csrf_token,
@@ -516,6 +525,7 @@ pub(super) struct EditorRecord<'a> {
     pub(super) locale: Option<&'a EditorLocaleContext>,
     pub(super) has_consumer_preview: bool,
     pub(super) used_in: &'a [(storage::Record, String)],
+    pub(super) former_slugs: &'a [storage::FormerSlug],
     pub(super) review: Option<&'a super::review::ReviewView>,
 }
 
@@ -586,6 +596,9 @@ pub(super) fn render_editor_with_policy(
     let current_revision = record.as_ref().and_then(|record| record.current_revision);
     let revisions = record.as_ref().map_or(&[][..], |record| record.revisions);
     let used_in = record.as_ref().map_or(&[][..], |record| record.used_in);
+    let former_slugs = record
+        .as_ref()
+        .map_or(&[][..], |record| record.former_slugs);
     let publication = record.as_ref().and_then(|record| record.publication);
     let locale_ctx = record.as_ref().and_then(|record| record.locale);
     let has_consumer_preview = record
@@ -843,6 +856,24 @@ pub(super) fn render_editor_with_policy(
     } else {
         content.push_str("<div class='form-card'>");
     }
+    // Only a published slug is remembered, and only the first slug field is an address.
+    let edited_status = match locale_ctx.filter(|ctx| !ctx.is_default) {
+        Some(ctx) => ctx
+            .completeness
+            .iter()
+            .find(|item| item.locale == ctx.active_locale && item.has_translation)
+            .map(|item| item.publication_status),
+        None => publication.map(|state| state.status),
+    };
+    let remembered_slug = application::localisation::primary_slug_field(definition).filter(|_| {
+        !registry.singletons.contains_key(record_type)
+            && edited_status.is_some_and(|status| status != PublicationStatus::Draft)
+    });
+    let slug_note = |out: &mut String, name: &str| {
+        if remembered_slug == Some(name) && policy.field_access(name).is_writable() {
+            out.push_str("<p class='field-note'>If you change the slug, the current one keeps leading to this record after you publish.</p>");
+        }
+    };
     let render_single_field = |out: &mut String, name: &String, field: &Field| {
         let mut close_wrapper = false;
         if let Some(ctx) = locale_ctx {
@@ -883,6 +914,7 @@ pub(super) fn render_editor_with_policy(
             errors,
             force_readonly,
         );
+        slug_note(out, name);
         if close_wrapper {
             out.push_str("</div>");
         }
@@ -1020,6 +1052,7 @@ pub(super) fn render_editor_with_policy(
                 errors,
                 force_readonly,
             );
+            slug_note(&mut content, name);
         }
         content.push_str("</section>");
     }
@@ -1084,6 +1117,15 @@ pub(super) fn render_editor_with_policy(
                 ui::data_table("ui-table", &["Revision", "Saved", "Action"], &rows),
             );
         }
+        if !former_slugs.is_empty() {
+            content.push_str(&render_former_slugs(
+                registry,
+                id,
+                former_slugs,
+                policy.scope_for(application::Action::Publish) != application::AccessScope::None,
+                csrf_token,
+            ));
+        }
         if shows_usage(registry, record_type) {
             let body = if used_in.is_empty() {
                 String::from("<p class='field-note'>Not referenced by any saved draft.</p>")
@@ -1123,6 +1165,54 @@ pub(super) fn render_editor_with_policy(
         &title,
         &content,
         csrf_token,
+    )
+}
+
+/// Slugs the record had while published (ADR 0105), each with a way to give it up.
+fn render_former_slugs(
+    registry: &Registry,
+    id: &str,
+    former_slugs: &[storage::FormerSlug],
+    may_remove: bool,
+    csrf_token: &str,
+) -> String {
+    let mut rows = String::new();
+    for former in former_slugs {
+        let action = if may_remove {
+            format!(
+                "<form method='post' action='/admin/records/{}/former-slugs/remove' data-confirm='Remove this former slug? Links that use it will stop leading to this record.'><input type='hidden' name='csrf_token' value='{}'><input type='hidden' name='scope' value='{}'><input type='hidden' name='locale' value='{}'><input type='hidden' name='field' value='{}'><input type='hidden' name='value' value='{}'><button type='submit' class='button button-secondary button-small' aria-label='Remove former slug {}'>Remove</button></form>",
+                escape_html(id),
+                escape_html(csrf_token),
+                former.scope.as_str(),
+                escape_html(&former.locale),
+                escape_html(&former.field),
+                escape_html(&former.value),
+                escape_html(&former.value),
+            )
+        } else {
+            String::new()
+        };
+        let language = registry.locales.as_ref().map_or_default(|locales| {
+            let locale = if former.locale.is_empty() {
+                &locales.default
+            } else {
+                &former.locale
+            };
+            format!("<td>{}</td>", ui::badge(locale, ui::BadgeTone::Neutral))
+        });
+        let _ = write!(rows, "<tr><td class='ui-table__cell--mono'>{}</td>{language}<td class='ui-table__cell--actions'>{action}</td></tr>",
+            escape_html(&former.value),
+        );
+    }
+    let columns: &[&str] = if registry.locales.is_some() {
+        &["Slug", "Language", "Action"]
+    } else {
+        &["Slug", "Action"]
+    };
+    format!(
+        "<details class='ui-details revision-history'><summary><span>Former slugs</span>{}</summary><div class='revision-history__body'><p class='field-note'>These lead to this record while it is published, until another record uses them.</p>{}</div></details>",
+        ui::badge(&former_slugs.len().to_string(), ui::BadgeTone::Neutral),
+        ui::data_table("ui-table", columns, &rows),
     )
 }
 

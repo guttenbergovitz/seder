@@ -24,6 +24,7 @@ mod lifecycle;
 mod manifest;
 mod preview;
 mod records;
+mod redirects;
 mod review;
 mod schedule;
 mod search;
@@ -45,6 +46,7 @@ use records::{
     create_content, get_content, get_content_by_slug, get_singleton, list_content, update_content,
     RestRecord, UpdatePayload,
 };
+use redirects::list_redirects;
 use review::{approve_review, reject_review, request_review};
 use schedule::{get_schedule, set_schedule};
 use search::{search_published, suggest_published};
@@ -115,6 +117,7 @@ pub fn router() -> Router {
         .route("/openapi.json", get(get_openapi_spec))
         .route("/schema.json", get(get_json_schema))
         .route("/manifest", get(get_manifest))
+        .route("/redirects", get(list_redirects))
         .route("/forms/{form_key}", get(get_form_definition))
         .route("/forms/{form_key}/submissions", post(submit_form))
         .route("/audit", get(list_audit_events))

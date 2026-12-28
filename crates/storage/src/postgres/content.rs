@@ -28,6 +28,15 @@ const LIST_PUBLISHED_AFTER_SQL: &str = "SELECT r.id, r.type, v.data, r.created_a
        ON v.record_id = r.id AND v.revision = r.published_revision
      WHERE r.type = $1 AND r.deleted_at IS NULL AND r.id COLLATE \"C\" > $2 ORDER BY r.id COLLATE \"C\" LIMIT $3";
 
+/// [`crate::ContentRepository::former_slugs`] without its condition.
+const FORMER_SLUGS_SQL: &str =
+    "SELECT f.record_type, f.scope, f.locale, f.field, f.value, f.record_id, c.value
+     FROM former_slugs f
+     JOIN records r ON r.id = f.record_id AND r.deleted_at IS NULL
+     LEFT JOIN slug_claims c
+       ON c.record_id = f.record_id AND c.source = 'published' AND c.scope = f.scope
+      AND c.locale = f.locale AND c.field = f.field";
+
 /// Maps the column order shared by the `list_after` queries.
 fn keyset_record(row: &tokio_postgres::Row) -> StorageResult<Record> {
     let data: String = row.get(2);
@@ -1314,6 +1323,82 @@ impl crate::ContentRepository for PostgresRepository {
             )
             .await?;
         Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn former_slugs(
+        &self,
+        query: crate::FormerSlugQuery<'_>,
+    ) -> StorageResult<Vec<crate::FormerSlug>> {
+        let (condition, args): (&str, Vec<&(dyn tokio_postgres::types::ToSql + Sync)>) =
+            match &query {
+                crate::FormerSlugQuery::Value {
+                    record_type,
+                    field,
+                    value,
+                } => (
+                    "f.record_type = $1 AND f.field = $2 AND f.value = $3",
+                    vec![record_type, field, value],
+                ),
+                crate::FormerSlugQuery::Type(record_type) => {
+                    ("f.record_type = $1", vec![record_type])
+                }
+                crate::FormerSlugQuery::Record(id) => ("f.record_id = $1", vec![id]),
+            };
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query(
+                &format!(
+                    "{FORMER_SLUGS_SQL} WHERE {condition}
+                     ORDER BY f.record_type COLLATE \"C\", f.locale COLLATE \"C\",
+                       f.field COLLATE \"C\", f.value COLLATE \"C\", f.scope COLLATE \"C\""
+                ),
+                &args,
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let scope: String = row.get(1);
+                Ok(crate::FormerSlug {
+                    record_type: row.get(0),
+                    scope: ClaimScope::parse(&scope)
+                        .ok_or_else(|| format!("unknown slug scope '{scope}'"))?,
+                    locale: row.get(2),
+                    field: row.get(3),
+                    value: row.get(4),
+                    record_id: row.get(5),
+                    current: row.get(6),
+                })
+            })
+            .collect()
+    }
+
+    async fn forget_former_slug(
+        &self,
+        former: &crate::FormerSlug,
+        audit: &AuditEvent,
+    ) -> StorageResult<bool> {
+        let mut conn = self.pool.get().await?;
+        let transaction = conn.transaction().await?;
+        let removed = transaction
+            .execute(
+                "DELETE FROM former_slugs
+                 WHERE record_type = $1 AND scope = $2 AND locale = $3 AND field = $4
+                   AND value = $5 AND record_id = $6",
+                &[
+                    &former.record_type,
+                    &former.scope.as_str(),
+                    &former.locale,
+                    &former.field,
+                    &former.value,
+                    &former.record_id,
+                ],
+            )
+            .await?;
+        if removed > 0 {
+            insert_audit_event(&transaction, audit, Some(&former.record_id), None).await?;
+        }
+        transaction.commit().await?;
+        Ok(removed > 0)
     }
 
     async fn collection_dashboard_stats(
