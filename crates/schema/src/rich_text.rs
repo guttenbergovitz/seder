@@ -10,6 +10,8 @@ const MAX_TEXT_LENGTH: usize = 100_000;
 const MAX_LINK_LENGTH: usize = 2_048;
 const MAX_ALT_LENGTH: usize = 1_000;
 const MAX_CAPTION_LENGTH: usize = 500;
+/// Record cards in one document: as many as `?expand=` returns for a field.
+pub const MAX_RECORD_CARDS: usize = 50;
 /// Maximum number of rows permitted in a rich-text or standalone table.
 pub const MAX_TABLE_ROWS: usize = 100;
 /// Maximum number of columns permitted in a rich-text or standalone table.
@@ -169,6 +171,19 @@ pub struct ImageSource {
 /// Looks up how an image node's media ID is delivered.
 pub type ImageResolver<'r> = &'r dyn Fn(&str) -> Option<ImageSource>;
 
+/// Looks up the label of the record behind a card (ADR 0103).
+pub type RecordResolver<'r> = &'r dyn Fn(&str) -> Option<String>;
+
+/// Looks up what a document refers to. Images and record cards that are not
+/// found are left out, so unpublished content never appears.
+#[derive(Clone, Copy)]
+pub struct Resolver<'r> {
+    /// Delivery of image nodes.
+    pub image: ImageResolver<'r>,
+    /// Labels of record cards.
+    pub record: RecordResolver<'r>,
+}
+
 /// Validates a `richtext` document against the allowed node, mark and size rules.
 ///
 /// # Errors
@@ -186,12 +201,14 @@ pub fn validate(document: &Value, path: &str) -> Result<(), FieldError> {
 ///
 /// Returns a [`FieldError`] if `document` fails [`validate`].
 pub fn render_html(document: &Value, path: &str) -> Result<String, FieldError> {
-    render_html_with(document, path, &|_| None)
+    let nothing = Resolver {
+        image: &|_| None,
+        record: &|_| None,
+    };
+    render_html_with(document, path, nothing)
 }
 
-/// Renders escaped HTML, delivering image nodes through `resolve`. A node
-/// whose media item `resolve` does not return is omitted, so unpublished
-/// media never appear.
+/// Renders escaped HTML, looking up images and record cards through `resolve`.
 ///
 /// # Errors
 ///
@@ -199,11 +216,12 @@ pub fn render_html(document: &Value, path: &str) -> Result<String, FieldError> {
 pub fn render_html_with(
     document: &Value,
     path: &str,
-    resolve: ImageResolver<'_>,
+    resolve: Resolver<'_>,
 ) -> Result<String, FieldError> {
     let mut writer = DocumentWriter {
         html: Some(String::new()),
-        resolve: Some(resolve),
+        resolve: Some(resolve.image),
+        records: Some(resolve.record),
         ..DocumentWriter::default()
     };
     writer.node(document, path, Kind::Document, 0)?;
@@ -214,29 +232,84 @@ pub fn render_html_with(
 /// attribute. Malformed nodes are skipped; validation reports them.
 #[must_use]
 pub fn media_references(document: &Value, path: &str) -> Vec<(String, String)> {
-    fn walk(value: &Value, path: &str, found: &mut Vec<(String, String)>) {
-        let Some(object) = value.as_object() else {
-            return;
-        };
-        if object.get("type").and_then(Value::as_str) == Some("image") {
-            if let Some(id) = object
-                .get("attrs")
-                .and_then(|attrs| attrs.get("media"))
-                .and_then(Value::as_str)
-            {
-                found.push((format!("{path}.attrs.media"), id.to_string()));
-            }
-            return;
+    let mut found = Vec::new();
+    walk(document, path, &mut |node, path| {
+        if let ("image", Some(id)) = (kind(node), text_attribute(node, "media")) {
+            found.push((format!("{path}.attrs.media"), id.to_string()));
         }
-        if let Some(Value::Array(children)) = object.get("content") {
-            for (index, child) in children.iter().enumerate() {
-                walk(child, &format!("{path}.content[{index}]"), found);
-            }
+    });
+    found
+}
+
+/// A record that a card points at (ADR 0103).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordCard {
+    /// Path of the card's `id` attribute.
+    pub path: String,
+    /// Type of the record.
+    pub record_type: String,
+    /// ID of the record.
+    pub id: String,
+}
+
+/// Records referenced by cards, in document order. Malformed nodes are
+/// skipped; validation reports them.
+#[must_use]
+pub fn record_cards(document: &Value, path: &str) -> Vec<RecordCard> {
+    let mut found = Vec::new();
+    walk(document, path, &mut |node, path| {
+        if let ("record", Some(record_type), Some(id)) = (
+            kind(node),
+            text_attribute(node, "type"),
+            text_attribute(node, "id"),
+        ) {
+            found.push(RecordCard {
+                path: format!("{path}.attrs.id"),
+                record_type: record_type.to_string(),
+                id: id.to_string(),
+            });
+        }
+    });
+    found
+}
+
+/// Validates a document and allows cards only for the given record types.
+///
+/// # Errors
+///
+/// Returns a [`FieldError`] for the first broken rule.
+pub fn validate_field(document: &Value, path: &str, records: &[String]) -> Result<(), FieldError> {
+    validate(document, path)?;
+    match record_cards(document, path)
+        .iter()
+        .find(|card| !records.contains(&card.record_type))
+    {
+        Some(card) => Err(error(
+            &card.path,
+            format!(
+                "records of type '{}' are not allowed in this field",
+                card.record_type
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn walk(node: &Value, path: &str, visit: &mut dyn FnMut(&Value, &str)) {
+    visit(node, path);
+    if let Some(Value::Array(children)) = node.get("content") {
+        for (index, child) in children.iter().enumerate() {
+            walk(child, &format!("{path}.content[{index}]"), visit);
         }
     }
-    let mut found = Vec::new();
-    walk(document, path, &mut found);
-    found
+}
+
+fn kind(node: &Value) -> &str {
+    node.get("type").and_then(Value::as_str).unwrap_or_default()
+}
+
+fn text_attribute<'a>(node: &'a Value, name: &str) -> Option<&'a str> {
+    node.get("attrs")?.get(name)?.as_str()
 }
 
 #[derive(Clone, Copy)]
@@ -264,6 +337,7 @@ impl Kind {
                     | "image"
                     | "table"
                     | "embed"
+                    | "record"
             ),
             Self::TableRoot => node == "table",
             Self::Cell => matches!(node, "paragraph" | "image"),
@@ -278,7 +352,9 @@ impl Kind {
 struct DocumentWriter<'r> {
     html: Option<String>,
     resolve: Option<ImageResolver<'r>>,
+    records: Option<RecordResolver<'r>>,
     nodes: usize,
+    cards: usize,
     text_length: usize,
     /// Rules for a standalone table at the root.
     root_table: TableRules,
@@ -332,6 +408,9 @@ impl DocumentWriter<'_> {
         }
         if node == "embed" {
             return self.embed(object, path);
+        }
+        if node == "record" {
+            return self.record(object, path);
         }
         if node == "table" {
             let rules = if matches!(expected, Kind::TableRoot) {
@@ -718,6 +797,46 @@ impl DocumentWriter<'_> {
         Ok(())
     }
 
+    /// A record card: `attrs` names the record and its type (ADR 0103).
+    fn record(&mut self, node: &Map<String, Value>, path: &str) -> Result<(), FieldError> {
+        check_keys(node, path, &["type", "attrs"])?;
+        let attrs_path = format!("{path}.attrs");
+        let attrs = node
+            .get("attrs")
+            .and_then(Value::as_object)
+            .ok_or_else(|| error(&attrs_path, "expected record attributes"))?;
+        check_keys(attrs, &attrs_path, &["type", "id"])?;
+        let name = |key: &str, message: &str| {
+            attrs
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|name| {
+                    (1..=64).contains(&name.len())
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                })
+                .ok_or_else(|| error(&format!("{attrs_path}.{key}"), message))
+        };
+        let record_type = name("type", "expected a record type")?;
+        let id = name("id", "expected a record ID")?;
+        self.cards += 1;
+        if self.cards > MAX_RECORD_CARDS {
+            return Err(error(
+                path,
+                format!("rich text exceeds {MAX_RECORD_CARDS} record cards"),
+            ));
+        }
+        if let Some(label) = self.records.and_then(|resolve| resolve(id)) {
+            self.write(&format!(
+                "<p data-record-type=\"{record_type}\" data-record=\"{id}\">"
+            ));
+            self.escaped(&label);
+            self.write("</p>");
+        }
+        Ok(())
+    }
+
     /// A block image: `attrs.media` names a media record; optional `alt`
     /// and `caption` belong to this use (ADR 0051).
     fn image(&mut self, node: &Map<String, Value>, path: &str) -> Result<(), FieldError> {
@@ -929,9 +1048,8 @@ fn error(path: &str, message: impl Into<String>) -> FieldError {
 /// Deterministically renders a validated `ProseMirror` JSON document (or
 /// standalone `table` node) as clean, token-efficient Markdown for LLM
 /// delivery (`/llms.txt`, `Accept: text/markdown`, and MCP Resources; ADR 0081).
-/// Images that `resolve` does not find are left out.
 #[must_use]
-pub fn render_markdown(node: &Value, resolve: ImageResolver<'_>) -> String {
+pub fn render_markdown(node: &Value, resolve: Resolver<'_>) -> String {
     let mut out = String::new();
     render_md_block(node, &mut out, 0, resolve);
     out.trim().to_string()
@@ -941,7 +1059,7 @@ pub fn render_markdown(node: &Value, resolve: ImageResolver<'_>) -> String {
     clippy::too_many_lines,
     reason = "exhaustive match over ProseMirror block node kinds"
 )]
-fn render_md_block(node: &Value, out: &mut String, depth: usize, resolve: ImageResolver<'_>) {
+fn render_md_block(node: &Value, out: &mut String, depth: usize, resolve: Resolver<'_>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -1042,12 +1160,17 @@ fn render_md_block(node: &Value, out: &mut String, depth: usize, resolve: ImageR
                     .and_then(Value::as_str)
             };
             // Unavailable media is left out, as in the HTML output.
-            if let Some(source) = text("media").and_then(resolve) {
+            if let Some(source) = text("media").and_then(resolve.image) {
                 let alt = text("alt").or(source.alt.as_deref()).unwrap_or_default();
                 let _ = write!(out, "![{alt}]({})", source.url);
                 if let Some(caption) = text("caption").map(str::trim).filter(|c| !c.is_empty()) {
                     let _ = write!(out, "\n*{caption}*");
                 }
+            }
+        }
+        "record" => {
+            if let Some(label) = text_attribute(node, "id").and_then(resolve.record) {
+                let _ = write!(out, "**{label}**");
             }
         }
         "table" => {
@@ -1079,7 +1202,7 @@ fn render_md_block(node: &Value, out: &mut String, depth: usize, resolve: ImageR
     }
 }
 
-fn render_md_table(rows: &[Value], out: &mut String, resolve: ImageResolver<'_>) {
+fn render_md_table(rows: &[Value], out: &mut String, resolve: Resolver<'_>) {
     let mut rendered_rows: Vec<Vec<String>> = Vec::new();
     for row in rows {
         if row.get("type").and_then(Value::as_str) != Some("tableRow") {
@@ -1266,21 +1389,28 @@ mod tests {
                 ),
             ]
         );
-        let html = render_html_with(&value, "body", &|id| match id {
-            "abc123" => Some(ImageSource {
-                url: "/media/abc123/original.png".into(),
-                alt: Some("ignored".into()),
-                width: Some(3),
-                height: Some(2),
-            }),
-            "def456" => Some(ImageSource {
-                url: "/m/d.png".into(),
-                alt: Some("Library alt".into()),
-                width: None,
-                height: None,
-            }),
-            _ => None,
-        })
+        let html = render_html_with(
+            &value,
+            "body",
+            Resolver {
+                record: &|_| None,
+                image: &|id| match id {
+                    "abc123" => Some(ImageSource {
+                        url: "/media/abc123/original.png".into(),
+                        alt: Some("ignored".into()),
+                        width: Some(3),
+                        height: Some(2),
+                    }),
+                    "def456" => Some(ImageSource {
+                        url: "/m/d.png".into(),
+                        alt: Some("Library alt".into()),
+                        width: None,
+                        height: None,
+                    }),
+                    _ => None,
+                },
+            },
+        )
         .unwrap();
         assert_eq!(
             html,
@@ -1308,6 +1438,58 @@ mod tests {
     }
 
     #[test]
+    fn record_cards_store_type_and_id_and_show_known_labels() {
+        let card = |id: &str| json!({"type": "record", "attrs": {"type": "starships", "id": id}});
+        let document = doc(json!([
+            paragraph("Before"),
+            {"type": "blockquote", "content": [card("x-wing_1")]},
+            card("gone")
+        ]));
+        let allowed = ["starships".to_string()];
+        validate_field(&document, "body", &allowed).unwrap();
+        let refused = validate_field(&document, "body", &["authors".to_string()]).unwrap_err();
+        assert_eq!(refused.path, "body.content[1].content[0].attrs.id");
+        assert!(validate_field(&document, "body", &[]).is_err());
+        assert_eq!(
+            record_cards(&document, "body")
+                .iter()
+                .map(|card| card.id.as_str())
+                .collect::<Vec<_>>(),
+            ["x-wing_1", "gone"]
+        );
+
+        let resolve = Resolver {
+            image: &|_| None,
+            record: &|id| (id == "x-wing_1").then(|| "X-wing <T-65>".to_string()),
+        };
+        assert_eq!(
+            render_html_with(&document, "body", resolve).unwrap(),
+            "<p>Before</p><blockquote><p data-record-type=\"starships\" data-record=\"x-wing_1\">\
+             X-wing &lt;T-65&gt;</p></blockquote>"
+        );
+        assert_eq!(
+            render_markdown(&document, resolve),
+            "Before\n\n> **X-wing <T-65>**"
+        );
+
+        for bad in [
+            json!({"type": "record"}),
+            json!({"type": "record", "attrs": {"type": "starships"}}),
+            json!({"type": "record", "attrs": {"type": "starships", "id": "a b"}}),
+            json!({"type": "record", "attrs": {"type": "starships", "id": "a", "label": "A"}}),
+            json!({"type": "record", "attrs": {"type": "starships", "id": "a"}, "content": []}),
+        ] {
+            assert!(validate(&doc(json!([bad])), "body").is_err(), "{bad}");
+        }
+        let mut in_cell = cell(false, "", None);
+        in_cell["content"] = json!([card("a")]);
+        assert!(validate(&doc(json!([table(vec![vec![in_cell]])])), "body").is_err());
+        let many = |count| doc(Value::Array(vec![card("a"); count]));
+        assert!(validate(&many(MAX_RECORD_CARDS), "body").is_ok());
+        assert!(validate(&many(MAX_RECORD_CARDS + 1), "body").is_err());
+    }
+
+    #[test]
     fn markdown_keeps_available_images() {
         let document = doc(json!([
             paragraph("Before"),
@@ -1324,7 +1506,13 @@ mod tests {
             })
         };
         assert_eq!(
-            render_markdown(&document, &resolve),
+            render_markdown(
+                &document,
+                Resolver {
+                    image: &resolve,
+                    record: &|_| None
+                }
+            ),
             "Before\n\n![Pier](/media/abc/original.png)\n*At dawn*"
         );
     }

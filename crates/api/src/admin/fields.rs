@@ -829,8 +829,8 @@ pub(super) fn render_field_with_fallback(
         return;
     }
     let input_name = escape_html(control.name);
-    if matches!(field, Field::Richtext { .. }) {
-        render_rich_text_editor(page, control, field.is_required(), current, None);
+    if let Field::Richtext { records, .. } = field {
+        render_rich_text_editor(page, control, field.is_required(), current, None, records);
         return;
     }
     if matches!(field, Field::Video { .. }) {
@@ -911,7 +911,7 @@ pub(super) fn render_field_with_fallback(
         return;
     }
     if let Field::Table(table) = field {
-        render_rich_text_editor(page, control, table.required, current, Some(table));
+        render_rich_text_editor(page, control, table.required, current, Some(table), &[]);
         return;
     }
     if let Field::Select {
@@ -1113,6 +1113,7 @@ pub(super) const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
         ("blockquote", "Quotation", "<path d='M17 6H3M21 12H8M21 18H8M3 12v6'/>"),
         ("image", "Image from the media library", "<rect x='3' y='3' width='18' height='18' rx='2'/><circle cx='9' cy='9' r='2'/><path d='m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21'/>"),
         ("table", "Table", "<rect x='3' y='3' width='18' height='18' rx='2'/><path d='M3 9h18M3 15h18M9 3v18M15 3v18'/>"),
+        ("record", "Record", "<path d='M4 4h16v16H4zM8 9h8M8 13h5'/>"),
         ("embed", "Embed a video, post or map", "<rect x='2' y='4' width='20' height='16' rx='2'/><path d='m10 9 5 3-5 3z'/>"),
     ],
     &[
@@ -1126,7 +1127,46 @@ pub(super) const RICH_TEXT_TOOLS: &[&[(&str, &str, &str)]] = &[
 ];
 
 pub(super) const RICH_TEXT_ASSET: &str =
-    "<script type='module' src='/admin/assets/richtext.js?v=10'></script>";
+    "<script type='module' src='/admin/assets/richtext.js?v=11'></script>";
+
+/// The panel that finds a record and places it as a card (ADR 0103). `richtext.js` replaces
+/// the type keys with their names and fills the results.
+fn render_record_panel(page: &mut String, records: &[String]) {
+    let small_action = |variant, label, attributes| {
+        action(variant, label, None, false, " button-small", attributes)
+    };
+    page.push_str("<div class='rich-image' data-rich-record role='group' aria-label='Record' hidden><div class='rich-record__search'>");
+    let hidden = if records.len() == 1 { " hidden" } else { "" };
+    let _ = write!(
+        page,
+        "<select data-rich-record-type aria-label='Record type'{hidden}>"
+    );
+    for name in records {
+        let name = escape_html(name);
+        let _ = write!(page, "<option value='{name}'>{name}</option>");
+    }
+    page.push_str("</select><input class='ui-input' type='search' placeholder='Search records' aria-label='Search records' data-rich-record-search></div><div class='rich-record__results' data-rich-record-results></div><div class='rich-image__actions'>");
+    for (variant, label, attributes) in [
+        (
+            ButtonVariant::Primary,
+            "Insert record",
+            " data-rich-record-apply disabled",
+        ),
+        (
+            ButtonVariant::Secondary,
+            "Remove record",
+            " data-rich-record-remove hidden",
+        ),
+        (
+            ButtonVariant::Secondary,
+            "Cancel",
+            " data-rich-record-cancel",
+        ),
+    ] {
+        page.push_str(&small_action(variant, label, attributes));
+    }
+    page.push_str("</div></div>");
+}
 
 #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
 pub(super) fn render_rich_text_editor(
@@ -1136,6 +1176,8 @@ pub(super) fn render_rich_text_editor(
     current: Option<&Value>,
     // A `table` field edits one table with these options (ADR 0053).
     table: Option<&schema::TableField>,
+    // Types whose records may be placed as cards (ADR 0103).
+    records: &[String],
 ) {
     use std::fmt::Write as _;
     let input_name = escape_html(control.name);
@@ -1168,8 +1210,13 @@ pub(super) fn render_rich_text_editor(
             if rules.caption { " data-table-caption" } else { "" },
         )
     });
+    let record_types = if records.is_empty() {
+        String::new()
+    } else {
+        format!(" data-rich-records='{}'", escape_html(&records.join(",")))
+    };
     let tool_allowed = |command: &str| match rules {
-        None => true,
+        None => command != "record" || !records.is_empty(),
         Some(rules) => match command {
             "bold" | "italic" | "undo" | "redo" => true,
             "link" => rules.links,
@@ -1184,7 +1231,7 @@ pub(super) fn render_rich_text_editor(
     };
     let _ = write!(
         page,
-        "<div class='field'><span class='field-label' id='{label_id}'>{label}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'{invalid}{table_mode}><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'>"
+        "<div class='field'><span class='field-label' id='{label_id}'>{label}{required}</span><div class='rich-editor' data-rich-editor role='group' aria-labelledby='{label_id}'{invalid}{table_mode}{record_types}><div class='rich-toolbar' role='toolbar' aria-label='Formatting' aria-controls='{input_name}-surface'>"
     );
     if table.is_none() {
         page.push_str("<select class='rich-style' data-rich-style aria-label='Text style'><option value='paragraph'>Paragraph</option><option value='2'>Heading 2</option><option value='3'>Heading 3</option><option value='4'>Heading 4</option></select>");
@@ -1230,7 +1277,7 @@ pub(super) fn render_rich_text_editor(
         "Remove",
         " data-rich-link-remove",
     ));
-    page.push_str("</div><div class='rich-image' data-rich-image role='group' aria-label='Image' hidden><div class='ui-cluster u-gap-small'><input type='search' placeholder='Search images' aria-label='Search images' data-rich-image-search>");
+    page.push_str("</div><div class='rich-image' data-rich-image role='group' aria-label='Image' hidden><div class='ui-cluster u-gap-small'><input class='ui-input' type='search' placeholder='Search images' aria-label='Search images' data-rich-image-search>");
     page.push_str(&small_action(
         ButtonVariant::Secondary,
         "Upload image",
@@ -1268,7 +1315,13 @@ pub(super) fn render_rich_text_editor(
         "Cancel",
         " data-rich-embed-cancel",
     ));
-    page.push_str("</div></div><div class='rich-table' data-rich-table role='group' aria-label='Table' hidden>");
+    page.push_str("</div></div>");
+    if !records.is_empty() {
+        render_record_panel(page, records);
+    }
+    page.push_str(
+        "<div class='rich-table' data-rich-table role='group' aria-label='Table' hidden>",
+    );
     page.push_str(&small_action(
         ButtonVariant::Secondary,
         "Add row",

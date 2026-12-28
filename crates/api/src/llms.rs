@@ -12,7 +12,7 @@ use axum::{
     routing::get,
     Router,
 };
-use schema::{rich_text::ImageResolver, Field, Registry, MEDIA_TYPE};
+use schema::{rich_text::Resolver, Field, Registry, MEDIA_TYPE};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -75,7 +75,7 @@ pub fn content_hash(body: &str) -> String {
 /// containing provenance (`id`, `type`, `slug`, `title`, `locale`, `revision`,
 /// `updated_at`, `published_at`, `content_hash`) and scalar metadata.
 ///
-/// Only published images are included, also when the record is a draft.
+/// Only published images and record cards are included, also when the record is a draft.
 ///
 /// # Errors
 ///
@@ -106,7 +106,16 @@ pub async fn render_record_markdown(
         .pop()
         .unwrap_or_default();
     let images = |id: &str| assets.get(id).and_then(application::media::image_source);
-    let body = render_record_body(def, &title, &record.data, &images);
+    let locale = resolved
+        .requested_locale
+        .as_deref()
+        .or(resolved.resolved_locale.as_deref());
+    let labels = service.card_labels(&record.data, locale).await?;
+    let resolve = Resolver {
+        image: &images,
+        record: &|id| labels.get(id).cloned(),
+    };
+    let body = render_record_body(def, &title, &record.data, resolve);
     let hash = content_hash(&body);
 
     let mut fm = Map::new();
@@ -163,7 +172,7 @@ fn render_record_body(
     def: Option<&schema::RecordType>,
     title: &str,
     data: &Value,
-    images: ImageResolver<'_>,
+    resolve: Resolver<'_>,
 ) -> String {
     let mut sections = vec![format!("# {title}")];
     let Some(obj) = data.as_object() else {
@@ -190,13 +199,13 @@ fn render_record_body(
         }
         match field {
             Field::Richtext { .. } => {
-                let md = schema::rich_text::render_markdown(val, images);
+                let md = schema::rich_text::render_markdown(val, resolve);
                 if !md.is_empty() {
                     sections.push(md);
                 }
             }
             Field::Table(_) => {
-                let md = schema::rich_text::render_markdown(val, images);
+                let md = schema::rich_text::render_markdown(val, resolve);
                 if !md.is_empty() {
                     sections.push(format!("## {}\n\n{md}", human_heading(key)));
                 }
@@ -205,7 +214,7 @@ fn render_record_body(
                 if let Some(blocks) = val.as_array() {
                     for block in blocks {
                         let b_data = block.get("data").unwrap_or(block);
-                        render_nested_block(b_data, &mut sections, images);
+                        render_nested_block(b_data, &mut sections, resolve);
                     }
                 }
             }
@@ -248,7 +257,7 @@ fn render_record_body(
     sections.join("\n\n")
 }
 
-fn render_nested_block(value: &Value, sections: &mut Vec<String>, images: ImageResolver<'_>) {
+fn render_nested_block(value: &Value, sections: &mut Vec<String>, resolve: Resolver<'_>) {
     let Some(map) = value.as_object() else {
         return;
     };
@@ -266,7 +275,7 @@ fn render_nested_block(value: &Value, sections: &mut Vec<String>, images: ImageR
             continue;
         }
         if v.get("type").and_then(Value::as_str) == Some("doc") {
-            let md = schema::rich_text::render_markdown(v, images);
+            let md = schema::rich_text::render_markdown(v, resolve);
             if !md.is_empty() {
                 sections.push(md);
             }

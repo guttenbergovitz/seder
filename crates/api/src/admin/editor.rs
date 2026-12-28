@@ -20,7 +20,7 @@ use schema::{
     BlockVariant, Field, FieldMap, FieldPlacement, Registry, MEDIA_FILE_FIELDS, MEDIA_TYPE,
 };
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 pub(super) struct EditorLocaleContext {
@@ -152,25 +152,9 @@ async fn editor_response_inner(
     };
     let data = data.map(|data| policy.filter_read_data(data));
     let data = data.as_ref();
-    if let Some(data) = data {
-        match state
-            .service
-            .readable_reference_labels(record_type, data, role, viewer)
-            .await
-        {
-            Ok(labels) if !labels.is_empty() => {
-                // Escape `<` so record text cannot close the script element.
-                let json = serde_json::to_string(&labels)
-                    .unwrap_or_default()
-                    .replace('<', "\\u003c");
-                let _ = write!(
-                    datalists,
-                    "<script type='application/json' data-reference-labels>{json}</script>"
-                );
-            }
-            Ok(_) => {}
-            Err(error) => return internal_error(error),
-        }
+    match reference_data(state, record_type, data, role, viewer).await {
+        Ok(html) => datalists.push_str(&html),
+        Err(error) => return internal_error(error),
     }
     let mut publication = None;
     let mut revisions: Vec<RecordRevision> = Vec::new();
@@ -345,6 +329,80 @@ impl<'a> ReferenceSource<'a> {
         match self.filter_json() {
             Some(filter) => relation_datalist_id(&format!("{}\n{filter}", self.target)),
             None => relation_datalist_id(self.target),
+        }
+    }
+}
+
+/// What the page's scripts need to show references by name: the label of every referenced
+/// record, and for rich text the details of record cards and the names of their types.
+async fn reference_data(
+    state: &AppState,
+    record_type: &str,
+    data: Option<&Value>,
+    role: &Role,
+    viewer: Option<&str>,
+) -> Result<String, ApplicationError> {
+    // Escape `<` so record text cannot close the script element.
+    let script = |attribute: &str, value: &Value| {
+        let json = value.to_string().replace('<', "\\u003c");
+        format!("<script type='application/json' {attribute}>{json}</script>")
+    };
+    let mut html = String::new();
+    let mut references = HashMap::new();
+    if let Some(data) = data {
+        references = state
+            .service
+            .readable_references(record_type, data, role, viewer)
+            .await?;
+    }
+    if !references.is_empty() {
+        let labels: Map<String, Value> = references
+            .iter()
+            .map(|(id, option)| (id.clone(), option.label.clone().into()))
+            .collect();
+        html.push_str(&script("data-reference-labels", &labels.into()));
+    }
+    let mut types = BTreeSet::new();
+    if let Some(definition) = editable_type(&state.registry, record_type) {
+        collect_card_types(&definition.fields, &mut types);
+    }
+    if !types.is_empty() {
+        let names: Map<String, Value> = types
+            .into_iter()
+            .filter_map(|key| Some((key, state.registry.get_type(key)?)))
+            .map(|(key, definition)| (key.to_string(), definition.singular_name.clone().into()))
+            .collect();
+        let ids: Vec<String> = references.keys().cloned().collect();
+        let publication = state.service.publication(&ids).await?;
+        let records: Map<String, Value> = references
+            .iter()
+            .map(|(id, option)| {
+                let details = super::lookups::option_json(option, publication.get(id));
+                (id.clone(), details)
+            })
+            .collect();
+        html.push_str(&script(
+            "data-record-cards",
+            &serde_json::json!({"types": names, "records": records}),
+        ));
+    }
+    Ok(html)
+}
+
+/// Record types that rich text anywhere in `fields` accepts as cards.
+fn collect_card_types<'a>(fields: &'a FieldMap, types: &mut BTreeSet<&'a str>) {
+    for field in fields.values() {
+        match field {
+            Field::Richtext { records, .. } => types.extend(records.iter().map(String::as_str)),
+            Field::Collection { fields, .. } => collect_card_types(fields, types),
+            Field::Block { blocks, .. } => {
+                for variant in blocks.values() {
+                    if let BlockVariant::Inline { fields } = variant {
+                        collect_card_types(fields, types);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1175,7 +1233,7 @@ fn format_diff_value(value: Option<&Value>) -> String {
 }
 
 fn diff_field_names(active: Option<&Value>, historical: &Value) -> Vec<String> {
-    let mut keys = std::collections::BTreeSet::new();
+    let mut keys = BTreeSet::new();
     if let Some(obj) = active.and_then(Value::as_object) {
         keys.extend(obj.keys().cloned());
     }

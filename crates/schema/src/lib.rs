@@ -920,6 +920,9 @@ pub enum Field {
         /// Optional admin editor presentation overrides.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin: Option<FieldAdmin>,
+        /// Types whose records may be placed as cards (ADR 0103). Empty refuses cards.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        records: Vec<String>,
     },
     /// Canonical URL-safe lowercase slug field, optionally derived from another field.
     Slug {

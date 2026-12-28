@@ -222,6 +222,8 @@ pub struct RecordOption {
     pub label: String,
     /// The original's MIME type, for media records.
     pub mime: Option<String>,
+    /// Media ID of the record's first `image` field, when it has one.
+    pub image: Option<String>,
 }
 
 /// Which snapshot of a record is being rendered.
@@ -492,6 +494,17 @@ fn collect_references(
                     }),
                 );
             }
+            for card in schema::rich_text::record_cards(value, field_path) {
+                references(
+                    RelationReference {
+                        path: card.path,
+                        target_type: card.record_type,
+                        target_id: card.id,
+                        filter: Map::new(),
+                    },
+                    None,
+                );
+            }
         }
         Field::Relation { .. } | Field::File(_) | Field::Image(_) => {
             let ids: Vec<(String, &str)> = if multiple {
@@ -634,6 +647,7 @@ pub fn render_record(
         &[],
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
     )
 }
 
@@ -643,6 +657,7 @@ fn render_with_components(
     block_components: &BTreeMap<&str, Vec<Option<Value>>>,
     unresolved_components: &[String],
     assets: &BTreeMap<String, Value>,
+    card_labels: &BTreeMap<String, String>,
     constants: &BTreeMap<String, Value>,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
     let mut environment = Environment::new();
@@ -651,6 +666,7 @@ fn render_with_components(
     });
     // Filters must own their data; the asset map is small per page.
     let images = Arc::new(assets.clone());
+    let labels = card_labels.clone();
     environment.add_filter(
         "rich_text",
         move |document: minijinja::value::ViaDeserialize<Value>| {
@@ -665,7 +681,14 @@ fn render_with_components(
                     &resolve,
                 )
             } else {
-                schema::rich_text::render_html_with(&document.0, "rich text", &resolve)
+                schema::rich_text::render_html_with(
+                    &document.0,
+                    "rich text",
+                    schema::rich_text::Resolver {
+                        image: &resolve,
+                        record: &|id| labels.get(id).cloned(),
+                    },
+                )
             }
             .map(minijinja::value::Value::from_safe_string)
             .map_err(|error| {

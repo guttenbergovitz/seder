@@ -309,20 +309,17 @@ collections:
     let article_data = service.preview(&article.id).await.unwrap().unwrap().data;
     let writer = Role::Custom("writer".into());
     let hidden = service
-        .readable_reference_labels("articles", &article_data, &writer, None)
+        .readable_references("articles", &article_data, &writer, None)
         .await
         .unwrap();
-    assert!(
-        hidden.is_empty(),
-        "label of an unreadable target leaked: {hidden:?}"
-    );
+    assert!(hidden.is_empty(), "label of an unreadable target leaked");
 
     let visible = service
-        .readable_reference_labels("articles", &article_data, &Role::Editor, None)
+        .readable_references("articles", &article_data, &Role::Editor, None)
         .await
         .unwrap();
     assert_eq!(
-        visible.get(&author.id).map(String::as_str),
+        visible.get(&author.id).map(|option| option.label.as_str()),
         Some("Secret Name")
     );
 }

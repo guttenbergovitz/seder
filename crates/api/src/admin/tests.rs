@@ -408,6 +408,7 @@ fn rich_text_editor_is_not_wrapped_in_a_label() {
             localized: false,
             searchable: false,
             admin: None,
+            records: Vec::new(),
         },
         Some(&value),
         None,
@@ -1312,7 +1313,7 @@ collections:
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let options: Value = serde_json::from_slice(&body).unwrap();
             let expected = if uri.contains("ADA") {
-                serde_json::json!([{"id": author_id, "label": "Ada & <friends>"}])
+                serde_json::json!([{"id": author_id, "label": "Ada & <friends>", "unpublished": true}])
             } else {
                 serde_json::json!([])
             };

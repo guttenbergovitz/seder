@@ -17,6 +17,8 @@ collections:
     fields:
       title: { type: text, required: true }
       slug: { type: slug, uses: title, required: true }
+      # Editors can place a starship between two paragraphs.
+      body: { type: richtext, records: [starships] }
       ships: { type: relation, to: starships, multiple: true }
 
 sources:

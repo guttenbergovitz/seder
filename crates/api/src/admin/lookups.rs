@@ -222,6 +222,26 @@ pub(super) async fn navigation_records(
     Html(html).into_response()
 }
 
+/// A picker option: its label, a thumbnail when the record has an image, and whether the
+/// public can see it.
+pub(super) fn option_json(
+    option: &application::RecordOption,
+    publication: Option<&application::Publication>,
+) -> Value {
+    let mut value = serde_json::json!({"id": option.id, "label": option.label});
+    let is_image = option
+        .mime
+        .as_deref()
+        .is_some_and(|mime| mime.starts_with("image/"));
+    if let Some(media) = option.image.as_ref().or(is_image.then_some(&option.id)) {
+        value["thumbnail"] = format!("/admin/media/{media}/original").into();
+    }
+    if publication.is_none_or(|found| found.status == application::PublicationStatus::Draft) {
+        value["unpublished"] = true.into();
+    }
+    value
+}
+
 pub(super) async fn record_options(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -270,6 +290,11 @@ pub(super) async fn record_options(
         .await
     {
         Ok(options) => {
+            let ids: Vec<String> = options.iter().map(|option| option.id.clone()).collect();
+            let publication = match state.service.publication(&ids).await {
+                Ok(publication) => publication,
+                Err(error) => return internal_error(error),
+            };
             let options: Vec<Value> = options
                 .into_iter()
                 .filter(|option| {
@@ -282,20 +307,7 @@ pub(super) async fn record_options(
                         })
                 })
                 .take(limit)
-                .map(|option| {
-                    let thumbnail = option
-                        .mime
-                        .as_deref()
-                        .filter(|mime| mime.starts_with("image/"))
-                        .map(|_| format!("/admin/media/{}/original", option.id));
-                    {
-                        let mut value = serde_json::json!({"id": option.id, "label": option.label});
-                        if let Some(thumbnail) = thumbnail {
-                            value["thumbnail"] = thumbnail.into();
-                        }
-                        value
-                    }
-                })
+                .map(|option| option_json(&option, publication.get(&option.id)))
                 .collect();
             ([(header::CACHE_CONTROL, "no-store")], Json(options)).into_response()
         }

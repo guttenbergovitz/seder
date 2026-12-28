@@ -6,6 +6,7 @@
 //! writes atomic Zola (TOML `+++`) or Hugo (YAML `---`) Markdown files, and
 //! deletes only previously tracked files that were unpublished.
 
+use schema::rich_text::Resolver;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -721,6 +722,33 @@ fn render_ssg_markdown(
             .as_ref()
             .and_then(application::media::image_source)
     };
+    let expanded: BTreeMap<&str, &str> = envelope
+        .get("_expanded")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::values)
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|record| {
+            let data = &record["data"];
+            let label = data["title"].as_str().or_else(|| data["name"].as_str());
+            Some((record["id"].as_str()?, label?))
+        })
+        .collect();
+    let resolver = Resolver {
+        image: &resolve,
+        record: &|id| {
+            let label = expanded.get(id).map(ToString::to_string);
+            if label.is_none() {
+                eprintln!(
+                    "warning: {}/{}: the card for record {id} was left out; name its rich text \
+                     field in --expand, and check that the record is published and has a title or name",
+                    item.record_type, item.id
+                );
+            }
+            label
+        },
+    };
     let data = envelope
         .get("data")
         .and_then(Value::as_object)
@@ -742,7 +770,7 @@ fn render_ssg_markdown(
 
     for (key, value) in &data {
         if is_richtext_doc(value) {
-            let md = schema::rich_text::render_markdown(value, &resolve);
+            let md = schema::rich_text::render_markdown(value, resolver);
             if !md.trim().is_empty() {
                 body_parts.push(md);
             }
@@ -1140,13 +1168,18 @@ components:
     fields:
       headline: { type: text, required: true }
 collections:
+  authors:
+    name: Authors
+    singular_name: Author
+    fields:
+      name: { type: text, required: true }
   articles:
     name: Articles
     singular_name: Article
     fields:
       title: { type: text, required: true }
       slug: { type: slug, uses: title }
-      body: { type: richtext }
+      body: { type: richtext, records: [authors] }
       banner: { type: relation, to: banners }
 "#;
         let registry = Arc::new(Registry::from_yaml(yaml).unwrap());
@@ -1165,6 +1198,11 @@ collections:
         let shown = service.upload_media("shown.png", png).await.unwrap();
         service.publish(&shown.id).await.unwrap();
 
+        let author = service
+            .create_draft("authors", serde_json::json!({"name": "Ada"}))
+            .await
+            .unwrap();
+        service.publish(&author.id).await.unwrap();
         let banner = service
             .create_draft("banners", serde_json::json!({"headline": "Spring Sale"}))
             .await
@@ -1180,7 +1218,8 @@ collections:
                         "type": "doc",
                         "content": [
                             { "type": "paragraph", "content": [{ "type": "text", "text": "Hello Zola" }] },
-                            { "type": "image", "attrs": { "media": shown.id, "alt": "Pier" } }
+                            { "type": "image", "attrs": { "media": shown.id, "alt": "Pier" } },
+                            { "type": "record", "attrs": { "type": "authors", "id": author.id } }
                         ]
                     },
                     "banner": banner.id
@@ -1238,7 +1277,7 @@ collections:
             state_path: zola_out.join(".seder-sync.json"),
             record_type: Some("articles".to_string()),
             locale: None,
-            expand: Some("banner".to_string()),
+            expand: Some("banner,body".to_string()),
             token: None,
             dry_run: false,
             json: false,
@@ -1260,6 +1299,7 @@ collections:
             first_post.contains(&format!("![Pier]({image})")),
             "{first_post}"
         );
+        assert!(first_post.contains("**Ada**"), "{first_post}");
         assert!(reqwest::get(&image).await.unwrap().status().is_success());
         assert!(first_post.contains("Spring Sale"), "{first_post}");
         assert!(zola_out.join("articles/_index.md").is_file());

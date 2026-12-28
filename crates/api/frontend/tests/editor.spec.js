@@ -685,6 +685,51 @@ test('embeds a map in rich text that loads on click', async ({ page }) => {
   await expect(page.locator('iframe')).toHaveAttribute('src', /^https:\/\/www\.openstreetmap\.org\/export\/embed\.html\?bbox=/);
 });
 
+test('places a record card in rich text and marks one that is not published', async ({ page }) => {
+  await page.goto('/admin/reviewers/new');
+  await page.locator('input[name=name]').fill('Ada <Pier>');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  const reviewer = new URL(page.url()).pathname.split('/')[3];
+
+  await page.goto('/admin/articles/new');
+  await page.locator('input[name=title]').fill('Harbour people');
+  const editor = page.locator('[data-rich-editor]').first();
+  await editor.locator('.rich-content').click();
+  await page.keyboard.type('Meet the crew');
+  await editor.getByRole('button', { name: 'Record', exact: true }).click();
+  const panel = editor.getByRole('group', { name: 'Record' });
+  await expect(panel.getByLabel('Record type').locator('option')).toHaveText(['Reviewer', 'Guide']);
+  const insert = panel.getByRole('button', { name: 'Insert record' });
+  await panel.getByLabel('Search records').fill('nobody');
+  await expect(panel).toContainText('No matching records.');
+  await expect(insert).toBeDisabled();
+  await panel.getByLabel('Search records').fill('ada');
+  await panel.getByRole('button', { name: /Ada <Pier>/ }).click();
+  await insert.click();
+  const card = editor.locator('[data-record-id]');
+  await expect(card).toContainText('Ada <Pier>');
+  await expect(card).toContainText('Reviewer · Not published');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page).toHaveURL(/\/admin\/records\/[^/]+\/edit$/);
+  const saved = JSON.parse(await page.locator('textarea[name=body]').inputValue());
+  expect(saved.content.at(-1)).toEqual({ type: 'record', attrs: { type: 'reviewers', id: reviewer } });
+
+  // After a reload the name and the note come from the page.
+  await expect(card).toContainText('Ada <Pier>');
+  await expect(card).toContainText('Reviewer · Not published');
+  await card.click();
+  await editor.getByRole('button', { name: 'Record', exact: true }).click();
+  await expect(panel.getByRole('button', { name: 'Replace record' })).toBeEnabled();
+  await panel.getByRole('button', { name: 'Remove record' }).click();
+  await expect(card).toHaveCount(0);
+
+  // Fields without `records` offer no cards.
+  const blocks = page.locator('[data-field-name=body_blocks]');
+  await blocks.getByRole('button', { name: 'Add block' }).click();
+  await expect(blocks.getByRole('button', { name: 'Record', exact: true })).toHaveCount(0);
+});
+
 for (const [colorScheme, width] of [['light', 1440], ['dark', 390]]) {
   test(`edits and publishes a vocabulary term in the ${colorScheme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme });
