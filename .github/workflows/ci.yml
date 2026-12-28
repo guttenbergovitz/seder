@@ -13,8 +13,29 @@ env:
   CARGO_INCREMENTAL: '0'
 
 jobs:
+  # `develop` and `main` are usually pushed together with the same commit. `main` then runs the
+  # checks for both, because release.yml reads the cache that only `main` can share with tags.
+  scope:
+    name: Skip a commit that main already checks
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.compare.outputs.run }}
+    steps:
+      - id: compare
+        env:
+          REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          run=true
+          if [ "$GITHUB_REF" = refs/heads/develop ]; then
+            main="$(git ls-remote "$REPOSITORY" refs/heads/main | cut -f1)"
+            if [ "$main" = "$GITHUB_SHA" ]; then run=false; fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   rust:
     name: Rust checks and editorial browser tests
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,6 +87,8 @@ jobs:
 
   postgres:
     name: PostgreSQL storage integration tests
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -104,6 +127,8 @@ jobs:
 
   docker:
     name: Container image build and non-root smoke test
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
