@@ -37,6 +37,9 @@ the way.
 - **External sources.** Copy products from a PIM, or items from any JSON API, into
   a collection on a schedule. Fields are mapped explicitly, and an item that
   leaves the source is unpublished with a notice, never silently.
+- **Records inside text.** Editors place a product, an author or any other record
+  as a card between two paragraphs. The text keeps a reference, so a changed name
+  appears everywhere.
 - **Forms.** Public submissions declared in YAML, validated on the server,
   protected by rate limiting and a honeypot, triaged in the Admin inbox, and
   forwarded by SMTP or webhook.
