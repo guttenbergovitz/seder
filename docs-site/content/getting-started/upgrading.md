@@ -107,6 +107,19 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.65.0
+
+Minor release. No action is needed. The first start adds one table, `former_slugs`, to the database.
+
+- **Former slugs:** a published slug that changes keeps leading to its record. Reading by the old
+  slug answers `307` with the present address, where it answered `404` before. Changes made before
+  the upgrade are not known. See [Former slugs](@/developer-guide/rest-api.md#former-slugs).
+- **Clients that do not follow redirects:** `fetch`, browsers and most libraries do. `curl` needs
+  `-L`.
+- **GraphQL:** `getDocumentBySlug` returns the record for a former slug, where it returned `null`
+  before. If your site needs the difference, compare the slug.
+- **Going back:** an earlier release starts on the same database and ignores the new table.
+
 ## Upgrading to 0.64.0
 
 Minor release. No action is needed, and the database does not change.

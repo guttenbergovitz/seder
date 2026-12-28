@@ -1,8 +1,8 @@
 # Seder CMS status
 
-**Last assessed:** 2026-12-28
+**Last assessed:** 2026-12-29
 **Rust toolchain:** 1.100.1 (pinned)
-**Release:** 0.64.0
+**Release:** 0.65.0
 
 ## Verified implementation
 
@@ -144,14 +144,14 @@ component catalogue (`/design-system`).
   invalidation, plus the zero-dependency strict TypeScript Astro 5+ Content
   Layer loader (`integrations/astro/`).
 
-## Verification baseline (`v0.64.0`)
+## Verification baseline (`v0.65.0`)
 
 - **`task check`:** `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  `cargo test --workspace --locked` (652 passing tests across the workspace, 54 ignored
+  `cargo test --workspace --locked` (655 passing tests across the workspace, 55 ignored
   live-database/network tests), `cargo doc`, and `task docs:build` (Zola handbook: 39 pages,
   0 orphans). Verified locally on macOS, including the Chromium Playwright suite. The
-  PostgreSQL tests (49 `storage` + 2 `application` + 1 `api` `seder verify --json`),
+  PostgreSQL tests (50 `storage` + 3 `application` + 1 `api` `seder verify --json`),
   the container image smoke test, the `tsc --strict --exactOptionalPropertyTypes`
   verification of `seder codegen ts` output and the `@seder-cms/astro-loader` checks run in CI.
 - **Lint & supply-chain policy (ADR 0092):** `[workspace.lints]` denies `unsafe_code`,
