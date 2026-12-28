@@ -118,17 +118,25 @@ default) fetches everything.
 
 ### Records
 
-- A table maps `(source, external id)` to the record ID and keeps a hash of the
-  mapped values. A repeated run updates instead of duplicating, and an unchanged
-  item causes no revision and no webhook.
-- Mapped fields belong to the source. The admin shows them read-only and the
-  content API refuses to change them. Other fields stay editorial.
+- A table maps `(source, external id)` to the record ID. The ID is derived from the
+  same pair, so a run interrupted after creating a record finds it again. A run
+  compares the mapped values with the stored ones and writes only differences: an
+  unchanged item causes no revision and no webhook, and a value changed by other
+  means is put right.
+- One source fills a collection, and only the source creates records in it. The
+  collection cannot require approval or hold one record per language.
+- Mapped fields belong to the source. They are read-only for every role in the
+  admin and in the content API. Other fields stay editorial.
 - New items are published. An update changes the mapped fields in both the
   published version and the draft; it never publishes an editor's other
   unfinished changes.
 - An item missing from a complete run is withdrawn: it is unpublished and leaves
   the picker. It is not deleted, so editorial fields and references survive. If
-  it returns, it is published again, unless an editor withdrew it.
+  it returns, it is published again, unless an editor withdrew it. A record that
+  an editor moved to the Trash is not created again.
+- Before it withdraws anything, a run reads the whole source a second time. Only
+  items absent from both readings are gone, because a list that changes while its
+  pages are read can skip an item.
 
 ### Withdrawals are announced
 
@@ -136,8 +144,8 @@ Unpublishing a product empties its place in every article that uses it, so a
 withdrawal is never silent:
 
 - **Admin.** The dashboard shows a notice until somebody dismisses it: which
-  items were withdrawn, why, and which records use each of them, with links.
-- **Editor.** A field that references a withdrawn item says so beside it.
+  items were withdrawn, with links. A record's page lists the drafts that use it.
+- **Editor.** A field that references a withdrawn item says so in its label.
 - **Email.** `notify: [address]` on the source sends one summary per run, not one
   message per item. It uses the existing mail settings; start-up refuses
   `notify` without them.
@@ -150,7 +158,11 @@ when the source recovers.
 
 ### Failures
 
-- A failed or incomplete run withdraws nothing.
+- A failed or incomplete run withdraws nothing. It is repeated after an hour, or
+  after `every` if that is shorter.
+- A mapped path that no item has fails the run: the source probably renamed it.
+- An item without a usable identifier stops withdrawals in that run, because it
+  could be any of the missing ones.
 - When more than a fifth of the known items disappear at once, nothing is
   withdrawn until an administrator confirms it in the admin. Updates from that
   run are kept.
@@ -196,6 +208,8 @@ because a volunteer-run API may be slow, change or disappear.
   cope with a reference whose target is not public, as they must today.
 - Updating the published version and the draft separately needs a new storage
   operation in both databases.
+- The first version accepts `mode: sync` only, without `search`, `changed_since`,
+  `full_every` and `oauth2`.
 - Build order: `sync` with every `auth` type except `oauth2`, withdrawals and
   their notices, the example, `live`, then `oauth2` unless the first real source
   needs it sooner.

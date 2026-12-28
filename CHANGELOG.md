@@ -6,6 +6,14 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+- **External sources (`seder-k14`, ADR 0102):** a `sources` section copies the items of a PIM, a
+  shop or any JSON API into a collection, on a schedule. Fields are mapped explicitly and
+  credentials come from the environment. Items that leave the source are unpublished and announced
+  on the dashboard, in relation fields, by email and in the audit log. More than a fifth at once
+  waits for an administrator. New commands `seder source preview` and `seder source sync`, a page in
+  Settings, and a Star Wars example in `examples/external-source/`.
+
 ### Fixed
 - **SQLite slug lookups:** finding a record by its slug read every slug of the type. It now uses the
   index, so saving a record and reading one by slug no longer slow down as a collection grows.
