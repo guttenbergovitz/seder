@@ -517,7 +517,9 @@ impl QueryRoot {
         Ok(resolved.map(Document::from))
     }
 
-    /// Returns the published document matching `(type, slug, locale)` (ADR 0070).
+    /// Returns the published document matching `(type, slug, locale)` (ADR 0070). A former slug
+    /// returns the document it used to lead to: compare its slug with the one you asked for
+    /// (ADR 0105).
     async fn get_document_by_slug(
         &self,
         ctx: &Context<'_>,
@@ -529,9 +531,17 @@ impl QueryRoot {
         let resolved = service
             .public_record_by_slug(&record_type, &slug, locale.as_deref())
             .await
-            .map(|found| found.map(|r| service.public_resolved_view(r)))
             .map_err(map_app_error)?;
-        Ok(resolved.map(Document::from))
+        let resolved = match resolved {
+            Some(found) => Some(found),
+            None => service
+                .public_record_by_former_slug(&record_type, &slug, locale.as_deref())
+                .await
+                .map_err(map_app_error)?,
+        };
+        Ok(resolved
+            .map(|found| service.public_resolved_view(found))
+            .map(Document::from))
     }
 
     /// The published translation of `baseId` in `locale`: a linked record, or a translation of the

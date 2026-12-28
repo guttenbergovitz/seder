@@ -583,13 +583,26 @@ async fn run_migrations_inner(
                     errors.join("; ")
                 )
             })?;
+            let mut rewrites = staged.rewrites(registry);
+            rewrites.extend(migration.spec.operations.iter().filter_map(|op| match op {
+                MigrationOp::RenameField {
+                    record_type,
+                    from,
+                    to,
+                } => Some(MigrationRewrite::RenameFormerSlugs {
+                    record_type: record_type.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                }),
+                _ => None,
+            }));
             let applied = AppliedMigration {
                 id: migration.id.clone(),
                 checksum: migration.checksum.clone(),
                 applied_at: publication_clock()?.to_string(),
             };
             if !repository
-                .apply_migration(&applied, &staged.rewrites(registry), lock_owner)
+                .apply_migration(&applied, &rewrites, lock_owner)
                 .await?
             {
                 return Err(changed_during_migration(&migration.id).into());
@@ -2106,6 +2119,57 @@ collections:
             stored.data["views"],
             json!("42"),
             "data changed by a refused migration"
+        );
+    }
+
+    #[tokio::test]
+    async fn renaming_a_slug_field_keeps_its_former_slugs() {
+        let yaml = |field: &str| {
+            format!("collections:\n  pages:\n    name: Pages\n    singular_name: Page\n    fields:\n      title: {{type: text}}\n      {field}: {{type: slug}}\n")
+        };
+        let repo: Arc<dyn Repository> =
+            Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+        let before = Arc::new(Registry::from_yaml(&yaml("slug")).unwrap());
+        schema_change::check(repo.as_ref(), &before, &yaml("slug"), false)
+            .await
+            .unwrap();
+        let service = ContentService::new(before, Arc::clone(&repo));
+        let page = service
+            .create_draft("pages", json!({"title": "Prices", "slug": "prices"}))
+            .await
+            .unwrap();
+        service.publish(&page.id).await.unwrap();
+        service
+            .update_draft(&page.id, json!({"title": "Prices", "slug": "price-list"}))
+            .await
+            .unwrap();
+        service.publish(&page.id).await.unwrap();
+
+        let dir = std::env::temp_dir().join(format!("seder-migrate-slug-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("0001_address.yaml"),
+            "description: slug to address\noperations:\n  - op: rename_field\n    record_type: pages\n    from: slug\n    to: address\n",
+        )
+        .unwrap();
+        let migrations = load_migrations(&dir).unwrap();
+        let after = Arc::new(Registry::from_yaml(&yaml("address")).unwrap());
+        run_migrations(repo.as_ref(), &migrations, &after, &yaml("address"), false)
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let service = ContentService::new(after, repo);
+        let found = service
+            .public_record_by_former_slug("pages", "prices", None)
+            .await
+            .unwrap()
+            .expect("the former slug still leads to the page");
+        assert_eq!(found.record.data["address"], "price-list");
+        assert_eq!(
+            service.record_former_slugs(&page.id).await.unwrap().len(),
+            1
         );
     }
 

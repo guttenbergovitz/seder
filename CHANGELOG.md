@@ -6,6 +6,13 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+- **Former slugs (`seder-8x6`, ADR 0105):** a published slug that changes keeps leading to its
+  record. `GET /api/v1/content/{type}/by-slug/{old}` answers `307` with the present address instead of
+  `404`, and GraphQL `getDocumentBySlug` returns the record. `GET /api/v1/redirects` lists all pairs
+  for sites that are built in advance. The editor shows the former slugs of a record, and a person
+  who may publish can remove one. The history starts with the upgrade and needs no setting.
+
 ## [0.64.0] - 2026-12-28
 
 ### Added

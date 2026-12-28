@@ -95,7 +95,8 @@ Stored as a JSON string.
 
 A URL segment in canonical form: lowercase ASCII letters, digits and hyphens. Slugs
 are unique per record type and per locale, and they drive
-`GET /api/v1/content/{type}/by-slug/{slug}`.
+`GET /api/v1/content/{type}/by-slug/{slug}`. A slug that a published record had before keeps
+leading to it, see [Former slugs](@/developer-guide/rest-api.md#former-slugs).
 
 | Option | Meaning |
 | --- | --- |

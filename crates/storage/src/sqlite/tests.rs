@@ -1001,6 +1001,12 @@ mod slug_claims_tests {
     }
 
     #[tokio::test]
+    async fn former_slugs_follow_published_claims() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::parity_tests::verify_former_slugs(&repo).await;
+    }
+
+    #[tokio::test]
     async fn slug_claims_refuse_clashes_and_release_on_trash() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::parity_tests::verify_slug_claims(&repo).await;

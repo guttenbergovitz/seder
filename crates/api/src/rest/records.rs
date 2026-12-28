@@ -467,8 +467,8 @@ pub(super) async fn list_content(
 }
 
 /// The body of a content list. `total` appears only when the request asked for it.
-fn list_body(
-    items: &[RestRecord],
+pub(super) fn list_body(
+    items: &[impl Serialize],
     limit: usize,
     offset: usize,
     has_next: bool,
@@ -499,6 +499,7 @@ pub(super) struct SlugQuery {
 
 pub(super) async fn get_content_by_slug(
     Extension(state): Extension<AppState>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
     Path((record_type, slug)): Path<(String, String)>,
     Query(query): Query<SlugQuery>,
@@ -528,14 +529,64 @@ pub(super) async fn get_content_by_slug(
             )
             .await
         }
-        Ok(None) => problem(
-            StatusCode::NOT_FOUND,
-            "Not found",
-            format!("Published record with slug '{slug}' was not found in '{record_type}'."),
-            None,
-        ),
+        Ok(None) => {
+            match former_slug_location(&state, &uri, &record_type, &slug, query.locale.as_deref())
+                .await
+            {
+                Ok(Some(location)) => (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [
+                        (header::LOCATION, location),
+                        (
+                            header::CACHE_CONTROL,
+                            public_cache_control(&state, Some(&record_type)),
+                        ),
+                    ],
+                )
+                    .into_response(),
+                Ok(None) => problem(
+                    StatusCode::NOT_FOUND,
+                    "Not found",
+                    format!(
+                        "Published record with slug '{slug}' was not found in '{record_type}'."
+                    ),
+                    None,
+                ),
+                Err(error) => map_app_error(error),
+            }
+        }
         Err(error) => map_app_error(error),
     }
+}
+
+/// The requested address with the present slug of the record that `slug` used to lead to
+/// (ADR 0105). The query parameters stay as they were sent.
+async fn former_slug_location(
+    state: &AppState,
+    uri: &axum::http::Uri,
+    record_type: &str,
+    slug: &str,
+    locale: Option<&str>,
+) -> Result<Option<HeaderValue>, application::ApplicationError> {
+    let found = state
+        .service
+        .public_record_by_former_slug(record_type, slug, locale)
+        .await?;
+    let Some(record) = found.map(|resolved| resolved.record) else {
+        return Ok(None);
+    };
+    let current = state
+        .content_registry
+        .get_type(record_type)
+        .and_then(application::localisation::primary_slug_field)
+        .and_then(|field| record.data.get(field))
+        .and_then(Value::as_str);
+    let (Some(current), Some((parent, _))) = (current, uri.path().rsplit_once('/')) else {
+        return Ok(None);
+    };
+    let query = uri.query().map_or_default(|query| format!("?{query}"));
+    // A valid slug is plain ASCII. A value that is not cannot be an address, so it is a 404.
+    Ok(HeaderValue::from_str(&format!("{parent}/{current}{query}")).ok())
 }
 
 #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]

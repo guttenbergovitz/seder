@@ -53,6 +53,84 @@ pub(super) async fn unpublish_record(
     }
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct FormerSlugForm {
+    csrf_token: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    locale: String,
+    #[serde(default)]
+    field: String,
+    #[serde(default)]
+    value: String,
+}
+
+/// Removes one former slug of a record, for example one published by mistake (ADR 0105).
+pub(super) async fn remove_former_slug(
+    Extension(state): Extension<AppState>,
+    Extension(session): Extension<AuthenticatedSession>,
+    Path(id): Path<String>,
+    Form(form): Form<FormerSlugForm>,
+) -> Response {
+    if !csrf_valid(&form.csrf_token, &session.csrf_token) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let record = match state.service.preview(&id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return internal_error(error),
+    };
+    if !state
+        .service
+        .can_access_record(
+            &record,
+            &session.role,
+            Some(&session.user_id),
+            Action::Publish,
+        )
+        .await
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(scope) = storage::ClaimScope::parse(&form.scope) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let actor = actor_name(&state, &session).await;
+    let audit = match state.service.build_audit_event(
+        Some(&session.user_id),
+        &actor,
+        "remove_former_slug",
+        &record.record_type,
+        &id,
+        serde_json::json!({ "slug": form.value, "locale": form.locale }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return internal_error(error),
+    };
+    let former = storage::FormerSlug {
+        record_type: record.record_type,
+        scope,
+        locale: form.locale,
+        field: form.field,
+        value: form.value,
+        record_id: id.clone(),
+        current: None,
+    };
+    match state
+        .service
+        .forget_former_slug_audited(&former, &audit)
+        .await
+    {
+        // Already gone counts as done: the page shows what is left.
+        Ok(_) => Redirect::to(&format!(
+            "/admin/records/{id}/edit?notice=former-slug-removed"
+        ))
+        .into_response(),
+        Err(error) => internal_error(error),
+    }
+}
+
 pub(super) async fn discard_record(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,

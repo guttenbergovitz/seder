@@ -213,6 +213,21 @@ pub struct ResolvedRecord {
     pub constants: BTreeMap<String, Value>,
 }
 
+/// A former slug and the slug its public record has now (ADR 0105).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SlugRedirect {
+    /// Content type key of the record.
+    pub record_type: String,
+    /// Language the pair holds for, if the site or the record has languages.
+    pub locale: Option<String>,
+    /// The former slug.
+    pub from: String,
+    /// Record identifier.
+    pub id: String,
+    /// The present slug.
+    pub to: String,
+}
+
 /// A record offered to an editor who is choosing a reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordOption {

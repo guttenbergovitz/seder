@@ -28,6 +28,15 @@ pub(super) const LIST_PUBLISHED_AFTER_SQL: &str = "SELECT r.id, r.type, v.data, 
        ON v.record_id = r.id AND v.revision = r.published_revision
      WHERE r.type = ?1 AND r.deleted_at IS NULL AND r.id > ?2 ORDER BY r.id LIMIT ?3";
 
+/// [`crate::ContentRepository::former_slugs`] without its condition.
+const FORMER_SLUGS_SQL: &str =
+    "SELECT f.record_type, f.scope, f.locale, f.field, f.value, f.record_id, c.value
+     FROM former_slugs f
+     JOIN records r ON r.id = f.record_id AND r.deleted_at IS NULL
+     LEFT JOIN slug_claims c
+       ON c.record_id = f.record_id AND c.source = 'published' AND c.scope = f.scope
+      AND c.locale = f.locale AND c.field = f.field";
+
 /// The `FROM` and `WHERE` of the published records that match `select`, with their arguments.
 /// The page and its count share them.
 fn published_filter(
@@ -1275,6 +1284,92 @@ impl crate::ContentRepository for SqliteRepository {
                 row.get::<_, String>(0)
             })?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await?
+    }
+
+    async fn former_slugs(
+        &self,
+        query: crate::FormerSlugQuery<'_>,
+    ) -> StorageResult<Vec<crate::FormerSlug>> {
+        let (condition, args) = match query {
+            crate::FormerSlugQuery::Value {
+                record_type,
+                field,
+                value,
+            } => (
+                "f.record_type = ?1 AND f.field = ?2 AND f.value = ?3",
+                vec![
+                    record_type.to_string(),
+                    field.to_string(),
+                    value.to_string(),
+                ],
+            ),
+            crate::FormerSlugQuery::Type(record_type) => {
+                ("f.record_type = ?1", vec![record_type.to_string()])
+            }
+            crate::FormerSlugQuery::Record(id) => ("f.record_id = ?1", vec![id.to_string()]),
+        };
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let mut stmt = conn.prepare(&format!(
+                "{FORMER_SLUGS_SQL} WHERE {condition}
+                 ORDER BY f.record_type, f.locale, f.field, f.value, f.scope"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+            let mut found = Vec::new();
+            while let Some(row) = rows.next()? {
+                let scope: String = row.get(1)?;
+                found.push(crate::FormerSlug {
+                    record_type: row.get(0)?,
+                    scope: ClaimScope::parse(&scope)
+                        .ok_or_else(|| format!("unknown slug scope '{scope}'"))?,
+                    locale: row.get(2)?,
+                    field: row.get(3)?,
+                    value: row.get(4)?,
+                    record_id: row.get(5)?,
+                    current: row.get(6)?,
+                });
+            }
+            Ok(found)
+        })
+        .await?
+    }
+
+    async fn forget_former_slug(
+        &self,
+        former: &crate::FormerSlug,
+        audit: &AuditEvent,
+    ) -> StorageResult<bool> {
+        let former = former.clone();
+        let audit = audit.clone();
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let mut conn = conn
+                .lock()
+                .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let removed = transaction.execute(
+                "DELETE FROM former_slugs
+                 WHERE record_type = ?1 AND scope = ?2 AND locale = ?3 AND field = ?4
+                   AND value = ?5 AND record_id = ?6",
+                params![
+                    &former.record_type,
+                    former.scope.as_str(),
+                    &former.locale,
+                    &former.field,
+                    &former.value,
+                    &former.record_id
+                ],
+            )?;
+            if removed > 0 {
+                insert_audit_event(&transaction, &audit, Some(&former.record_id), None)?;
+            }
+            transaction.commit()?;
+            Ok(removed > 0)
         })
         .await?
     }

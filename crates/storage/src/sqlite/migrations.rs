@@ -275,6 +275,7 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                 Vec<SlugClaim>,
             )> = Vec::new();
             let mut search_rows: Option<HashMap<String, Vec<i64>>> = None;
+            let mut slug_renames = Vec::new();
             for rewrite in &rewrites {
                 let written = match rewrite {
                     MigrationRewrite::TypeCount {
@@ -365,6 +366,14 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                         }
                         ok
                     }
+                    MigrationRewrite::RenameFormerSlugs {
+                        record_type,
+                        from,
+                        to,
+                    } => {
+                        slug_renames.push((record_type, from, to));
+                        true
+                    }
                     MigrationRewrite::ReplaceSearch { record_id, entries } => {
                         // One pass over the index finds every record's rows; a scan per
                         // record would be quadratic (ADR 0101).
@@ -428,6 +437,23 @@ impl crate::MigrationAndMetaRepository for SqliteRepository {
                     locale.as_deref(),
                     "published",
                     published_claims,
+                )?;
+            }
+            for (record_type, from, to) in &slug_renames {
+                transaction.execute(
+                    "UPDATE OR REPLACE former_slugs SET field = ?3 WHERE record_type = ?1 AND field = ?2",
+                    params![record_type, from, to],
+                )?;
+            }
+            if !slug_renames.is_empty() {
+                // Rewriting the claims under the new name left each current slug in the history.
+                transaction.execute(
+                    "DELETE FROM former_slugs
+                 WHERE EXISTS (SELECT 1 FROM slug_claims c
+                   WHERE c.source = 'published' AND c.record_type = former_slugs.record_type
+                     AND c.scope = former_slugs.scope AND c.locale = former_slugs.locale
+                     AND c.field = former_slugs.field AND c.value = former_slugs.value)",
+                    [],
                 )?;
             }
             transaction.execute(

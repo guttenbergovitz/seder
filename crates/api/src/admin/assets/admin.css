@@ -3595,6 +3595,11 @@ pre.readonly-value {
   padding: 0;
 }
 
+.revision-history__body > .field-note {
+  margin: 0;
+  padding: 12px 16px;
+}
+
 .revision-diff {
   margin: 4px 0 0;
   font-size: 0.8125rem;

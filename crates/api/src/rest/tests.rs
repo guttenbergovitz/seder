@@ -481,7 +481,7 @@ async fn slug_uniqueness_visibility_changes_and_id_compatibility() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(hijack["errors"][0]["path"], "slug");
 
-    // Publish renamed slug -> new slug resolves, old slug returns 404, ID still works.
+    // Publish renamed slug -> new slug resolves, old slug leads to it (ADR 0105), ID still works.
     let (status, _, _) = send_json(
         &app,
         Request::builder()
@@ -494,15 +494,19 @@ async fn slug_uniqueness_visibility_changes_and_id_compatibility() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let (status, _, _) = send_json(
+    let (status, headers, _) = send_json(
         &app,
         Request::builder()
-            .uri("/api/v1/content/articles/by-slug/hello-world")
+            .uri("/api/v1/content/articles/by-slug/hello-world?expand=topic")
             .body(Body::empty())
             .unwrap(),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        headers[header::LOCATION],
+        "/api/v1/content/articles/by-slug/renamed-slug?expand=topic"
+    );
 
     let (status, _, renamed) = send_json(
         &app,
@@ -4086,6 +4090,7 @@ fn every_rest_route_is_covered_by_a_matrix_or_excluded_on_purpose() {
         "/openapi.json",
         "/schema.json",
         "/manifest",
+        "/redirects",
         "/forms/{form_key}",
         "/forms/{form_key}/submissions",
         "/audit",
@@ -6860,4 +6865,189 @@ forms:
             &err_body,
         );
     }
+}
+
+/// ADR 0105: a former slug leads to its public record in the language it belonged to, and
+/// never reveals a record or a slug that the public cannot read.
+#[tokio::test]
+async fn former_slugs_redirect_by_language_and_stay_silent_for_hidden_records() {
+    async fn get(app: &Router, uri: &str) -> (StatusCode, HeaderMap, Value) {
+        send_json(
+            app,
+            Request::builder().uri(uri).body(Body::empty()).unwrap(),
+        )
+        .await
+    }
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r#"
+locales:
+  default: en
+  supported: [en, de]
+collections:
+  pages:
+    name: Pages
+    singular_name: Page
+    localisation: {mode: fields, fallback: default, public_fallback: default}
+    fields:
+      title: {type: text, localized: true}
+      slug: {type: slug, localized: true}
+  notes:
+    name: Notes
+    singular_name: Note
+    permissions: {hidden_from_public: [slug]}
+    fields:
+      title: {type: text}
+      slug: {type: slug}
+"#,
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> = Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let gql = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let app = auth_router(
+        AppState::new(
+            Arc::clone(&service),
+            registry,
+            gql,
+            None,
+            None,
+            PathBuf::new(),
+            false,
+        ),
+        false,
+    );
+    let page = service
+        .create_draft("pages", json!({"title": "Prices", "slug": "prices"}))
+        .await
+        .unwrap()
+        .id;
+    service.publish(&page).await.unwrap();
+    for slug in ["preise", "preisliste"] {
+        service
+            .save_translation(&page, "de", json!({"title": "Preise", "slug": slug}))
+            .await
+            .unwrap();
+        service.publish_translation(&page, "de").await.unwrap();
+    }
+    let note = service
+        .create_draft("notes", json!({"title": "Note", "slug": "secret-old"}))
+        .await
+        .unwrap()
+        .id;
+    service.publish(&note).await.unwrap();
+    service
+        .update_draft(&note, json!({"title": "Note", "slug": "secret-new"}))
+        .await
+        .unwrap();
+    service.publish(&note).await.unwrap();
+
+    let old = "/api/v1/content/pages/by-slug/preise?locale=de";
+    let (status, headers, _) = get(&app, old).await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    let location = headers[header::LOCATION].to_str().unwrap();
+    assert_eq!(
+        location,
+        "/api/v1/content/pages/by-slug/preisliste?locale=de"
+    );
+    assert_eq!(get(&app, location).await.2["id"], page);
+
+    // The German slug never was an English one, and a hidden slug field stays hidden.
+    for unknown in [
+        "/api/v1/content/pages/by-slug/preise",
+        "/api/v1/content/notes/by-slug/secret-old",
+    ] {
+        assert_eq!(
+            get(&app, unknown).await.0,
+            StatusCode::NOT_FOUND,
+            "{unknown}"
+        );
+    }
+
+    let expected = json!([
+        {"type": "pages", "id": page, "locale": "de", "from": "preise", "to": "preisliste"}
+    ]);
+    for list in [
+        "/api/v1/redirects",
+        "/api/v1/redirects?type=pages",
+        "/api/v1/redirects?type=pages&locale=de",
+    ] {
+        let (status, headers, body) = get(&app, list).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(body["items"], expected, "{list}");
+        assert_eq!(
+            body["meta"],
+            json!({"limit": 100, "offset": 0, "count": 1, "has_next": false})
+        );
+        let (status, _, _) = send_json(
+            &app,
+            Request::builder()
+                .uri(list)
+                .header(header::IF_NONE_MATCH, &headers[header::ETAG])
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+    }
+    for (uri, status) in [
+        ("/api/v1/redirects?locale=en", StatusCode::OK),
+        ("/api/v1/redirects?offset=1", StatusCode::OK),
+    ] {
+        let (actual, _, body) = get(&app, uri).await;
+        assert_eq!((actual, &body["items"]), (status, &json!([])), "{uri}");
+    }
+    for (uri, status) in [
+        ("/api/v1/redirects?type=missing", StatusCode::NOT_FOUND),
+        ("/api/v1/redirects?locale=xx", StatusCode::BAD_REQUEST),
+        ("/api/v1/redirects?limit=0", StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(get(&app, uri).await.0, status, "{uri}");
+    }
+
+    // GraphQL cannot redirect, so it returns the record with its present slug.
+    let (_, _, graphql) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"query":"{ getDocumentBySlug(type: \"pages\", slug: \"preise\", locale: \"de\") { id data } }"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    let document = &graphql["data"]["getDocumentBySlug"];
+    assert_eq!(document["id"], page, "{graphql}");
+    assert_eq!(document["data"]["slug"], "preisliste");
+
+    // Not public: the same answer as for an unknown slug. Public again: it works again.
+    service.unpublish(&page).await.unwrap();
+    assert_eq!(get(&app, old).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&app, "/api/v1/redirects").await.2["items"], json!([]));
+    service.publish(&page).await.unwrap();
+    assert_eq!(get(&app, old).await.0, StatusCode::TEMPORARY_REDIRECT);
+
+    // A live slug wins over a former one.
+    let other = service
+        .create_draft("pages", json!({"title": "Other", "slug": "other"}))
+        .await
+        .unwrap()
+        .id;
+    service.publish(&other).await.unwrap();
+    service
+        .save_translation(&other, "de", json!({"title": "Neu", "slug": "preise"}))
+        .await
+        .unwrap();
+    service.publish_translation(&other, "de").await.unwrap();
+    let (status, _, body) = get(&app, old).await;
+    assert_eq!((status, &body["id"]), (StatusCode::OK, &json!(other)));
 }

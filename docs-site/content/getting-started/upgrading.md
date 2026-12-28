@@ -82,7 +82,7 @@ operations:
 
 | Operation | Keys | Effect |
 | --- | --- | --- |
-| `rename_field` | `record_type`, `from`, `to` | Moves the stored value across drafts, published snapshots and translations. |
+| `rename_field` | `record_type`, `from`, `to` | Moves the stored value across drafts, published snapshots and translations. A renamed slug field takes its former slugs along. |
 | `convert_field` | `record_type`, `field`, `to` | Converts stored values to `text`, `integer`, `number`, `boolean`, `string_list` or `single_string`. A value that cannot be converted stops the migration. |
 | `toggle_localized` | `record_type`, `field`, `localized`, optional `prefer_locale` | Changes localisation for a field. When disabling it, `prefer_locale` chooses the locale copied into the base value if that is empty. |
 

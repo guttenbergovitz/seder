@@ -1642,6 +1642,175 @@ pub(crate) async fn verify_migration_commits_all_or_none(repo: &dyn Repository) 
     assert_eq!(recorded[0].id, "0001_retitle");
 }
 
+/// Storage contract for former slugs (ADR 0105): only a published slug is remembered, a live
+/// slug always wins, a renamed field takes its history along, and a purge removes it.
+pub(crate) async fn verify_former_slugs(repo: &dyn Repository) {
+    use serde_json::json;
+    async fn page(repo: &dyn Repository) -> Record {
+        repo.create(&CreateRecord {
+            record_type: "pages".into(),
+            data: json!({"title": "Page"}),
+            locale: None,
+            base_id: None,
+            created_by: None,
+        })
+        .await
+        .unwrap()
+    }
+    fn claims(field: &str, value: &str, source: ClaimSource) -> Vec<SlugClaim> {
+        vec![SlugClaim {
+            scope: ClaimScope::Record,
+            field: field.into(),
+            locale: String::new(),
+            value: value.into(),
+            source,
+        }]
+    }
+    async fn claim(repo: &dyn Repository, id: &str, value: Option<&str>, source: ClaimSource) {
+        let claims = value.map_or_default(|value| claims("slug", value, source));
+        repo.replace_slug_claims(id, ClaimScope::Record, None, source, claims)
+            .await
+            .unwrap();
+    }
+    async fn history(repo: &dyn Repository) -> Vec<(String, String, String, Option<String>)> {
+        repo.former_slugs(FormerSlugQuery::Type("pages"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|former| (former.field, former.value, former.record_id, former.current))
+            .collect()
+    }
+    let entry = |value: &str, id: &str, current: Option<&str>| {
+        (
+            "slug".to_owned(),
+            value.to_owned(),
+            id.to_owned(),
+            current.map(str::to_owned),
+        )
+    };
+    let first = page(repo).await.id;
+    let second = page(repo).await.id;
+
+    // Publishing the same slug again, or changing a draft, adds nothing.
+    claim(repo, &first, Some("never-public"), ClaimSource::Draft).await;
+    claim(repo, &first, Some("one"), ClaimSource::Draft).await;
+    claim(repo, &first, Some("one"), ClaimSource::Published).await;
+    claim(repo, &first, Some("one"), ClaimSource::Published).await;
+    assert!(history(repo).await.is_empty());
+
+    claim(repo, &first, Some("two"), ClaimSource::Published).await;
+    claim(repo, &first, None, ClaimSource::Draft).await;
+    assert_eq!(history(repo).await, [entry("one", &first, Some("two"))]);
+
+    // Another record takes the slug over, then gives it up: it leads to the later owner.
+    claim(repo, &second, Some("one"), ClaimSource::Published).await;
+    assert!(history(repo).await.is_empty());
+    claim(repo, &second, Some("three"), ClaimSource::Published).await;
+    assert_eq!(history(repo).await, [entry("one", &second, Some("three"))]);
+
+    // A withdrawn record keeps its entry without a present slug; its return clears the entry.
+    claim(repo, &first, None, ClaimSource::Published).await;
+    assert_eq!(
+        history(repo).await,
+        [
+            entry("one", &second, Some("three")),
+            entry("two", &first, None)
+        ]
+    );
+    claim(repo, &first, Some("two"), ClaimSource::Published).await;
+    claim(repo, &first, Some("four"), ClaimSource::Published).await;
+
+    // Renaming the field moves the history, and the present slug does not become history.
+    let published = repo.read(&first).await.unwrap().unwrap();
+    assert!(repo
+        .apply_migration(
+            &AppliedMigration {
+                id: "0001_rename_slug".into(),
+                checksum: "abc".into(),
+                applied_at: "1".into(),
+            },
+            &[
+                MigrationRewrite::Record {
+                    id: first.clone(),
+                    expected_revision: published.revision,
+                    expected_published: None,
+                    draft: json!({"title": "Page", "address": "four"}),
+                    published: None,
+                    draft_references: Vec::new(),
+                    published_references: Vec::new(),
+                    draft_claims: Vec::new(),
+                    published_claims: claims("address", "four", ClaimSource::Published),
+                },
+                MigrationRewrite::RenameFormerSlugs {
+                    record_type: "pages".into(),
+                    from: "slug".into(),
+                    to: "address".into(),
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap());
+    let found = repo
+        .former_slugs(FormerSlugQuery::Record(&first))
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].field.as_str(), found[0].value.as_str()),
+        ("address", "two")
+    );
+    assert_eq!(found[0].current.as_deref(), Some("four"));
+
+    // Removal by a person is audited once, and only when there was something to remove.
+    let audit = |id: &str| AuditEvent {
+        id: id.into(),
+        timestamp: "1".into(),
+        actor_id: None,
+        actor_username: "ada".into(),
+        action: "remove_former_slug".into(),
+        resource_type: "pages".into(),
+        resource_id: first.clone(),
+        details: json!({}),
+    };
+    assert!(repo
+        .forget_former_slug(&found[0], &audit("a1"))
+        .await
+        .unwrap());
+    assert!(!repo
+        .forget_former_slug(&found[0], &audit("a2"))
+        .await
+        .unwrap());
+    let removals = repo.list_audit_events(10, 0).await.unwrap();
+    assert_eq!(
+        removals
+            .iter()
+            .filter(|event| event.action == "remove_former_slug")
+            .count(),
+        1
+    );
+
+    // The trash hides the entry, and permanent deletion removes it.
+    let lookup = FormerSlugQuery::Value {
+        record_type: "pages",
+        field: "address",
+        value: "one",
+    };
+    assert_eq!(repo.former_slugs(lookup).await.unwrap().len(), 1);
+    assert!(repo
+        .trash_checked(&second, None, None, Vec::new())
+        .await
+        .unwrap());
+    assert!(repo.former_slugs(lookup).await.unwrap().is_empty());
+    assert!(repo.purge_trashed(&second).await.unwrap());
+    let snapshot = repo.verify_store_snapshot().await.unwrap();
+    assert!(
+        snapshot.storage_integrity_errors.is_empty(),
+        "{:?}",
+        snapshot.storage_integrity_errors
+    );
+}
+
 /// Storage contract for slug claims (ADR 0089): a write holding a claim another
 /// record holds is refused, and trashing releases the claim.
 pub(crate) async fn verify_slug_claims(repo: &dyn Repository) {

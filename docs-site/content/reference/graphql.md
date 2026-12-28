@@ -44,6 +44,10 @@ Queries never return drafts, even with a token. For draft content, use the REST 
 | `tableGrid` | `table: JSON!` | `[TableSlot!]!` |
 | `publicationSchedule` | `id: String!` | `PublicationSchedule` |
 
+For a [former slug](@/developer-guide/rest-api.md#former-slugs), `getDocumentBySlug` returns the
+record it used to lead to. Compare the slug in `data` with the one you asked for to redirect a
+visitor.
+
 `getLocalizedDocument` returns the published translation of a record, and the record in its default
 language when there is none. `getDocument` with `locale` follows the type's `public_fallback` instead,
 so it may return `null`.

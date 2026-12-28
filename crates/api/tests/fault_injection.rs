@@ -270,6 +270,21 @@ impl ContentRepository for FaultyRepository {
             .await
     }
 
+    async fn former_slugs(
+        &self,
+        query: storage::FormerSlugQuery<'_>,
+    ) -> StorageResult<Vec<storage::FormerSlug>> {
+        self.inner.former_slugs(query).await
+    }
+
+    async fn forget_former_slug(
+        &self,
+        former: &storage::FormerSlug,
+        audit: &AuditEvent,
+    ) -> StorageResult<bool> {
+        self.inner.forget_former_slug(former, audit).await
+    }
+
     async fn collection_dashboard_stats(
         &self,
         record_types: &[String],

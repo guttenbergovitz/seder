@@ -21,7 +21,7 @@ component catalogue (`/design-system`).
   flat and hierarchical taxonomies (ADRs 0060–0061), and configurable YAML
   forms (ADR 0010), composed from one file or modular YAML imports (ADR 0064).
 - **Fields:** `text`, `textarea`, `slug` (with per-type/field/locale uniqueness
-  under ADR 0070), `date`, `datetime`, `number`, `integer`, `boolean`, `email`,
+  under ADR 0070; former slugs keep leading to their record under ADR 0105), `date`, `datetime`, `number`, `integer`, `boolean`, `email`,
   `url`, single and multiple `select`, `set`, repeatable `collection` (list or
   grid display), typed `block` variants, structured ProseMirror `richtext`
   (library images, merged-cell tables, video/social/map embeds, cards of other

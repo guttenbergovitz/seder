@@ -672,6 +672,10 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                                 }
                             },
                             "304": { "description": "Not Modified (matching If-None-Match ETag)" },
+                            "307": {
+                                "description": "A former slug: Location is this endpoint with the present slug",
+                                "headers": { "Location": { "schema": { "type": "string" } } }
+                            },
                             "400": { "description": "Bad Request", "content": problem_content },
                             "404": { "description": "Not Found", "content": problem_content }
                         }
@@ -1121,6 +1125,66 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                         "content": {
                             "application/json": {
                                 "schema": { "$ref": "#/components/schemas/SederManifest" }
+                            }
+                        }
+                    },
+                    "304": { "description": "Not Modified (matching If-None-Match ETag)" },
+                    "400": { "description": "Bad Request", "content": problem_content },
+                    "404": { "description": "Unknown content type", "content": problem_content }
+                }
+            }
+        }),
+    );
+    schemas.insert(
+        "SederSlugRedirect".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "type": { "type": "string" },
+                "id": { "type": "string" },
+                "locale": { "type": ["string", "null"] },
+                "from": { "type": "string" },
+                "to": { "type": "string" }
+            },
+            "required": ["type", "id", "locale", "from", "to"]
+        }),
+    );
+    paths.insert(
+        "/api/v1/redirects".into(),
+        json!({
+            "get": {
+                "summary": "Former slugs of public records, each with the present slug",
+                "parameters": [
+                    { "name": "type", "in": "query", "schema": { "type": "string" } },
+                    locale_param,
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 100 } },
+                    { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Former and present slugs",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "items": {
+                                            "type": "array",
+                                            "items": { "$ref": "#/components/schemas/SederSlugRedirect" }
+                                        },
+                                        "meta": {
+                                            "type": "object",
+                                            "properties": {
+                                                "limit": { "type": "integer" },
+                                                "offset": { "type": "integer" },
+                                                "count": { "type": "integer" },
+                                                "has_next": { "type": "boolean" }
+                                            },
+                                            "required": ["limit", "offset", "count", "has_next"]
+                                        }
+                                    },
+                                    "required": ["items", "meta"]
+                                }
                             }
                         }
                     },
