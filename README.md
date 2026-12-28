@@ -36,7 +36,9 @@ the way.
   palette.
 - **External sources.** Copy products from a PIM, or items from any JSON API, into
   a collection on a schedule. Fields are mapped explicitly, and an item that
-  leaves the source is unpublished with a notice, never silently.
+  leaves the source is unpublished with a notice, never silently. Each source
+  signs in its own way: a bearer token, a header or query key, HTTP Basic or
+  OAuth 2.
 - **Records inside text.** Editors place a product, an author or any other record
   as a card between two paragraphs. The text keeps a reference, so a changed name
   appears everywhere.
