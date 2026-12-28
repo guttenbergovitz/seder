@@ -1580,6 +1580,92 @@ async fn localized_document_is_found_past_the_first_page_of_a_type() {
     }
 }
 
+/// Translations saved in the admin or over REST belong to the record itself, not to a linked one.
+#[tokio::test]
+async fn localized_document_returns_a_translation_of_the_record_itself() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            r"
+locales: {default: en, supported: [en, pl, de]}
+collections:
+  articles:
+    name: Articles
+    singular_name: Article
+    localisation: {mode: fields, fallback: none, public_fallback: none}
+    fields:
+      title: {type: text, required: true, localized: true}
+  pages:
+    name: Pages
+    singular_name: Page
+    localisation: {mode: document, fallback: none, public_fallback: none}
+    fields:
+      title: {type: text, required: true, localized: true}
+",
+        )
+        .unwrap(),
+    );
+    let repository: Arc<dyn Repository> =
+        Arc::new(SqliteRepository::connect(":memory:").await.unwrap());
+    let service = Arc::new(ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repository),
+    ));
+    let article = service
+        .create_draft("articles", serde_json::json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service.publish(&article.id).await.unwrap();
+    let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(registry)
+        .data(Arc::clone(&service))
+        .finish();
+    let title = |id: &str, locale: &str| {
+        let query =
+            format!(r#"{{ getLocalizedDocument(baseId: "{id}", locale: "{locale}") {{ data }} }}"#);
+        let schema = &schema;
+        async move {
+            let response = schema.execute(Request::new(query)).await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            let data = response.data.into_json().unwrap();
+            data["getLocalizedDocument"]["data"]["title"].clone()
+        }
+    };
+    let polish = serde_json::json!({"title": "Cześć"});
+    service
+        .save_translation(&article.id, "pl", polish)
+        .await
+        .unwrap();
+    assert_eq!(
+        title(&article.id, "pl").await,
+        "Hello",
+        "a draft is not public"
+    );
+    service
+        .publish_translation(&article.id, "pl")
+        .await
+        .unwrap();
+    assert_eq!(title(&article.id, "pl").await, "Cześć");
+    assert_eq!(title(&article.id, "de").await, "Hello", "no translation");
+    assert_eq!(
+        title(&article.id, "fr").await,
+        "Hello",
+        "not a configured language"
+    );
+
+    // In document mode a translation may be public without the default edition.
+    let page = service
+        .create_draft("pages", serde_json::json!({"title": "Hello"}))
+        .await
+        .unwrap();
+    service
+        .save_translation(&page.id, "pl", serde_json::json!({"title": "Cześć"}))
+        .await
+        .unwrap();
+    service.publish_translation(&page.id, "pl").await.unwrap();
+    assert_eq!(title(&page.id, "pl").await, "Cześć");
+    assert!(title(&page.id, "de").await.is_null());
+}
+
 #[tokio::test]
 async fn test_graphql_localization() {
     let schema = create_test_schema().await;

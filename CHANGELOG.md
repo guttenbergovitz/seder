@@ -18,6 +18,12 @@ to the product contract.
   set, and renews it during a run. `scope` is optional. The token never reaches the logs, the
   database or the browser.
 
+### Fixed
+- **GraphQL `getLocalizedDocument` (`seder-ara.7`):** it returned the text in the default language
+  although a published translation existed, when the translation was saved in the admin or over REST.
+  It found only separate records linked by `baseId`. In `document` mode it now also returns a
+  translation published without the default language.
+
 ## [0.63.0] - 2026-12-28
 
 ### Changed
