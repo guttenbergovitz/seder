@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.62.0] - 2026-12-28
+
 ### Added
 - **Record cards in rich text (`seder-54i`, ADR 0103):** a `richtext` field with
   `records: [starships, authors]` lets editors place any record of those types between two

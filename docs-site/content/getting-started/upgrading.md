@@ -107,6 +107,19 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.62.0
+
+Minor release. No action is needed, and the database does not change.
+
+- **Record cards in rich text:** a `richtext` field with the new option `records` accepts
+  [cards of other records](@/developer-guide/rich-text-and-embeds.md#record-cards). Make sure
+  that your frontend handles the `record` node before you set it. To go back to an earlier
+  release, remove `records` from the schema and the cards from the content first, because
+  earlier releases refuse both.
+- **Images in Markdown:** Markdown responses, the `llms` output and `seder pull` now include the
+  published images of rich text. `seder pull` does not fetch unchanged records again, so delete
+  its state file once to add the images to existing pages.
+
 ## Upgrading to 0.61.0
 
 Minor release. No action is needed, and nothing contacts another system unless you declare it.
