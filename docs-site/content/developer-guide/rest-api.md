@@ -212,6 +212,8 @@ curl -H "Accept: text/markdown" "http://127.0.0.1:3000/api/v1/content/articles/b
 The Markdown view carries the record as YAML front matter and a deterministic body,
 with a SHA-256 content hash in `X-Seder-Content-Hash` and the revision in
 `X-Seder-Revision`. `Vary: Accept` is set so that caches keep the two forms apart.
+Rich text images appear with their `/media/…` address while they are published, also in
+a draft.
 
 ### Expansion
 

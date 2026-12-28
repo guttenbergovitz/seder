@@ -598,11 +598,8 @@ pub(super) async fn get_content(
                     }
                 };
                 if is_markdown {
-                    let response = crate::llms::markdown_record_response(
-                        &state.content_registry,
-                        &resolved,
-                        false,
-                    );
+                    let response =
+                        crate::llms::markdown_record_response(&state, &resolved, false).await;
                     let (parts, body) = response.into_parts();
                     let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -754,11 +751,8 @@ pub(super) async fn get_singleton(
                     }
                 };
                 if is_markdown {
-                    let response = crate::llms::markdown_record_response(
-                        &state.content_registry,
-                        &resolved,
-                        false,
-                    );
+                    let response =
+                        crate::llms::markdown_record_response(&state, &resolved, false).await;
                     let (parts, body) = response.into_parts();
                     let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();

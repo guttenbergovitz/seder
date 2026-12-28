@@ -79,6 +79,9 @@ What `seder pull --target zola` does:
   atomically with `+++` TOML frontmatter (`title`, `slug`, `date`, `updated`, and
   `[extra]` carrying `seder_id`, `seder_type`, `seder_revision`, `seder_content_hash`,
   and all scalar/expanded fields) plus rendered Markdown from `richtext` fields.
+- Links rich text images to Seder with absolute addresses, such as
+  `https://cms.example.org/media/<id>/original.png`. An image that is not published is
+  left out with a warning.
 - Creates a minimal `<out>/<type>/_index.md` if one does not already exist, never
   overwriting an operator-authored `_index.md`.
 - Tracks synced files in `--state` (`.seder-sync.json`) and deletes only previously

@@ -6,6 +6,13 @@ to the product contract.
 
 ## [Unreleased]
 
+### Fixed
+- **Images in Markdown (`seder-5dl`):** `format=markdown`, `llms-full.txt`, MCP resources,
+  `seder pull` and the Markdown export left out every image in rich text. Published images now
+  appear with their address, alternative text and caption. `seder pull` writes absolute addresses.
+  Records that have not changed are not fetched again, so delete its state file once to add the
+  images to existing pages.
+
 ## [0.61.0] - 2026-12-28
 
 ### Added

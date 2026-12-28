@@ -929,10 +929,11 @@ fn error(path: &str, message: impl Into<String>) -> FieldError {
 /// Deterministically renders a validated `ProseMirror` JSON document (or
 /// standalone `table` node) as clean, token-efficient Markdown for LLM
 /// delivery (`/llms.txt`, `Accept: text/markdown`, and MCP Resources; ADR 0081).
+/// Images that `resolve` does not find are left out.
 #[must_use]
-pub fn render_markdown(node: &Value) -> String {
+pub fn render_markdown(node: &Value, resolve: ImageResolver<'_>) -> String {
     let mut out = String::new();
-    render_md_block(node, &mut out, 0);
+    render_md_block(node, &mut out, 0, resolve);
     out.trim().to_string()
 }
 
@@ -940,7 +941,7 @@ pub fn render_markdown(node: &Value) -> String {
     clippy::too_many_lines,
     reason = "exhaustive match over ProseMirror block node kinds"
 )]
-fn render_md_block(node: &Value, out: &mut String, depth: usize) {
+fn render_md_block(node: &Value, out: &mut String, depth: usize, resolve: ImageResolver<'_>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -959,7 +960,7 @@ fn render_md_block(node: &Value, out: &mut String, depth: usize) {
                         out.push_str("\n\n");
                     }
                 }
-                render_md_block(child, out, depth + 1);
+                render_md_block(child, out, depth + 1, resolve);
             }
         }
         "paragraph" => {
@@ -984,7 +985,7 @@ fn render_md_block(node: &Value, out: &mut String, depth: usize) {
                 if idx > 0 {
                     inner.push_str("\n\n");
                 }
-                render_md_block(child, &mut inner, depth + 1);
+                render_md_block(child, &mut inner, depth + 1, resolve);
             }
             for (idx, line) in inner.trim().lines().enumerate() {
                 if idx > 0 {
@@ -1018,7 +1019,7 @@ fn render_md_block(node: &Value, out: &mut String, depth: usize) {
                     if c_idx > 0 {
                         item_text.push('\n');
                     }
-                    render_md_block(child, &mut item_text, depth + 1);
+                    render_md_block(child, &mut item_text, depth + 1, resolve);
                 }
                 for (l_idx, line) in item_text.trim().lines().enumerate() {
                     if l_idx == 0 {
@@ -1035,35 +1036,22 @@ fn render_md_block(node: &Value, out: &mut String, depth: usize) {
         "horizontalRule" => out.push_str("---"),
         "image" => {
             let attrs = node.get("attrs");
-            let alt = attrs
-                .and_then(|a| a.get("alt"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let src = attrs
-                .and_then(|a| a.get("media_id").or_else(|| a.get("id")))
-                .and_then(Value::as_str)
-                .map(|id| format!("/media/{id}/large.webp"))
-                .or_else(|| {
-                    attrs
-                        .and_then(|a| a.get("src"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_default();
-            if !src.is_empty() {
-                let _ = write!(out, "![{alt}]({src})");
-                if let Some(caption) = attrs
-                    .and_then(|a| a.get("caption"))
+            let text = |key: &str| {
+                attrs
+                    .and_then(|attrs| attrs.get(key))
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
-                {
+            };
+            // Unavailable media is left out, as in the HTML output.
+            if let Some(source) = text("media").and_then(resolve) {
+                let alt = text("alt").or(source.alt.as_deref()).unwrap_or_default();
+                let _ = write!(out, "![{alt}]({})", source.url);
+                if let Some(caption) = text("caption").map(str::trim).filter(|c| !c.is_empty()) {
                     let _ = write!(out, "\n*{caption}*");
                 }
             }
         }
         "table" => {
-            render_md_table(children, out);
+            render_md_table(children, out, resolve);
         }
         "video" | "embed" | "map" => {
             let attrs = node.get("attrs");
@@ -1085,13 +1073,13 @@ fn render_md_block(node: &Value, out: &mut String, depth: usize) {
                 if idx > 0 {
                     out.push_str("\n\n");
                 }
-                render_md_block(child, out, depth + 1);
+                render_md_block(child, out, depth + 1, resolve);
             }
         }
     }
 }
 
-fn render_md_table(rows: &[Value], out: &mut String) {
+fn render_md_table(rows: &[Value], out: &mut String, resolve: ImageResolver<'_>) {
     let mut rendered_rows: Vec<Vec<String>> = Vec::new();
     for row in rows {
         if row.get("type").and_then(Value::as_str) != Some("tableRow") {
@@ -1112,7 +1100,7 @@ fn render_md_table(rows: &[Value], out: &mut String) {
                 if idx > 0 {
                     text.push(' ');
                 }
-                render_md_block(child, &mut text, 1);
+                render_md_block(child, &mut text, 1, resolve);
             }
             line.push(text.trim().replace('\n', " ").replace('|', "\\|"));
         }
@@ -1317,6 +1305,28 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn markdown_keeps_available_images() {
+        let document = doc(json!([
+            paragraph("Before"),
+            {"type": "image", "attrs": {"media": "abc", "caption": "At dawn"}},
+            {"type": "image", "attrs": {"media": "gone", "alt": "Hidden"}}
+        ]));
+        validate(&document, "body").unwrap();
+        let resolve = |id: &str| {
+            (id == "abc").then(|| ImageSource {
+                url: "/media/abc/original.png".into(),
+                alt: Some("Pier".into()),
+                width: None,
+                height: None,
+            })
+        };
+        assert_eq!(
+            render_markdown(&document, &resolve),
+            "Before\n\n![Pier](/media/abc/original.png)\n*At dawn*"
+        );
     }
 
     fn cell(header: bool, text: &str, spans: Option<(u64, u64)>) -> Value {

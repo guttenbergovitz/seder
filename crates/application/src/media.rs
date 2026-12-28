@@ -239,6 +239,25 @@ pub fn asset_json(
     Some(asset)
 }
 
+/// How rich text shows an image described by [`asset_json`]: the `large`
+/// variant when configured, else the original.
+#[must_use]
+pub fn image_source(asset: &serde_json::Value) -> Option<schema::rich_text::ImageSource> {
+    asset["mime"]
+        .as_str()?
+        .starts_with("image/")
+        .then(|| schema::rich_text::ImageSource {
+            url: asset["variants"]["large"]
+                .as_str()
+                .or_else(|| asset["url"].as_str())
+                .unwrap_or_default()
+                .to_string(),
+            alt: asset["alt"].as_str().map(str::to_string),
+            width: asset["width"].as_u64(),
+            height: asset["height"].as_u64(),
+        })
+}
+
 /// Largest raster accepted, in pixels. Cropping decodes the whole image.
 pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
 

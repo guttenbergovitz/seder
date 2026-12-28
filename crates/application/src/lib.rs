@@ -654,22 +654,7 @@ fn render_with_components(
     environment.add_filter(
         "rich_text",
         move |document: minijinja::value::ViaDeserialize<Value>| {
-            let resolve = |id: &str| {
-                let asset = images.get(id)?;
-                asset["mime"].as_str()?.starts_with("image/").then(|| {
-                    schema::rich_text::ImageSource {
-                        // The `large` variant when configured, else the original.
-                        url: asset["variants"]["large"]
-                            .as_str()
-                            .or_else(|| asset["url"].as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        alt: asset["alt"].as_str().map(str::to_string),
-                        width: asset["width"].as_u64(),
-                        height: asset["height"].as_u64(),
-                    }
-                })
-            };
+            let resolve = |id: &str| images.get(id).and_then(media::image_source);
             // A `table` field value is a bare table node (ADR 0053); its
             // stricter rules were enforced on write.
             if document.0.get("type").and_then(Value::as_str) == Some("table") {

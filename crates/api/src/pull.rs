@@ -473,6 +473,7 @@ pub async fn run_pull(config: &PullConfig) -> Result<PullSummary, BoxError> {
     let mut new_entries: BTreeMap<String, SyncedEntry> = BTreeMap::new();
     let mut written_files: Vec<String> = Vec::new();
     let mut fetched_count = 0usize;
+    let mut images = BTreeMap::new();
     let mut unchanged_count = 0usize;
     let mut selected_total = 0usize;
     let mut touched_sections: BTreeSet<String> = BTreeSet::new();
@@ -528,7 +529,8 @@ pub async fn run_pull(config: &PullConfig) -> Result<PullSummary, BoxError> {
 
         if !config.dry_run {
             let record_json = fetch_record(&client, config, item).await?;
-            let rendered = render_ssg_markdown(config.target, item, &record_json)?;
+            fetch_images(&client, config, &record_json, &mut images).await?;
+            let rendered = render_ssg_markdown(config.target, item, &record_json, &images)?;
             let dest = safe_join(&config.out_dir, &rel_path)?;
             write_file_atomic(&dest, rendered.as_bytes())?;
         }
@@ -609,6 +611,55 @@ pub async fn run_pull(config: &PullConfig) -> Result<PullSummary, BoxError> {
     })
 }
 
+/// Adds the images used in the record's rich text to `images`, with absolute addresses.
+/// An image that is not public stays `None` and is left out of the page.
+async fn fetch_images(
+    client: &reqwest::Client,
+    config: &PullConfig,
+    envelope: &Value,
+    images: &mut BTreeMap<String, Option<Value>>,
+) -> Result<(), BoxError> {
+    let documents = envelope.get("data").and_then(Value::as_object);
+    for (_, id) in documents
+        .into_iter()
+        .flat_map(Map::values)
+        .filter(|value| is_richtext_doc(value))
+        .flat_map(|document| schema::rich_text::media_references(document, ""))
+    {
+        if images.contains_key(&id) {
+            continue;
+        }
+        let url = format!(
+            "{}/api/v1/content/{}/{}",
+            config.base_url,
+            schema::MEDIA_TYPE,
+            encode_path_segment(&id)
+        );
+        let mut request = client.get(&url);
+        if let Some(token) = &config.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| format!("failed to fetch image {url}: {error}"))?;
+        let asset = if response.status() == reqwest::StatusCode::NOT_FOUND {
+            eprintln!("warning: image {id} is not published and was left out");
+            None
+        } else {
+            let bytes = response.error_for_status()?.bytes().await?;
+            let media: Value = serde_json::from_slice(&bytes)?;
+            application::media::asset_json(&id, &media["data"], true, &[], None).map(|mut asset| {
+                let path = asset["url"].as_str().unwrap_or_default();
+                asset["url"] = format!("{}{path}", config.base_url).into();
+                asset
+            })
+        };
+        images.insert(id, asset);
+    }
+    Ok(())
+}
+
 async fn fetch_record(
     client: &reqwest::Client,
     config: &PullConfig,
@@ -662,7 +713,14 @@ fn render_ssg_markdown(
     target: PullTarget,
     item: &ManifestItem,
     envelope: &Value,
+    images: &BTreeMap<String, Option<Value>>,
 ) -> Result<String, BoxError> {
+    let resolve = |id: &str| {
+        images
+            .get(id)?
+            .as_ref()
+            .and_then(application::media::image_source)
+    };
     let data = envelope
         .get("data")
         .and_then(Value::as_object)
@@ -684,7 +742,7 @@ fn render_ssg_markdown(
 
     for (key, value) in &data {
         if is_richtext_doc(value) {
-            let md = schema::rich_text::render_markdown(value);
+            let md = schema::rich_text::render_markdown(value, &resolve);
             if !md.trim().is_empty() {
                 body_parts.push(md);
             }
@@ -1097,10 +1155,15 @@ collections:
                 .await
                 .unwrap(),
         );
-        let service = Arc::new(application::ContentService::new(
-            Arc::clone(&registry),
-            Arc::clone(&repo),
-        ));
+        let media_dir =
+            std::env::temp_dir().join(format!("seder-pull-media-{}", std::process::id()));
+        let service = Arc::new(
+            application::ContentService::new(Arc::clone(&registry), Arc::clone(&repo))
+                .with_media_store(application::media::MediaStore::new(&media_dir, 1024)),
+        );
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0";
+        let shown = service.upload_media("shown.png", png).await.unwrap();
+        service.publish(&shown.id).await.unwrap();
 
         let banner = service
             .create_draft("banners", serde_json::json!({"headline": "Spring Sale"}))
@@ -1115,7 +1178,10 @@ collections:
                     "title": "First Post",
                     "body": {
                         "type": "doc",
-                        "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Hello Zola" }] }]
+                        "content": [
+                            { "type": "paragraph", "content": [{ "type": "text", "text": "Hello Zola" }] },
+                            { "type": "image", "attrs": { "media": shown.id, "alt": "Pier" } }
+                        ]
                     },
                     "banner": banner.id
                 }),
@@ -1189,6 +1255,12 @@ collections:
             "{first_post}"
         );
         assert!(first_post.contains("Hello Zola"), "{first_post}");
+        let image = format!("http://{addr}/media/{}/original.png", shown.id);
+        assert!(
+            first_post.contains(&format!("![Pier]({image})")),
+            "{first_post}"
+        );
+        assert!(reqwest::get(&image).await.unwrap().status().is_success());
         assert!(first_post.contains("Spring Sale"), "{first_post}");
         assert!(zola_out.join("articles/_index.md").is_file());
         assert!(manual_readme.is_file());
@@ -1261,5 +1333,6 @@ collections:
 
         server.abort();
         let _ = fs::remove_dir_all(&base_dir);
+        let _ = fs::remove_dir_all(&media_dir);
     }
 }
