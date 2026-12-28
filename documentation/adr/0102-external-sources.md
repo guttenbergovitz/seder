@@ -90,6 +90,7 @@ auth:
   client_secret: "${PIM_CLIENT_SECRET}"
   username: "${PIM_USER}"            # optional, for servers that require a user
   password: "${PIM_PASSWORD}"
+  scope: products.read               # optional, for servers that require one
 ```
 
 - Secrets must be `${NAME}` references. A literal secret is refused, because
@@ -97,7 +98,8 @@ auth:
   after a restart.
 - `oauth2` uses the client credentials grant, or the password grant when a
   username is given. The access token stays in memory and is renewed before it
-  expires, and once after a `401`.
+  expires, and once after a `401`. The client is identified in the header, as
+  RFC 6749 requires servers to accept, and in the form if that is refused.
 - `query` exists for APIs that accept nothing else. Such keys end up in the
   other server's logs. Seder removes them from its own logs and error messages.
 - `401` and `403` fail the run with "the source refused the credentials". They
@@ -209,7 +211,8 @@ because a volunteer-run API may be slow, change or disappear.
 - Updating the published version and the draft separately needs a new storage
   operation in both databases.
 - The first version accepts `mode: sync` only, without `search`, `changed_since`,
-  `full_every` and `oauth2`.
+  `full_every` and `oauth2`. `oauth2` followed next, because the first real source
+  needs it.
 - Build order: `sync` with every `auth` type except `oauth2`, withdrawals and
   their notices, the example, `live`, then `oauth2` unless the first real source
   needs it sooner.
