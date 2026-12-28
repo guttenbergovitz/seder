@@ -98,7 +98,7 @@ method for each source:
 | `header` | A key in a header of its own, such as `X-API-Key`. |
 | `query` | A key in the address. The key ends up in the other server's logs, so use it only if the API accepts nothing else. |
 | `basic` | A user name and password (HTTP Basic). |
-| `oauth2` | A token that Seder must request and renew. Available in releases after 0.63.0. |
+| `oauth2` | A token that Seder must request and renew. Available since 0.64.0. |
 
 ```yaml
 auth: { type: bearer, token: "${PIM_TOKEN}" }

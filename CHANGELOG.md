@@ -6,6 +6,8 @@ to the product contract.
 
 ## [Unreleased]
 
+## [0.64.0] - 2026-12-28
+
 ### Added
 - **Navigation menus (`seder-wln`, ADR 0104):** the new field type `menu` holds a tree of links to
   records, addresses and headings, edited in the admin with buttons or the keyboard. All languages share
