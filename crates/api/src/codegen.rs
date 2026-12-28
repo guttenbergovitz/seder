@@ -47,6 +47,7 @@ fn is_field_required(field: &Field) -> bool {
         Field::File(asset) | Field::Image(asset) => asset.required,
         Field::Table(table) => table.required,
         Field::Json(json_field) => json_field.required,
+        Field::Menu(menu) => menu.required,
     }
 }
 
@@ -110,6 +111,10 @@ fn field_to_openapi(field: &Field, registry: &Registry) -> Value {
         Field::Richtext { .. } | Field::Table(_) => {
             json!({ "$ref": "#/components/schemas/SederRichTextDoc" })
         }
+        Field::Menu(_) => json!({
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/SederMenuItem" }
+        }),
         Field::Video { .. } => json!({ "$ref": "#/components/schemas/SederVideoValue" }),
         Field::Location { .. } => json!({ "$ref": "#/components/schemas/SederLocationValue" }),
         Field::File(asset) | Field::Image(asset) => {
@@ -220,6 +225,41 @@ pub fn generate_openapi(registry: &Registry) -> Value {
                 "content": { "type": "array", "items": { "type": "object" } }
             },
             "required": ["type", "content"]
+        }),
+    );
+    let menu_label = json!({ "oneOf": [
+        { "type": "string" },
+        { "type": "object", "additionalProperties": { "type": "string" } }
+    ] });
+    let menu_locales = json!({ "type": "array", "items": { "type": "string" }, "minItems": 1 });
+    schemas.insert(
+        "SederMenuItem".into(),
+        json!({
+            "type": "object",
+            "description": "A menu item as stored. Expand the field for the finished menu of one language.",
+            "properties": {
+                "label": menu_label,
+                "record": {
+                    "type": "object",
+                    "properties": { "type": { "type": "string" }, "id": { "type": "string" } },
+                    "required": ["type", "id"],
+                    "additionalProperties": false
+                },
+                "url": { "type": "string" },
+                "new_tab": { "type": "boolean" },
+                "locales": {
+                    "type": "object",
+                    "properties": { "only": menu_locales, "except": menu_locales },
+                    "minProperties": 1,
+                    "maxProperties": 1,
+                    "additionalProperties": false
+                },
+                "children": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/SederMenuItem" }
+                }
+            },
+            "additionalProperties": false
         }),
     );
     schemas.insert(
@@ -1218,6 +1258,7 @@ fn field_to_ts(field: &Field, indent: usize) -> String {
             }
         }
         Field::Richtext { .. } | Field::Table(_) => "SederRichTextDoc".to_string(),
+        Field::Menu(_) => "readonly SederMenuItem[]".to_string(),
         Field::Video { .. } => "SederVideoValue".to_string(),
         Field::Location { .. } => "SederLocationValue".to_string(),
         Field::File(asset) | Field::Image(asset) => {
@@ -1309,6 +1350,22 @@ pub fn generate_typescript(registry: &Registry) -> String {
          export interface SederRecordCard extends SederRichTextNode {\n\
          \x20\x20readonly type: 'record';\n\
          \x20\x20readonly attrs: { readonly type: string; readonly id: string };\n\
+         }\n\n\
+         export interface SederMenuItem {\n\
+         \x20\x20readonly label?: string | Readonly<Record<string, string>>;\n\
+         \x20\x20readonly record?: { readonly type: string; readonly id: string };\n\
+         \x20\x20readonly url?: string;\n\
+         \x20\x20readonly new_tab?: boolean;\n\
+         \x20\x20readonly locales?: { readonly only: readonly string[] } | { readonly except: readonly string[] };\n\
+         \x20\x20readonly children?: readonly SederMenuItem[];\n\
+         }\n\n\
+         export interface SederMenuEntry {\n\
+         \x20\x20readonly kind: 'record' | 'url' | 'heading';\n\
+         \x20\x20readonly label: string;\n\
+         \x20\x20readonly record?: { readonly type: string; readonly id: string; readonly slug?: string };\n\
+         \x20\x20readonly url?: string;\n\
+         \x20\x20readonly new_tab?: true;\n\
+         \x20\x20readonly children: readonly SederMenuEntry[];\n\
          }\n\n\
          export interface SederLocationValue {\n\
          \x20\x20readonly lat: number;\n\
@@ -1500,6 +1557,7 @@ pub fn generate_config_schema() -> Value {
         "table",
         "video",
         "json",
+        "menu",
         "location",
     ];
     let locales_config = json!({
@@ -2051,7 +2109,7 @@ forms:
         let field_enum = config_schema["$defs"]["Field"]["properties"]["type"]["enum"]
             .as_array()
             .unwrap();
-        assert_eq!(field_enum.len(), 22);
+        assert_eq!(field_enum.len(), 23);
 
         let sdl_a = generate_graphql_sdl();
         let sdl_b = generate_graphql_sdl();
@@ -2250,6 +2308,7 @@ collections:
       fallback: chain
       public_fallback: default
     fields:
+      links: { type: menu, records: [articles], max_depth: 2 }
       title:
         type: text
         required: true

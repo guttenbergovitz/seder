@@ -1,3 +1,10 @@
+locales: {default: en, supported: [en, de]}
+singletons:
+  main_menu:
+    name: Main menu
+    singular_name: Main menu
+    fields:
+      items: {type: menu, records: [guides, reviewers], max_depth: 2, admin: {label: Items}}
 collections:
   articles:
     seo: true

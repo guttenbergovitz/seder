@@ -617,6 +617,22 @@ impl ContentService {
             .unwrap_or_else(|| record.id.clone())
     }
 
+    /// What a menu shows for a public record: its label and slug (ADR 0104).
+    #[must_use]
+    pub fn menu_target(&self, record: &Record) -> schema::menu::MenuTarget {
+        let fields = self.registry.get_type(&record.record_type);
+        let slug = fields
+            .into_iter()
+            .flat_map(|definition| &definition.fields)
+            .find(|(_, field)| matches!(field, Field::Slug { .. }))
+            .and_then(|(name, _)| record.data[name].as_str())
+            .map(str::to_string);
+        schema::menu::MenuTarget {
+            label: self.record_label(record),
+            slug,
+        }
+    }
+
     fn record_option(&self, record: &Record) -> RecordOption {
         let text = |value: &Value| value.as_str().map(str::to_string);
         let fields = self.registry.get_type(&record.record_type);

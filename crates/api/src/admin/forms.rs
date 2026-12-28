@@ -393,6 +393,7 @@ pub(super) fn parse_field_input(
         Field::Set { .. }
         | Field::Richtext { .. }
         | Field::Table(_)
+        | Field::Menu(_)
         | Field::Relation { multiple: true, .. }
             if value.is_empty() =>
         {
@@ -401,6 +402,7 @@ pub(super) fn parse_field_input(
         Field::Set { .. }
         | Field::Richtext { .. }
         | Field::Table(_)
+        | Field::Menu(_)
         | Field::Relation { multiple: true, .. } => {
             if let Ok(value) = serde_json::from_str::<Value>(value) {
                 Some(value)

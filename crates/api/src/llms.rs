@@ -154,6 +154,7 @@ pub async fn render_record_markdown(
             match field {
                 Field::Richtext { .. }
                 | Field::Table(_)
+                | Field::Menu(_)
                 | Field::Block { .. }
                 | Field::Collection { .. } => {}
                 _ => {

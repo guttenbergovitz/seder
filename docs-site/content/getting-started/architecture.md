@@ -56,7 +56,7 @@ The Rust workspace is split into four crates with a strict one-way dependency fl
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/schema` | Parses `contenttypes.yaml` and modular imports, validates all 22 field types, resolves fallbacks and SEO presets, normalises rich text and slugs, and computes semantic schema diffs. Has no database or HTTP dependencies. |
+| `crates/schema` | Parses `contenttypes.yaml` and modular imports, validates all 23 field types, resolves fallbacks and SEO presets, normalises rich text and slugs, and computes semantic schema diffs. Has no database or HTTP dependencies. |
 | `crates/storage` | Defines the `Repository` trait and implements it with full parity in SQLite (`rusqlite`) and PostgreSQL (`tokio-postgres`), including FTS5 / `tsvector` search indexes and migrations. |
 | `crates/application` | Implements `ContentService`, publication lifecycle, scheduled release, localisation resolution, `TypePolicy` permission evaluation, media storage with Murklet derivatives, oEmbed lookups, and the SMTP mailer. |
 | `crates/api` | Compiles the `seder` binary: HTTP routing (`axum`), REST `/api/v1`, GraphQL `/graphql`, native MCP `/mcp`, signed preview tokens, server-rendered Admin workspace, `/design-system` catalogue, and CLI subcommands. |

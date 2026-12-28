@@ -7,6 +7,12 @@ to the product contract.
 ## [Unreleased]
 
 ### Added
+- **Navigation menus (`seder-wln`, ADR 0104):** the new field type `menu` holds a tree of links to
+  records, addresses and headings, edited in the admin with buttons or the keyboard. All languages share
+  one tree: labels may be translated, and an item may be limited to some languages or hidden in
+  some. `?expand=` returns the finished menu of one language without unpublished records. A
+  record used in a menu cannot be deleted. An earlier release refuses a schema with a `menu`
+  field.
 - **OAuth 2 for external sources (`seder-0xl`, ADR 0102):** `auth: { type: oauth2, … }` gets an
   access token with the client credentials grant, or with the password grant when a user name is
   set, and renews it during a run. `scope` is optional. The token never reaches the logs, the

@@ -535,6 +535,8 @@ document.querySelectorAll('form').forEach(form => form.addEventListener('submit'
 }));
 
 const referenceLabels = JSON.parse(document.querySelector('[data-reference-labels]')?.textContent || '{}');
+// Details of records found by a picker or listed by the page, by ID.
+const referenceDetails = {};
 let referenceCount = 0;
 
 function copyFieldFeedback(from, to) {
@@ -651,6 +653,7 @@ function enhanceReference(picker) {
   const choose = option => {
     value.value = option.id;
     referenceLabels[option.id] = option.label;
+    referenceDetails[option.id] = option;
     close();
     showSelection();
     value.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1616,3 +1619,283 @@ for (const aiForm of document.querySelectorAll('[data-ai-draft-form]')) {
     }
   });
 }
+
+// Edits a menu as a tree with a form for the selected item (ADR 0104). The textarea keeps the
+// stored value and stays the editor when the value is not a menu.
+const MENU_ITEM_LIMIT = 200;
+const isMenu = items => Array.isArray(items) && items.every(item => item && typeof item === 'object'
+  && !Array.isArray(item) && (item.children === undefined || isMenu(item.children)));
+
+function enhanceMenu(root) {
+  if (root.dataset.ready !== undefined) return;
+  root.dataset.ready = '';
+  const part = name => root.querySelector(`[data-menu-${name}]`);
+  const make = (tag, properties = {}, ...children) => {
+    const node = Object.assign(document.createElement(tag), properties);
+    node.append(...children);
+    return node;
+  };
+  const value = part('value');
+  let items;
+  try { items = JSON.parse(value.value || '[]'); } catch { return; }
+  if (!isMenu(items)) return;
+
+  const types = {};
+  let locales = [];
+  for (const script of document.querySelectorAll('[data-record-cards]')) {
+    const page = JSON.parse(script.textContent);
+    Object.assign(types, page.types);
+    for (const [id, record] of Object.entries(page.records)) referenceDetails[id] ??= record;
+    locales = page.locales ?? locales;
+  }
+  // The default language comes first; a site without languages has one nameless entry.
+  const codes = locales.length ? locales.map(({ code }) => code) : [''];
+  const maxDepth = Number(root.dataset.menuDepth);
+  const [form, tree, kind, type, url, newTab, scope, status] = ['form', 'tree', 'kind', 'type', 'url', 'new-tab', 'scope', 'status'].map(part);
+  const preview = part('preview');
+  const language = preview.querySelector('select');
+  const actions = Object.fromEntries([...root.querySelectorAll('[data-menu-action]')].map(button => [button.dataset.menuAction, button]));
+
+  const locate = (wanted, list = items, parent = null, depth = 1) => {
+    for (const [index, item] of list.entries()) {
+      if (item === wanted) return { list, index, parent, depth };
+      const found = locate(wanted, item.children ?? [], item, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+  const height = item => 1 + Math.max(0, ...(item.children ?? []).map(height));
+  const count = list => list.reduce((sum, item) => sum + 1 + count(item.children ?? []), 0);
+  const ownLabel = (label, code) => {
+    if (typeof label === 'string') return label;
+    const { fallbacks = [] } = locales.find(entry => entry.code === code) ?? {};
+    return [code, ...fallbacks].map(entry => label?.[entry]).find(Boolean);
+  };
+  const recordLabel = ({ record }) => record?.id
+    && (referenceLabels[record.id] ?? referenceDetails[record.id]?.label);
+  const labelOf = item => ownLabel(item.label, language.value || codes[0]) || recordLabel(item) || 'Untitled';
+
+  // Items the server refused, found by their path in the refused value.
+  const broken = new Set();
+  const errors = JSON.parse(root.dataset.menuErrors);
+  const markBroken = (list, path) => list.forEach((item, index) => {
+    const own = `${path}[${index}]`;
+    const below = `${own}.children`;
+    if (errors.some(error => error === own || (error.startsWith(`${own}.`) && !error.startsWith(below)))) broken.add(item);
+    markBroken(item.children ?? [], below);
+  });
+  markBroken(items, root.dataset.menuName);
+  let selected = [...broken][0] ?? items[0] ?? null;
+
+  const noteOf = item => {
+    const { record } = item;
+    const notes = [record ? types[record.type] ?? record.type : item.url ?? 'Heading'];
+    if (record && !record.id) notes.push('No record chosen');
+    else if (record && !recordLabel(item)) notes.push('Unavailable');
+    else if (record && referenceDetails[record.id]?.unpublished) notes.push('Not published');
+    if (item.locales?.only) notes.push(`Only ${item.locales.only.join(', ')}`);
+    if (item.locales?.except) notes.push(`Not ${item.locales.except.join(', ')}`);
+    if (broken.has(item)) notes.push('Needs a correction');
+    return notes.join(' · ');
+  };
+  const isHidden = ({ locales: rule }) => {
+    const code = language.value;
+    return Boolean(code && rule && (rule.only ? !rule.only.includes(code) : rule.except?.includes(code)));
+  };
+  const renderList = (list, hiddenAbove) => make('ul', { className: 'menu-tree' }, ...list.map(item => {
+    const hidden = hiddenAbove || isHidden(item);
+    const button = make('button', { type: 'button', className: 'menu-tree__item' },
+      make('span', { textContent: labelOf(item) }), make('small', { textContent: noteOf(item) }));
+    button.classList.toggle('is-hidden', hidden);
+    button.classList.toggle('is-broken', broken.has(item));
+    if (hidden) button.append(make('small', { textContent: `Hidden in ${language.value}` }));
+    if (item === selected) button.setAttribute('aria-current', 'true');
+    button.addEventListener('click', () => { select(item); focusItem(); });
+    button.addEventListener('keydown', event => {
+      const move = { ArrowUp: 'up', ArrowDown: 'down', ArrowRight: 'in', ArrowLeft: 'out' }[event.key];
+      if (!event.altKey || !move) return;
+      event.preventDefault();
+      if (item !== selected) select(item);
+      if (!actions[move].disabled) actions[move].click();
+      focusItem();
+    });
+    return make('li', {}, button, ...(item.children?.length ? [renderList(item.children, hidden)] : []));
+  }));
+  const focusItem = () => tree.querySelector('[aria-current]')?.focus();
+
+  const renderTree = () => {
+    tree.replaceChildren(items.length ? renderList(items, false)
+      : make('p', { className: 'field-note', textContent: 'This menu has no items.' }));
+    const full = count(items) >= MENU_ITEM_LIMIT;
+    actions.add.disabled = full;
+    const place = selected && locate(selected);
+    if (!place) return;
+    const below = count(selected.children ?? []);
+    actions.up.disabled = place.index === 0;
+    actions.down.disabled = place.index === place.list.length - 1;
+    actions.in.disabled = place.index === 0 || place.depth + height(selected) > maxDepth;
+    actions.out.disabled = !place.parent;
+    actions.inside.disabled = full || place.depth >= maxDepth;
+    actions.remove.textContent = below ? `Remove with ${below} below` : 'Remove';
+  };
+  const store = () => {
+    value.value = items.length ? JSON.stringify(items) : '';
+    renderTree();
+    value.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const edited = () => { broken.delete(selected); store(); };
+
+  const labels = codes.map(code => {
+    const input = make('input', { type: 'text', className: 'ui-input', maxLength: 200 });
+    part('labels').append(make('label', { className: 'field' },
+      make('span', { className: 'field-label', textContent: code ? `Label (${code})` : 'Label' }), input));
+    input.addEventListener('input', () => {
+      const texts = Object.fromEntries(labels.filter(entry => entry.input.value.trim()).map(entry => [entry.code, entry.input.value]));
+      const written = Object.keys(texts);
+      // A text for the default language alone serves every language.
+      if (!written.length) delete selected.label;
+      else selected.label = written.length === 1 && written[0] === codes[0] ? texts[codes[0]] : texts;
+      hintLabels();
+      edited();
+    });
+    return { code, input };
+  });
+  // An empty label shows what the visitor will see instead.
+  const hintLabels = () => {
+    for (const { code, input } of labels) {
+      input.placeholder = (code !== codes[0] && ownLabel(selected.label, code)) || recordLabel(selected) || '';
+    }
+  };
+  const boxes = locales.map(({ code }) => {
+    const box = make('input', { type: 'checkbox', value: code });
+    part('codes').append(make('label', { className: 'ui-choice' }, box, ` ${code}`));
+    box.addEventListener('change', () => storeLocales());
+    return box;
+  });
+  const storeLocales = () => {
+    part('codes').hidden = !scope.value;
+    if (scope.value) selected.locales = { [scope.value]: boxes.filter(box => box.checked).map(box => box.value) };
+    else delete selected.locales;
+    edited();
+  };
+
+  const showPicker = () => {
+    const input = make('input', { type: 'text', id: `${root.dataset.menuName}-record`, value: selected.record.id });
+    input.dataset.referenceValue = '';
+    const picker = make('span', { className: 'reference-picker' }, input);
+    picker.dataset.referencePicker = '';
+    picker.dataset.referenceType = type.value;
+    part('record').replaceChildren(picker);
+    enhanceReference(picker);
+    input.addEventListener('change', () => {
+      selected.record = { type: type.value, id: input.value };
+      hintLabels();
+      edited();
+    });
+  };
+  const showLink = () => {
+    const current = selected.record ? 'record' : selected.url === undefined ? 'heading' : 'url';
+    kind.value = current;
+    for (const row of root.querySelectorAll('[data-menu-for]')) row.hidden = row.dataset.menuFor !== current;
+    part('link').hidden = current === 'heading';
+    newTab.checked = selected.new_tab === true;
+    url.value = selected.url ?? '';
+    if (current === 'record') {
+      type.value = selected.record.type;
+      showPicker();
+    } else {
+      part('record').replaceChildren();
+    }
+    hintLabels();
+  };
+  const select = item => {
+    selected = item;
+    form.hidden = !item;
+    if (item) {
+      for (const { code, input } of labels) {
+        input.value = (typeof item.label === 'string' ? code === codes[0] && item.label : item.label?.[code]) || '';
+      }
+      scope.value = ['only', 'except'].find(rule => item.locales?.[rule]) ?? '';
+      part('codes').hidden = !scope.value;
+      for (const box of boxes) box.checked = Boolean(item.locales?.[scope.value]?.includes(box.value));
+      showLink();
+    }
+    renderTree();
+  };
+
+  const newItem = () => (type.options.length ? { record: { type: type.options[0].value, id: '' } } : { url: '' });
+  const run = {
+    add() { items.push(newItem()); select(items.at(-1)); kind.focus(); },
+    inside() {
+      (selected.children ??= []).push(newItem());
+      select(selected.children.at(-1));
+      kind.focus();
+    },
+    up({ list, index }) { list.splice(index - 1, 0, ...list.splice(index, 1)); },
+    down({ list, index }) { list.splice(index + 1, 0, ...list.splice(index, 1)); },
+    in({ list, index }) {
+      const [item] = list.splice(index, 1);
+      (list[index - 1].children ??= []).push(item);
+    },
+    out({ list, index, parent }) {
+      const [item] = list.splice(index, 1);
+      if (!list.length) delete parent.children;
+      const above = locate(parent);
+      above.list.splice(above.index + 1, 0, item);
+    },
+    remove({ list, index, parent }) {
+      list.splice(index, 1);
+      if (parent && !list.length) delete parent.children;
+      select(list[index] ?? list[index - 1] ?? parent);
+      (selected ? tree.querySelector('[aria-current]') : actions.add).focus();
+    },
+  };
+  for (const [name, button] of Object.entries(actions)) {
+    button.addEventListener('click', () => {
+      run[name](selected && locate(selected));
+      store();
+      if (name === 'remove') { status.textContent = 'Item removed.'; if (selected) focusItem(); return; }
+      const { list, index, depth } = locate(selected);
+      status.textContent = `${labelOf(selected)}: item ${index + 1} of ${list.length} on level ${depth}.`;
+      // A button that has just become unavailable would lose the focus.
+      if (button.disabled) focusItem();
+    });
+  }
+  kind.addEventListener('change', () => {
+    delete selected.record;
+    delete selected.url;
+    if (kind.value === 'record') selected.record = { type: type.value || type.options[0].value, id: '' };
+    else if (kind.value === 'url') selected.url = '';
+    else delete selected.new_tab;
+    showLink();
+    edited();
+  });
+  type.addEventListener('change', () => {
+    selected.record = { type: type.value, id: '' };
+    showLink();
+    edited();
+  });
+  url.addEventListener('input', () => { selected.url = url.value.trim(); edited(); });
+  newTab.addEventListener('change', () => {
+    if (newTab.checked) selected.new_tab = true;
+    else delete selected.new_tab;
+    edited();
+  });
+  scope.addEventListener('change', storeLocales);
+  language.addEventListener('change', renderTree);
+
+  for (const option of type.options) option.textContent = types[option.value] ?? option.value;
+  language.append(...locales.map(({ code }) => make('option', { value: code, textContent: code })));
+  preview.hidden = part('languages').hidden = locales.length < 2;
+  value.hidden = true;
+  part('ui').hidden = false;
+  select(selected);
+}
+document.querySelectorAll('[data-menu-editor]').forEach(enhanceMenu);
+new MutationObserver(records => {
+  for (const { addedNodes } of records) {
+    for (const node of addedNodes) {
+      if (node.nodeType === Node.ELEMENT_NODE) node.querySelectorAll('[data-menu-editor]').forEach(enhanceMenu);
+    }
+  }
+}).observe(document.body, { childList: true, subtree: true });

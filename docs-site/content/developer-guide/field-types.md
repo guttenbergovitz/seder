@@ -1,10 +1,10 @@
 +++
 title = "Field types"
-description = "Reference for all 22 field types: their options, validation rules, stored JSON shape, editor behaviour and API representation."
+description = "Reference for all 23 field types: their options, validation rules, stored JSON shape, editor behaviour and API representation."
 weight = 3
 +++
 
-Seder has 22 field types. Each one defines how a value is validated, how it is stored
+Seder has 23 field types. Each one defines how a value is validated, how it is stored
 as JSON, how the editor presents it, and what the REST, GraphQL and MCP interfaces
 return. The same validator runs everywhere, so a value that the editor accepts is a
 value the API accepts.
@@ -18,7 +18,7 @@ These options apply to most field types. The table says where each one is accept
 
 | Option | Type | Default | Accepted on | Meaning |
 | --- | --- | --- | --- | --- |
-| `type` | string | required | all | One of the 22 type names. |
+| `type` | string | required | all | One of the 23 type names. |
 | `required` | boolean | `false` | all | The field must have a value. See [Required](#required). |
 | `localized` | boolean | `false` | all | Stores a separate value per locale in `fields` localisation mode. |
 | `searchable` | boolean | `false` | `text`, `textarea`, `richtext`, `slug`, `email`, `url` | Adds the value to the full-text index. |
@@ -454,6 +454,30 @@ editor writes, such as an external identifier or a payload.
 Stored as the JSON value itself. A value that breaks the shape, size or depth rules is
 rejected. With `write: api`, saving from the editor keeps the stored value unchanged.
 
+### `menu`
+
+A navigation menu: a tree of links and headings. [Navigation menus](@/developer-guide/navigation-menus.md)
+shows a whole example, the finished tree in the API and how to render it.
+
+| Option | Default | Limit | Meaning |
+| --- | --- | --- | --- |
+| `records` | none | | Types whose records an item may link to. Without it, items hold addresses and headings only. |
+| `max_depth` | 3 | 5 | Levels of items. |
+
+Only at the top level of a record type, and never `localized`: each label carries its own
+languages. Stored as a list of items. Each item takes these keys, and unknown keys are rejected:
+
+| Key | Rule |
+| --- | --- |
+| `label` | A text of at most 200 characters, or an object with a text for each language. Required in the default language, unless the item links to a record and has no items below it. |
+| `record` | `type` and `id` of an existing record of a listed type. Not together with `url`. |
+| `url` | An `http`, `https`, `mailto` or `tel` address, a path such as `/contact`, or a fragment such as `#prices`. |
+| `new_tab` | `true` or `false`, only on a link. |
+| `locales` | `only` or `except` with a list of configured languages, never both. |
+| `children` | The items below, in the same shape. |
+
+An item with neither `record` nor `url` is a heading. A menu holds at most 200 items.
+
 ## Stored value summary
 
 | Type | JSON value | Multiple form |
@@ -474,6 +498,7 @@ rejected. With `write: api`, saving from the editor keeps the stored value uncha
 | `video` | object | |
 | `location` | object | |
 | `json` | any JSON value | |
+| `menu` | array of items | |
 
 ## Validation summary
 

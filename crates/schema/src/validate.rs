@@ -841,10 +841,31 @@ fn validate_field_definition(
             }
             None
         }
-        Field::Richtext { records, .. } => {
+        Field::Richtext { records, .. } | Field::Menu(crate::menu::MenuField { records, .. }) => {
+            if let Field::Menu(menu) = field {
+                if depth != 0 {
+                    errors.push(FieldError {
+                        path: path.to_string(),
+                        message: "a menu must be a top-level field".to_string(),
+                    });
+                }
+                if !(1..=crate::menu::MAX_MENU_DEPTH).contains(&menu.max_depth) {
+                    errors.push(FieldError {
+                        path: format!("{path}.max_depth"),
+                        message: format!(
+                            "max_depth must be between 1 and {}",
+                            crate::menu::MAX_MENU_DEPTH
+                        ),
+                    });
+                }
+            }
             for (index, name) in records.iter().enumerate() {
                 let message = if name == crate::MEDIA_TYPE {
-                    "media items are placed as images, not as records".to_string()
+                    match field {
+                        Field::Menu(_) => "a menu cannot link to media items",
+                        _ => "media items are placed as images, not as records",
+                    }
+                    .to_string()
                 } else if registry.get_type(name).is_none() {
                     format!("unknown record type '{name}'")
                 } else {
@@ -984,6 +1005,12 @@ pub fn validate_record(
     for (field_name, field_def) in &record_type.fields {
         let value = obj.get(field_name);
         validate_field(field_name, field_def, value, &mut errors);
+        if let (Field::Menu(menu), Some(value)) = (field_def, value.filter(|v| !v.is_null())) {
+            let locales = registry.locales.as_ref();
+            if let Err(error) = crate::menu::validate(value, field_name, menu, locales) {
+                errors.push(error);
+            }
+        }
     }
     validate_order("", obj, &record_type.fields, &mut errors);
 
@@ -1514,6 +1541,8 @@ pub(crate) fn validate_field(
             Field::Json(json_field) => {
                 validate_json_field_value(path, val, json_field, errors);
             }
+            // `validate_record` checks menus: their labels depend on the languages of the registry.
+            Field::Menu(_) => {}
             Field::Location { .. } => {
                 if let Err(error) = crate::location::validate(val, path) {
                     errors.push(error);

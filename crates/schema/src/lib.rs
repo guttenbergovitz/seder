@@ -12,6 +12,7 @@ pub mod fallback;
 pub mod label;
 pub mod localisation;
 pub mod location;
+pub mod menu;
 pub mod rich_text;
 pub mod search;
 pub mod seo;
@@ -1219,6 +1220,8 @@ pub enum Field {
     },
     /// Integration-managed bounded JSON payload with explicit write policy (ADR 0073).
     Json(JsonField),
+    /// Navigation menu: a tree of links and headings (ADR 0104).
+    Menu(menu::MenuField),
     /// Geographic location with coordinates, optional address/label and map link (ADR 0074).
     Location {
         /// Whether a value is required.
@@ -1514,6 +1517,7 @@ impl Field {
             Self::Image(_) => "image",
             Self::Table(_) => "table",
             Self::Json(_) => "json",
+            Self::Menu(_) => "menu",
         }
     }
 
@@ -1542,6 +1546,7 @@ impl Field {
             Self::File(asset) | Self::Image(asset) => asset.admin.as_ref(),
             Self::Table(table) => table.admin.as_ref(),
             Self::Json(json) => json.admin.as_ref(),
+            Self::Menu(menu) => menu.admin.as_ref(),
         }
     }
 
@@ -1609,6 +1614,8 @@ impl Field {
             Self::File(asset) | Self::Image(asset) => asset.localized,
             Self::Table(table) => table.localized,
             Self::Json(json) => json.localized,
+            // Every label carries its own languages.
+            Self::Menu(_) => false,
         }
     }
 
@@ -1651,6 +1658,7 @@ impl Field {
             Field::File(asset) | Field::Image(asset) => asset.required,
             Field::Table(table) => table.required,
             Field::Json(json) => json.required,
+            Field::Menu(menu) => menu.required,
         }
     }
 

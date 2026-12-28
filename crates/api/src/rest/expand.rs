@@ -65,7 +65,8 @@ pub(super) fn expand_specs_for(
                 schema::Field::Relation { .. }
                 | schema::Field::Image(_)
                 | schema::Field::File(_)
-                | schema::Field::Richtext { .. },
+                | schema::Field::Richtext { .. }
+                | schema::Field::Menu(_),
             ) => {}
             (None, _) => return Err(format!("field '{}' cannot be expanded.", spec.field)),
             (Some(nested), schema::Field::Relation { to, .. }) => {
@@ -208,6 +209,11 @@ pub(super) async fn expand_rest_records_batch(
                     collect_target_ids(&card_ids(raw_val), &mut rel_ids_d1);
                     continue;
                 }
+                schema::Field::Menu(_) => {
+                    let links = schema::menu::references(raw_val, "");
+                    rel_ids_d1.extend(links.into_iter().map(|link| link.id));
+                    continue;
+                }
                 schema::Field::Image(_) | schema::Field::File(_) => &mut media_ids_d1,
                 _ => continue,
             };
@@ -303,6 +309,19 @@ pub(super) async fn expand_rest_records_batch(
             let Some(raw_val) = record.data.get(*field_name) else {
                 continue;
             };
+            if matches!(field_def, schema::Field::Menu(_)) {
+                let find = |record_type: &str, id: &str| {
+                    let found = budget.take().then(|| resolved_rel_d1.get(id)).flatten()?;
+                    (found.record.record_type == record_type)
+                        .then(|| state.service.menu_target(&found.record))
+                };
+                let locales = state.content_registry.locales.as_ref();
+                let menu = schema::menu::resolve(raw_val, locale, locales, &find);
+                record
+                    .expanded
+                    .insert((*field_name).to_string(), Value::Array(menu));
+                continue;
+            }
             let raw_val = if matches!(field_def, schema::Field::Richtext { .. }) {
                 card_ids(raw_val)
             } else {

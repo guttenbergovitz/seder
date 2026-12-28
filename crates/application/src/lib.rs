@@ -331,6 +331,7 @@ fn prepare_fields(fields: &FieldMap, object: &mut Map<String, Value>, top_level:
             | Field::Image(_)
             | Field::Table(_)
             | Field::Json(_)
+            | Field::Menu(_)
             | Field::Location { .. } => {}
         }
     }
@@ -442,6 +443,15 @@ fn collect_relation_references(
     });
 }
 
+fn card_reference(card: schema::rich_text::RecordCard) -> RelationReference {
+    RelationReference {
+        path: card.path,
+        target_type: card.record_type,
+        target_id: card.id,
+        filter: Map::new(),
+    }
+}
+
 /// Visits every reference in `value`. Media references carry the rule of the
 /// field that holds them; relations carry `None`.
 #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
@@ -495,15 +505,12 @@ fn collect_references(
                 );
             }
             for card in schema::rich_text::record_cards(value, field_path) {
-                references(
-                    RelationReference {
-                        path: card.path,
-                        target_type: card.record_type,
-                        target_id: card.id,
-                        filter: Map::new(),
-                    },
-                    None,
-                );
+                references(card_reference(card), None);
+            }
+        }
+        Field::Menu(_) => {
+            for link in schema::menu::references(value, field_path) {
+                references(card_reference(link), None);
             }
         }
         Field::Relation { .. } | Field::File(_) | Field::Image(_) => {
