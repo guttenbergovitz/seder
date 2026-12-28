@@ -27,6 +27,7 @@ mod identity;
 mod migrations;
 mod roles;
 mod search;
+mod sources;
 #[cfg(test)]
 mod tests;
 mod webhooks_forms;
@@ -940,6 +941,7 @@ impl SqliteRepository {
                 ensure_record_column(&conn, column, &format!("{column} {declaration}"))?;
             }
             conn.execute_batch(schedule::INDEXES)?;
+            conn.execute_batch(sources::TABLES)?;
             // Records published before these columns existed take the time their
             // published revision was saved; the exact publication time is unknown.
             conn.execute(

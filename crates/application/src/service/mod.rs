@@ -15,6 +15,8 @@ pub use drafts::{extract_slug_claims, is_portable_record_id};
 pub use review::ReviewDecision;
 mod search;
 pub use search::{expected_search_entries_for_record, reindex_migrated_record};
+mod sources;
+pub use sources::{SourceReport, WithdrawnItem};
 mod trash;
 mod verify;
 pub use verify::{

@@ -1259,9 +1259,10 @@ impl crate::ContentRepository for SqliteRepository {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
+            // Left to itself, SQLite picks the primary key and reads every slug of the type.
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT c.record_id
-                 FROM slug_claims c
+                 FROM slug_claims c INDEXED BY idx_slug_claims_lookup
                  JOIN records r ON r.id = c.record_id
                  WHERE c.record_type = ?1
                    AND c.field = ?2

@@ -96,7 +96,7 @@ retrying. See [ADR 0065](../adr/0065-singleton-records.md).
 The API composes the YAML files before parsing them into `schema::Registry`.
 Unknown fields are
 rejected by `deny_unknown_fields` on registry, record type and field enums.
-Top-level `collections`, `singletons`, `taxonomies` and `components` maps
+Top-level `collections`, `singletons`, `taxonomies`, `components` and `sources` maps
 default to empty.
 Their keys and field order are retained in `IndexMap` values.
 
@@ -160,6 +160,25 @@ record ID.
 Collection, singleton and taxonomy entries currently use the same
 `RecordType`. Component entries use the same structure and require a key
 that is unique across all four maps.
+
+## External sources
+
+`sources` declares other systems whose items are copied into collections
+([ADR 0102](../adr/0102-external-sources.md)). It is a map from a source name to:
+
+| Key | Meaning |
+|---|---|
+| `type` | Collection that receives the items; required. One source per collection. |
+| `url` | Address of the list; required. |
+| `every` | Period such as `10m`, `24h` or `7d`; required. |
+| `map` | Seder field to path in an item; required, and must include `id`. |
+| `items`, `next` | Paths of the list and of the next page's address in a response. |
+| `auth` | `bearer`, `header`, `query` or `basic`, with `${NAME}` credentials only. |
+| `notify` | Email addresses told about withdrawals and failures. |
+| `mode` | `sync`, the default and only mode. |
+
+Mapped fields are read-only for every role. `examples/external-source/` holds a
+working file.
 
 ## Vocabularies
 

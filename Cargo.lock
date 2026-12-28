@@ -156,6 +156,7 @@ name = "application"
 version = "0.60.1"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "getrandom 0.3.4",
  "image",
  "imagesize",

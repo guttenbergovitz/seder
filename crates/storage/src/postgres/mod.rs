@@ -30,6 +30,7 @@ mod identity;
 mod migrations;
 mod roles;
 mod search;
+mod sources;
 #[cfg(test)]
 mod tests;
 mod tls;
@@ -1326,6 +1327,7 @@ impl PostgresRepository {
             }
         }
         client.batch_execute(schedule::INDEXES).await?;
+        client.batch_execute(sources::TABLES).await?;
         // Records published before these columns existed take the time their
         // published revision was saved; the exact publication time is unknown.
         client

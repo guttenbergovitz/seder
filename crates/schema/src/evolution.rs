@@ -42,6 +42,7 @@ pub struct Change {
 pub fn normalised(registry: &Registry) -> Result<String, serde_json::Error> {
     let mut stored = registry.clone();
     stored.webhooks.clear();
+    stored.sources.clear();
     stored.forms.clear();
     for types in [
         &mut stored.collections,

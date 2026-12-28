@@ -7,9 +7,10 @@ use crate::{
     ImportBundleRecord, MigrationRewrite, PasswordReset, Publication, PublishRecordCommand,
     PublishedManifestSnapshot, PublishedSelect, Record, RecordRevision, RecordTranslation,
     ReferenceInspector, RelationReference, ReviewState, RevisionRow, Role, RoleDefinition,
-    RolePermission, ScheduleChange, SearchHit, SearchScope, Session, SlugClaim, StorageResult,
-    StoreVerificationSnapshot, StoredSearchEntry, StoredSlugClaim, TotpRecord, TrashedRecord,
-    UpdateRecord, UpdateRecordCommand, User, WebhookDelivery,
+    RolePermission, ScheduleChange, SearchHit, SearchScope, Session, SlugClaim, SourceItem,
+    SourceRun, SourceUpdateCommand, StorageResult, StoreVerificationSnapshot, StoredSearchEntry,
+    StoredSlugClaim, TotpRecord, TrashedRecord, UpdateRecord, UpdateRecordCommand, User,
+    WebhookDelivery,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -945,6 +946,41 @@ pub trait MigrationAndMetaRepository: Send + Sync {
     async fn verify_store_snapshot(&self) -> StorageResult<StoreVerificationSnapshot>;
 }
 
+/// Items and runs of external sources (ADR 0102).
+#[async_trait]
+pub trait SourceRepository: Send + Sync {
+    /// Every item ever received from `source`, including missing ones.
+    async fn source_items(&self, source: &str) -> StorageResult<Vec<SourceItem>>;
+    /// Items that are missing from `source`, latest first.
+    async fn missing_source_items(&self, source: &str) -> StorageResult<Vec<SourceItem>>;
+    /// Dismisses the notice about one record. Returns `false` when there is none.
+    async fn acknowledge_source_item(&self, source: &str, record_id: &str) -> StorageResult<bool>;
+    /// Inserts or replaces the entry for `item.external_id`.
+    async fn save_source_item(&self, source: &str, item: &SourceItem) -> StorageResult<()>;
+    /// Takes or extends the right to run `source` until `lease_until`. Returns `false` while
+    /// another owner holds it, so two servers never run one source at once.
+    async fn claim_source_run(
+        &self,
+        source: &str,
+        owner: &str,
+        now: i64,
+        lease_until: i64,
+    ) -> StorageResult<bool>;
+    /// Stores the outcome and releases the lease. Returns `false` when `owner` lost it.
+    async fn finish_source_run(
+        &self,
+        source: &str,
+        owner: &str,
+        finished_at: i64,
+        report: &str,
+    ) -> StorageResult<bool>;
+    /// The latest run of `source`.
+    async fn source_run(&self, source: &str) -> StorageResult<Option<SourceRun>>;
+    /// Writes the live version and the draft of one record in one transaction. Fails with
+    /// [`crate::StorageError::RevisionConflict`] if the record changed since it was read.
+    async fn apply_source_update(&self, command: SourceUpdateCommand<'_>) -> StorageResult<()>;
+}
+
 /// Composite storage repository combining every domain contract.
 ///
 /// Backends implement the six focused domain traits ([`ContentRepository`],
@@ -958,6 +994,7 @@ pub trait Repository:
     + SearchRepository
     + WebhookAndFormRepository
     + MigrationAndMetaRepository
+    + SourceRepository
     + Send
     + Sync
 {
@@ -970,6 +1007,7 @@ impl<T> Repository for T where
         + SearchRepository
         + WebhookAndFormRepository
         + MigrationAndMetaRepository
+        + SourceRepository
         + Send
         + Sync
 {

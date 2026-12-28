@@ -3557,6 +3557,9 @@ fn every_admin_route_is_declared_with_a_policy_decision() {
         "GET /records/{id}/edit",
         "GET /forms/{form_key}",
         "GET /forms/{form_key}/export.csv",
+        "GET /settings/sources",
+        "POST /settings/sources/{name}/sync",
+        "POST /settings/sources/{name}/dismiss/{id}",
         "GET /settings/webhooks",
         "GET /settings/users",
         "GET /settings/roles",
@@ -6198,4 +6201,150 @@ forms:
     )
     .unwrap();
     assert!(public_html.contains("Story 000"));
+}
+
+/// A withdrawal is announced to everybody who reads the collection, and the page of the
+/// withdrawn record says where it is used. Running a source is for administrators.
+#[tokio::test]
+async fn withdrawn_source_items_are_announced_and_dismissed() {
+    let registry = Arc::new(
+        Registry::from_yaml(
+            "collections:\n  ships:\n    name: Ships\n    singular_name: Ship\n    fields:\n      title: { type: text }\n  articles:\n    name: Articles\n    singular_name: Article\n    fields:\n      title: { type: text }\n      ship: { type: relation, to: ships }\nsources:\n  fleet:\n    type: ships\n    url: http://127.0.0.1:9/ships\n    every: 1h\n    map: { id: id, title: name }\n",
+        )
+        .unwrap(),
+    );
+    let repo: Arc<dyn Repository> =
+        Arc::from(storage::create_repository(":memory:").await.unwrap());
+    let mut cookies = Vec::new();
+    for (id, role) in [
+        ("u-admin", Role::Admin),
+        ("u-editor", Role::Editor),
+        ("u-viewer", Role::Viewer),
+    ] {
+        repo.create_user(&storage::User {
+            email: None,
+            id: id.to_string(),
+            username: id.to_string(),
+            password_hash: "hash".to_string(),
+            role,
+            active: true,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+        })
+        .await
+        .unwrap();
+        cookies.push(
+            auth::create_browser_session(repo.as_ref(), id)
+                .await
+                .unwrap(),
+        );
+    }
+    let service = Arc::new(application::ContentService::new(
+        Arc::clone(&registry),
+        Arc::clone(&repo),
+    ));
+    let ship = service
+        .create_draft("ships", serde_json::json!({"title": "<b>Falcon"}))
+        .await
+        .unwrap();
+    let article = service
+        .create_draft(
+            "articles",
+            serde_json::json!({"title": "Kessel run", "ship": ship.id}),
+        )
+        .await
+        .unwrap();
+    repo.save_source_item(
+        "fleet",
+        &storage::SourceItem {
+            external_id: "10".into(),
+            record_id: ship.id.clone(),
+            missing_since: Some(5),
+            withdrawn_revision: Some(1),
+            acknowledged: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.claim_source_run("fleet", "test", 1, 2).await.unwrap();
+    let report =
+        serde_json::json!({"held": 7, "held_labels": ["<i>Wing"], "error": null}).to_string();
+    repo.finish_source_run("fleet", "test", 2, &report)
+        .await
+        .unwrap();
+    let graphql_schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .data(Arc::clone(&registry))
+        .data(Arc::clone(&service))
+        .finish();
+    let state = AppState::new(
+        service,
+        registry,
+        graphql_schema,
+        None,
+        None,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/default/templates/record.html"),
+        false,
+    );
+    let router = auth_router(state, false);
+    let send = |user: usize, method: &'static str, path: String| {
+        let router = router.clone();
+        let (cookie, csrf) = cookies[user].clone();
+        async move {
+            let request = HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header(header::COOKIE, format!("seder_session={cookie}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf_token={csrf}")))
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let (admin, editor, viewer) = (0, 1, 2);
+    let dashboard = || String::from("/admin/dashboard");
+    let dismiss = || format!("/admin/settings/sources/fleet/dismiss/{}", ship.id);
+    let sources = || String::from("/admin/settings/sources");
+
+    let (_, page) = send(viewer, "GET", dashboard()).await;
+    assert!(page.contains("No longer in fleet") && page.contains("&lt;b&gt;Falcon"));
+    assert!(!page.contains("/dismiss/"), "a viewer cannot dismiss");
+    assert!(
+        !page.contains("7 items disappeared"),
+        "only administrators confirm"
+    );
+    let (_, page) = send(admin, "GET", dashboard()).await;
+    assert!(page.contains("7 items disappeared"));
+
+    let (_, page) = send(editor, "GET", format!("/admin/records/{}/edit", ship.id)).await;
+    assert!(page.contains("Used in") && page.contains("Kessel run"));
+    assert!(page.contains("The source fleet fills this record"));
+
+    let path = format!("/admin/records/{}/edit", article.id);
+    let (_, page) = send(editor, "GET", path).await;
+    assert!(page.contains("Withdrawn: \\u003cb>Falcon"));
+
+    let (status, page) = send(admin, "GET", sources()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Withdraw them") && page.contains("&lt;i&gt;Wing"));
+    for (method, path) in [
+        ("GET", sources()),
+        ("POST", format!("{}/fleet/sync", sources())),
+    ] {
+        assert_eq!(send(editor, method, path).await.0, StatusCode::FORBIDDEN);
+    }
+
+    assert_eq!(
+        send(viewer, "POST", dismiss()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(editor, "POST", dismiss()).await.0,
+        StatusCode::SEE_OTHER
+    );
+    let (_, page) = send(viewer, "GET", dashboard()).await;
+    assert!(!page.contains("No longer in fleet"));
 }

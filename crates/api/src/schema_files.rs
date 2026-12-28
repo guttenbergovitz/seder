@@ -188,7 +188,7 @@ fn visit(
         }
         if !matches!(
             section_name,
-            "collections" | "singletons" | "taxonomies" | "components" | "forms"
+            "collections" | "singletons" | "taxonomies" | "components" | "forms" | "sources"
         ) {
             return Err(format!("{}: unknown section '{section_name}'", path.display()).into());
         }

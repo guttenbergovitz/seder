@@ -19,13 +19,16 @@ pub use auth::{
     AccessScope, Action, ApiToken, AuthError, FieldAccess, PasswordReset, Role, RoleDefinition,
     RolePermission, Session, TotpRecord, User,
 };
-pub use commands::{CreateRecordCommand, PublishRecordCommand, UpdateRecordCommand};
+pub use commands::{
+    CreateRecordCommand, PublishRecordCommand, SourceItem, SourceRun, SourceUpdateCommand,
+    SourceVersion, UpdateRecordCommand,
+};
 pub use error::{StorageError, StorageResult};
 pub use hierarchy::{HierarchyCycle, HierarchyParent};
 pub use schedule::{DuePublication, Schedule, ScheduleChange};
 pub use traits::{
     ContentRepository, IdentityRepository, MigrationAndMetaRepository, Repository, RoleRepository,
-    SearchRepository, WebhookAndFormRepository,
+    SearchRepository, SourceRepository, WebhookAndFormRepository,
 };
 
 /// Re-exports every repository domain trait for convenient method resolution on concrete
@@ -33,7 +36,7 @@ pub use traits::{
 pub mod prelude {
     pub use crate::traits::{
         ContentRepository, IdentityRepository, MigrationAndMetaRepository, Repository,
-        RoleRepository, SearchRepository, WebhookAndFormRepository,
+        RoleRepository, SearchRepository, SourceRepository, WebhookAndFormRepository,
     };
 }
 

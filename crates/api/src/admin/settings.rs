@@ -82,6 +82,12 @@ impl Runtime {
         }
     }
 
+    pub async fn run_sources(&self) {
+        // Cloned so that a long run does not hold up a schema change.
+        let service = Arc::clone(&self.active.read().await.service);
+        service.run_due_sources().await;
+    }
+
     pub async fn run_schedule(&self, now: i64) -> Result<(), BoxError> {
         self.active
             .read()

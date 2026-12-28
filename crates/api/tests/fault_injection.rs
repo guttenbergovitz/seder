@@ -27,8 +27,9 @@ use storage::{
     PublishRecordCommand, PublishedManifestSnapshot, PublishedSelect, Record, RecordRevision,
     RecordTranslation, ReferenceInspector, RelationReference, ReviewState, RevisionRow, Role,
     RoleDefinition, RolePermission, ScheduleChange, SearchHit, SearchScope, Session, SlugClaim,
-    StorageError, StorageResult, StoredSearchEntry, StoredSlugClaim, TotpRecord, TrashedRecord,
-    UpdateRecordCommand, User, WebhookDelivery, IDEMPOTENCY_IN_PROGRESS_TTL_SECS,
+    SourceItem, SourceRepository, SourceRun, SourceUpdateCommand, StorageError, StorageResult,
+    StoredSearchEntry, StoredSlugClaim, TotpRecord, TrashedRecord, UpdateRecordCommand, User,
+    WebhookDelivery, IDEMPOTENCY_IN_PROGRESS_TTL_SECS,
 };
 
 type Res<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -954,6 +955,50 @@ impl WebhookAndFormRepository for FaultyRepository {
         self.inner
             .purge_expired_idempotency_keys(created_before_unix)
             .await
+    }
+}
+
+#[async_trait]
+impl SourceRepository for FaultyRepository {
+    async fn source_items(&self, source: &str) -> StorageResult<Vec<SourceItem>> {
+        self.inner.source_items(source).await
+    }
+    async fn missing_source_items(&self, source: &str) -> StorageResult<Vec<SourceItem>> {
+        self.inner.missing_source_items(source).await
+    }
+    async fn acknowledge_source_item(&self, source: &str, record_id: &str) -> StorageResult<bool> {
+        self.inner.acknowledge_source_item(source, record_id).await
+    }
+    async fn save_source_item(&self, source: &str, item: &SourceItem) -> StorageResult<()> {
+        self.inner.save_source_item(source, item).await
+    }
+    async fn claim_source_run(
+        &self,
+        source: &str,
+        owner: &str,
+        now: i64,
+        lease_until: i64,
+    ) -> StorageResult<bool> {
+        self.inner
+            .claim_source_run(source, owner, now, lease_until)
+            .await
+    }
+    async fn finish_source_run(
+        &self,
+        source: &str,
+        owner: &str,
+        finished_at: i64,
+        report: &str,
+    ) -> StorageResult<bool> {
+        self.inner
+            .finish_source_run(source, owner, finished_at, report)
+            .await
+    }
+    async fn source_run(&self, source: &str) -> StorageResult<Option<SourceRun>> {
+        self.inner.source_run(source).await
+    }
+    async fn apply_source_update(&self, command: SourceUpdateCommand<'_>) -> StorageResult<()> {
+        self.inner.apply_source_update(command).await
     }
 }
 

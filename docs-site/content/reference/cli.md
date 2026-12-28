@@ -258,6 +258,19 @@ exits with an error that lists every row it could not write.
 The server also rebuilds the index at every start. It does so in the background: requests are
 answered meanwhile, and search uses what the index holds until the rebuild ends.
 
+## `seder source`
+
+```sh
+seder source preview swapi-starships
+seder source sync swapi-starships
+```
+
+| Command and option | Meaning |
+| --- | --- |
+| `preview <name>` | Read the first page of an [external source](@/developer-guide/external-sources.md), list the paths it offers and show the mapped result. Stores nothing. |
+| `sync <name>` | Run the source now and print what changed. Exits with an error if the run fails, or if too many items disappeared at once. |
+| `sync <name> --confirm-withdrawals` | Withdraw the missing items however many they are. |
+
 ## `seder reset-admin`
 
 ```sh

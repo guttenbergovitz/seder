@@ -995,6 +995,12 @@ mod slug_claims_tests {
     use super::*;
 
     #[tokio::test]
+    async fn source_runs_and_updates() {
+        let repo = SqliteRepository::connect(":memory:").await.unwrap();
+        crate::parity_tests::verify_source_runs_and_updates(&repo).await;
+    }
+
+    #[tokio::test]
     async fn slug_claims_refuse_clashes_and_release_on_trash() {
         let repo = SqliteRepository::connect(":memory:").await.unwrap();
         crate::parity_tests::verify_slug_claims(&repo).await;

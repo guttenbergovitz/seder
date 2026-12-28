@@ -15,6 +15,7 @@ pub mod location;
 pub mod rich_text;
 pub mod search;
 pub mod seo;
+pub mod source;
 pub mod validate;
 pub mod value;
 pub mod video;
@@ -44,6 +45,9 @@ pub struct Registry {
     /// Outbound content lifecycle webhooks (ADR 0018).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub webhooks: Vec<WebhookDefinition>,
+    /// External systems whose items become records (ADR 0102).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub sources: IndexMap<String, source::SourceDefinition>,
 }
 
 /// Content lifecycle events that can trigger outbound webhooks (ADR 0018).

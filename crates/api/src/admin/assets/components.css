@@ -538,6 +538,9 @@
   font-size: 14px;
 }
 .ui-notice p { margin: 0; }
+.nav-pane__icon-btn[hidden],
+.reference-inline-action[hidden] { display: none; }
+[data-editor-notice] + .ui-notice { margin-bottom: var(--space-large); }
 
 .ui-stat-grid {
   display: grid;

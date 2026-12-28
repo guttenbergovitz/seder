@@ -1,5 +1,11 @@
 const root = document.documentElement;
 
+// Only a source creates records in its collection (ADR 0102).
+function isFilledBySource(type) {
+  const types = document.querySelector('[data-source-types]')?.dataset.sourceTypes ?? '';
+  return types.split(' ').includes(type);
+}
+
 // The folder a picker's filter restricts it to, if any (ADR 0086 follow-up).
 function folderOf(filterJson) {
   try {
@@ -146,7 +152,10 @@ async function openRecordLayer(link, { expand = true } = {}) {
   layerTitle.textContent = title;
   if (paneRestoreLabel) paneRestoreLabel.textContent = title;
   if (layerCount) layerCount.textContent = '';
-  if (layerNewLink) layerNewLink.href = `/admin/${encodeURIComponent(type)}/new`;
+  if (layerNewLink) {
+    layerNewLink.href = `/admin/${encodeURIComponent(type)}/new`;
+    layerNewLink.hidden = isFilledBySource(type);
+  }
   if (layerAllLink) layerAllLink.href = `/admin/${encodeURIComponent(type)}`;
   if (switchedType && layerSearch) layerSearch.value = '';
   const collapsed = expand ? false : isRecordPaneCollapsed();
@@ -585,6 +594,7 @@ function enhanceReference(picker) {
     createButton.type = 'button';
     createButton.className = 'button button-secondary button-small reference-inline-action';
     createButton.textContent = 'New';
+    createButton.hidden = isFilledBySource(picker.dataset.referenceType);
     createButton.setAttribute('aria-haspopup', 'dialog');
     editButton.type = 'button';
     editButton.className = 'button button-secondary button-small reference-inline-action';

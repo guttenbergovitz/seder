@@ -103,8 +103,15 @@ pub fn admin_page(
     content: &str,
     csrf_token: &str,
 ) -> String {
+    // The scripts offer no "New" for collections that only a source fills.
+    let source_types: Vec<&str> = registry
+        .sources
+        .values()
+        .map(|source| source.record_type.as_str())
+        .collect();
     let mut body = format!(
-        "<div class='admin-shell'><aside class='admin-sidebar'><div class='sidebar-header'><a class='brand' href='/admin/dashboard' data-tooltip='Seder · Overview'><span class='brand-mark'><svg viewBox='0 0 128 128' fill='currentColor' aria-hidden='true'><path fill-rule='evenodd' d='M19 18Q29 31 49 31H85C99 31 106 48 106 64C106 93 88 111 64 111C27 111 11 69 36 48C22 46 25 35 19 18ZM60 47H53C43 47 36 55 36 65C36 81 49 93 66 93C83 93 93 82 93 67C93 55 85 47 73 47V69L66.5 62.5 60 69Z'/></svg></span><span class='brand-text'><strong>Seder</strong><small>A little order.</small></span></a><button type='button' class='nav-pane__icon-btn sidebar-collapse-btn' data-sidebar-collapse aria-expanded='true' aria-label='Collapse sidebar' data-tooltip='Collapse sidebar'>{}</button></div><details class='admin-navigation' open><summary class='admin-navigation-toggle'>Menu</summary><nav aria-label='Administration'><p class='nav-label'>Workspace</p>",
+        "<div class='admin-shell' data-source-types='{}'><aside class='admin-sidebar'><div class='sidebar-header'><a class='brand' href='/admin/dashboard' data-tooltip='Seder · Overview'><span class='brand-mark'><svg viewBox='0 0 128 128' fill='currentColor' aria-hidden='true'><path fill-rule='evenodd' d='M19 18Q29 31 49 31H85C99 31 106 48 106 64C106 93 88 111 64 111C27 111 11 69 36 48C22 46 25 35 19 18ZM60 47H53C43 47 36 55 36 65C36 81 49 93 66 93C83 93 93 82 93 67C93 55 85 47 73 47V69L66.5 62.5 60 69Z'/></svg></span><span class='brand-text'><strong>Seder</strong><small>A little order.</small></span></a><button type='button' class='nav-pane__icon-btn sidebar-collapse-btn' data-sidebar-collapse aria-expanded='true' aria-label='Collapse sidebar' data-tooltip='Collapse sidebar'>{}</button></div><details class='admin-navigation' open><summary class='admin-navigation-toggle'>Menu</summary><nav aria-label='Administration'><p class='nav-label'>Workspace</p>",
+        escape_html(&source_types.join(" ")),
         icon(Icon::ArrowLeft),
     );
     let _ = write!(body, "<a class='nav-link{}' href='/admin/dashboard' data-tooltip='Overview'>{}<span>Overview</span></a>",
@@ -214,6 +221,7 @@ pub fn admin_page(
         || active == Some("/settings/roles")
         || active == Some("/settings/audit")
         || active == Some("/settings/webhooks")
+        || active == Some("/settings/sources")
         || active == Some("/settings/trash")
         || active == Some("/settings/mcp")
         || active == Some("/settings/ai")
@@ -279,6 +287,17 @@ pub fn admin_page(
         icon(Icon::Eye),
         icon(Icon::ChevronRight),
     );
+    if !registry.sources.is_empty() {
+        let (class, current) = if active == Some("/settings/sources") {
+            (" active", " aria-current='page'")
+        } else {
+            ("", "")
+        };
+        let _ = write!(body, "<a class='nav-link{class}' href='/admin/settings/sources' data-tooltip='External sources'{current}>{}<span>External sources</span>{}</a>",
+            icon(Icon::Inbox),
+            icon(Icon::ChevronRight),
+        );
+    }
     let _ = write!(body, "<a class='nav-link{}' href='/admin/settings/trash' data-tooltip='Trash'{}>{}<span>Trash</span>{}</a>",
         if active == Some("/settings/trash") {
             " active"
