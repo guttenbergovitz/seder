@@ -6,6 +6,23 @@ to the product contract.
 
 ## [Unreleased]
 
+### Added
+- **API tokens with an expiry date and narrower rights (`seder-955`, ADR 0106):** a new personal API
+  token can be limited to a role and can expire after 30 or 90 days, after a year, or on a chosen
+  date. The form suggests *Viewer* and 90 days. A token never exceeds its owner. The owner sees a
+  notice on the start page two weeks before a token expires. Administrators see and revoke the
+  tokens of every account under *Users & access*. Creating and revoking a token is recorded in the
+  audit log. Existing tokens keep all rights and do not expire. After a downgrade, an earlier
+  release refuses tokens with a limit or an expiry.
+
+### Changed
+- A custom role cannot be deleted while an active API token is limited to it.
+- `REVOKED_TOKEN_RETENTION_DAYS` also removes tokens that expired that long ago.
+
+### Fixed
+- **Custom roles in GraphQL and MCP:** `publicationSchedule` refused every custom role, and the MCP tool
+  list left out the write tools for them, although their rules allowed the action.
+
 ## [0.65.0] - 2026-12-29
 
 ### Added

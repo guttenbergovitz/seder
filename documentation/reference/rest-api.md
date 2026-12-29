@@ -9,14 +9,16 @@ visibility as GraphQL and the admin ([ADR 0057](../adr/0057-headless-content-del
 
 Public read endpoints serve published snapshots without authentication.
 Authenticated draft reads (`?draft=true`) and all write endpoints require a
-persisted user API bearer token created under `/admin/settings/users`
+persisted user API bearer token created under `/admin/account`
 ([ADR 0066](../adr/0066-persistent-admin-identities.md)):
 
 ```http
 Authorization: Bearer seder_<token>
 ```
 
-The legacy `GRAPHQL_ADMIN_TOKEN` is not accepted on `/api/v1`. Roles follow
+A token may be limited to a role and may expire
+([ADR 0106](../adr/0106-limited-api-tokens.md)). The legacy
+`GRAPHQL_ADMIN_TOKEN` is not accepted on `/api/v1`. Roles follow
 [ADR 0017](../adr/0017-authentication.md):
 
 | Role | Permitted actions |

@@ -22,11 +22,14 @@ Examples use `http://127.0.0.1:3000`. Replace it with your own origin.
 Create a personal API token under **My account** (`/admin/account`). Tokens have the
 form `seder_` followed by 64 hexadecimal characters. Seder shows the token once. It
 stores a SHA-256 hash of it and cannot show it again. Revoke a token there at any
-time. A revoked token stops working on the next request.
+time. A revoked or expired token stops working on the next request.
 
-A token acts as its owner. Its role decides what it can do, and field and ownership
-rules apply in full. A request with an invalid or revoked token returns `401`. A
-request that the role does not allow returns `403`.
+A token acts as its owner, and can be limited to a role. It may then do only what both
+the owner and that role may do. Field and ownership rules apply in full. A request with
+an invalid, revoked or expired token returns `401`. A request that is not allowed
+returns `403`, and the message names the role of a limited token:
+`Token role 'viewer' does not permit this action on 'articles'.` See
+[Personal API tokens](@/user-guide/accounts-and-roles.md#personal-api-tokens).
 
 ## Content types and addressing
 
@@ -485,7 +488,8 @@ A preview token lets your frontend show a draft without holding an API token.
    curl "http://127.0.0.1:3000/api/v1/preview/<token>"
    ```
 
-The redemption returns the draft with `Cache-Control: private, no-store`. A tampered or
+The redemption returns the draft with `Cache-Control: private, no-store`, and only the
+fields that the API token of step 1 may read. A tampered or
 expired token returns `401`. Tokens are signed with `PREVIEW_SECRET`. Set it explicitly
 when you run more than one instance.
 

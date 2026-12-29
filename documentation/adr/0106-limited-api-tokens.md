@@ -1,6 +1,6 @@
 # ADR 0106: API tokens with an expiry date and narrower rights
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
 - **Amends:** [ADR 0066](0066-persistent-admin-identities.md),
   [ADR 0078](0078-custom-roles-and-field-permissions.md)
@@ -103,6 +103,7 @@ do not find. They refuse such a token instead of widening it.
 ## Not included
 
 - Reminders by e-mail before a token expires.
+- Who used which token for a change. The audit log names the owner.
 - The time of last use. It would need a write for requests that only read.
 - A maximum lifetime enforced for the whole instance.
 - Limits by IP address.

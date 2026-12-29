@@ -107,6 +107,17 @@ seder verify
   updates `slug_claims` atomically in the migration transaction, and refreshes the live
   search index so `seder verify` passes right away.
 
+## Upgrading to 0.66.0
+
+Minor release. No action is needed. The first start adds two columns to the table `api_tokens`.
+
+- **API tokens:** existing tokens keep working with all rights of their owner and without an expiry.
+  Replace them when it suits you: create a token with only the rights the program needs, switch the
+  program over, then revoke the old one. **Settings → Users & access** shows which tokens exist. See
+  [Personal API tokens](@/user-guide/accounts-and-roles.md#personal-api-tokens).
+- **Going back:** an earlier release starts on the same database. It refuses tokens that have a limit
+  or an expiry, because it could not enforce them. They work again after the next upgrade.
+
 ## Upgrading to 0.65.0
 
 Minor release. No action is needed. The first start adds one table, `former_slugs`, to the database.

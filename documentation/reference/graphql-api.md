@@ -203,7 +203,7 @@ remain Unix-second strings for now.
 
 ## Publication schedule
 
-`publicationSchedule(id)` requires the write bearer token and returns the
+`publicationSchedule(id)` requires a token that may publish the record and returns the
 pending `publishAt` and `unpublishAt` times in RFC 3339 UTC, the scheduled
 `revision`, the current `draftRevision` and `version`, and any `error` from a failed
 scheduled publication. Pass `draftRevision` and `version` back when changing the schedule.
@@ -229,9 +229,9 @@ uploaded values.
 
 ## Content mutations
 
-GraphQL create, update, delete and publish mutations require the configured
-GRAPHQL_ADMIN_TOKEN as a Bearer token. If the setting is absent or empty, all
-content mutations are disabled. The API does not issue tokens in this slice.
+GraphQL create, update, delete and publish mutations require a personal API
+token whose rights allow the action ([authentication](api-authentication.md)).
+The legacy GRAPHQL_ADMIN_TOKEN is still accepted when it is configured.
 
 Create and update retain their previous immediate-publication behaviour by
 default. Pass publish: false to save a draft. Publishing moves the public

@@ -36,10 +36,11 @@ Content-Type: application/json
 
 Create the token under **My account**, as described in [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
 The token acts as its owner, so the owner's role and field rules apply to everything the
-agent reads and writes. A request without a token returns JSON-RPC error `-32001` with
+agent reads and writes, and the role that the token is limited to applies as well. A request without a token returns JSON-RPC error `-32001` with
 the message `Authorization: Bearer <personal-api-token> is required.`
 
-Give an agent its own account with the least role it needs. A `viewer` token can read the
+Limit the token of an agent to the least role it needs. Give the agent its own account if the
+audit log should tell its changes from yours. A `viewer` token can read the
 schema and drafts. An `editor` token can create drafts, and cannot publish.
 
 ## Session
@@ -111,8 +112,8 @@ MCP server is in read-only mode. Enable Draft authoring in Settings -> Agent acc
 ## Recommended setup
 
 1. Keep `read_only` until the agent's behaviour is understood.
-2. Create a dedicated token for the agent with the `editor` role on the types it needs,
-   and not `admin`.
+2. Create a dedicated token for the agent, limited to *Editor* or to a custom role for the types
+   it needs, with an expiry date.
 3. Switch to `draft_write` only for the duration of a job, then switch back.
 4. Review the audit log for agent writes. See [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
 

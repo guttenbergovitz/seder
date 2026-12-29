@@ -40,8 +40,8 @@ presence of `errors` are stable.
 | `204 No Content` | A delete, or a translation removal, succeeded. |
 | `304 Not Modified` | `If-None-Match` matched the current ETag. |
 | `400 Bad Request` | The query is invalid: a malformed predicate, an unknown sort field or operator. Title: `Invalid query`. |
-| `401 Unauthorized` | A token is required and is missing, invalid or revoked. Detail: `A valid user API bearer token is required.` |
-| `403 Forbidden` | The token is valid, but its role does not allow the action on this type or record. |
+| `401 Unauthorized` | A token is required and is missing, invalid, revoked or expired. Detail: `A valid user API bearer token is required.`, or `The supplied bearer token has expired.` |
+| `403 Forbidden` | The token is valid, but its owner's role, or the role the token is limited to, does not allow the action on this type or record. |
 | `404 Not Found` | The type, record, slug, form or revision does not exist. Also returned for an unpublished record when the caller cannot read drafts. |
 | `409 Conflict` | The supplied revision does not match the current one (title: `Revision conflict`). Also returned when a record cannot be trashed because another live record still references it. |
 | `422 Unprocessable Entity` | Validation failed. Title: `Validation failed`, with `errors`. |

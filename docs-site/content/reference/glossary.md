@@ -87,7 +87,7 @@ See [Localisation architecture](@/developer-guide/localisation-architecture.md).
 `viewer`, and custom roles. See [Accounts, roles and permissions](@/user-guide/accounts-and-roles.md).
 
 **Personal API token.** A credential created by a user, shown once, and stored as a digest.
-It acts as its owner. The form is `seder_` followed by 64 hexadecimal characters.
+It acts as its owner, can be limited to a role, and can expire. The form is `seder_` followed by 64 hexadecimal characters.
 
 **Session.** A signed-in admin browser, identified by the `seder_session` cookie. Revocable.
 

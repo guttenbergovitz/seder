@@ -66,13 +66,18 @@ default and can never grant the `admin` role. See [Single sign-on](@/developer-g
 
 - A token has the form `seder_` followed by 64 hexadecimal characters.
 - Seder shows it once. It stores only a SHA-256 digest.
-- A revoked token stops working on the next request.
+- A revoked or expired token stops working on the next request.
 - Deactivating a user, or resetting their password, revokes their tokens. Reactivating the user
   does not restore them: create new tokens.
-- A token acts as its owner, so its role limits what it can do. A token does not bypass
-  field or record rules.
+- A token acts as its owner and never exceeds the owner's role, field rules or record rules. It can be
+  limited further to one role, and it can have an expiry date.
+- The limit also applies to what a token creates: a preview link shows only what the token may read.
+- Reading the audit log needs an administrator's token without a limit.
+- Creating and revoking a token is recorded in the audit log.
 
-Keep tokens out of source control and out of logs. Give each integration its own token.
+Keep tokens out of source control and out of logs. Give each integration its own token,
+with the least rights it needs and an expiry. See
+[Personal API tokens](@/user-guide/accounts-and-roles.md#personal-api-tokens).
 
 ## Previews
 
