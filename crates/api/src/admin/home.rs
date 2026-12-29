@@ -364,6 +364,7 @@ pub(super) async fn dashboard(
     }
 
     content.push_str("<div class='dashboard-workbench'><div class='dashboard-main ui-stack'>");
+    content.push_str(&super::users::expiring_token_notices(&state, &session).await);
     content.push_str(&super::sources::dashboard_notices(&state, &session).await);
     content.push_str("<section class='ui-box dashboard-panel'><div class='dashboard-panel__header'><h2>Needs attention</h2><span class='field-note'>Drafts &amp; unpublished edits</span></div>");
     if draft_rows.is_empty() {

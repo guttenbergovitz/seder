@@ -128,7 +128,9 @@ impl<'de> Deserialize<'de> for Role {
 }
 
 /// Record-level access scope for a role and action (ADR 0078).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Ordered from the narrowest to the widest, so the narrower of two is their minimum.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AccessScope {
     /// Action is denied.
@@ -180,7 +182,9 @@ impl AccessScope {
 }
 
 /// Field-level access rule for a role on a content type (ADR 0078).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Ordered from the loosest to the strictest, so the stricter of two is their maximum.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FieldAccess {
     /// Field is visible and editable.
@@ -407,6 +411,32 @@ pub struct ApiToken {
     pub created_at: String,
     /// Revocation timestamp in Unix seconds, or `None` while active.
     pub revoked_at: Option<String>,
+    /// Role that narrows the owner's rights, or `None` for all of them (ADR 0106).
+    pub role: Option<Role>,
+    /// First Unix second at which the token is refused, or `None` without an expiry.
+    pub expires_at: Option<i64>,
+}
+
+/// Marks the stored digest of a token with a limit or an expiry. Releases before ADR 0106
+/// look up the bare digest, so after a downgrade they refuse such a token instead of
+/// granting it all rights of its owner.
+pub(crate) const LIMITED_TOKEN_PREFIX: &str = "limited:";
+
+impl ApiToken {
+    /// Returns whether the token is refused at `now` because of its expiry date.
+    #[must_use]
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|expires_at| expires_at <= now)
+    }
+
+    /// The digest as stored in the database.
+    pub(crate) fn stored_digest(&self) -> String {
+        if self.role.is_some() || self.expires_at.is_some() {
+            format!("{LIMITED_TOKEN_PREFIX}{}", self.token_hash)
+        } else {
+            self.token_hash.clone()
+        }
+    }
 }
 
 /// Domain error returned by user, authentication and role management storage operations.
@@ -424,7 +454,7 @@ pub enum AuthError {
     RoleSlugInvalid(String),
     /// Attempted to delete or mutate a protected built-in system role.
     SystemRoleImmutable(String),
-    /// Attempted to delete a role still assigned to at least one user.
+    /// Attempted to delete a role still used by at least one user or active API token.
     RoleInUse(String),
     /// The role does not exist, or was deleted while the assignment waited.
     UnknownRole(String),
@@ -457,7 +487,7 @@ impl fmt::Display for AuthError {
             }
             Self::RoleInUse(slug) => write!(
                 formatter,
-                "role '{slug}' is still assigned to one or more users"
+                "role '{slug}' is still used by one or more users or API tokens"
             ),
         }
     }

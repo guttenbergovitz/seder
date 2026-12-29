@@ -2692,9 +2692,11 @@ collections:
         Schema::build(QueryRoot, MutationRoot, EmptySubscription)
             .data(Arc::clone(&registry))
             .data(Arc::clone(&service))
-            .data(graphql::AuthenticatedRole::for_user(
+            .data(application::ApiActor::new(
                 user.to_string(),
+                String::new(),
                 Role::Custom("contributor".into()),
+                None,
             ))
             .finish()
     };
@@ -2818,9 +2820,11 @@ collections:
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(Arc::clone(&registry))
         .data(Arc::clone(&service))
-        .data(graphql::AuthenticatedRole::for_user(
+        .data(application::ApiActor::new(
             "u-translator".to_string(),
+            String::new(),
             Role::Custom("translator".into()),
+            None,
         ))
         .finish();
 
@@ -2975,9 +2979,11 @@ collections:
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(registry)
         .data(Arc::clone(&service))
-        .data(graphql::AuthenticatedRole::for_user(
+        .data(application::ApiActor::new(
             "u-author".to_string(),
+            String::new(),
             storage::Role::Admin,
+            None,
         ))
         .finish();
     let response = schema
@@ -3101,9 +3107,11 @@ collections:
     let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
         .data(Arc::clone(&registry))
         .data(Arc::clone(&service))
-        .data(graphql::AuthenticatedRole::for_user(
+        .data(application::ApiActor::new(
             "u-outsider".to_string(),
+            String::new(),
             Role::Custom("outsider".into()),
+            None,
         ))
         .finish();
 
@@ -3230,9 +3238,11 @@ collections:
         Schema::build(QueryRoot, MutationRoot, EmptySubscription)
             .data(Arc::clone(&registry))
             .data(Arc::clone(&service))
-            .data(graphql::AuthenticatedRole::for_user(
+            .data(application::ApiActor::new(
                 user.to_string(),
+                String::new(),
                 Role::Custom("copywriter".into()),
+                None,
             ))
             .finish()
     };
@@ -3627,8 +3637,12 @@ collections:
         .data(registry)
         .finish();
     let actor = || {
-        graphql::AuthenticatedRole::for_user("gql-user-1".into(), application::Role::Admin)
-            .with_username("gql-admin".into())
+        application::ApiActor::new(
+            "gql-user-1".into(),
+            "gql-admin".into(),
+            application::Role::Admin,
+            None,
+        )
     };
 
     let created = schema

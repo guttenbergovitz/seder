@@ -1466,8 +1466,12 @@ impl PostgresRepository {
                     name TEXT NOT NULL,
                     token_hash TEXT NOT NULL UNIQUE,
                     created_at TEXT NOT NULL,
-                    revoked_at TEXT
+                    revoked_at TEXT,
+                    role TEXT,
+                    expires_at BIGINT
                 );
+                ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS role TEXT;
+                ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS expires_at BIGINT;
                 CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id);",
             )
             .await?;
@@ -1844,6 +1848,28 @@ pub(super) fn user_from_pg_row(row: tokio_postgres::Row) -> crate::StorageResult
         created_at: row.get(5),
         updated_at: row.get(6),
         email: row.get(7),
+    })
+}
+
+/// Reads an API token whose columns start at `first`.
+pub(super) fn api_token_from_pg_row(
+    row: &tokio_postgres::Row,
+    first: usize,
+) -> crate::StorageResult<ApiToken> {
+    let role: Option<String> = row.get(first + 6);
+    // An unreadable limit must not turn into a token without one.
+    let role = role
+        .map(|raw| Role::parse(&raw).ok_or_else(|| format!("unknown token role '{raw}'")))
+        .transpose()?;
+    Ok(ApiToken {
+        id: row.get(first),
+        user_id: row.get(first + 1),
+        name: row.get(first + 2),
+        token_hash: row.get(first + 3),
+        created_at: row.get(first + 4),
+        revoked_at: row.get(first + 5),
+        role,
+        expires_at: row.get(first + 7),
     })
 }
 

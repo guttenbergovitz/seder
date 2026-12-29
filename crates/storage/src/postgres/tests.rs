@@ -112,6 +112,13 @@ mod core_tests {
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
+    async fn limited_api_tokens_keep_their_limit() {
+        let repo = test_repo().await;
+        crate::parity_tests::verify_limited_api_tokens(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL; run TEST_POSTGRES=1 cargo test -p storage -- --ignored"]
     async fn api_tokens_end_with_reset_and_deactivation() {
         let repo = test_repo().await;
         crate::parity_tests::verify_api_tokens_end_with_reset_and_deactivation(&repo).await;

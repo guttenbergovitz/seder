@@ -103,6 +103,24 @@ impl TypePolicy {
         }
     }
 
+    /// The rights that both policies grant: the narrower scope for each action and the
+    /// stricter rule for each field (ADR 0106).
+    #[must_use]
+    pub fn narrowed_by(mut self, limit: Self) -> Self {
+        self.create = self.create.min(limit.create);
+        self.read = self.read.min(limit.read);
+        self.update = self.update.min(limit.update);
+        self.delete = self.delete.min(limit.delete);
+        self.publish = self.publish.min(limit.publish);
+        self.approve = self.approve.min(limit.approve);
+        self.request_review = self.request_review.min(limit.request_review);
+        for (field, access) in limit.field_rules {
+            let stricter = self.field_access(&field).max(access);
+            self.field_rules.insert(field, stricter);
+        }
+        self
+    }
+
     /// Record scope granted for `action`.
     #[must_use]
     pub fn scope_for(&self, action: Action) -> AccessScope {
@@ -291,6 +309,37 @@ pub fn merge_record_data(existing: &Value, incoming: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_limit_narrows_every_right_and_adds_none() {
+        let mut owner = TypePolicy::full_access();
+        owner.delete = AccessScope::None;
+        owner.update = AccessScope::Own;
+        owner.field_rules = BTreeMap::from([
+            ("price".to_string(), FieldAccess::Hidden),
+            ("slug".to_string(), FieldAccess::ReadOnly),
+        ]);
+        let mut limit = TypePolicy::full_access();
+        limit.publish = AccessScope::None;
+        limit.read = AccessScope::Own;
+        limit.field_rules = BTreeMap::from([
+            ("price".to_string(), FieldAccess::Editable),
+            ("notes".to_string(), FieldAccess::Hidden),
+        ]);
+        for both in [
+            owner.clone().narrowed_by(limit.clone()),
+            limit.narrowed_by(owner),
+        ] {
+            assert_eq!(both.create, AccessScope::All);
+            assert_eq!(both.read, AccessScope::Own);
+            assert_eq!(both.update, AccessScope::Own);
+            assert_eq!(both.delete, AccessScope::None);
+            assert_eq!(both.publish, AccessScope::None);
+            assert_eq!(both.field_access("price"), FieldAccess::Hidden);
+            assert_eq!(both.field_access("slug"), FieldAccess::ReadOnly);
+            assert_eq!(both.field_access("notes"), FieldAccess::Hidden);
+        }
+    }
 
     #[test]
     fn enforces_own_scope_and_field_visibility_rules() {

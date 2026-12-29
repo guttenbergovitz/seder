@@ -655,18 +655,22 @@ pub trait IdentityRepository: Send + Sync {
     ) -> StorageResult<Option<String>>;
     /// Persists a newly minted personal API bearer token record.
     async fn create_api_token(&self, token: &ApiToken) -> StorageResult<()>;
-    /// Lists all personal API tokens belonging to `user_id`.
-    async fn list_api_tokens(&self, user_id: &str) -> StorageResult<Vec<ApiToken>>;
-    /// Resolves the active user owning an unrevoked API token matching `token_hash`.
-    async fn get_user_by_api_token(&self, token_hash: &str) -> StorageResult<Option<User>>;
+    /// Lists the personal API tokens of `user_id`, or of every account for `None`.
+    async fn list_api_tokens(&self, user_id: Option<&str>) -> StorageResult<Vec<ApiToken>>;
+    /// Resolves an unrevoked API token matching `token_hash` with its active owner. The
+    /// caller must refuse a token that [`ApiToken::is_expired`].
+    async fn get_user_by_api_token(
+        &self,
+        token_hash: &str,
+    ) -> StorageResult<Option<(User, ApiToken)>>;
     /// Marks personal API token `id` as revoked at `revoked_at`.
     async fn revoke_api_token(&self, id: &str, revoked_at: &str) -> StorageResult<bool>;
     /// Deletes browser sessions expired at or before `expires_before`. Active sessions are
     /// never removed (`seder-l58.18`).
     async fn purge_expired_sessions(&self, expires_before: i64) -> StorageResult<usize>;
-    /// Deletes revoked API tokens whose `revoked_at` timestamp precedes `revoked_before`.
-    /// Active (unrevoked) tokens are never removed (`seder-l58.18`).
-    async fn purge_revoked_api_tokens(&self, revoked_before: i64) -> StorageResult<usize>;
+    /// Deletes API tokens that were revoked or expired before `ended_before`.
+    /// Active tokens are never removed (`seder-l58.18`).
+    async fn purge_ended_api_tokens(&self, ended_before: i64) -> StorageResult<usize>;
 }
 
 /// Custom role definitions, per-type permissions, and atomic role bundle export/import.
@@ -703,12 +707,12 @@ pub trait RoleRepository: Send + Sync {
     async fn export_roles_snapshot(
         &self,
     ) -> StorageResult<Vec<(RoleDefinition, Vec<RolePermission>)>>;
-    /// Counts how many users are currently assigned `role_slug` (used to validate `--prune`
-    /// identically in dry-run and apply).
-    async fn count_users_with_role(&self, role_slug: &str) -> StorageResult<i64>;
+    /// Counts the users assigned `role_slug` and the active API tokens limited to it (used to
+    /// validate `--prune` identically in dry-run and apply).
+    async fn count_role_uses(&self, role_slug: &str) -> StorageResult<i64>;
     /// Applies a roles bundle (upserts + optional permission/role prunes) in one transaction.
     /// Refuses modifying or pruning system role definitions, touching admin permissions, or
-    /// pruning roles still assigned to users; permits upserting/pruning permissions on
+    /// pruning roles still used by users or API tokens; permits upserting/pruning permissions on
     /// non-admin system roles (`editor`, `viewer`). Any failure rolls back the entire bundle.
     async fn apply_roles_bundle(
         &self,

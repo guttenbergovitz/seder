@@ -5,6 +5,90 @@ use crate::{
     TypePolicy,
 };
 
+/// The account behind an API request, with the limit of the token it used (ADR 0106).
+///
+/// The owner's role is private on purpose: rights must be read through [`Self::policy`], which
+/// applies the limit.
+#[derive(Debug, Clone)]
+pub struct ApiActor {
+    /// Identifier of the account that owns the token.
+    pub id: String,
+    /// Its username, for the audit log.
+    pub username: String,
+    owner_role: Role,
+    limit: Option<Role>,
+}
+
+impl ApiActor {
+    /// An account with `owner_role`, using a token that is limited to `limit` if given.
+    #[must_use]
+    pub fn new(id: String, username: String, owner_role: Role, limit: Option<Role>) -> Self {
+        Self {
+            id,
+            username,
+            owner_role,
+            limit,
+        }
+    }
+
+    /// The rights of this request on `record_type`.
+    pub async fn policy(&self, service: &ContentService, record_type: &str) -> TypePolicy {
+        service
+            .resolve_token_policy(record_type, &self.owner_role, self.limit.as_ref())
+            .await
+    }
+
+    /// Whether `action` is allowed on at least one content type.
+    pub async fn can_anywhere(&self, service: &ContentService, action: Action) -> bool {
+        for (record_type, _) in service.registry.all_types() {
+            let policy = self.policy(service, record_type).await;
+            if policy.scope_for(action).allows_any() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rights outside content need an administrator's token without a limit.
+    #[must_use]
+    pub fn is_unlimited_admin(&self) -> bool {
+        self.limit.is_none() && self.owner_role.is_admin()
+    }
+
+    /// The owner's role and the limit, for a credential that is derived from this one.
+    #[must_use]
+    pub fn issuer_role(&self) -> (&Role, Option<&Role>) {
+        (&self.owner_role, self.limit.as_ref())
+    }
+
+    /// Key for data that must not be shared between tokens with different rights.
+    #[must_use]
+    pub fn rights_key(&self) -> String {
+        match &self.limit {
+            Some(limit) => format!("{}/{}", self.id, limit.as_str()),
+            None => self.id.clone(),
+        }
+    }
+
+    /// Names the role that decides, for messages: `Role 'editor'` or `Token role 'viewer'`.
+    #[must_use]
+    pub fn role_label(&self) -> String {
+        match &self.limit {
+            Some(limit) => format!("Token role '{}'", limit.as_str()),
+            None => format!("Role '{}'", self.owner_role.as_str()),
+        }
+    }
+
+    /// Like [`Self::role_label`], for messages that address the owner.
+    #[must_use]
+    pub fn your_role(&self) -> String {
+        match &self.limit {
+            Some(_) => self.role_label(),
+            None => "Your role".to_string(),
+        }
+    }
+}
+
 impl ContentService {
     /// Resolves the effective permission policy for `(role, record_type)`, checking persisted
     /// `role_permissions` first before falling back to `contenttypes.yaml` and ADR 0017 defaults
@@ -12,6 +96,21 @@ impl ContentService {
     pub async fn resolve_policy(&self, record_type: &str, role: &Role) -> TypePolicy {
         let policy = self.role_policy(record_type, role).await;
         self.restrict_to_source(record_type, policy)
+    }
+
+    /// Resolves the policy of an API token: the rights of its owner, narrowed by the role the
+    /// token is limited to (ADR 0106).
+    pub async fn resolve_token_policy(
+        &self,
+        record_type: &str,
+        owner: &Role,
+        limit: Option<&Role>,
+    ) -> TypePolicy {
+        let policy = self.resolve_policy(record_type, owner).await;
+        match limit {
+            Some(limit) => policy.narrowed_by(self.resolve_policy(record_type, limit).await),
+            None => policy,
+        }
     }
 
     async fn role_policy(&self, record_type: &str, role: &Role) -> TypePolicy {

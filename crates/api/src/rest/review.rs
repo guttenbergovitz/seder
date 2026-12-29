@@ -64,7 +64,7 @@ pub(super) async fn request_review(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     match state.service.request_review(&id, &user.id).await {
         Ok(review) => {
@@ -99,7 +99,7 @@ async fn decide(
             Err(denied) => return *denied,
         };
     if !policy.scope_for(Action::Approve).allows_any() {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     let record = match load_in_type(&state, &id, &record_type).await {
         Ok(record) => record,
@@ -109,7 +109,7 @@ async fn decide(
     // the author's records, and approve-and-publish also needs the Publish grant.
     let author = record.created_by.as_deref();
     if !policy.allows_record(Action::Approve, Some(&user.id), author) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     if decision == ReviewDecision::Approve
         && state.service.publishes_on_approve(&record_type)
@@ -118,7 +118,10 @@ async fn decide(
         return problem(
             StatusCode::FORBIDDEN,
             "Forbidden",
-            "Your role does not permit publishing on approval for this record type.",
+            format!(
+                "{} does not permit publishing on approval for this record type.",
+                user.your_role()
+            ),
             None,
         );
     }

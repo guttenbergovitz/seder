@@ -35,7 +35,7 @@ pub(super) async fn publish_content(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     // `If-Match` pins the publish to a revision, as on record writes.
     let expected = match super::records::parse_if_match(&headers) {
@@ -45,7 +45,7 @@ pub(super) async fn publish_content(
     let idempotency_claim = match parse_idempotency_key(&headers) {
         Ok(Some(key)) => {
             let scope = idempotency_scope(
-                &user.id,
+                &user.rights_key(),
                 "POST",
                 &format!("/api/v1/content/{record_type}/{id}/publish"),
                 &key,
@@ -170,12 +170,12 @@ pub(super) async fn unpublish_content(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     let idempotency_claim = match parse_idempotency_key(&headers) {
         Ok(Some(key)) => {
             let scope = idempotency_scope(
-                &user.id,
+                &user.rights_key(),
                 "POST",
                 &format!("/api/v1/content/{record_type}/{id}/unpublish"),
                 &key,
@@ -289,7 +289,7 @@ pub(super) async fn delete_content(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     let audit = match state.service.build_audit_event(
         Some(&user.id),
@@ -341,7 +341,7 @@ pub(super) async fn list_revisions(
         Err(error) => return map_app_error(error),
     };
     if !policy.allows_record(Action::Read, Some(&user.id), existing.created_by.as_deref()) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     match state.service.list_revisions(&id).await {
         Ok(revisions) => {
@@ -385,7 +385,7 @@ pub(super) async fn restore_revision(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     let audit = match state.service.build_audit_event(
         Some(&user.id),

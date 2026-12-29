@@ -7,6 +7,12 @@ use super::{
 use crate::{StorageError, StorageResult};
 use async_trait::async_trait;
 
+/// Accounts with the role, and active API tokens limited to it (ADR 0106).
+const ROLE_USES_SQL: &str = "SELECT (SELECT COUNT(*) FROM users WHERE role = ?1)
+    + (SELECT COUNT(*) FROM api_tokens
+       WHERE role = ?1 AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > CAST(strftime('%s', 'now') AS INTEGER)))";
+
 fn parse_sqlite_scope(
     row: &rusqlite::Row<'_>,
     col: usize,
@@ -169,11 +175,7 @@ impl crate::RoleRepository for SqliteRepository {
             if is_system != 0 {
                 return Err(Box::new(AuthError::SystemRoleImmutable(slug)));
             }
-            let assigned: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM users WHERE role = ?1",
-                [&slug],
-                |row| row.get(0),
-            )?;
+            let assigned: i64 = tx.query_row(ROLE_USES_SQL, [&slug], |row| row.get(0))?;
             if assigned > 0 {
                 return Err(Box::new(AuthError::RoleInUse(slug)));
             }
@@ -352,18 +354,14 @@ impl crate::RoleRepository for SqliteRepository {
         ?.map_err(Into::into)
     }
 
-    async fn count_users_with_role(&self, role_slug: &str) -> StorageResult<i64> {
+    async fn count_role_uses(&self, role_slug: &str) -> StorageResult<i64> {
         let conn = Arc::clone(&self.conn);
         let slug = role_slug.trim().to_ascii_lowercase();
         tokio::task::spawn_blocking(move || -> StorageResult<i64> {
             let conn = conn
                 .lock()
                 .map_err(|error| format!("SQLite lock poisoned: {error}"))?;
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM users WHERE role = ?1",
-                [&slug],
-                |row| row.get(0),
-            )?;
+            let count: i64 = conn.query_row(ROLE_USES_SQL, [&slug], |row| row.get(0))?;
             Ok(count)
         })
         .await?
@@ -491,7 +489,7 @@ impl crate::RoleRepository for SqliteRepository {
                     return Err(Box::new(AuthError::SystemRoleImmutable(slug)));
                 }
                 let assigned: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM users WHERE role = ?1",
+                    ROLE_USES_SQL,
                     [&slug],
                     |row| row.get(0),
                 )?;

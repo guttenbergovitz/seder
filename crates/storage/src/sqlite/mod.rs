@@ -358,6 +358,24 @@ pub(super) fn ensure_user_column(
     Ok(())
 }
 
+fn ensure_api_token_column(
+    connection: &Connection,
+    column: &str,
+    declaration: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut statement = connection.prepare("PRAGMA table_info(api_tokens)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|name| name == column) {
+        connection.execute(
+            &format!("ALTER TABLE api_tokens ADD COLUMN {declaration}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_idempotency_column(
     connection: &Connection,
     column: &str,
@@ -1031,11 +1049,15 @@ impl SqliteRepository {
                     name TEXT NOT NULL,
                     token_hash TEXT NOT NULL UNIQUE,
                     created_at TEXT NOT NULL,
-                    revoked_at TEXT
+                    revoked_at TEXT,
+                    role TEXT,
+                    expires_at INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id);",
             )?;
             ensure_user_column(&conn, "email", "email TEXT")?;
+            ensure_api_token_column(&conn, "role", "role TEXT")?;
+            ensure_api_token_column(&conn, "expires_at", "expires_at INTEGER")?;
             ensure_webhook_subject_column(&conn)?;
             ensure_role_permission_column(&conn, "approve_scope", "approve_scope TEXT NOT NULL DEFAULT 'none'")?;
             ensure_role_permission_column(&conn, "request_review_scope", "request_review_scope TEXT NOT NULL DEFAULT 'none'")?;
@@ -1488,6 +1510,36 @@ pub(super) fn user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
         email: row.get(7)?,
+    })
+}
+
+/// Reads an API token whose columns start at `first`.
+pub(super) fn api_token_from_row(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<ApiToken> {
+    let role: Option<String> = row.get(first + 6)?;
+    // An unreadable limit must not turn into a token without one.
+    let role = role
+        .map(|raw| {
+            Role::parse(&raw).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    first + 6,
+                    rusqlite::types::Type::Text,
+                    format!("unknown token role '{raw}'").into(),
+                )
+            })
+        })
+        .transpose()?;
+    Ok(ApiToken {
+        id: row.get(first)?,
+        user_id: row.get(first + 1)?,
+        name: row.get(first + 2)?,
+        token_hash: row.get(first + 3)?,
+        created_at: row.get(first + 4)?,
+        revoked_at: row.get(first + 5)?,
+        role,
+        expires_at: row.get(first + 7)?,
     })
 }
 

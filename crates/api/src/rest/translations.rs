@@ -34,7 +34,7 @@ pub(super) async fn save_translation(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     if payload.publish
         && !policy.allows_record(
@@ -46,12 +46,12 @@ pub(super) async fn save_translation(
         return problem(
             StatusCode::FORBIDDEN,
             "Forbidden",
-            "Your role does not allow publishing content.",
+            format!("{} does not allow publishing content.", user.your_role()),
             None,
         );
     }
     if let Err(fields) = policy.check_write_data(&payload.data, Some(&existing.data)) {
-        return forbidden_fields_response(&fields);
+        return forbidden_fields_response(&user, &fields);
     }
     if let Err(error) = state
         .service
@@ -111,7 +111,7 @@ pub(super) async fn publish_translation(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     match state.service.publish_translation(&id, &locale).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -152,7 +152,7 @@ pub(super) async fn unpublish_translation(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     match state.service.unpublish_translation(&id, &locale).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -193,7 +193,7 @@ pub(super) async fn delete_translation(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     match state.service.delete_translation(&id, &locale).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),

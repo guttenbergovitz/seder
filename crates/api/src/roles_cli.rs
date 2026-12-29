@@ -550,7 +550,7 @@ pub async fn import_roles(
     let (prune_roles, prune_permissions, leftover_roles, leftover_permissions) = if options.prune {
         // Validate in-use role refusal identically in `--dry-run` and real `apply`.
         for slug in &extra_roles {
-            if repo.count_users_with_role(slug).await? > 0 {
+            if repo.count_role_uses(slug).await? > 0 {
                 return Err(Box::new(storage::AuthError::RoleInUse(slug.clone())));
             }
         }

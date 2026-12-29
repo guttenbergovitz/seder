@@ -7,6 +7,12 @@ use super::{
 use crate::{StorageError, StorageResult};
 use async_trait::async_trait;
 
+/// Accounts with the role, and active API tokens limited to it (ADR 0106).
+const ROLE_USES_SQL: &str = "SELECT (SELECT COUNT(*) FROM users WHERE role = $1)
+    + (SELECT COUNT(*) FROM api_tokens
+       WHERE role = $1 AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > EXTRACT(EPOCH FROM now())::BIGINT))";
+
 fn parse_pg_scope(row: &tokio_postgres::Row, col: usize, name: &str) -> StorageResult<AccessScope> {
     let raw: String = row.get(col);
     AccessScope::parse(&raw).ok_or_else(|| {
@@ -129,10 +135,7 @@ impl crate::RoleRepository for PostgresRepository {
         if is_system {
             return Err(StorageError::from(AuthError::SystemRoleImmutable(slug)));
         }
-        let assigned: i64 = tx
-            .query_one("SELECT COUNT(*) FROM users WHERE role = $1", &[&slug])
-            .await?
-            .get(0);
+        let assigned: i64 = tx.query_one(ROLE_USES_SQL, &[&slug]).await?.get(0);
         if assigned > 0 {
             return Err(StorageError::from(AuthError::RoleInUse(slug)));
         }
@@ -304,13 +307,10 @@ impl crate::RoleRepository for PostgresRepository {
             .collect())
     }
 
-    async fn count_users_with_role(&self, role_slug: &str) -> StorageResult<i64> {
+    async fn count_role_uses(&self, role_slug: &str) -> StorageResult<i64> {
         let client = self.pool.get().await?;
         let slug = role_slug.trim().to_ascii_lowercase();
-        let count: i64 = client
-            .query_one("SELECT COUNT(*) FROM users WHERE role = $1", &[&slug])
-            .await?
-            .get(0);
+        let count: i64 = client.query_one(ROLE_USES_SQL, &[&slug]).await?.get(0);
         Ok(count)
     }
 
@@ -437,10 +437,7 @@ impl crate::RoleRepository for PostgresRepository {
             if row.get::<_, bool>(0) {
                 return Err(StorageError::from(AuthError::SystemRoleImmutable(slug)));
             }
-            let assigned: i64 = tx
-                .query_one("SELECT COUNT(*) FROM users WHERE role = $1", &[&slug])
-                .await?
-                .get(0);
+            let assigned: i64 = tx.query_one(ROLE_USES_SQL, &[&slug]).await?.get(0);
             if assigned > 0 {
                 return Err(StorageError::from(AuthError::RoleInUse(slug)));
             }

@@ -39,7 +39,7 @@ mod source_cli;
 mod telemetry;
 mod totp;
 use admin::{AdminCredentials, AppState};
-use graphql::{AuthenticatedRole, MutationAccess, MutationRoot, QueryRoot};
+use graphql::{MutationAccess, MutationRoot, QueryRoot};
 
 /// GraphQL schema served by the binary.
 pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
@@ -960,7 +960,7 @@ Usage:\n  seder                             Start the HTTP server\n  seder init 
                     if revoked_token_retention_days > 0 {
                         let cutoff =
                             now.saturating_sub(revoked_token_retention_days.cast_signed() * 86_400);
-                        if let Err(error) = service.purge_revoked_api_tokens(cutoff).await {
+                        if let Err(error) = service.purge_ended_api_tokens(cutoff).await {
                             tracing::error!(error = %error, "API token retention sweep failed");
                         }
                     }
@@ -1112,13 +1112,10 @@ async fn graphql_handler(
         .filter(|token| !token.is_empty());
     let mut inner = request.into_inner();
     if let Some(token) = bearer {
-        if let Ok(Some(user)) =
+        if let Ok(auth::TokenCheck::Valid(actor)) =
             auth::authenticate_bearer_token(state.service.identity(), token).await
         {
-            let can_create = user.role.can(application::Action::Create);
-            inner = inner
-                .data(AuthenticatedRole::for_user(user.id, user.role).with_username(user.username))
-                .data(MutationAccess(can_create));
+            inner = inner.data(actor);
             return execute_graphql_with_timeout(&state.graphql_schema, inner)
                 .await
                 .into();

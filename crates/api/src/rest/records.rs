@@ -621,7 +621,7 @@ pub(super) async fn get_content(
                     Some(&user.id),
                     resolved.record.created_by.as_deref(),
                 ) {
-                    return forbidden_ownership_response(&user.role, &record_type);
+                    return forbidden_ownership_response(&user, &record_type);
                 }
                 resolved.record = policy.filter_read_record(resolved.record);
                 let is_markdown = crate::llms::wants_markdown(&headers, query.format.as_deref());
@@ -768,7 +768,7 @@ pub(super) async fn get_singleton(
             Err(error) => return map_app_error(error),
         };
         if !policy.allows_record(Action::Read, Some(&user.id), draft.created_by.as_deref()) {
-            return forbidden_ownership_response(&user.role, &record_type);
+            return forbidden_ownership_response(&user, &record_type);
         }
         return match state
             .service
@@ -901,21 +901,20 @@ pub(super) async fn create_content(
             StatusCode::FORBIDDEN,
             "Forbidden",
             format!(
-                "Role '{}' does not permit publishing '{}' records.",
-                user.role.as_str(),
-                record_type
+                "{} does not permit publishing '{record_type}' records.",
+                user.role_label()
             ),
             None,
         );
     }
     if let Err(fields) = policy.check_write_data(&payload.data, None) {
-        return forbidden_fields_response(&fields);
+        return forbidden_fields_response(&user, &fields);
     }
     let mut recovered: Option<(String, bool)> = None;
     let idempotency_claim = match parse_idempotency_key(&headers) {
         Ok(Some(key)) => {
             let scope = idempotency_scope(
-                &user.id,
+                &user.rights_key(),
                 "POST",
                 &format!("/api/v1/content/{record_type}"),
                 &key,
@@ -1162,7 +1161,7 @@ pub(super) async fn update_content(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     if payload.publish
         && !policy.allows_record(
@@ -1175,15 +1174,14 @@ pub(super) async fn update_content(
             StatusCode::FORBIDDEN,
             "Forbidden",
             format!(
-                "Role '{}' does not permit publishing this '{}' record.",
-                user.role.as_str(),
-                record_type
+                "{} does not permit publishing this '{record_type}' record.",
+                user.role_label()
             ),
             None,
         );
     }
     if let Err(fields) = policy.check_write_data(&payload.data, Some(&existing.data)) {
-        return forbidden_fields_response(&fields);
+        return forbidden_fields_response(&user, &fields);
     }
     let incoming = application::policy::merge_record_data(&existing.data, &payload.data);
     let merged_data = policy.preserve_unwritable_fields(&incoming, Some(&existing.data));

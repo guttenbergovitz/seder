@@ -1,7 +1,7 @@
 //! Persisted identity, Argon2id password hashing, SHA-256 token digests and
 //! role authorisation helpers (ADRs 0017 and 0066).
 
-use application::{ApiToken, Role, Session, User};
+use application::{ApiActor, ApiToken, Role, Session, User};
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -147,6 +147,8 @@ pub async fn create_user_api_token(
     repository: &dyn IdentityRepository,
     user_id: &str,
     name: &str,
+    role: Option<Role>,
+    expires_at: Option<i64>,
 ) -> Result<(ApiToken, String), Box<dyn Error + Send + Sync>> {
     let raw_token = format!("seder_{}", random_hex(32)?);
     let token = ApiToken {
@@ -156,21 +158,36 @@ pub async fn create_user_api_token(
         token_hash: hash_token(&raw_token),
         created_at: now_timestamp(),
         revoked_at: None,
+        role,
+        expires_at,
     };
     repository.create_api_token(&token).await?;
     Ok((token, raw_token))
+}
+
+/// Result of checking a bearer token.
+#[derive(Debug)]
+pub enum TokenCheck {
+    Valid(ApiActor),
+    Expired,
+    Unknown,
 }
 
 /// Authenticates an API bearer token against persisted user tokens.
 pub async fn authenticate_bearer_token(
     repository: &dyn IdentityRepository,
     raw_token: &str,
-) -> Result<Option<User>, Box<dyn Error + Send + Sync>> {
-    let token_hash = hash_token(raw_token);
-    repository
-        .get_user_by_api_token(&token_hash)
-        .await
-        .map_err(Into::into)
+) -> Result<TokenCheck, Box<dyn Error + Send + Sync>> {
+    let found = repository
+        .get_user_by_api_token(&hash_token(raw_token))
+        .await?;
+    Ok(match found {
+        None => TokenCheck::Unknown,
+        Some((_, token)) if token.is_expired(now_unix()) => TokenCheck::Expired,
+        Some((user, token)) => {
+            TokenCheck::Valid(ApiActor::new(user.id, user.username, user.role, token.role))
+        }
+    })
 }
 
 #[cfg(test)]

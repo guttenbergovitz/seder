@@ -11,7 +11,7 @@ use super::{
     AppState, AuthenticatedSession,
 };
 use crate::auth::{self, MIN_PASSWORD_LEN};
-use application::{AuthError, Role, User};
+use application::{ApiToken, AuthError, Role, RoleDefinition, User};
 use axum::{
     extract::{Form, Path},
     http::{header, HeaderValue, StatusCode},
@@ -110,6 +110,230 @@ pub(super) struct ChangeOwnPasswordForm {
 pub(super) struct CreateTokenForm {
     csrf_token: String,
     name: String,
+    /// [`ALL_RIGHTS`] or the slug of the role that limits the token.
+    #[serde(default)]
+    rights: String,
+    /// A number of days, `date` or `never`.
+    #[serde(default)]
+    expiry: String,
+    #[serde(default)]
+    expires_on: String,
+}
+
+/// Form value for a token without a limit. It cannot be a role slug.
+const ALL_RIGHTS: &str = "*";
+
+const DAY_SECS: i64 = 86_400;
+
+/// How long before its expiry a token is announced to its owner (ADR 0106).
+const EXPIRY_NOTICE_SECS: i64 = 14 * DAY_SECS;
+
+/// Reads the expiry fields into the first second at which the token is refused.
+fn parse_token_expiry(
+    expiry: &str,
+    expires_on: &str,
+    now: i64,
+) -> Result<Option<i64>, &'static str> {
+    match expiry {
+        "never" => Ok(None),
+        "30" => Ok(Some(now + 30 * DAY_SECS)),
+        "90" => Ok(Some(now + 90 * DAY_SECS)),
+        "365" => Ok(Some(now + 365 * DAY_SECS)),
+        // The chosen day still counts, so the token ends with the following midnight.
+        "date" => schema::value::unix_from_datetime(&format!("{}T00:00:00Z", expires_on.trim()))
+            .map(|midnight| midnight + DAY_SECS)
+            .filter(|end| *end > now)
+            .map(Some)
+            .ok_or("Choose an expiry date that is not in the past."),
+        _ => Err("Choose when the token expires."),
+    }
+}
+
+/// Reads the rights field. `None` grants all rights of the owner.
+fn parse_token_rights(
+    rights: &str,
+    roles: &[RoleDefinition],
+) -> Result<Option<Role>, &'static str> {
+    if rights == ALL_RIGHTS {
+        return Ok(None);
+    }
+    roles
+        .iter()
+        .filter(|role| !role.is_admin)
+        .find(|role| role.slug == rights)
+        .and_then(|role| Role::parse(&role.slug))
+        .map(Some)
+        .ok_or("Choose what the token may do.")
+}
+
+fn token_form(csrf: &str, roles: &[RoleDefinition]) -> String {
+    let options =
+        roles
+            .iter()
+            .filter(|role| !role.is_admin)
+            .fold(String::new(), |mut out, role| {
+                let selected = if role.slug == "viewer" {
+                    " selected"
+                } else {
+                    ""
+                };
+                let _ = write!(
+                    out,
+                    "<option value='{}'{selected}>Only what {} may do</option>",
+                    escape_html(&role.slug),
+                    escape_html(&role.name),
+                );
+                out
+            });
+    format!(
+        "<div class='ui-box'><form class='ui-stack' method='post' action='{ACCOUNT_PATH}/tokens'>\
+          <input type='hidden' name='csrf_token' value='{csrf}'>\
+          {}<input id='token-name' class='ui-input' type='text' name='name' placeholder='e.g. Local CLI or CI deploy' required maxlength='80'></div>\
+          {}<select id='token-rights' class='ui-select' name='rights' aria-describedby='token-rights-note'>{options}<option value='{ALL_RIGHTS}'>Everything I may do</option></select>\
+          <p class='field-note' id='token-rights-note'>A token can never do more than you.</p></div>\
+          {}<select id='token-expiry' class='ui-select' name='expiry'><option value='30'>In 30 days</option><option value='90' selected>In 90 days</option><option value='365'>In one year</option><option value='date'>On a chosen date</option><option value='never'>Never</option></select></div>\
+          {}<input id='token-expires-on' class='ui-input' type='date' name='expires_on' aria-describedby='token-expires-on-note'><p class='field-note' id='token-expires-on-note'>The token works until the end of this day (UTC).</p></div>\
+          <div class='ui-cluster u-gap-small'>{}</div>\
+        </form></div>",
+        labelled_field("token-name", "Token label", "", ""),
+        labelled_field("token-rights", "Rights", "", ""),
+        labelled_field("token-expiry", "Expires", "", ""),
+        labelled_field("token-expires-on", "Expiry date", " token-expiry-date", ""),
+        action(ButtonVariant::Secondary, "Create token", Some(Icon::Key), true, "", ""),
+    )
+}
+
+/// Lists tokens with a revoke button each. Revoking posts to `{base}/tokens/{id}/revoke`.
+fn token_table(
+    tokens: &[&ApiToken],
+    roles: &[RoleDefinition],
+    class: &str,
+    base: &str,
+    csrf: &str,
+    now: i64,
+) -> String {
+    let mut rows = String::new();
+    for token in tokens {
+        let name = escape_html(&token.name);
+        let rights = token.role.as_ref().map_or("All rights", |role| {
+            roles
+                .iter()
+                .find(|known| known.slug == role.as_str())
+                .map_or(role.as_str(), |known| known.name.as_str())
+        });
+        let expires = token.expires_at.map_or_else(
+            || "Never".to_string(),
+            |at| display_timestamp(&at.to_string()),
+        );
+        let active = token.revoked_at.is_none() && !token.is_expired(now);
+        let status = if token.revoked_at.is_some() {
+            badge("Revoked", BadgeTone::Danger)
+        } else if token.is_expired(now) {
+            badge("Expired", BadgeTone::Danger)
+        } else if token.is_expired(now + EXPIRY_NOTICE_SECS) {
+            badge("Expires soon", BadgeTone::Accent)
+        } else {
+            badge("Active", BadgeTone::Success)
+        };
+        let revoke = if active {
+            format!(
+                "<form method='post' action='{base}/tokens/{}/revoke' data-confirm='Revoke token \"{name}\"? Applications using it will immediately lose access.'><input type='hidden' name='csrf_token' value='{csrf}'>{}</form>",
+                escape_html(&token.id),
+                action(ButtonVariant::Danger, "Revoke", None, true, " button-small", &format!(" aria-label='Revoke {name}'")),
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(rows, "<tr><th scope='row' data-label='Label'>{name}<br><span class='field-note'>Created {}</span></th><td data-label='Rights'>{}</td><td data-label='Status'>{status}</td><td class='ui-table__cell--mono' data-label='Expires'>{}</td><td class='ui-table__cell--actions' data-label=''>{revoke}</td></tr>",
+            escape_html(&display_timestamp(&token.created_at)),
+            escape_html(rights),
+            escape_html(&expires),
+        );
+    }
+    data_table(
+        class,
+        &["Label", "Rights", "Status", "Expires", "Action"],
+        &rows,
+    )
+}
+
+/// Records who created or revoked which token. The secret is never part of the event.
+async fn audit_token(
+    state: &AppState,
+    session: &AuthenticatedSession,
+    event: &str,
+    token: &ApiToken,
+) {
+    let identity = state.service.identity();
+    let username = |found: storage::StorageResult<Option<User>>, id: &str| {
+        found
+            .ok()
+            .flatten()
+            .map_or_else(|| id.to_string(), |user| user.username)
+    };
+    let actor = username(
+        identity.get_user_by_id(&session.user_id).await,
+        &session.user_id,
+    );
+    let owner = username(
+        identity.get_user_by_id(&token.user_id).await,
+        &token.user_id,
+    );
+    state
+        .service
+        .record_audit(
+            Some(&session.user_id),
+            &actor,
+            event,
+            "api_tokens",
+            &token.name,
+            serde_json::json!({
+                "id": token.id,
+                "owner": owner,
+                "role": token.role.as_ref().map(Role::as_str),
+                "expires_at": token.expires_at,
+            }),
+        )
+        .await;
+}
+
+/// Warnings on the start page about the visitor's own tokens that expire soon (ADR 0106).
+pub(super) async fn expiring_token_notices(
+    state: &AppState,
+    session: &AuthenticatedSession,
+) -> String {
+    let tokens = match state
+        .service
+        .identity()
+        .list_api_tokens(Some(&session.user_id))
+        .await
+    {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            tracing::error!(error = %error, "API tokens could not be read");
+            return String::new();
+        }
+    };
+    let now = auth::now_unix();
+    tokens
+        .iter()
+        .filter(|token| {
+            token.revoked_at.is_none()
+                && !token.is_expired(now)
+                && token.is_expired(now + EXPIRY_NOTICE_SECS)
+        })
+        .filter_map(|token| token.expires_at.map(|at| (token, at)))
+        .fold(String::new(), |mut out, (token, at)| {
+            out.push_str(&alert(
+                "",
+                &format!(
+                    "Your API token \"{}\" expires on {}. Create a new one under My account, then revoke this one.",
+                    token.name,
+                    display_timestamp(&at.to_string()),
+                ),
+            ));
+            out
+        })
 }
 
 #[derive(Deserialize)]
@@ -293,20 +517,46 @@ pub(super) async fn create_own_token(
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let roles = match state.service.list_roles().await {
+        Ok(roles) => roles,
+        Err(error) => return internal_error(error),
+    };
     let name = form.name.trim();
+    let mut errors = Vec::new();
     if name.is_empty() || name.len() > 80 {
+        errors.push("Token label must be between 1 and 80 characters.");
+    }
+    let rights = parse_token_rights(&form.rights, &roles).unwrap_or_else(|message| {
+        errors.push(message);
+        None
+    });
+    let expires_at = parse_token_expiry(&form.expiry, &form.expires_on, auth::now_unix())
+        .unwrap_or_else(|message| {
+            errors.push(message);
+            None
+        });
+    if !errors.is_empty() {
         return render_account_page(
             &state,
             &session,
             None,
-            Some(&["Token label must be between 1 and 80 characters."]),
+            Some(&errors),
             None,
             StatusCode::BAD_REQUEST,
         )
         .await;
     }
-    match auth::create_user_api_token(state.service.identity(), &session.user_id, name).await {
-        Ok((_, raw_token)) => {
+    match auth::create_user_api_token(
+        state.service.identity(),
+        &session.user_id,
+        name,
+        rights,
+        expires_at,
+    )
+    .await
+    {
+        Ok((token, raw_token)) => {
+            audit_token(&state, &session, "create_api_token", &token).await;
             render_account_page(
                 &state,
                 &session,
@@ -321,6 +571,33 @@ pub(super) async fn create_own_token(
     }
 }
 
+/// Revokes one of `tokens` and records it.
+async fn revoke_listed(
+    state: &AppState,
+    session: &AuthenticatedSession,
+    tokens: storage::StorageResult<Vec<ApiToken>>,
+    id: &str,
+    back: &str,
+) -> Response {
+    let token = match tokens {
+        Ok(tokens) => tokens.into_iter().find(|token| token.id == id),
+        Err(error) => return internal_error(error),
+    };
+    let Some(token) = token else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let now = auth::now_timestamp();
+    match state.service.identity().revoke_api_token(id, &now).await {
+        Ok(revoked) => {
+            if revoked {
+                audit_token(state, session, "revoke_api_token", &token).await;
+            }
+            Redirect::to(back).into_response()
+        }
+        Err(error) => internal_error(error),
+    }
+}
+
 pub(super) async fn revoke_own_token(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -330,23 +607,12 @@ pub(super) async fn revoke_own_token(
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let owned = match state
+    let own = state
         .service
         .identity()
-        .list_api_tokens(&session.user_id)
-        .await
-    {
-        Ok(tokens) => tokens.iter().any(|token| token.id == id),
-        Err(error) => return internal_error(error),
-    };
-    if !owned {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let now = auth::now_timestamp();
-    match state.service.identity().revoke_api_token(&id, &now).await {
-        Ok(_) => Redirect::to(ACCOUNT_PATH).into_response(),
-        Err(error) => internal_error(error),
-    }
+        .list_api_tokens(Some(&session.user_id))
+        .await;
+    revoke_listed(&state, &session, own, &id, ACCOUNT_PATH).await
 }
 
 #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
@@ -371,10 +637,14 @@ pub(super) async fn render_account_page(
     let tokens = match state
         .service
         .identity()
-        .list_api_tokens(&session.user_id)
+        .list_api_tokens(Some(&session.user_id))
         .await
     {
         Ok(tokens) => tokens,
+        Err(error) => return internal_error(error),
+    };
+    let roles = match state.service.list_roles().await {
+        Ok(roles) => roles,
         Err(error) => return internal_error(error),
     };
     let csrf = escape_html(&session.csrf_token);
@@ -439,43 +709,22 @@ pub(super) async fn render_account_page(
     ));
 
     // 3. Personal API tokens
-    let mut tokens_body = format!(
-        "<div class='ui-stack'><div class='ui-box'><form class='ui-cluster u-gap-small' method='post' action='{ACCOUNT_PATH}/tokens'><input type='hidden' name='csrf_token' value='{csrf}'><input class='ui-input ui-input--grow' type='text' name='name' placeholder='Token label (e.g. Local CLI or CI deploy)' aria-label='Token label' required maxlength='80'>{}</form></div>",
-        action(ButtonVariant::Secondary, "Create token", Some(Icon::Key), true, "", ""),
-    );
+    let mut tokens_body = format!("<div class='ui-stack'>{}", token_form(&csrf, &roles));
     if tokens.is_empty() {
         tokens_body.push_str(
             "<div class='ui-box'><p class='field-note'>You have not created any personal API tokens yet.</p></div>",
         );
     } else {
-        let mut token_rows = String::new();
-        for token in &tokens {
-            let tid = escape_html(&token.id);
-            let tname = escape_html(&token.name);
-            let status_cell = if token.revoked_at.is_some() {
-                badge("Revoked", BadgeTone::Danger)
-            } else {
-                badge("Active", BadgeTone::Success)
-            };
-            let action_cell = if token.revoked_at.is_none() {
-                format!(
-                    "<form method='post' action='{ACCOUNT_PATH}/tokens/{tid}/revoke' data-confirm='Revoke token \"{tname}\"? Applications using it will immediately lose access.'><input type='hidden' name='csrf_token' value='{csrf}'>{}</form>",
-                    action(ButtonVariant::Danger, "Revoke", None, true, " button-small", ""),
-                )
-            } else {
-                String::from("<span class='field-note'>Revoked</span>")
-            };
-            let _ = write!(token_rows, "<tr><td><strong>{tname}</strong></td><td>{status_cell}</td><td class='ui-table__cell--mono'>{}</td><td class='ui-table__cell--actions'>{action_cell}</td></tr>",
-                escape_html(&display_timestamp(&token.created_at)),
-            );
-        }
         let _ = write!(
             tokens_body,
             "<div class='ui-box ui-box--flush'>{}</div>",
-            data_table(
-                "ui-table",
-                &["Label", "Status", "Created", "Action"],
-                &token_rows,
+            token_table(
+                &tokens.iter().collect::<Vec<_>>(),
+                &roles,
+                "ui-table ui-table--stacked",
+                ACCOUNT_PATH,
+                &csrf,
+                auth::now_unix(),
             )
         );
     }
@@ -483,7 +732,7 @@ pub(super) async fn render_account_page(
     content.push_str(&setting_section(
         "account-tokens",
         "Personal API tokens",
-        "Bearer tokens inherit your account role and can be revoked individually at any time.",
+        "A token lets a program use the API in your name. Give each program its own, with only the rights it needs.",
         &tokens_body,
     ));
     content.push_str("</div>");
@@ -774,7 +1023,7 @@ pub(super) async fn create_token(
     create_own_token(Extension(state), Extension(session), Form(form)).await
 }
 
-/// Legacy admin-scoped token revocation endpoint preserved for backward compatibility.
+/// Revokes a token of any account.
 pub(super) async fn revoke_token(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<AuthenticatedSession>,
@@ -787,11 +1036,8 @@ pub(super) async fn revoke_token(
     if !csrf_valid(&form.csrf_token, &session.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let now = auth::now_timestamp();
-    match state.service.identity().revoke_api_token(&id, &now).await {
-        Ok(_) => Redirect::to(USERS_PATH).into_response(),
-        Err(error) => internal_error(error),
-    }
+    let all = state.service.identity().list_api_tokens(None).await;
+    revoke_listed(&state, &session, all, &id, USERS_PATH).await
 }
 
 #[expect(clippy::too_many_lines, reason = "one linear flow over shared state")]
@@ -811,6 +1057,11 @@ async fn render_users_page(
         Ok(roles) => roles,
         Err(error) => return internal_error(error),
     };
+    let tokens = match state.service.identity().list_api_tokens(None).await {
+        Ok(tokens) => tokens,
+        Err(error) => return internal_error(error),
+    };
+    let now = auth::now_unix();
     let role_names: std::collections::HashMap<&str, &str> = roles
         .iter()
         .map(|r| (r.slug.as_str(), r.name.as_str()))
@@ -896,6 +1147,29 @@ async fn render_users_page(
             ),
         );
 
+        let user_tokens: Vec<&ApiToken> = tokens
+            .iter()
+            .filter(|token| {
+                token.user_id == user.id && token.revoked_at.is_none() && !token.is_expired(now)
+            })
+            .collect();
+        let token_list = if user_tokens.is_empty() {
+            "<p class='field-note'>No active tokens.</p>".to_string()
+        } else {
+            token_table(
+                &user_tokens,
+                &roles,
+                "ui-table ui-table--stacked",
+                USERS_PATH,
+                &csrf,
+                now,
+            )
+            .replacen(
+                "ui-table-scroll",
+                "ui-table-scroll ui-table-scroll--stacked",
+                1,
+            )
+        };
         let checked = if user.active { " checked" } else { "" };
         let drawer_body = format!(
             "<div class='ui-stack u-gap-large'>\
@@ -915,6 +1189,8 @@ async fn render_users_page(
               {}<input id='reset-pw-{id}' class='ui-input' type='password' name='password' minlength='{MIN_PASSWORD_LEN}' autocomplete='new-password' placeholder='At least 8 characters' required></div>\
               <div class='ui-cluster u-gap-small'>{}</div>\
             </form>\
+            <hr class='ui-divider'>\
+            <section class='ui-stack'><h3>API tokens</h3>{token_list}</section>\
             </div>",
             labelled_field(&format!("edit-email-{id}"), "Email (single sign-on match)", "", ""),
             escape_html(user.email.as_deref().unwrap_or("")),
@@ -986,6 +1262,39 @@ async fn render_users_page(
         )),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod token_form_tests {
+    use super::{parse_token_expiry, DAY_SECS};
+
+    #[test]
+    fn expiry_is_a_deliberate_choice_and_never_in_the_past() {
+        // 2026-12-29T12:00:00Z
+        let now = 1_798_545_600;
+        assert_eq!(parse_token_expiry("never", "", now), Ok(None));
+        assert_eq!(
+            parse_token_expiry("90", "", now),
+            Ok(Some(now + 90 * DAY_SECS))
+        );
+        assert_eq!(
+            parse_token_expiry("date", "2026-12-29", now),
+            Ok(Some(now + DAY_SECS / 2)),
+            "the chosen day still counts"
+        );
+        for (expiry, date) in [
+            ("", ""),
+            ("0", ""),
+            ("date", ""),
+            ("date", "2026-12-28"),
+            ("date", "2026-02-30"),
+        ] {
+            assert!(
+                parse_token_expiry(expiry, date, now).is_err(),
+                "{expiry} {date}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

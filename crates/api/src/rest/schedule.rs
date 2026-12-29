@@ -99,7 +99,7 @@ pub(super) async fn get_schedule(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     match state.service.publication(std::slice::from_ref(&id)).await {
         Ok(mut map) => match map.remove(&id) {
@@ -137,7 +137,7 @@ pub(super) async fn set_schedule(
         Some(&user.id),
         existing.created_by.as_deref(),
     ) {
-        return forbidden_ownership_response(&user.role, &record_type);
+        return forbidden_ownership_response(&user, &record_type);
     }
     let publish_at = match deadline(payload.publish_at) {
         Ok(value) => value,
